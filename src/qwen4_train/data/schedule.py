@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import hashlib
-from bisect import bisect_right
 from collections.abc import Sequence
 from functools import lru_cache, reduce
 from math import gcd
@@ -89,50 +88,63 @@ class SourceSchedule:
 
 
 class EpisodeSharder:
-    """Partition ordered window spans using ordinary model data-parallel ranks."""
+    """Partition ordered window spans using ordinary model data-parallel ranks.
 
-    def __init__(self, blocks: Sequence[tuple[int, int]], *, seed: int, total_streams: int) -> None:
+    Contiguous int64 input arrays are retained as read-only views. Their owner
+    must hold their contents fixed for the lifetime of the sharder.
+    """
+
+    def __init__(self, blocks: Sequence[tuple[int, int]] | np.ndarray, *, seed: int, total_streams: int) -> None:
         if type(total_streams) is not int or total_streams < 1:
             raise ValueError("total_streams must be a positive integer")
         if len(blocks) < total_streams:
             raise ValueError(f"{len(blocks)} episode blocks cannot populate {total_streams} logical streams")
-        next_index = 0
-        for start, length in blocks:
-            if type(start) is not int or type(length) is not int or start != next_index or length < 1:
-                raise ValueError("episode blocks must be positive contiguous window spans")
-            next_index += length
-        self.blocks = tuple(blocks)
+        spans = np.asarray(blocks)
+        if spans.shape != (len(blocks), 2) or spans.dtype.kind not in "iu":
+            raise ValueError("episode blocks require integer [start, length] pairs")
+        max_index = np.iinfo(np.int64).max
+        if spans.dtype.kind == "u" and np.any(spans > max_index):
+            raise ValueError("episode block indices exceed int64")
+        self.blocks = np.ascontiguousarray(spans, dtype="<i8").view()
+        self.blocks.setflags(write=False)
+        starts, lengths = self.blocks.T
+        if (starts[0] != 0 or np.any(lengths < 1) or np.any(starts < 0)
+                or np.any(np.diff(starts) != lengths[:-1])
+                or int(starts[-1]) + int(lengths[-1]) > max_index):
+            raise ValueError("episode blocks must be positive contiguous window spans")
         self.seed = seed
         self.total_streams = total_streams
         self._order = lru_cache(maxsize=2)(self._sort)
         self._partition = lru_cache(maxsize=4)(self._split)
 
-    def _sort(self, epoch: int) -> tuple[int, ...]:
-        return tuple(sorted(range(len(self.blocks)), key=lambda block: stable_seed("action-block", self.seed, epoch, block)))
+    def _sort(self, epoch: int) -> np.ndarray:
+        count = len(self.blocks)
+        keys = np.fromiter(
+            (stable_seed("action-block", self.seed, epoch, block) for block in range(count)),
+            dtype=np.uint64,
+            count=count,
+        )
+        return np.argsort(keys, kind="stable")
 
-    def block_ids(self, epoch: int, stream_id: int) -> tuple[int, ...]:
+    def _block_ids(self, epoch: int, stream_id: int) -> np.ndarray:
         if type(epoch) is not int or epoch < 0 or not 0 <= stream_id < self.total_streams:
             raise ValueError("invalid epoch or logical stream ID")
         return self._order(epoch)[stream_id :: self.total_streams]
 
-    def _split(self, epoch: int, stream_id: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        starts = []
-        ends = []
-        end = 0
-        for block in self.block_ids(epoch, stream_id):
-            start, length = self.blocks[block]
-            end += length
-            starts.append(start)
-            ends.append(end)
-        return tuple(starts), tuple(ends)
+    def block_ids(self, epoch: int, stream_id: int) -> tuple[int, ...]:
+        return tuple(self._block_ids(epoch, stream_id).tolist())
+
+    def _split(self, epoch: int, stream_id: int) -> tuple[np.ndarray, np.ndarray]:
+        starts, lengths = self.blocks[self._block_ids(epoch, stream_id)].T
+        return starts, lengths.cumsum(dtype=np.int64)
 
     def stream_length(self, epoch: int, stream_id: int) -> int:
-        return self._partition(epoch, stream_id)[1][-1]
+        return int(self._partition(epoch, stream_id)[1][-1])
 
     def index_at(self, epoch: int, stream_id: int, position: int) -> int:
         starts, ends = self._partition(epoch, stream_id)
         if not 0 <= position < ends[-1]:
             raise IndexError(f"stream position outside epoch: {position}")
-        block = bisect_right(ends, position)
+        block = int(np.searchsorted(ends, position, side="right"))
         previous_end = ends[block - 1] if block else 0
-        return starts[block] + position - previous_end
+        return int(starts[block]) + position - int(previous_end)

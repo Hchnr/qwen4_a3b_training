@@ -167,8 +167,16 @@ class WindowReader:
             for name, embodiment in data.summary["domain_embodiments"]:
                 if name not in self.registry.domains or embodiment != self.registry.domains[name].embodiment:
                     raise CatalogSchemaError(f"source {spec.identity}: inconsistent domain {name}/{embodiment}")
+            data.counts.setflags(write=False)
+            data.ends.setflags(write=False)
             self._metadata[spec.position] = data
         return self._metadata[spec.position]
+
+    def fork(self) -> "WindowReader":
+        """Create a worker reader pinned to the episode metadata already validated here."""
+        worker = WindowReader(list(self.sources.values()), registry=self.registry, cache_dir=self.cache_dir)
+        worker._metadata = self._metadata.copy()
+        return worker
 
     def episodes(self, spec: SourceSpec):
         return self.metadata(spec).episodes
@@ -179,6 +187,15 @@ class WindowReader:
     def episode_spans(self, spec: SourceSpec) -> tuple[tuple[int, int], ...]:
         data = self.metadata(spec)
         return tuple((int(end - count), int(count)) for end, count in zip(data.ends, data.counts, strict=True))
+
+    def compact_episode_spans(self, spec: SourceSpec) -> np.ndarray:
+        """Return one int64 row per episode with its first window and window count."""
+        data = self.metadata(spec)
+        spans = np.empty((len(data.counts), 2), dtype=np.int64)
+        np.subtract(data.ends, data.counts, out=spans[:, 0])
+        spans[:, 1] = data.counts
+        spans.setflags(write=False)
+        return spans
 
     def first_storage_episode(self, spec: SourceSpec, storage: str) -> tuple[int, int, dict]:
         """Return the first window index, exclusive end and episode for a media storage type."""

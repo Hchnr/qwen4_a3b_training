@@ -2,6 +2,7 @@ import copy
 import json
 import time
 
+import numpy as np
 import pytest
 
 from qwen4_train.data.loader import Fetched, SkipCandidate, TransactionalLoader
@@ -40,6 +41,18 @@ def test_block_partition_matches_legacy(dp_size):
 def test_rejects_missing_episode_stream():
     with pytest.raises(ValueError, match="cannot populate"):
         EpisodeSharder(spans(7), seed=42, total_streams=8)
+
+
+def test_compact_episode_spans_preserve_assignment_and_checkpoint_identity():
+    raw = spans(24)
+    compact = np.asarray(raw, dtype="<i8")
+    sharder = EpisodeSharder(compact, seed=42, total_streams=8)
+    assert np.shares_memory(compact, sharder.blocks) and not sharder.blocks.flags.writeable
+    tuples = loader(source_blocks=[raw] * 3)
+    arrays = loader(source_blocks=[compact] * 3)
+    assert arrays.save_state() == tuples.save_state()
+    assert consume(arrays, 1, 10) == consume(tuples, 1, 10)
+    assert arrays.save_state() == tuples.save_state()
 
 
 def fake_fetch(candidate):

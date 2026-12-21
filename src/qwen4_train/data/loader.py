@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
+
+import numpy as np
 
 from .schedule import EpisodeSharder, SourceSchedule, stable_seed
 
@@ -103,7 +106,7 @@ class TransactionalLoader:
     def __init__(
         self,
         schedule: SourceSchedule,
-        source_blocks: Mapping[int, Sequence[tuple[int, int]]] | Sequence[Sequence[tuple[int, int]]],
+        source_blocks: Mapping[int, Sequence[tuple[int, int]] | np.ndarray] | Sequence[Sequence[tuple[int, int]] | np.ndarray],
         fetch: Callable[[Candidate], Fetched],
         *,
         dp_rank: int,
@@ -157,7 +160,9 @@ class TransactionalLoader:
                 )
             except ValueError as exc:
                 raise ValueError(f"source {source}: {exc}") from exc
-            span_digest.update(json.dumps([source, source_blocks[source]], separators=(",", ":")).encode())
+            spans = self._sharders[source].blocks
+            span_digest.update(struct.pack("<QQ", source, len(spans)))
+            span_digest.update(memoryview(spans).cast("B"))
 
         self._schedule_identity = schedule.identity()
         self._fingerprints = _json_copy(dict(fingerprints))
@@ -371,7 +376,7 @@ class TransactionalLoader:
                 raise ValueError("unknown or duplicate logical-stream cursor")
             if epoch < 0 or position < -1 or (position == -1 and epoch != 0):
                 raise ValueError("invalid logical-stream cursor position")
-            if position >= self._sharders[source].stream_length(epoch, self._stream_id(source, worker)):
+            if position >= 0 and position >= self._sharders[source].stream_length(epoch, self._stream_id(source, worker)):
                 raise ValueError("logical-stream cursor exceeds its epoch length")
             cursors[stream] = epoch, position
         if cursors.keys() != self._initial_cursors.keys():

@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -9,9 +10,9 @@ from qwen4_train.data import catalogs
 from qwen4_train.data._cosmos.episode_metadata_cache import load_episode_metadata
 from qwen4_train.data._cosmos.media_timeline import MediaTimeline, causal_indices, nearest_indices
 from qwen4_train.data._cosmos.rows import BoundedRows
-from qwen4_train.data.catalogs import Domain
+from qwen4_train.data.catalogs import Domain, Registry
 from qwen4_train.data.errors import CatalogSchemaError
-from qwen4_train.data.windows import Drop, WindowKey, _action_window, select_state
+from qwen4_train.data.windows import Drop, WindowKey, WindowReader, _action_window, select_state
 
 
 def transform(*, clip=True):
@@ -168,3 +169,30 @@ def test_episode_cache_cold_hit_filter_and_invalidation(tmp_path):
     invalidated = load_episode_metadata(publication, cache_dir=tmp_path / "cache")
     assert invalidated.cache_path != hit.cache_path
     assert invalidated.episodes.equals(hit.episodes)
+
+
+def test_worker_reader_forks_episode_snapshot_and_compact_spans(monkeypatch, tmp_path):
+    spec = SimpleNamespace(position=1, root=tmp_path, identity="fixture:1")
+    snapshot = SimpleNamespace(
+        episodes=pa.table({"episode_index": [10, 34, 51]}),
+        summary={"storages": [], "domain_embodiments": []},
+        counts=np.array([2, 3, 2], dtype=np.int64),
+        ends=np.array([2, 5, 7], dtype=np.int64),
+    )
+    calls = []
+
+    def load(root, **options):
+        calls.append(root)
+        return snapshot
+
+    monkeypatch.setattr("qwen4_train.data.windows.load_episode_metadata", load)
+    with WindowReader([spec], Registry({}, {}, "fixture", {})) as parent:
+        spans = parent.compact_episode_spans(spec)
+        assert spans.tolist() == [[0, 2], [2, 3], [5, 2]]
+        assert spans.dtype == np.int64
+        assert not spans.flags.writeable
+        first, second = parent.fork(), parent.fork()
+    with first, second:
+        assert first.metadata(spec) is second.metadata(spec) is snapshot
+        assert not snapshot.ends.flags.writeable and not snapshot.counts.flags.writeable
+    assert calls == [tmp_path]
