@@ -1,0 +1,11 @@
+include = ["../data/58src.toml", "../model/qwen4_35b_a3b_vl.toml"]
+
+[data]
+mode = "fixed"
+fixed_sources = [27, 30, 52]
+
+[train]
+global_batch_size = 8
+train_iters = 5
+warmup_iters = 0
+save_interval = 5
