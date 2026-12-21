@@ -70,9 +70,10 @@ def _run_distributed():
         for ga in (1, 3):
             model = TinyVL()
             reports = []
+            observed = []
             target_count = torch.tensor(0, dtype=torch.int32)
             for slot in range(ga):
-                output, loss_fn = action_vl_forward_step(iter([microbatch(rank, slot)]), model)
+                output, loss_fn = action_vl_forward_step(iter([microbatch(rank, slot)]), model, loss_reports=observed)
                 loss, count = forward_step_calc_loss(model, output, loss_fn, model.config, None, False, ga, reports,
                                                      cp_group_size=1, is_last_stage=True)
                 target_count += count
@@ -90,6 +91,9 @@ def _run_distributed():
                     reference_labels.append(batch.labels[mask])
             expected = torch.nn.functional.cross_entropy(torch.cat(reference_logits), torch.cat(reference_labels))
             expected.backward()
+            assert len(observed) == ga
+            for item, report in zip(observed, reports, strict=True):
+                torch.testing.assert_close(item, report["lm loss"])
             numerator_and_count = torch.stack([x["lm loss"] for x in reports]).sum(dim=0)
             dist.all_reduce(numerator_and_count)
             assert target_count.item() == sum(labels.numel() for labels in reference_labels)

@@ -5,7 +5,7 @@ from functools import partial
 import torch
 
 
-def action_vl_forward_step(data_iterator, model):
+def action_vl_forward_step(data_iterator, model, *, loss_reports=None):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
     batch = next(data_iterator)
@@ -21,4 +21,14 @@ def action_vl_forward_step(data_iterator, model):
     )
     if output.shape != labels.shape:
         raise RuntimeError("Expected one native cross-entropy value per shifted token")
-    return output, partial(masked_next_token_loss, loss_mask)
+
+    loss = partial(masked_next_token_loss, loss_mask)
+    if loss_reports is None:
+        return output, loss
+
+    def record_loss(values):
+        result = loss(values)
+        loss_reports.append(result[2]["lm loss"])
+        return result
+
+    return output, record_loss

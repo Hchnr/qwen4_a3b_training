@@ -8,6 +8,7 @@ import os
 import subprocess
 from contextlib import nullcontext
 from dataclasses import asdict
+from functools import partial
 from importlib import metadata
 from pathlib import Path
 
@@ -139,7 +140,9 @@ def main() -> None:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")
             target.write_text(json.dumps(cfg.to_dict(), indent=2, default=str) + "\n")
         try:
-            pretrain(cfg, action_vl_forward_step, callbacks=[ActionTrainCallback(runtime, out, iteration)])
+            loss_reports = []
+            forward_step = partial(action_vl_forward_step, loss_reports=loss_reports)
+            pretrain(cfg, forward_step, callbacks=[ActionTrainCallback(runtime, out, iteration, loss_reports=loss_reports)])
         finally:
             runtime.close()
 

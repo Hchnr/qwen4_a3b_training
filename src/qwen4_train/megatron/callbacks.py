@@ -19,12 +19,13 @@ def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 
 class ActionTrainCallback(Callback):
-    def __init__(self, runtime, out: Path, resume_iteration: int | None):
+    def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None):
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
         self.learning_rate = None
         self.trace = None
+        self.loss_reports = loss_reports
         self.vision_forwards = 0
         self.param_probes = {}
 
@@ -67,6 +68,8 @@ class ActionTrainCallback(Callback):
     def on_train_step_start(self, context):
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
         self.vision_forwards = 0
+        if self.loss_reports is not None:
+            self.loss_reports.clear()
 
     def on_train_step_end(self, context):
         loader = self.runtime.loader
@@ -97,10 +100,22 @@ class ActionTrainCallback(Callback):
         if self.param_probes and self.vision_forwards != loader.grad_accumulation:
             loader.abort()
             raise RuntimeError("Vision forward count differs from the delivered multimodal microbatches")
+        local_loss = [{} for _ in loader.pending]
+        if self.loss_reports is not None:
+            if len(self.loss_reports) != len(loader.pending):
+                loader.abort()
+                raise RuntimeError("Native loss reports differ from the delivered microbatch count")
+            values = torch.stack(self.loss_reports).cpu().tolist()
+            for report, record, (loss_sum, tokens) in zip(local_loss, loader.pending, values, strict=True):
+                if int(tokens) != record.trace["supervised_tokens"] or not math.isfinite(loss_sum):
+                    loader.abort()
+                    raise RuntimeError("Native microbatch loss disagrees with the supervised batch")
+                report.update(local_loss_sum=loss_sum, local_loss_tokens=int(tokens))
         records = loader.commit_update(iteration)
         with self.trace.open("a") as stream:
-            for record in records:
+            for record, report in zip(records, local_loss, strict=True):
                 metadata = record.to_record()
+                metadata.update(report)
                 metadata.update(iteration=iteration, lr=self.learning_rate, loss=loss,
                                 optimizer_step=iteration, grad_norm=grad_norm,
                                 vision_forwards=self.vision_forwards, parameter_probes=observations,
