@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,15 @@ def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
         weighted.gradient_accumulation(4)
     with pytest.raises(ValueError, match="divisible"):
         weighted.gradient_accumulation(16)
+
+
+@pytest.mark.parametrize("interval", [-1, True, 0.5])
+def test_router_metrics_interval_requires_a_nonnegative_integer(interval):
+    settings = load_run_settings(RUN_CONFIGS / "weighted8.toml")
+    assert settings.train.router_metrics_interval == 0
+    settings = replace(settings, train=replace(settings.train, router_metrics_interval=interval))
+    with pytest.raises(ValueError, match="router_metrics_interval"):
+        settings.validate()
 
 
 def test_last_block_freeze_preserves_native_frozen_parameters():

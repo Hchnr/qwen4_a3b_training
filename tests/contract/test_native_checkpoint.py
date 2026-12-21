@@ -4,6 +4,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,6 +29,88 @@ def _loader():
         grad_accumulation=2,
         fingerprints={"dataset": "native-checkpoint-contract"},
     )
+
+
+def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(tmp_path, monkeypatch):
+    import torch
+    from megatron.core.transformer.moe import router
+    from megatron.training.callbacks import CallbackContext
+    from megatron.training.state import TrainState
+
+    from qwen4_train.megatron.callbacks import ActionTrainCallback
+
+    class ExampleRouter(torch.nn.Module):
+        def __init__(self, layer):
+            super().__init__()
+            self.layer_number = layer
+            self.topk = 2
+            self.config = SimpleNamespace(moe_pad_expert_input_to_capacity=False, num_moe_experts=3)
+
+        def forward(self, routing_map):
+            return None, routing_map
+
+    def make_loader():
+        def fetch(candidate):
+            return Fetched(None, f"window-{candidate.index}", 0, {"sequence_length": 2 + candidate.global_id % 2})
+
+        return TransactionalLoader(
+            SourceSchedule([1]), [[(0, 4), (4, 4)]], fetch, dp_rank=0, dp_size=1,
+            grad_accumulation=2, fingerprints={"dataset": "router-metrics-contract"},
+        )
+
+    monkeypatch.setattr(router, "TopKRouter", ExampleRouter)
+    model = torch.nn.ModuleList((ExampleRouter(2), ExampleRouter(1)))
+    context = CallbackContext(
+        model=[model], optimizer=SimpleNamespace(param_groups=[{"lr": 0.01}]), train_state=TrainState(),
+        loss_dict={"lm loss": torch.tensor(1.0)},
+    )
+    maps = [
+        torch.tensor([[True, True, False], [True, False, True]]),
+        torch.tensor([[False, True, True], [True, True, False], [False, False, True]]),
+    ]
+
+    def run_update(callback, loader, *, missing_call=False):
+        callback.on_train_step_start(context)
+        for index, routing_map in enumerate(maps):
+            next(loader)
+            for layer in model:
+                if not missing_call or index == 0:
+                    layer(routing_map)
+        callback.on_train_step_end(context)
+        context.train_state.iteration += 1
+
+    loader = make_loader()
+    callback = ActionTrainCallback(SimpleNamespace(loader=loader), tmp_path, None, router_metrics_interval=2)
+    callback.on_train_start(context)
+    for _ in range(2):
+        run_update(callback, loader)
+    durable_state = loader.save_state()
+    for _ in range(2):
+        run_update(callback, loader)
+    callback.on_train_end(context)
+    path = tmp_path / "router_metrics" / "dp_rank_00000.jsonl"
+    original = path.read_text().splitlines()
+    rows = [json.loads(line) for line in original]
+    assert [(row["iteration"], row["global_id"], row["first_global_slot"]) for row in rows] == [(2, 0, 2), (4, 1, 6)]
+    assert rows[0]["rank"] == 0 and rows[0]["microbatches"] == 2
+    assert rows[0]["layers"] == [
+        {"layer": layer, "tokens": 5, "topk": 2, "expert_counts": [3, 3, 3],
+         "expected_assignments": 10, "actual_assignments": 9, "omitted_assignments": 1}
+        for layer in (1, 2)
+    ]
+
+    loader = make_loader()
+    loader.restore_state(durable_state)
+    context.train_state.iteration = 2
+    resumed = ActionTrainCallback(SimpleNamespace(loader=loader), tmp_path, 2, router_metrics_interval=2)
+    resumed.on_train_start(context)
+    assert path.read_text().splitlines() == original[:1]
+    for _ in range(3):
+        run_update(resumed, loader)
+    with pytest.raises(RuntimeError, match="Router calls"):
+        run_update(resumed, loader, missing_call=True)
+    assert path.read_text().splitlines() == original
+    resumed.on_train_end(context)
 
 
 def test_native_checkpoint_saves_config_and_resumes_external_iterator(tmp_path):

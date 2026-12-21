@@ -142,7 +142,11 @@ def main() -> None:
         try:
             loss_reports = []
             forward_step = partial(action_vl_forward_step, loss_reports=loss_reports)
-            pretrain(cfg, forward_step, callbacks=[ActionTrainCallback(runtime, out, iteration, loss_reports=loss_reports)])
+            callback = ActionTrainCallback(
+                runtime, out, iteration, loss_reports=loss_reports,
+                router_metrics_interval=settings.train.router_metrics_interval,
+            )
+            pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()
 

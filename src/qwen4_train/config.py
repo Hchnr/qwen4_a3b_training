@@ -71,6 +71,7 @@ class TrainingSettings:
     clip_grad: float = 1.0
     async_save: bool = False
     strict_dataloader_state_load: bool = True
+    router_metrics_interval: int = 0
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,8 @@ class RunSettings:
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+        if type(train.router_metrics_interval) is not int or train.router_metrics_interval < 0:
+            raise ValueError("router_metrics_interval must be a nonnegative integer")
 
 
 def _read_config(path: Path, ancestors: tuple[Path, ...] = ()) -> dict:

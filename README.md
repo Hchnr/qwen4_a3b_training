@@ -66,7 +66,7 @@ python tools/inspect_model.py --hf "$M" --compare-export "$OUT/hf_ep8" --out "$O
 ```bash
 CUDA_VISIBLE_DEVICES='' python tools/trace_model_parity.py reference \
   --hf "$M" --case "$CASE" --out "$OUT/hf-layer-reference.pt"
-NVIDIA_TF32_OVERRIDE=0 TRITON_F32_DEFAULT=ieee \
+env -u TORCH_ALLOW_TF32_CUBLAS_OVERRIDE NVIDIA_TF32_OVERRIDE=0 TRITON_F32_DEFAULT=ieee \
   torchrun --standalone --nproc-per-node=8 tools/trace_model_parity.py probe \
   --hf "$M" --init "$OUT/import_vl_tp2_ep4" --case "$CASE" \
   --reference "$OUT/hf-layer-reference.pt" --out "$OUT/layer-parity.json"
@@ -94,5 +94,7 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 ```
 
 训练审计从 `run_config.json` 和已提交轨迹复核调度，输出覆盖矩阵、候选跳过原因和按源监督统计。恢复对照的主判定检查精确字段与逐步 CE，局部 CE 超差和参数抽样哈希另有诊断字段。历史轨迹缺少诊断字段时会标记可用性。
+
+设置 `train.router_metrics_interval` 为正整数可按更新间隔记录专家负载。每个 DP rank 在 `router_metrics/dp_rank_*.jsonl` 写入实际分发映射的逐层专家计数、预期分配数与遗漏数。每条记录覆盖该次更新的全部 GA 微批，默认值 `0` 关闭采集。
 
 停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。

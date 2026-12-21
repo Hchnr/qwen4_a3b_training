@@ -20,7 +20,8 @@ def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
 
 
 class ActionTrainCallback(Callback):
-    def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None):
+    def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
+                 router_metrics_interval: int = 0):
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
@@ -29,6 +30,12 @@ class ActionTrainCallback(Callback):
         self.loss_reports = loss_reports
         self.vision_forwards = 0
         self.param_probes = {}
+        self.router_metrics_interval = router_metrics_interval
+        self.router_trace = None
+        self._router_hooks = []
+        self._router_topk = {}
+        self._router_counts = {}
+        self._observe_routers = False
 
     def on_train_start(self, context):
         loader = self.runtime.loader
@@ -42,6 +49,8 @@ class ActionTrainCallback(Callback):
             truncate_trace(self.trace, expected, expected_slots=expected * loader.grad_accumulation)
 
         model = unwrap_model(context.model)[0]
+        if self.router_metrics_interval:
+            self._register_router_observers(model, loader.dp_rank, expected)
         model_params = list(model.named_parameters())
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         audit = self.out / f"parameters_dp_rank_{loader.dp_rank:05d}.json"
@@ -66,11 +75,84 @@ class ActionTrainCallback(Callback):
     def _observe_vision(self, _module, _args):
         self.vision_forwards += 1
 
+    def _register_router_observers(self, model, rank: int, expected: int) -> None:
+        from megatron.core.transformer.moe.router import TopKRouter
+
+        routers = {}
+        for module in model.modules():
+            if not isinstance(module, TopKRouter):
+                continue
+            layer = module.layer_number
+            if type(layer) is not int or layer < 1 or layer in routers:
+                raise RuntimeError("Router metrics require distinct positive decoder layer numbers")
+            if module.config.moe_pad_expert_input_to_capacity:
+                raise RuntimeError("Router metrics require unpadded expert assignments")
+            routers[layer] = module
+        if not routers:
+            raise RuntimeError("Router metrics enabled but no native TopKRouter modules were found")
+        directory = self.out / "router_metrics"
+        directory.mkdir(exist_ok=True)
+        self.router_trace = directory / f"dp_rank_{rank:05d}.jsonl"
+        if self.resume_iteration is not None:
+            truncate_trace(self.router_trace, expected, expected_slots=expected // self.router_metrics_interval)
+        self.router_trace.touch(exist_ok=True)
+        self._router_topk = {layer: module.topk for layer, module in sorted(routers.items())}
+        self._router_hooks = [module.register_forward_hook(self._count_routes, with_kwargs=True)
+                               for module in routers.values()]
+
+    def _count_routes(self, module, args, kwargs, output):
+        if not self._observe_routers:
+            return
+        padding_mask = args[1] if len(args) > 1 else kwargs.get("padding_mask")
+        _, routing_map = output
+        if (padding_mask is not None or kwargs.get("packed_seq_params") is not None
+                or not isinstance(routing_map, torch.Tensor) or routing_map.dtype != torch.bool
+                or routing_map.ndim != 2 or routing_map.shape[1] != module.config.num_moe_experts):
+            raise RuntimeError("Router metrics require an unpacked, unpadded Boolean dispatch map")
+        counts = routing_map.sum(dim=0, dtype=torch.int64)
+        self._router_counts[module.layer_number].append((routing_map.shape[0], counts))
+
+    def _router_record(self, loader, iteration: int) -> dict:
+        expected_lengths = [record.trace["sequence_length"] for record in loader.pending]
+        ga = loader.grad_accumulation
+        if len(expected_lengths) != ga or any(
+            [length for length, _ in microbatches] != expected_lengths
+            for microbatches in self._router_counts.values()
+        ):
+            loader.abort()
+            raise RuntimeError("Router calls or token lengths disagree with delivered microbatches")
+
+        tokens = sum(expected_lengths)
+        counts = torch.stack([
+            counts for microbatches in self._router_counts.values() for _, counts in microbatches
+        ]).reshape(len(self._router_topk), ga, -1).sum(dim=1).cpu().tolist()
+        layers = []
+        for (layer, topk), expert_counts in zip(self._router_topk.items(), counts, strict=True):
+            expected, actual = tokens * topk, sum(expert_counts)
+            if actual > expected:
+                loader.abort()
+                raise RuntimeError(f"Router layer {layer} produced too many expert assignments")
+            layers.append({
+                "layer": layer, "tokens": tokens, "topk": topk, "expert_counts": expert_counts,
+                "expected_assignments": expected, "actual_assignments": actual,
+                "omitted_assignments": expected - actual,
+            })
+        return {
+            "iteration": iteration, "rank": loader.dp_rank,
+            # The truncator requires a contiguous index within this sampled trace.
+            "global_id": iteration // self.router_metrics_interval - 1,
+            "first_global_slot": (iteration - 1) * ga, "microbatches": ga, "layers": layers,
+        }
+
     def on_train_step_start(self, context):
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
         self.vision_forwards = 0
         if self.loss_reports is not None:
             self.loss_reports.clear()
+        if self.router_metrics_interval:
+            iteration = context.train_state.iteration + 1
+            self._observe_routers = iteration % self.router_metrics_interval == 0
+            self._router_counts = {layer: [] for layer in self._router_topk} if self._observe_routers else {}
 
     def on_train_step_end(self, context):
         loader = self.runtime.loader
@@ -113,6 +195,9 @@ class ActionTrainCallback(Callback):
                     loader.abort()
                     raise RuntimeError("Native microbatch loss disagrees with the supervised batch")
                 report.update(local_loss_sum=loss_sum, local_loss_tokens=int(tokens))
+        router_record = self._router_record(loader, iteration) if self._observe_routers else None
+        self._observe_routers = False
+        self._router_counts.clear()
         records = loader.commit_update(iteration)
         with self.trace.open("a") as stream:
             for record, report in zip(records, local_loss, strict=True):
@@ -124,6 +209,9 @@ class ActionTrainCallback(Callback):
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
                                 cuda_peak_reserved=torch.cuda.max_memory_reserved())
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
+        if router_record is not None:
+            with self.router_trace.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(router_record, allow_nan=False) + "\n")
 
     def on_checkpoint_saved(self, context):
         loader = self.runtime.loader
@@ -132,6 +220,9 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Durable model and committed loader iteration disagree")
         with self.trace.open("rb") as stream:
             os.fsync(stream.fileno())
+        if self.router_trace is not None:
+            with self.router_trace.open("rb") as stream:
+                os.fsync(stream.fileno())
         dist.barrier()
         if dist.get_rank() == 0:
             folder = f"iter_{iteration:07d}"
@@ -142,3 +233,8 @@ class ActionTrainCallback(Callback):
             publish_completion(self.out, iteration, model_directory=model_dir,
                                rank_states=rank_files, dp_size=loader.dp_size)
         dist.barrier()
+
+    def on_train_end(self, context):
+        for hook in self._router_hooks:
+            hook.remove()
+        self._router_hooks.clear()
