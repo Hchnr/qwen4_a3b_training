@@ -1,0 +1,154 @@
+"""Read project TOML independently of Megatron and the legacy training recipe."""
+
+import hashlib
+import json
+import tomllib
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from qwen4_train.assets import HF_REVISION
+
+
+@dataclass(frozen=True)
+class DataSettings:
+    manifest_toml: str
+    expected_sources: int
+    expected_ratio_sum: int
+    manifest_sha256: str
+    ordered_pairs_sha256: str
+    episode_cache: str | None = None
+    seed: int = 42
+    mode: str = "weighted"
+    fixed_sources: tuple[int, ...] = ()
+    camera_policy: str = "causal_first"
+    physical_workers: int = 0
+    prefetch_limit: int = 0
+    max_candidate_skips: int = 0
+
+
+@dataclass(frozen=True)
+class SFTSettings:
+    format: str = "act128-v1"
+    numeric_scale: int = 1000
+    chunk_rows: int = 2
+    vision_token_budget: int = 256
+    reserved_answer_tokens: int = 896
+    max_sequence_length: int = 2048
+    reasoning_effort: str = "off"
+    packing: bool = False
+
+
+@dataclass(frozen=True)
+class ModelSettings:
+    hf_path: str
+    hf_revision: str
+    text_only: bool = False
+    trainable: str = "last_block"
+    freeze_ngram_embeddings: bool = True
+    ple_embedding_sharding: str = "ep"
+    mtp: bool = False
+
+
+@dataclass(frozen=True)
+class ParallelSettings:
+    tp: int = 1
+    pp: int = 1
+    cp: int = 1
+    ep: int = 8
+    etp: int = 1
+
+
+@dataclass(frozen=True)
+class TrainingSettings:
+    global_batch_size: int
+    train_iters: int
+    warmup_iters: int = 10
+    save_interval: int = 20
+    precision: str = "bf16"
+    micro_batch_size: int = 1
+    lr: float = 1e-5
+    min_lr: float = 1e-6
+    clip_grad: float = 1.0
+    async_save: bool = False
+    strict_dataloader_state_load: bool = True
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    data: DataSettings
+    model: ModelSettings
+    sft: SFTSettings
+    parallel: ParallelSettings
+    train: TrainingSettings
+
+    @property
+    def fingerprint(self) -> str:
+        encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def gradient_accumulation(self, dp_size: int) -> int:
+        if dp_size < 1 or dp_size % self.parallel.ep:
+            raise ValueError("Ordinary data parallel size must be a positive multiple of EP")
+        accumulation, remainder = divmod(self.train.global_batch_size, dp_size * self.train.micro_batch_size)
+        if remainder or accumulation < 1:
+            raise ValueError("Global batch must be divisible by ordinary DP times micro batch size")
+        if self.data.mode == "coverage" and self.train.train_iters * accumulation != self.data.expected_sources:
+            raise ValueError("Coverage requires exactly one microbatch slot per source")
+        return accumulation
+
+    def validate(self) -> None:
+        data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if data.mode not in {"weighted", "fixed", "coverage"} or data.camera_policy != "causal_first":
+            raise ValueError("Unsupported source mode or camera policy")
+        if (data.mode == "fixed") != bool(data.fixed_sources):
+            raise ValueError("fixed_sources is required exactly for fixed mode")
+        if any(not 0 <= index < data.expected_sources for index in data.fixed_sources):
+            raise ValueError("Fixed source position is outside the manifest")
+        if min(data.max_candidate_skips, data.physical_workers, data.prefetch_limit) < 0:
+            raise ValueError("Worker, prefetch and skip limits must be nonnegative")
+        if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
+                or sft.packing or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
+                or sft.reserved_answer_tokens >= sft.max_sequence_length):
+            raise ValueError("Unsupported action text format or invalid input budget")
+        if (model.text_only or model.mtp or model.trainable != "last_block"
+                or not model.freeze_ngram_embeddings or model.ple_embedding_sharding != "ep"
+                or model.hf_revision != HF_REVISION):
+            raise ValueError("Unsupported model variant or revision")
+        if (parallel.tp, parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1, 1) or parallel.ep < 1:
+            raise ValueError("This Qwen4 VL recipe requires TP=PP=CP=ETP=1 and positive EP")
+        if (train.precision != "bf16" or train.micro_batch_size != 1
+                or train.async_save or not train.strict_dataloader_state_load):
+            raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")
+        if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
+                or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
+            raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+
+
+def _read_config(path: Path, ancestors: tuple[Path, ...] = ()) -> dict:
+    path = path.resolve(strict=True)
+    if path in ancestors:
+        raise ValueError(f"TOML include cycle at {path}")
+    document = tomllib.loads(path.read_text())
+    sections = {}
+    for include in document.pop("include", []):
+        for name, values in _read_config(path.parent / include, (*ancestors, path)).items():
+            sections.setdefault(name, {}).update(values)
+    for name, values in document.items():
+        sections.setdefault(name, {}).update(values)
+    return sections
+
+
+def load_run_settings(path: Path | str) -> RunSettings:
+    sections = _read_config(Path(path))
+    expected = {"data", "model", "sft", "parallel", "train"}
+    if set(sections) != expected:
+        raise ValueError(f"Expected TOML sections {sorted(expected)}")
+    data = sections["data"]
+    data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
+    settings = RunSettings(
+        data=DataSettings(**data), model=ModelSettings(**sections["model"]),
+        sft=SFTSettings(**sections["sft"]), parallel=ParallelSettings(**sections["parallel"]),
+        train=TrainingSettings(**sections["train"]),
+    )
+    settings.validate()
+    return settings

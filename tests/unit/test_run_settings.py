@@ -1,0 +1,46 @@
+from pathlib import Path
+
+import pytest
+
+from qwen4_train.config import load_run_settings
+
+
+RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
+
+
+def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
+    debug, coverage, weighted = [load_run_settings(RUN_CONFIGS / name) for name in (
+        "debug8.toml", "coverage8.toml", "weighted8.toml",
+    )]
+    assert [cfg.gradient_accumulation(8) for cfg in (debug, coverage, weighted)] == [1, 1, 3]
+    assert len({cfg.data.manifest_sha256 for cfg in (debug, coverage, weighted)}) == 1
+    assert len({cfg.fingerprint for cfg in (debug, coverage, weighted)}) == 3
+    with pytest.raises(ValueError, match="multiple of EP"):
+        weighted.gradient_accumulation(4)
+    with pytest.raises(ValueError, match="divisible"):
+        weighted.gradient_accumulation(16)
+
+
+def test_last_block_freeze_preserves_native_frozen_parameters():
+    torch = pytest.importorskip("torch")
+    from qwen4_train.megatron.recipe import keep_last_block
+
+    nn = torch.nn
+    model = nn.Module()
+    model.vision_model = nn.Linear(2, 2)
+    model.language_model = nn.Module()
+    model.language_model.output_layer = nn.Linear(2, 2)
+    decoder = model.language_model.decoder = nn.Module()
+    decoder.final_norm = nn.LayerNorm(2)
+    decoder.layers = nn.ModuleList(nn.Linear(2, 2) for _ in range(40))
+    block = decoder.layers[-1]
+    block.layer_number = 40
+    block.indexer = nn.Linear(2, 2)
+    block.bias.requires_grad_(False)
+    keep_last_block([model])
+
+    assert {name for name, param in model.named_parameters() if param.requires_grad} == {
+        "language_model.decoder.layers.39.weight",
+        "language_model.decoder.final_norm.weight",
+        "language_model.decoder.final_norm.bias",
+    }

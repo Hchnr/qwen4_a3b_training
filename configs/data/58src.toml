@@ -1,0 +1,9 @@
+[data]
+manifest_toml = "/share-mixed/project/eai_pwm/home/hcr/repos/cosmos-framework-pwm/examples/toml/sft_config/action128_pretrain_state_h1_58src_192gpu.toml"
+expected_sources = 58
+expected_ratio_sum = 100000
+manifest_sha256 = "68c7c039e26e0a7f5e2a4a439d2b95d34bf41932b19c0695d6584677688a8440"
+ordered_pairs_sha256 = "5f1c2e97378ada897857c29f632bb1f866f1814472e36c95fba223750a73690b"
+episode_cache = "/share-mixed/project/eai_pwm/cache/action128_episode_metadata_v1"
+seed = 42
+camera_policy = "causal_first"

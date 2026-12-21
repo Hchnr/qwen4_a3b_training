@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen4-a3b-training"
+version = "0.0.1"
+description = "Megatron vision-language SFT for the 58-source Action128 data contract"
+requires-python = ">=3.12"
+dependencies = ["numpy", "pyarrow", "Pillow", "av", "mcap", "mcap-protobuf-support", "zstandard", "google-crc32c"]
+
+[project.optional-dependencies]
+text = ["torch", "torchvision", "tiktoken", "transformers", "xgrammar"]
+evaluation = ["accelerate"]
+test = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

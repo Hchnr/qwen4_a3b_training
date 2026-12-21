@@ -1,0 +1,404 @@
+"""External iterator with disposable lookahead and optimizer-step commits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from .schedule import EpisodeSharder, SourceSchedule, stable_seed
+
+
+@dataclass(frozen=True)
+class Candidate:
+    global_id: int
+    source: int
+    worker: int
+    epoch: int
+    position: int
+    index: int
+    seed: int
+
+
+class SkipCandidate(Exception):
+    """A fetch failure that can be replaced with a later window of the same source."""
+
+    def __init__(self, reason: str) -> None:
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("candidate skip requires a reason")
+        self.reason = reason
+        super().__init__(reason)
+
+
+@dataclass(frozen=True)
+class Fetched:
+    batch: Any
+    key: str
+    chunk: int
+    trace: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Delivered:
+    rank: int
+    candidate: Candidate
+    key: str
+    chunk: int
+    trace: Mapping[str, Any]
+    skips: tuple[tuple[Candidate, str], ...]
+    next_worker: int
+
+    @property
+    def global_id(self) -> int:
+        return self.candidate.global_id
+
+    def to_record(self) -> dict:
+        candidate = self.candidate
+        return {
+            **self.trace,
+            "rank": self.rank,
+            "global_id": candidate.global_id,
+            "source": candidate.source,
+            "key": self.key,
+            "epoch": candidate.epoch,
+            "position": candidate.position,
+            "index": candidate.index,
+            "worker": candidate.worker,
+            "chunk": self.chunk,
+            "skips": [
+                {"epoch": skipped.epoch, "position": skipped.position, "index": skipped.index, "reason": reason}
+                for skipped, reason in self.skips
+            ],
+        }
+
+
+@dataclass
+class _Slot:
+    global_id: int
+    source: int
+    worker: int
+    future: Future | None = None
+
+    @property
+    def stream(self) -> tuple[int, int]:
+        return self.source, self.worker
+
+
+def _json_copy(value):
+    return json.loads(json.dumps(value, sort_keys=True, allow_nan=False))
+
+
+class TransactionalLoader:
+    """Advance durable state after exactly one optimizer update's microbatches.
+
+    Prefetch uses CPU threads and consumes futures in slot order. A threaded
+    fetch must be thread safe and derive stochastic transforms from its window
+    identity, without shared RNG. The default path fetches synchronously.
+    """
+
+    def __init__(
+        self,
+        schedule: SourceSchedule,
+        source_blocks: Mapping[int, Sequence[tuple[int, int]] | np.ndarray] | Sequence[Sequence[tuple[int, int]] | np.ndarray],
+        fetch: Callable[[Candidate], Fetched],
+        *,
+        dp_rank: int,
+        dp_size: int,
+        grad_accumulation: int,
+        fingerprints: Mapping[str, Any],
+        execution: Mapping[str, Any] | None = None,
+        logical_workers: Sequence[int] | None = None,
+        max_candidate_skips: int = 0,
+        physical_workers: int = 0,
+        prefetch_limit: int = 0,
+        wall_clock_replacement: bool = False,
+    ) -> None:
+        if type(dp_size) is not int or type(dp_rank) is not int or not 0 <= dp_rank < dp_size:
+            raise ValueError("invalid ordinary DP coordinates")
+        if type(grad_accumulation) is not int or grad_accumulation < 1:
+            raise ValueError("grad_accumulation must be a positive integer")
+        for value in (max_candidate_skips, physical_workers, prefetch_limit):
+            if type(value) is not int or value < 0:
+                raise ValueError("skip budget, physical workers and prefetch limit must be nonnegative integers")
+        if bool(physical_workers) != bool(prefetch_limit):
+            raise ValueError("threaded prefetch requires both physical_workers and prefetch_limit")
+        if wall_clock_replacement:
+            raise ValueError("wall-clock candidate replacement is unsupported")
+        if not fingerprints:
+            raise ValueError("strict replay requires source and model fingerprints")
+        self.schedule = schedule
+        self.dp_rank = dp_rank
+        self.dp_size = dp_size
+        self.grad_accumulation = grad_accumulation
+        self.fetch = fetch
+        self.max_candidate_skips = max_candidate_skips
+        self.physical_workers = physical_workers
+        self.prefetch_limit = prefetch_limit
+        source_count = len(schedule.ratios)
+        requested = logical_workers if logical_workers is not None else [0] * source_count
+        if len(requested) != source_count or any(type(count) is not int or count < 0 for count in requested):
+            raise ValueError("logical_workers requires a count for each source")
+        self._workers = tuple(max(1, count) for count in requested)
+        if not isinstance(source_blocks, Mapping):
+            source_blocks = dict(enumerate(source_blocks))
+        active_sources = sorted(set(schedule.fixed_sources)) if schedule.mode == "fixed" else range(source_count)
+        self._sharders = {}
+        span_digest = hashlib.sha256()
+        for source in active_sources:
+            if source not in source_blocks:
+                raise ValueError(f"source {source} is missing episode spans")
+            try:
+                self._sharders[source] = EpisodeSharder(
+                    source_blocks[source], seed=schedule.seed, total_streams=dp_size * self._workers[source]
+                )
+            except ValueError as exc:
+                raise ValueError(f"source {source}: {exc}") from exc
+            spans = self._sharders[source].blocks
+            span_digest.update(struct.pack("<QQ", source, len(spans)))
+            span_digest.update(memoryview(spans).cast("B"))
+
+        self._schedule_identity = schedule.identity()
+        self._fingerprints = _json_copy(dict(fingerprints))
+        self._execution = {
+            "dp_rank": dp_rank,
+            "dp_size": dp_size,
+            "grad_accumulation": grad_accumulation,
+            "logical_workers": list(self._workers),
+            "max_candidate_skips": max_candidate_skips,
+            "episode_spans_sha256": span_digest.hexdigest(),
+            "settings": _json_copy(dict(execution or {})),
+        }
+        self._initial_cursors = {
+            (source, worker): (0, -1)
+            for source in active_sources
+            for worker in range(self._workers[source])
+        }
+        self._committed_cursors = self._initial_cursors.copy()
+        self._delivered_cursors = self._initial_cursors.copy()
+        self._committed_workers = [0] * source_count
+        self._planned_workers = [0] * source_count
+        self._next_global_id = 0
+        self._committed_global_id = -1
+        self._iteration = 0
+        self._skip_watermark = 0
+        self._pending: list[Delivered] = []
+        self._slots: deque[_Slot] = deque()
+        self._pool: ThreadPoolExecutor | None = None
+        self._started = False
+        self._exhausted = False
+        self._closed = False
+
+    def __iter__(self) -> TransactionalLoader:
+        return self
+
+    @property
+    def pending(self) -> tuple[Delivered, ...]:
+        return tuple(self._pending)
+
+    @property
+    def iteration(self) -> int:
+        return self._iteration
+
+    @property
+    def committed_global_id(self) -> int:
+        return self._committed_global_id
+
+    def _stream_id(self, source: int, worker: int) -> int:
+        return self.dp_rank * self._workers[source] + worker
+
+    def _resolve(self, slot: _Slot, cursor: tuple[int, int]) -> tuple[Fetched, Delivered]:
+        epoch, position = cursor
+        sharder = self._sharders[slot.source]
+        stream_id = self._stream_id(slot.source, slot.worker)
+        skips = []
+        while True:
+            if self.schedule.mode == "fixed":
+                epoch, position = 0, 0
+            else:
+                position += 1
+                if position == sharder.stream_length(epoch, stream_id):
+                    epoch, position = epoch + 1, 0
+            index = sharder.index_at(epoch, stream_id, position)
+            seed = stable_seed("window", self.schedule.seed, slot.source, index, epoch)
+            candidate = Candidate(slot.global_id, slot.source, slot.worker, epoch, position, index, seed)
+            try:
+                result = self.fetch(candidate)
+            except SkipCandidate as exc:
+                if self.schedule.mode == "fixed" or len(skips) >= self.max_candidate_skips:
+                    raise RuntimeError(
+                        f"source {slot.source}, slot {slot.global_id}, rank {self.dp_rank}: "
+                        f"candidate skip budget exhausted ({exc.reason})"
+                    ) from exc
+                skips.append((candidate, exc.reason))
+                continue
+            if not isinstance(result, Fetched) or not result.key or type(result.chunk) is not int or result.chunk < 0:
+                raise ValueError("fetch must return a Fetched batch with a key and nonnegative chunk index")
+            delivered = Delivered(
+                self.dp_rank,
+                candidate,
+                result.key,
+                result.chunk,
+                _json_copy(dict(result.trace)),
+                tuple(skips),
+                (slot.worker + 1) % self._workers[slot.source],
+            )
+            return result, delivered
+
+    def _fill(self) -> None:
+        while not self._exhausted and len(self._slots) < max(1, self.prefetch_limit):
+            try:
+                source = self.schedule.source_at(self._next_global_id)
+            except StopIteration:
+                self._exhausted = True
+                break
+            worker = self._planned_workers[source]
+            self._slots.append(_Slot(self._next_global_id, source, worker))
+            self._planned_workers[source] = (worker + 1) % self._workers[source]
+            self._next_global_id += 1
+
+        if self._pool is None:
+            return
+        active_streams = set()
+        for slot in self._slots:
+            if slot.stream not in active_streams and slot.future is None:
+                slot.future = self._pool.submit(self._resolve, slot, self._delivered_cursors[slot.stream])
+            active_streams.add(slot.stream)
+
+    def __next__(self):
+        if self._closed:
+            raise RuntimeError("loader is closed")
+        if len(self._pending) == self.grad_accumulation:
+            raise RuntimeError("optimizer update is awaiting commit")
+        self._started = True
+        if self.physical_workers and self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self.physical_workers, thread_name_prefix="action58-fetch")
+        self._fill()
+        if not self._slots:
+            raise StopIteration
+        slot = self._slots.popleft()
+        try:
+            if slot.future is None:
+                result, delivered = self._resolve(slot, self._delivered_cursors[slot.stream])
+            else:
+                result, delivered = slot.future.result()
+        except BaseException:
+            self.abort()
+            raise
+        cursor = delivered.candidate.epoch, delivered.candidate.position
+        self._delivered_cursors[slot.stream] = cursor
+        self._pending.append(delivered)
+        self._fill()
+        return result.batch
+
+    def commit_update(self, iteration: int) -> tuple[Delivered, ...]:
+        """Called by the trainer after a successful optimizer update."""
+        if self._closed or type(iteration) is not int or iteration != self._iteration + 1:
+            raise RuntimeError(f"invalid optimizer iteration commit {iteration!r}, last was {self._iteration}")
+        start = self._committed_global_id + 1
+        expected = list(range(start, start + self.grad_accumulation))
+        if [record.global_id for record in self._pending] != expected:
+            raise RuntimeError(f"optimizer update requires exactly {self.grad_accumulation} consecutive delivered slots")
+        committed = tuple(self._pending)
+        for record in committed:
+            candidate = record.candidate
+            self._committed_cursors[candidate.source, candidate.worker] = candidate.epoch, candidate.position
+            self._committed_workers[candidate.source] = record.next_worker
+            self._skip_watermark += len(record.skips)
+        self._committed_global_id = expected[-1]
+        self._iteration = iteration
+        self._pending.clear()
+        return committed
+
+    def save_state(self) -> dict:
+        if self._closed or self._pending:
+            raise RuntimeError("save_state requires an open loader at a committed optimizer boundary")
+        return _json_copy({
+            "schema": 1,
+            "iteration": self._iteration,
+            "committed_global_id": self._committed_global_id,
+            "__schedule__": self._schedule_identity,
+            "__fingerprints__": self._fingerprints,
+            "__execution__": self._execution,
+            "next_workers": self._committed_workers,
+            "streams": [
+                {"source": source, "worker": worker, "epoch": epoch, "position": position}
+                for (source, worker), (epoch, position) in self._committed_cursors.items()
+            ],
+            "rng": "stateless-window-seed-v1",
+            "skip_watermark": self._skip_watermark,
+        })
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        if self._started or self._closed:
+            raise RuntimeError("restore_state must precede data fetching")
+        if not isinstance(state, Mapping) or type(state.get("schema")) is not int or state["schema"] != 1:
+            raise ValueError("unsupported loader state schema")
+        for field, expected in (
+            ("__schedule__", self._schedule_identity),
+            ("__fingerprints__", self._fingerprints),
+            ("__execution__", self._execution),
+            ("rng", "stateless-window-seed-v1"),
+        ):
+            if state.get(field) != expected:
+                raise ValueError(f"loader state differs in {field}")
+
+        iteration, last_slot, skipped = (state.get(key) for key in ("iteration", "committed_global_id", "skip_watermark"))
+        if any(type(value) is not int for value in (iteration, last_slot, skipped)) or iteration < 0 or skipped < 0:
+            raise ValueError("invalid loader state counters")
+        if last_slot != iteration * self.grad_accumulation - 1:
+            raise ValueError("loader checkpoint is not at a complete accumulation boundary")
+        rotation = state.get("next_workers")
+        if not isinstance(rotation, list) or len(rotation) != len(self._workers) or any(
+            type(worker) is not int or not 0 <= worker < count
+            for worker, count in zip(rotation, self._workers, strict=True)
+        ):
+            raise ValueError("invalid logical-worker rotation")
+
+        streams = state.get("streams")
+        if not isinstance(streams, list):
+            raise ValueError("missing logical-stream cursor list")
+        cursors = {}
+        for record in streams:
+            if not isinstance(record, Mapping):
+                raise ValueError("invalid logical-stream cursor")
+            source, worker, epoch, position = (record.get(key) for key in ("source", "worker", "epoch", "position"))
+            if any(type(value) is not int for value in (source, worker, epoch, position)):
+                raise ValueError("logical-stream cursors must contain integer coordinates")
+            stream = source, worker
+            if stream not in self._initial_cursors or stream in cursors:
+                raise ValueError("unknown or duplicate logical-stream cursor")
+            if epoch < 0 or position < -1 or (position == -1 and epoch != 0):
+                raise ValueError("invalid logical-stream cursor position")
+            if position >= 0 and position >= self._sharders[source].stream_length(epoch, self._stream_id(source, worker)):
+                raise ValueError("logical-stream cursor exceeds its epoch length")
+            cursors[stream] = epoch, position
+        if cursors.keys() != self._initial_cursors.keys():
+            raise ValueError("checkpoint is missing logical-stream cursors")
+
+        self._committed_cursors = dict(sorted(cursors.items()))
+        self._delivered_cursors = self._committed_cursors.copy()
+        self._committed_workers = rotation.copy()
+        self._planned_workers = rotation.copy()
+        self._iteration = iteration
+        self._committed_global_id = last_slot
+        self._next_global_id = last_slot + 1
+        self._skip_watermark = skipped
+
+    def close(self) -> None:
+        self._shutdown(wait=True)
+
+    def abort(self) -> None:
+        self._shutdown(wait=False)
+
+    def _shutdown(self, *, wait: bool) -> None:
+        self._closed = True
+        if self._pool is not None:
+            self._pool.shutdown(wait=wait, cancel_futures=True)
+        self._slots.clear()

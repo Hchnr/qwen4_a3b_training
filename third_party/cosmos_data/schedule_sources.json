@@ -1,0 +1,18 @@
+{
+  "source_repository": "https://github.com/baai-eai/cosmos-framework-pwm.git",
+  "commit": "e41e0ad0218b0ca80d8dbaf2213d02853e08da01",
+  "destination": "src/qwen4_train/data/schedule.py",
+  "license": "third_party/cosmos_data/LICENSE",
+  "sources": {
+    "cosmos_framework/data/generator/catalog.py": {
+      "sha256": "96211b28251429730dad9b6ed3158a77a5194a7c96aa3bd2665f5f7af620bccd",
+      "lines": ["226–232", "319–333"],
+      "adaptation": "Retained seed inputs and sorted block-to-stream assignment with an indexed epoch cursor."
+    },
+    "cosmos_framework/data/generator/dataflow/loader.py": {
+      "sha256": "c860497be452bde463f0c36cb5ec9533c8c62c6c43cf0fc97460d2298b1ebc68",
+      "lines": ["327–331", "379–391"],
+      "adaptation": "Retained GCD-normalized period, BLAKE2b cycle seed and RandomState permutation."
+    }
+  }
+}
