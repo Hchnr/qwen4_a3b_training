@@ -1,5 +1,6 @@
 """Tie native optimizer and durability events to the external loader."""
 
+import hashlib
 import json
 import math
 import os
@@ -91,6 +92,7 @@ class ActionTrainCallback(Callback):
                 "name": name,
                 "changed_values": int(torch.count_nonzero(current != previous)),
                 "sampled_values": current.numel(),
+                "sample_sha256": hashlib.sha256(current.numpy().tobytes()).hexdigest(),
                 "grad_max_abs": float(_sample_tensor(grad).abs().max()) if grad is not None else None,
             }
             self.param_probes[group] = (name, parameter, current)
