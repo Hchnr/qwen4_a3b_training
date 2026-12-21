@@ -39,7 +39,7 @@ _DEFAULT_CACHE_DIR = "/share-mixed/project/eai_pwm/cache/action128_episode_metad
 def _sample_indices(episode_spans, count, seed):
     if count == 1:
         return (0,)
-    last_start, last_count = episode_spans[-1]
+    last_start, last_count = map(int, episode_spans[-1])
     total = last_start + last_count
     if count >= total:
         return range(total)
@@ -49,7 +49,7 @@ def _sample_indices(episode_spans, count, seed):
     # Rotate across first, interior, and tail windows of independently sampled
     # trajectories. Fill missing positions with globally sampled indices.
     for offset, episode_index in enumerate(episodes):
-        start, size = episode_spans[int(episode_index)]
+        start, size = map(int, episode_spans[int(episode_index)])
         inner = (0, size // 2, size - 1)[offset % 3]
         selected[start + inner] = None
         if len(selected) == count:
@@ -152,7 +152,7 @@ def _scan(reader, sources, encoder, args):
         source_weighted = defaultdict(lambda: defaultdict(Counter))
         counters = defaultdict(Counter)
         longest = {}
-        indices = _sample_indices(reader.episode_spans(spec), args.windows_per_source, args.seed + spec.position)
+        indices = _sample_indices(reader.compact_episode_spans(spec), args.windows_per_source, args.seed + spec.position)
         dropped = Counter()
         completed = missing_states = 0
         for window_index in indices:
@@ -185,11 +185,12 @@ def _scan(reader, sources, encoder, args):
                     worst_time_error = max(worst_time_error, time_error)
 
                 image_tokens = args.vision_token_budget
+                visual_trace = None
                 if args.real_images:
                     representative = next(iter(selected.values()))[0]
                     encoded = encoder.encode(window, representative, enforce_budget=False)
                     image_tokens = encoded.lengths.image
-                    vision.append({
+                    visual_trace = {
                         "source": spec.position,
                         "key": key,
                         "grid": encoded.image_grid_thw.tolist(),
@@ -198,12 +199,11 @@ def _scan(reader, sources, encoder, args):
                         "labels_sha256": _hash(encoded.targets, "<i4"),
                         "pixels_sha256": _hash(encoded.pixel_values, "<f4"),
                         "lengths": asdict(encoded.lengths),
-                    })
+                    }
 
+                profiles = {}
                 for label, chunks in selected.items():
-                    if label != "all":
-                        width = int(label)
-                        counters[label]["empty_segments"] += (int(window.temporal.sum()) + width - 1) // width - len(chunks)
+                    profiles[label] = []
                     for chunk in chunks:
                         prompt_tokenized, answer, state = encoder.unexpanded_lengths(window, chunk)
                         prompt = prompt_tokenized + image_tokens - 1
@@ -219,19 +219,10 @@ def _scan(reader, sources, encoder, args):
                             "answer": answer,
                             "physical": prompt + answer,
                         }
-                        for name, value in lengths.items():
-                            histograms[label][name][value] += 1
-                            source_weighted[label][name][value] += 1 / len(chunks)
-                        counters[label]["questions"] += 1
-                        counters[label]["prompt_overflow"] += prompt + args.reserved_answer_tokens > args.max_sequence_length
-                        counters[label]["answer_overflow"] += answer > args.reserved_answer_tokens
-                        counters[label]["sequence_overflow"] += lengths["physical"] > args.max_sequence_length
-                        previous = longest.get(label)
-                        if previous is None or lengths["physical"] > previous["physical"]:
-                            longest[label] = lengths | {"longest_key": key, "longest_rows": chunk.request}
-                completed += 1
-                missing_states += window.state is None or not window.state_mask.any()
-                traces.append({
+                        profiles[label].append((chunk.request, lengths))
+                temporal_rows = int(window.temporal.sum())
+                missing_state = window.state is None or not window.state_mask.any()
+                trace = {
                     "source": spec.position,
                     "key": key,
                     "domain": window.domain,
@@ -242,12 +233,34 @@ def _scan(reader, sources, encoder, args):
                     "max_roundtrip_time_error_us": worst_time_error,
                     "max_inverse_quantization_error_by_dimension": physical_error,
                     "saturated_values": saturated,
-                })
+                }
             except (OSError, ValueError, RuntimeError) as error:
                 # Keep the per-source failure evidence without storing raw captions
                 # or private per-episode paths from a backend exception.
                 failures.append({"source": spec.position, "sample_index": window_index, "error": type(error).__name__})
                 print(f"source {spec.position} sample {window_index}: {type(error).__name__}", file=sys.stderr)
+                continue
+
+            completed += 1
+            missing_states += missing_state
+            traces.append(trace)
+            if visual_trace is not None:
+                vision.append(visual_trace)
+            for label, chunks in profiles.items():
+                if label != "all":
+                    width = int(label)
+                    counters[label]["empty_segments"] += (temporal_rows + width - 1) // width - len(chunks)
+                for request, lengths in chunks:
+                    for name, value in lengths.items():
+                        histograms[label][name][value] += 1
+                        source_weighted[label][name][value] += 1 / len(chunks)
+                    counters[label]["questions"] += 1
+                    counters[label]["prompt_overflow"] += lengths["prompt"] + args.reserved_answer_tokens > args.max_sequence_length
+                    counters[label]["answer_overflow"] += lengths["answer"] > args.reserved_answer_tokens
+                    counters[label]["sequence_overflow"] += lengths["physical"] > args.max_sequence_length
+                    previous = longest.get(label)
+                    if previous is None or lengths["physical"] > previous["physical"]:
+                        longest[label] = lengths | {"longest_key": key, "longest_rows": request}
 
         for label in [str(width) for width in args.chunk_rows] + (["all"] if args.include_whole else []):
             metadata = {

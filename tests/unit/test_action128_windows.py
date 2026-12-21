@@ -94,6 +94,38 @@ def test_episode_reader_checks_boundaries_and_uncompressed_group_limit(tmp_path)
         BoundedRows().episode_rows(path, {**episode, "episode_index": 999}, use_state=True)
 
 
+def test_episode_reader_uses_scalar_index_leaf_for_row_group_pruning(tmp_path):
+    observations = rows([0.0, 0.5, 1.0, 1.5], [True] * 4)
+    observations = observations.add_column(0, "provenance", pa.array([{"a": 100, "b": 200}] * 4))
+    path = tmp_path / "reordered.parquet"
+    pq.write_table(observations, path, row_group_size=2)
+    episode = {"episode_index": 14, "dataset_from_index": 104, "dataset_to_index": 106, "length": 2}
+
+    reader = BoundedRows()
+    visited = []
+    read_tables = reader._episode_tables
+
+    def track_tables(path, index, columns):
+        visited.append(index)
+        return read_tables(path, index, columns)
+
+    reader._episode_tables = track_tables
+    result = reader.episode_rows(path, episode, use_state=True)
+    assert visited == [1]
+    assert result["index"].to_pylist() == [104, 105]
+
+
+def test_caption_index_cannot_alias_an_unrelated_episode(tmp_path):
+    path = tmp_path / "captions.jsonl"
+    path.write_text('{"source_task_description":"first"}\n{"source_task_description":"last"}\n')
+    reader = BoundedRows()
+    assert reader.caption(path, 0)["source_task_description"] == "first"
+    assert reader.caption(path, 1)["source_task_description"] == "last"
+    for invalid in (-1, 2, None, True, 0.0):
+        with pytest.raises(CatalogSchemaError, match="caption_index"):
+            reader.caption(path, invalid)
+
+
 def test_alias_resolution_maps_broken_absolute_symlinks(tmp_path, monkeypatch):
     alias = tmp_path / "share/mixed"
     canonical = tmp_path / "share-mixed"

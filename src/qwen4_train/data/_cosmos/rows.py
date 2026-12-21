@@ -196,7 +196,14 @@ class BoundedRows:
                 raise CatalogSchemaError(f"missing Action128 field {key}: {path}")
         if not video_only and handle.schema_arrow.field("action_valid").type != pa.bool_():
             raise CatalogSchemaError("action_valid must be boolean")
-        index_col = handle.schema_arrow.get_field_index("index")
+        # Row-group metadata is indexed by Parquet leaves. Leading nested
+        # fields can make the Arrow top-level ordinal select another column.
+        index_col = next(
+            (i for i in range(handle.metadata.num_columns) if handle.schema.column(i).path == "index"),
+            None,
+        )
+        if index_col is None:
+            raise CatalogSchemaError(f"expected a scalar Action128 index field: {path}")
         start, end = episode["dataset_from_index"], episode["dataset_to_index"]
         parts = []
         largest_group_bytes = 0
@@ -249,6 +256,8 @@ class BoundedRows:
         return result
 
     def caption(self, path: Path, index: int):
+        if not isinstance(index, (int, np.integer)) or isinstance(index, bool) or index < 0:
+            raise CatalogSchemaError("caption_index must be a nonnegative integer")
         if self.pid != os.getpid():
             self._reset()
         key = str(path)
@@ -264,6 +273,8 @@ class BoundedRows:
         self.offsets.move_to_end(key)
         while len(self.offsets) > self.capacity:
             self.offsets.popitem(last=False)
+        if index >= len(self.offsets[key]):
+            raise CatalogSchemaError(f"caption_index outside the published caption file: {path}")
         with path.open("rb") as stream:
             stream.seek(int(self.offsets[key][index]))
             return json.loads(stream.readline())
