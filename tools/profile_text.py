@@ -7,9 +7,11 @@ from concurrent.futures import ProcessPoolExecutor
 import csv
 from dataclasses import asdict
 import hashlib
+from importlib.metadata import version
 import json
 import multiprocessing
 from pathlib import Path
+import platform
 import re
 import sys
 
@@ -161,6 +163,12 @@ def _scan(reader, sources, encoder, args):
                 )
                 if isinstance(window, Drop):
                     dropped[window.reason] += 1
+                    failures.append({
+                        "source": spec.position,
+                        "sample_index": window_index,
+                        "key": window.key.digest(),
+                        "drop_reason": window.reason,
+                    })
                     continue
                 key = window.key.digest()
                 selected = {
@@ -361,6 +369,10 @@ def main():
         "vision_token_budget": args.vision_token_budget,
         "real_images": args.real_images,
         "chat_template": "native Qwen4 Python",
+        "python": platform.python_version(),
+        "transformers": version("transformers"),
+        "torch": version("torch"),
+        "torchvision": version("torchvision"),
         "reasoning_effort": "off",
         "max_sequence_length": args.max_sequence_length,
         "reserved_answer_tokens": args.reserved_answer_tokens,
@@ -381,12 +393,22 @@ def main():
         (args.out / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     # K=2 is the default candidate. Other chunk sizes and complete windows are
     # exploratory, so their overflows remain evidence rather than a gate.
-    default_candidate_failed = any(
-        row["rows"] == "2" and (row["prompt_overflow"] or row["answer_overflow"] or row["sequence_overflow"])
-        for row in source_summaries
-    )
+    candidates = [row for row in source_summaries if row["rows"] == "2"]
+    overflow = {
+        name: sum(row[name] for row in candidates)
+        for name in ("prompt_overflow", "answer_overflow", "sequence_overflow")
+    }
     incomplete = any(row["completed_windows"] != row["sampled_windows"] for row in source_summaries)
-    return int(bool(failures or incomplete or default_candidate_failed))
+    failed = bool(failures or incomplete or any(overflow.values()))
+    qualification = {
+        "status": "FAIL" if failed else "PASS" if args.real_images and candidates else "NOT_RUN",
+        "source_count": len(selected_sources),
+        "completed_windows": len(traces),
+        "incomplete_samples": incomplete,
+        "default_candidate_overflow": overflow,
+    }
+    (args.out / "qualification.json").write_text(json.dumps(qualification, indent=2) + "\n", encoding="utf-8")
+    return int(failed)
 
 
 if __name__ == "__main__":

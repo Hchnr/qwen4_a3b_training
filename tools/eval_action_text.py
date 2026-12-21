@@ -5,6 +5,7 @@ import json
 import os
 from collections import defaultdict
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 
 import pyarrow.compute as pc
@@ -55,7 +56,10 @@ def read_cases(path: Path, *, sources: int, chunk_rows: int) -> list[Case]:
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Case JSONL fields are source_position, episode_index, window_index, row_start and row_end (inclusive).",
+        epilog=(
+            "Case JSONL fields are source_position, episode_index, window_index, row_start and row_end (inclusive). "
+            "For HF model placement, install the evaluation extra with pip install -e '.[text,evaluation]'."
+        ),
     )
     parser.add_argument("--hf", type=Path, help="local HF weight export or official baseline")
     parser.add_argument("--cases", required=True, type=Path)
@@ -67,6 +71,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.hf is None and not args.prepare_only:
         parser.error("--hf is required for generation")
+    if not args.prepare_only and find_spec("accelerate") is None:
+        parser.error("HF model placement requires Accelerate. Install with pip install -e '.[text,evaluation]'.")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     settings = load_run_settings(args.config)

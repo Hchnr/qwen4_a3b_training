@@ -15,7 +15,7 @@ _EXACT_FIELDS = (
 )
 
 
-def _read_trace(run: Path, first: int, last: int, expected_dp_size: int | None):
+def _read_trace(run: Path, first: int, last: int, expected_dp_size: int | None, expected_ga: int | None):
     traces = {}
     batches = defaultdict(dict)
     ranks = set()
@@ -54,7 +54,7 @@ def _read_trace(run: Path, first: int, last: int, expected_dp_size: int | None):
     if count < 1 or ranks != set(range(count)):
         raise ValueError(f"missing DP rank traces in {run}: found {sorted(ranks)}, expected 0 through {count - 1}")
 
-    grad_accumulation = None
+    grad_accumulation = expected_ga
     for iteration in range(first, last + 1):
         by_rank = batches[iteration]
         if set(by_rank) != ranks:
@@ -66,6 +66,29 @@ def _read_trace(run: Path, first: int, last: int, expected_dp_size: int | None):
         if any(slots != expected_slots for slots in by_rank.values()):
             raise ValueError(f"iteration {iteration} in {run} has missing, extra, or out-of-order microbatches")
     return traces
+
+
+def _read_run_snapshot(run: Path) -> dict | None:
+    path = run / "run_config.json"
+    if not path.exists():
+        return None
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(snapshot, dict):
+        raise ValueError(f"invalid run snapshot {path}")
+    return snapshot
+
+
+def _snapshot_topology(snapshot: dict) -> tuple[int, int]:
+    settings = snapshot.get("settings")
+    parallel = settings.get("parallel") if isinstance(settings, dict) else None
+    axes = [parallel.get(name) for name in ("tp", "pp", "cp")] if isinstance(parallel, dict) else []
+    world, ga = snapshot.get("world_size"), snapshot.get("gradient_accumulation")
+    if len(axes) != 3 or any(type(value) is not int or value < 1 for value in (world, ga, *axes)):
+        raise ValueError("run snapshot is missing ordinary DP topology or gradient accumulation")
+    dp_size, remainder = divmod(world, math.prod(axes))
+    if remainder or dp_size < 1:
+        raise ValueError("invalid model parallel dimensions in run snapshot")
+    return dp_size, ga
 
 
 def compare_runs(
@@ -82,9 +105,20 @@ def compare_runs(
         raise ValueError("require 1 <= from-step <= to-step")
     if not all(math.isfinite(value) and value >= 0 for value in (atol, rtol)):
         raise ValueError("loss tolerances must be finite and nonnegative")
+    left_snapshot = _read_run_snapshot(baseline)
+    right_snapshot = _read_run_snapshot(resumed)
+    if left_snapshot is not None and right_snapshot is not None and left_snapshot != right_snapshot:
+        raise ValueError("run snapshots differ; exact restart comparison requires the same settings, topology and code")
+    snapshot = left_snapshot if left_snapshot is not None else right_snapshot
+    expected_ga = None
+    if snapshot is not None:
+        snapshot_dp_size, expected_ga = _snapshot_topology(snapshot)
+        if expected_dp_size is not None and expected_dp_size != snapshot_dp_size:
+            raise ValueError("expected DP size disagrees with the saved run snapshot")
+        expected_dp_size = snapshot_dp_size
     results = {"from_step": first, "to_step": last, "atol": atol, "rtol": rtol, "differences": []}
-    expected = _read_trace(baseline, first, last, expected_dp_size)
-    actual = _read_trace(resumed, first, last, expected_dp_size)
+    expected = _read_trace(baseline, first, last, expected_dp_size, expected_ga)
+    actual = _read_trace(resumed, first, last, expected_dp_size, expected_ga)
     differences = results["differences"]
     max_loss_abs_error = 0.0
     for rank, global_id in sorted(expected.keys() | actual.keys()):

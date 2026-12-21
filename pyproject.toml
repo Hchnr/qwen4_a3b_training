@@ -11,6 +11,7 @@ dependencies = ["numpy", "pyarrow", "Pillow", "av", "mcap", "mcap-protobuf-suppo
 
 [project.optional-dependencies]
 text = ["torch", "torchvision", "tiktoken", "transformers", "xgrammar"]
+evaluation = ["accelerate"]
 test = ["pytest"]
 
 [tool.pytest.ini_options]

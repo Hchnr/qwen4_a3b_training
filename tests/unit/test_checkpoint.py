@@ -105,3 +105,12 @@ def test_compare_runs_cli(tmp_path):
     assert result.returncode == 1
     report = json.loads((output / "resume_check.json").read_text())
     assert [item["field"] for item in report["differences"]] == ["grid"]
+
+    snapshot = {"settings": {"parallel": {"tp": 1, "pp": 1, "cp": 1}}, "world_size": 2, "gradient_accumulation": 3}
+    for run in (baseline, resumed):
+        (run / "run_config.json").write_text(json.dumps(snapshot), encoding="utf-8")
+        (run / "trace" / "dp_rank_00001.jsonl").unlink()
+    result = subprocess.run(command[:-2], capture_output=True)
+    assert result.returncode == 1
+    report = json.loads((output / "resume_check.json").read_text())
+    assert "missing DP rank traces" in report["error"]
