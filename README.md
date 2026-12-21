@@ -111,11 +111,15 @@ include = ["$PWD/configs/run/benchmark8.toml"]
 [parallel]
 ep = $ep
 EOF
-  torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  entry=(-m qwen4_train.train)
+  if [ "$ep" -eq 2 ]; then entry=(tools/train_megatron_cpu_merge.py); fi
+  torchrun --standalone --nproc-per-node=8 "${entry[@]}" \
     --config "$OUT/ep${ep}.toml" --init "$INIT" --out "$OUT/ep${ep}" \
     > "$OUT/ep${ep}.log" 2>&1
 done
 ```
+
+EP2 示例直接使用上游 CUDA OOM 回退所采用的 CPU 拼接方式，避免在重建 checkpoint 时反复尝试显存分配。训练仍走同一原生路径。
 
 PyTorch FSDP2 使用官方 HF Qwen4、Transformers 5.26.0、EP1 和八卡参数分片。每个 rank 从原始 safetensors 读取自己拥有的参数行。冻结 PLE 分成八个连续区间，各区间独立聚合并保留原始行映射。可训练参数以 BF16 计算、FP32 更新，训练与 Megatron 共用数据路径。FSDP2 同步保存自己的模型、优化器、RNG 和数据状态。
 
