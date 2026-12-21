@@ -1,0 +1,117 @@
+import hashlib
+import json
+
+import pytest
+
+from qwen4_train.data.schedule import SourceSchedule
+from tools.audit_training_run import audit_training_run
+
+
+def _run(tmp_path, mode):
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        '[dataloader_train]\ndatasets = [{path = "a.parquet", ratio = 4}, {path = "b.parquet", ratio = 2}]\n',
+        encoding="utf-8",
+    )
+    pairs = b'[["a.parquet",4],["b.parquet",2]]'
+    ga = 1 if mode == "coverage" else 2
+    snapshot = {
+        "world_size": 4, "gradient_accumulation": ga,
+        "settings": {
+            "parallel": {"tp": 2, "pp": 1, "cp": 1},
+            "train": {"train_iters": 2, "micro_batch_size": 1, "global_batch_size": 2 * ga},
+            "data": {"mode": mode, "seed": 42, "expected_sources": 2, "expected_ratio_sum": 6,
+                     "manifest_toml": str(manifest), "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                     "ordered_pairs_sha256": hashlib.sha256(pairs).hexdigest()},
+        },
+    }
+    (tmp_path / "run_config.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    (tmp_path / "trace").mkdir()
+    schedule = SourceSchedule([4, 2], seed=42, mode=mode)
+    for rank in range(2):
+        rows = []
+        for slot in range(2 * ga):
+            step = slot // ga + 1
+            row = {
+                "rank": rank, "global_id": slot, "source": schedule.source_at(slot), "iteration": step,
+                "optimizer_step": step, "key": hashlib.sha256(f"{rank}/{slot}".encode()).hexdigest(),
+                "grid": [[1, 2, 2]], "camera_valid": [True], "vision_forwards": ga, "lr": 0.01,
+                "loss": 1.0, "grad_norm": 0.5, "state_dims": rank, "action_rows": 1,
+                "action_scalars": rank + 1, "supervised_tokens": rank + 2, "vision_tokens": 1,
+                "sequence_length": 5, "skips": [{"reason": "no_rows"}] if rank == slot == 0 else [],
+            }
+            if mode == "weighted":
+                row["loss"] = 1.6
+                row["local_loss_sum"] = 2.0 if rank == 0 else 6.0
+                row["local_loss_tokens"] = rank + 2
+            rows.append(row)
+        _write_trace(tmp_path, rank, rows)
+    return manifest
+
+
+def _write_trace(run, rank, rows):
+    path = run / "trace" / f"dp_rank_{rank:05}.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def test_audit_weighted_uses_ordinary_dp_and_rank_local_token_denominators(tmp_path):
+    manifest = _run(tmp_path, "weighted")
+    archived_manifest = manifest.rename(tmp_path / "archived.toml")
+    report = audit_training_run(tmp_path, manifest=archived_manifest)
+    assert report["ordinary_dp_size"] == 2
+    assert report["rank_local_ce_available"]
+    assert report["totals"]["scheduled_slots"] == 4
+    assert report["totals"]["delivered_and_committed_questions"] == 8
+    assert report["totals"]["observed_candidate_attempts"] == 9
+    assert report["totals"]["skip_reasons"] == {"no_rows": 1}
+    assert report["totals"]["action_scalars"] == 12
+    assert report["totals"]["supervision_fraction"] == 20 / 40
+    assert report["totals"]["local_ce_sum"] == 32
+    assert report["totals"]["local_ce_tokens"] == 20
+    assert report["max_reconstructed_step_ce_abs_error"] == 0
+    assert all(source["answer_ce"] == 1.6 for source in report["per_source"].values()
+               if source["delivered_and_committed_questions"])
+
+
+def test_audit_coverage_exposes_each_rank_and_preserves_legacy_ce_availability(tmp_path):
+    _run(tmp_path, "coverage")
+    report = audit_training_run(tmp_path)
+    assert report["source_by_slot"] == [0, 1]
+    assert not report["rank_local_ce_available"]
+    assert report["per_source"]["0"]["answer_ce"] is None
+    assert report["coverage_matrix"][1]["global_id"] == 1
+    assert [row["rank"] for row in report["coverage_matrix"][1]["ranks"]] == [0, 1]
+
+
+@pytest.mark.parametrize("damage, error", [
+    ("source", "source must be"),
+    ("slot", "global_id must be"),
+    ("key", "duplicate window key"),
+    ("denominator", "local CE denominator"),
+    ("step_loss", "inconsistent step loss"),
+    ("partial_ce", "only part of the run"),
+    ("missing_rank", "expected DP ranks"),
+])
+def test_audit_rejects_missing_or_mismatched_p8_evidence(tmp_path, damage, error):
+    _run(tmp_path, "weighted")
+    path = tmp_path / "trace" / "dp_rank_00001.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    if damage == "missing_rank":
+        path.unlink()
+    else:
+        if damage == "source":
+            rows[0]["source"] = 1 - rows[0]["source"]
+        elif damage == "slot":
+            rows.insert(0, rows[0])
+        elif damage == "key":
+            rank0 = tmp_path / "trace" / "dp_rank_00000.jsonl"
+            rows[0]["key"] = json.loads(rank0.read_text(encoding="utf-8").splitlines()[0])["key"]
+        elif damage == "denominator":
+            rows[0]["local_loss_tokens"] += 1
+        elif damage == "step_loss":
+            rows[0]["loss"] += 0.5
+        elif damage == "partial_ce":
+            del rows[0]["local_loss_tokens"], rows[0]["local_loss_sum"]
+        _write_trace(tmp_path, 1, rows)
+    with pytest.raises(ValueError, match=error):
+        audit_training_run(tmp_path)
