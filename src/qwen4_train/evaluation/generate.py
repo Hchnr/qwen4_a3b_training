@@ -67,7 +67,7 @@ class HFGenerator:
         cfg.text_config.num_mtp_layers = 0
         model, loading = Qwen4MoeForConditionalGeneration.from_pretrained(
             checkpoint, config=cfg, local_files_only=True, use_safetensors=True, dtype=torch.bfloat16,
-            device_map=device_map, output_loading_info=True,
+            device_map=device_map, output_loading_info=True, use_kernels=False,
         )
         unexpected = [name for name in loading.get("unexpected_keys", []) if not name.startswith("mtp.")]
         if unexpected or any(loading.get(key) for key in ("missing_keys", "mismatched_keys", "error_msgs")):
