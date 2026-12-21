@@ -39,7 +39,7 @@ PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}" QWEN4_MEGATRON_CPU_CONTRACT=1 \
 
 ## Megatron 验证
 
-训练与转换使用 [锁定的 Megatron-LM checkout](third_party/megatron.toml)。Core、Bridge 和训练 API 从同一干净 checkout 导入。训练环境使用该版本的 CUDA 镜像及依赖，另装 `env/training-constraints.txt` 的项目依赖。官方 HF 自由生成环境使用 Transformers 5.26.0。当前主机上的训练栈与正式 GPU 作业仍待验收。
+训练与转换使用 [锁定的 Megatron-LM checkout](third_party/megatron.toml)。Core、Bridge 和训练 API 从同一干净 checkout 导入。训练环境使用该版本的 CUDA 镜像及依赖，另装 `env/training-constraints.txt` 的项目依赖。官方 HF 参考和自由生成使用 Transformers 5.26.0。单机覆盖、加权训练和恢复已完成工程验证。原生路由的正式数值门槛仍未通过。
 
 ```bash
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
@@ -61,6 +61,17 @@ torchrun --standalone --nproc-per-node=8 tools/reshard_qwen4.py \
 python tools/inspect_model.py --hf "$M" --compare-export "$OUT/hf_ep8" --out "$OUT/weight_readback"
 ```
 
+`CASE` 指向固定数值样本目录。`tokens.json` 的 `input_ids` 是单条未填充序列，`targets.pt` 包含移位后的 `labels` 与 `loss_mask`，图文样本通过 `visual.pt` 提供 `pixel_values` 和 `image_grid_thw`。先用 HF 参考环境保存选定层和专家选择，再用锁定的 8 卡环境捕获同一输入的原生与重放路径。报告包含逐层输出、路由输入和分数误差、实测专家交集，以及 top-k 边界间隔。
+
+```bash
+CUDA_VISIBLE_DEVICES='' python tools/trace_model_parity.py reference \
+  --hf "$M" --case "$CASE" --out "$OUT/hf-layer-reference.pt"
+NVIDIA_TF32_OVERRIDE=0 TRITON_F32_DEFAULT=ieee \
+  torchrun --standalone --nproc-per-node=8 tools/trace_model_parity.py probe \
+  --hf "$M" --init "$OUT/import_vl_tp2_ep4" --case "$CASE" \
+  --reference "$OUT/hf-layer-reference.pt" --out "$OUT/layer-parity.json"
+```
+
 完成回读与重分片验收后，将 `INIT` 指向已验证的 Megatron 初始权重目录。下列 GPU 命令在已分配的 8 卡节点运行。
 
 ```bash
@@ -77,6 +88,11 @@ torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
   --config configs/run/weighted8.toml --resume "$OUT/restart8" --stop-after-step 30 --out "$OUT/restart8"
 python tools/compare_runs.py --baseline "$OUT/weighted8" --resumed "$OUT/restart8" \
   --from-step 21 --to-step 30 --out "$OUT/resume_check"
+
+python tools/audit_training_run.py --run "$OUT/coverage8" --out "$OUT/coverage-audit.json"
+python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-audit.json"
 ```
+
+训练审计从 `run_config.json` 和已提交轨迹复核调度，输出覆盖矩阵、候选跳过原因和按源监督统计。恢复对照的主判定检查精确字段与逐步 CE，局部 CE 超差和参数抽样哈希另有诊断字段。历史轨迹缺少诊断字段时会标记可用性。
 
 停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。
