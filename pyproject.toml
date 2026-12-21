@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = ["numpy", "pyarrow", "Pillow", "av", "mcap", "mcap-protobuf-support", "zstandard", "google-crc32c"]
 
 [project.optional-dependencies]
-text = ["torch", "torchvision", "tiktoken", "transformers"]
+text = ["torch", "torchvision", "tiktoken", "transformers", "xgrammar"]
 test = ["pytest"]
 
 [tool.pytest.ini_options]

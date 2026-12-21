@@ -3,10 +3,12 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import csv
 from dataclasses import asdict
 import hashlib
 import json
+import multiprocessing
 from pathlib import Path
 import re
 import sys
@@ -263,13 +265,35 @@ def _scan(reader, sources, encoder, args):
                         weighted[label][name][value] += spec.ratio * mass / completed
             all_summaries.append(metadata)
         print(f"source {spec.position}: {completed}/{len(indices)} windows", flush=True)
-    weighted_summaries = []
-    for label, metrics in weighted.items():
-        row = {"rows": label}
-        for name in _METRICS:
-            row.update(_length_summary(metrics[name], name))
-        weighted_summaries.append(row)
-    return all_summaries, weighted_summaries, traces, vision, failures
+    return all_summaries, {label: dict(metrics) for label, metrics in weighted.items()}, traces, vision, failures
+
+
+def _worker(sources, selected, args):
+    import torch
+
+    torch.set_num_threads(args.cpu_threads_per_worker)
+    encoder = Qwen4SFTEncoder.from_pretrained(
+        args.hf,
+        vision_token_budget=args.vision_token_budget,
+        reserved_answer_tokens=args.reserved_answer_tokens,
+        max_sequence_length=args.max_sequence_length,
+    )
+    with WindowReader(sources, cache_dir=args.cache_dir) as reader:
+        return _scan(reader, selected, encoder, args)
+
+
+def _run_workers(sources, selected, args):
+    if args.workers == 1:
+        yield _worker(sources, selected, args)
+        return
+    count = min(args.workers, len(selected))
+    slices = [selected[offset::count] for offset in range(count)]
+    # Give each process its own image processor and media handles. Spawning
+    # keeps Torch and decoder thread pools independent.
+    with ProcessPoolExecutor(max_workers=count, mp_context=multiprocessing.get_context("spawn")) as pool:
+        jobs = [pool.submit(_worker, sources, source_slice, args) for source_slice in slices]
+        for job in jobs:
+            yield job.result()
 
 
 def _write_csv(path, rows):
@@ -296,10 +320,14 @@ def main():
     parser.add_argument("--max-sequence-length", type=int, default=2048)
     parser.add_argument("--sources", nargs="+", type=int)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--cpu-threads-per-worker", type=int, default=2)
     parser.add_argument("--cache-dir", type=Path, default=Path(_DEFAULT_CACHE_DIR))
     args = parser.parse_args()
     if args.windows_per_source <= 0 or not all(row > 0 for row in args.chunk_rows):
         parser.error("window and chunk counts must be positive")
+    if args.workers <= 0 or args.cpu_threads_per_worker <= 0:
+        parser.error("worker and thread counts must be positive")
     if len(set(args.chunk_rows)) != len(args.chunk_rows):
         parser.error("--chunk-rows values must be unique")
 
@@ -308,17 +336,25 @@ def main():
     selected_sources = [source for source in sources if source.position in requested]
     if len(selected_sources) != len(requested):
         parser.error("one or more source positions are missing")
-    encoder = Qwen4SFTEncoder.from_pretrained(
-        args.hf,
-        vision_token_budget=args.vision_token_budget,
-        reserved_answer_tokens=args.reserved_answer_tokens,
-        max_sequence_length=args.max_sequence_length,
-    )
     args.out.mkdir(parents=True, exist_ok=True)
-    with WindowReader(sources, cache_dir=args.cache_dir) as reader:
-        source_summaries, weighted, traces, vision, failures = _scan(reader, selected_sources, encoder, args)
-    _write_csv(args.out / "length_by_source.csv", source_summaries)
-    _write_csv(args.out / "length_weighted.csv", weighted)
+    source_summaries, traces, vision, failures = [], [], [], []
+    weighted = defaultdict(lambda: defaultdict(Counter))
+    for summaries, counts, roundtrip, parity, errors in _run_workers(sources, selected_sources, args):
+        source_summaries.extend(summaries)
+        traces.extend(roundtrip)
+        vision.extend(parity)
+        failures.extend(errors)
+        for label, metrics in counts.items():
+            for name, histogram in metrics.items():
+                weighted[label][name].update(histogram)
+    _write_csv(args.out / "length_by_source.csv", sorted(source_summaries, key=lambda row: row["source"]))
+    weighted_summaries = []
+    for label, metrics in weighted.items():
+        row = {"rows": label}
+        for name in _METRICS:
+            row.update(_length_summary(metrics[name], name))
+        weighted_summaries.append(row)
+    _write_csv(args.out / "length_weighted.csv", weighted_summaries)
     protocol = {
         "format": FORMAT,
         "numeric_scale": 1000,
@@ -340,6 +376,8 @@ def main():
     for name, data in {
         "protocol": protocol, "text_roundtrip": traces, "vision_parity": vision, "failed_windows": failures
     }.items():
+        if isinstance(data, list):
+            data.sort(key=lambda row: row["source"])
         (args.out / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     # K=2 is the default candidate. Other chunk sizes and complete windows are
     # exploratory, so their overflows remain evidence rather than a gate.

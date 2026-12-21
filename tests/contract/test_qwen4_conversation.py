@@ -155,3 +155,40 @@ def test_budget_failure_keeps_current_request(encoder):
     window.command = "x " * 1800
     with pytest.raises(SequenceBudgetError, match="PROMPT_BUDGET"):
         encoder.encode(window, ActionChunk(ANSWER, 0, 1))
+
+
+def test_hf_reference_vision_features_match_native_slots_and_mrope(encoder):
+    """Exercise official HF visual geometry with a tiny untrained vision tower."""
+    import torch
+
+    reference_model = pytest.importorskip(
+        "transformers.models.qwen4_moe.modeling_qwen4_moe",
+        reason="requires a separate HF reference environment with the native Qwen4 model",
+    )
+    config = reference_model.Qwen4MoeVisionConfig(
+        depth=1, hidden_size=48, intermediate_size=96, num_heads=3,
+        out_hidden_size=32, num_position_embeddings=64,
+    )
+    visual = reference_model.Qwen4MoeVisionModel(config).eval()
+    class VisionContract:
+        get_vision_position_ids = reference_model.Qwen4MoeModel.get_vision_position_ids
+        get_rope_index = reference_model.Qwen4MoeModel.get_rope_index
+
+    vision_contract = VisionContract()
+    vision_contract.config = SimpleNamespace(vision_config=config)
+    encoded = encoder.encode_prompt(_window(3), ActionChunk("", 0, 1))
+    tokens = torch.tensor([encoded.input_ids], dtype=torch.long)
+    modality = tokens.eq(IMAGE_TOKEN_ID)
+    with torch.inference_mode():
+        outputs = visual(encoded.pixel_values, grid_thw=encoded.image_grid_thw)
+        positions, deltas = vision_contract.get_rope_index(
+            tokens, modality.int(), image_grid_thw=encoded.image_grid_thw
+        )
+    image_count = int(modality.sum())
+    assert tuple(outputs.pooler_output.shape) == (image_count, config.out_hidden_size)
+    assert torch.isfinite(outputs.pooler_output).all()
+    assert tuple(positions.shape) == (3, *tokens.shape)
+    _, grid_h, grid_w = encoded.image_grid_thw[0].tolist()
+    image_positions = positions[:, 0, modality[0]]
+    assert [len(axis.unique()) for axis in image_positions] == [1, grid_h // 2, grid_w // 2]
+    assert int(deltas.item()) == max(grid_h, grid_w) // 2 - image_count
