@@ -52,7 +52,16 @@ torchrun --standalone --nproc-per-node=8 "$MLM/examples/bridge/conversion/run_co
   --megatron-path "$OUT/import_vl_tp2_ep4" --tp 2 --pp 1 --ep 4 --etp 1
 ```
 
-从导入制品回导出到独立目录，使用 `tools/inspect_model.py --compare-export` 检查逐张量名称、dtype、shape 和内容。完成回读与重分片验收后，将 `INIT` 指向已验证的 Megatron 初始权重目录。下列 GPU 命令在已分配的 8 卡节点运行。
+用 TP1/EP8 重载导入制品，检查冻结 PLE 的行归属、哈希缓冲区和实际查询。导出的 HF 权重单独进行逐张量名称、dtype、shape 和字节对照。
+
+```bash
+torchrun --standalone --nproc-per-node=8 tools/reshard_qwen4.py \
+  --hf "$M" --megatron-path "$OUT/import_vl_tp2_ep4" \
+  --report "$OUT/reshard_audit.json" --out "$OUT/hf_ep8"
+python tools/inspect_model.py --hf "$M" --compare-export "$OUT/hf_ep8" --out "$OUT/weight_readback"
+```
+
+完成回读与重分片验收后，将 `INIT` 指向已验证的 Megatron 初始权重目录。下列 GPU 命令在已分配的 8 卡节点运行。
 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \

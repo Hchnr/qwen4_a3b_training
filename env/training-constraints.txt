@@ -2,6 +2,7 @@
 transformers==5.24.1
 pydantic==2.13.5
 flash-linear-attention==0.6.0
+pybind11==3.0.2
 tiktoken==0.12.0
 xgrammar==0.2.9
 numpy==2.2.6

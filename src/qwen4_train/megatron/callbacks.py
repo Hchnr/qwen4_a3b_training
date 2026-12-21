@@ -13,6 +13,11 @@ from megatron.training.callbacks import Callback
 from qwen4_train.checkpoint import publish_completion, truncate_trace
 
 
+def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    flat = tensor.detach().reshape(-1)
+    return flat[::max(1, flat.numel() // 256)][:256].to(device="cpu", dtype=torch.float32, copy=True)
+
+
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None):
         self.runtime = runtime
@@ -20,6 +25,8 @@ class ActionTrainCallback(Callback):
         self.resume_iteration = resume_iteration
         self.learning_rate = None
         self.trace = None
+        self.vision_forwards = 0
+        self.param_probes = {}
 
     def on_train_start(self, context):
         loader = self.runtime.loader
@@ -40,9 +47,26 @@ class ActionTrainCallback(Callback):
             "trainable": selected, "trainable_elements": sum(selected.values()),
             "frozen_elements": sum(param.numel() for _, param in model_params if not param.requires_grad),
         }, indent=2) + "\n")
+        if hasattr(model, "vision_model"):
+            model.vision_model.register_forward_pre_hook(self._observe_vision)
+        probes = {
+            "attention": lambda name, p: p.requires_grad and ".self_attention." in name,
+            "expert": lambda name, p: p.requires_grad and ".mlp.experts." in name,
+            "final_norm": lambda name, p: p.requires_grad and ".decoder.final_norm." in name,
+            "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
+        }
+        for group, select in probes.items():
+            match = next(((name, p) for name, p in model_params if p.ndim >= 2 and select(name, p)), None)
+            if match is not None:
+                name, parameter = match
+                self.param_probes[group] = (name, parameter, _sample_tensor(parameter))
+
+    def _observe_vision(self, _module, _args):
+        self.vision_forwards += 1
 
     def on_train_step_start(self, context):
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
+        self.vision_forwards = 0
 
     def on_train_step_end(self, context):
         loader = self.runtime.loader
@@ -56,12 +80,30 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Non-finite loss or gradient norm")
         # The pinned callback runs before Megatron increments its iteration counter.
         iteration = context.train_state.iteration + 1
+        observations = {}
+        for group, (name, parameter, previous) in self.param_probes.items():
+            current = _sample_tensor(parameter)
+            grad = getattr(parameter, "main_grad", parameter.grad) if parameter.requires_grad else None
+            observations[group] = {
+                "name": name,
+                "changed_values": int(torch.count_nonzero(current != previous)),
+                "sampled_values": current.numel(),
+                "grad_max_abs": float(_sample_tensor(grad).abs().max()) if grad is not None else None,
+            }
+            self.param_probes[group] = (name, parameter, current)
+        if observations.get("frozen_vision", {}).get("changed_values", 0):
+            loader.abort()
+            raise RuntimeError("Frozen vision parameters changed during the optimizer update")
+        if self.param_probes and self.vision_forwards != loader.grad_accumulation:
+            loader.abort()
+            raise RuntimeError("Vision forward count differs from the delivered multimodal microbatches")
         records = loader.commit_update(iteration)
         with self.trace.open("a") as stream:
             for record in records:
                 metadata = record.to_record()
                 metadata.update(iteration=iteration, lr=self.learning_rate, loss=loss,
                                 optimizer_step=iteration, grad_norm=grad_norm,
+                                vision_forwards=self.vision_forwards, parameter_probes=observations,
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
                                 cuda_peak_reserved=torch.cuda.max_memory_reserved())
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
