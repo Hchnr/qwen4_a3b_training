@@ -14,13 +14,15 @@ from statistics import median
 
 _TRACE_NAME = re.compile(r"dp_rank_(\d{5,})\.jsonl\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_DATETIME = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?"
+_LOG_TIMESTAMP = re.compile(rf"^\s*\[({_DATETIME})\]")
 _STEP = re.compile(
     r"\biteration\s+(\d+)/\s*(\d+)\s*\| consumed samples:\s*(\d+) .*?"
     r"elapsed time per iteration \(ms\):\s*([\d.]+).*?global batch size:\s*(\d+)"
     r".*?number of skipped iterations:\s*(\d+)\s*\| number of nan iterations:\s*(\d+)"
 )
 _CHECKPOINT = re.compile(
-    r"\[(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]\s*"
+    rf"\[(?P<time>{_DATETIME})\]\s*"
     r"(?P<event>saving checkpoint at|successfully saved checkpoint from) iteration\s+(?P<step>\d+)\b"
 )
 _TIMING_NOTES = {
@@ -32,7 +34,9 @@ _TIMING_NOTES = {
     "checkpoint_seconds": "Elapsed time between Megatron's save-start and save-complete messages; "
                           "excludes work outside those messages.",
     "cuda_trace_peaks": "Cumulative PyTorch allocated/reserved peaks sampled on ordinary DP trace-writing ranks.",
-    "sampled_device_memory": "Optional nvidia-smi device memory peak, including other device allocations and processes.",
+    "sampled_device_memory": "Optional nvidia-smi device memory peak, including other device allocations and processes. "
+                             "Timestamped phases cover setup before training, post-warmup steps, and observed saves. "
+                             "Checkpoint samples are excluded from the steady phase and phase sample counts count device rows.",
 }
 _HASH_FIELDS = ("key", "input_ids_hash", "labels_hash", "mask_hash", "pixels_hash")
 _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker", "chunk", "grid",
@@ -69,8 +73,9 @@ def _geometry(snapshot):
     return dp, ga, batch
 
 
-def _read_steps(log, plan_steps, batch):
-    steps, markers, checkpoint_starts, checkpoint_seconds = {}, {}, {}, []
+def _read_steps(log, plan_steps, batch, warmup):
+    steps, step_timestamps, markers = {}, {}, {}
+    checkpoint_starts, checkpoint_seconds, checkpoint_windows = {}, [], []
     with log.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             match = _STEP.search(line)
@@ -82,6 +87,9 @@ def _read_steps(log, plan_steps, batch):
                         or size != batch or skipped or nonfinite):
                     raise ValueError(f"inconsistent benchmark step {step}; require one log per successful update from step 1")
                 steps[step] = _positive(milliseconds, "step time in ms") / 1000
+                timestamp = _LOG_TIMESTAMP.match(line)
+                if timestamp:
+                    step_timestamps[step] = datetime.fromisoformat(timestamp[1])
             for tag, name in (("[before the start of training step] datetime: ", "start"),
                               ("[after training is done] datetime: ", "finish")):
                 if tag in line:
@@ -99,13 +107,26 @@ def _read_steps(log, plan_steps, batch):
                 else:
                     if step not in checkpoint_starts or time < checkpoint_starts[step]:
                         raise ValueError(f"checkpoint end precedes start for step {step}")
-                    checkpoint_seconds.append({"iteration": step, "seconds": (time - checkpoint_starts.pop(step)).total_seconds()})
+                    begin = checkpoint_starts.pop(step)
+                    checkpoint_seconds.append({"iteration": step, "seconds": (time - begin).total_seconds()})
+                    checkpoint_windows.append((begin, time))
     if not steps or checkpoint_starts:
         raise ValueError("benchmark log is missing per-step measurements or has an incomplete checkpoint save")
     training_wall = None
     if {"start", "finish"} <= markers.keys():
         training_wall = _positive((markers["finish"] - markers["start"]).total_seconds(), "training loop wall seconds")
-    return steps, checkpoint_seconds, training_wall
+    # A save can occur between two measured steps. Classify its device samples first.
+    windows = {"checkpoint": checkpoint_windows} if checkpoint_windows else {}
+    start = markers.get("start")
+    # nvidia-smi supplies local timestamps with no explicit offset.
+    if start is not None and start.tzinfo is None:
+        windows["setup"] = [(None, start)]
+    else:
+        start = None
+    steady_start, steady_end = step_timestamps.get(warmup) if warmup else start, step_timestamps.get(len(steps))
+    if steady_start is not None and steady_end is not None and steady_start <= steady_end:
+        windows["steady"] = [(steady_start, steady_end)]
+    return steps, checkpoint_seconds, training_wall, windows
 
 
 def _trace_rows(run, dp, ga, steps):
@@ -169,16 +190,35 @@ def _percentile95(durations):
     return ordered[low] + (position - low) * (ordered[high] - ordered[low])
 
 
-def _device_memory(path, world):
-    peaks = {}
+def _device_memory(path, world, *, phases=None):
+    peaks, phase_peaks, phase_counts = {}, {}, Counter()
     with path.open(encoding="utf-8") as stream:
         for row in csv.DictReader(stream, skipinitialspace=True):
             device = _integer(int(row["index"]), "GPU index")
-            used = _integer(int(row["memory.used [MiB]"]), "GPU used memory")
+            used = _integer(int(row["memory.used [MiB]"].strip().removesuffix(" MiB")), "GPU used memory")
             peaks[device] = max(peaks.get(device, 0), used)
+            if not phases or not row.get("timestamp"):
+                continue
+            try:
+                timestamp = datetime.fromisoformat(row["timestamp"].strip().replace("/", "-", 2))
+            except ValueError:
+                continue
+            if timestamp.tzinfo is not None:
+                continue
+            for phase, windows in phases.items():
+                if any(timestamp < end if begin is None else begin <= timestamp <= end for begin, end in windows):
+                    devices = phase_peaks.setdefault(phase, {})
+                    devices[device] = max(devices.get(device, 0), used)
+                    phase_counts[phase] += 1
+                    break
     if len(peaks) != world:
         raise ValueError(f"expected {world} sampled GPUs in {path}, found {len(peaks)}")
-    return {"max_used_mib": max(peaks.values()), "by_gpu_mib": dict(sorted(peaks.items()))}
+    result = {"max_used_mib": max(peaks.values()), "by_gpu_mib": dict(sorted(peaks.items()))}
+    if phase_peaks:
+        result["phases"] = {name: {"max_used_mib": max(devices.values()), "by_gpu_mib": dict(sorted(devices.items())),
+                                   "sample_count": phase_counts[name]}
+                            for name, devices in phase_peaks.items()}
+    return result
 
 
 def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
@@ -189,11 +229,11 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("run_config.json backend must be a nonempty string")
     dp, ga, batch = _geometry(snapshot)
     plan = _integer(settings["train"]["train_iters"], "train_iters", 1)
-    steps, checkpoints, loop_seconds = _read_steps(native_log, plan, batch)
+    _integer(warmup, "warmup steps")
+    steps, checkpoints, loop_seconds, memory_phases = _read_steps(native_log, plan, batch, warmup)
     completed = (run / "completed" / f"iteration-{len(steps):07d}.json").is_file()
     if not completed and (len(steps) != plan or loop_seconds is None):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
-    _integer(warmup, "warmup steps")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
     rows = _trace_rows(run, dp, ga, len(steps))
@@ -214,7 +254,8 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         "checkpoints": checkpoints, "checkpoint_total_seconds": math.fsum(save["seconds"] for save in checkpoints),
         "max_trace_allocated_gib": max(row["cuda_peak_allocated"] for row in rows.values()) / 1024**3,
         "max_trace_reserved_gib": max(row["cuda_peak_reserved"] for row in rows.values()) / 1024**3,
-        "sampled_device_memory": _device_memory(gpu_csv, snapshot["world_size"]) if gpu_csv is not None else None,
+        "sampled_device_memory": _device_memory(gpu_csv, snapshot["world_size"], phases=memory_phases)
+                                 if gpu_csv is not None else None,
         "megatron_revision": snapshot.get("megatron_revision"), "packages": snapshot.get("packages"),
         "code_sha256": snapshot.get("code_sha256"),
     }

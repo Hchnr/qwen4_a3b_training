@@ -1,9 +1,10 @@
 import hashlib
 import json
+from datetime import datetime
 
 import pytest
 
-from tools.compare_performance import _compare_inputs, _run_result
+from tools.compare_performance import _compare_inputs, _device_memory, _run_result
 
 
 def _benchmark(run, *, ep, step_ms, backend="megatron", change_sample=False):
@@ -81,3 +82,46 @@ def test_different_real_microbatch_prevents_speedup(tmp_path):
     assert not result["same_workload"] and result["steady_supervised_speedup"] is None
     assert result["sample_mismatches_by_field"] == {"pixels_hash": 1}
     assert result["first_sample_mismatch"] == {"rank": 1, "global_id": 4, "fields": ["pixels_hash"]}
+
+
+@pytest.mark.parametrize("suffix", ["", " MiB"])
+def test_device_memory_accepts_both_nvidia_smi_csv_formats(tmp_path, suffix):
+    path = tmp_path / "gpu.csv"
+    path.write_text(f"index, memory.used [MiB]\n0, 100{suffix}\n1, 250{suffix}\n0, 300{suffix}\n")
+    phases = {"setup": [(None, datetime(2026, 1, 1))]}
+    assert _device_memory(path, 2, phases=phases) == {"max_used_mib": 300, "by_gpu_mib": {0: 300, 1: 250}}
+
+
+def test_device_memory_splits_setup_steady_and_saves_using_native_timestamps(tmp_path):
+    run = tmp_path / "run"
+    _benchmark(run, ep=2, step_ms=(10000, 2000, 4000))
+    log = run / "native.log"
+    content = log.read_text(encoding="utf-8")
+    marker = " [2026-01-01 00:00:03.000000] iteration"
+    log.write_text(content.replace(marker, (
+        "[2026-01-01 00:00:02.200000] saving checkpoint at iteration 2 to /tmp/ckpt\n"
+        "[2026-01-01 00:00:02.800000] successfully saved checkpoint from iteration 2\n"
+        + marker
+    )), encoding="utf-8")
+    csv_path = tmp_path / "gpu.csv"
+    csv_path.write_text(
+        "timestamp, index, memory.used [MiB]\n"
+        "2025/12/31 23:59:59.123, 0, 79000 MiB\n"
+        "2025/12/31 23:59:59.999, 1, 78000 MiB\n"
+        "2026/01/01 00:00:00.750, 0, 63000 MiB\n"
+        "2026/01/01 00:00:01.500, 0, 30200 MiB\n"
+        "2026/01/01 00:00:02.100, 1, 30300 MiB\n"
+        "2026/01/01 00:00:02.500, 0, 45000 MiB\n"
+        "2026/01/01 00:00:40.001, 1, 44000 MiB\n"
+        "unknown, 1, 79500 MiB\n",
+        encoding="utf-8",
+    )
+    result, _, _ = _run_result(run, log, warmup=1, wall_seconds=None, gpu_csv=csv_path)
+    memory = result["sampled_device_memory"]
+    assert memory["max_used_mib"] == 79500
+    assert memory["by_gpu_mib"] == {0: 79000, 1: 79500}
+    assert memory["phases"] == {
+        "setup": {"max_used_mib": 79000, "by_gpu_mib": {0: 79000, 1: 78000}, "sample_count": 2},
+        "steady": {"max_used_mib": 30300, "by_gpu_mib": {0: 30200, 1: 30300}, "sample_count": 2},
+        "checkpoint": {"max_used_mib": 45000, "by_gpu_mib": {0: 45000, 1: 44000}, "sample_count": 2},
+    }
