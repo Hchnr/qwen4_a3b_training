@@ -30,6 +30,13 @@ python tools/inspect_model.py --hf "$M" --out "$OUT/model_inventory"
 
 `check_windows.py --compare-legacy` 对照同帧像素。数值对照用旧仓环境运行 `tools/legacy_window_snapshot.py`，再把生成的摘要传给 `check_windows.py --legacy-summary`。扫描脚本保留采样失败与预算溢出的记录，并返回失败状态。`inspect_model.py --hash-shards` 读取并记录全部权重分片的内容摘要。
 
+在可导入固定 Megatron 源码的 CPU 环境中，可用 Gloo 运行原生接口契约测试。损失测试用不同回答长度验证 DP=2、GA=1/3 的交叉熵和梯度与串行有效 token 均值一致。
+
+```bash
+PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}" QWEN4_MEGATRON_CPU_CONTRACT=1 \
+  CUDA_VISIBLE_DEVICES='' python -m pytest -q tests/contract/test_native_*.py
+```
+
 ## Megatron 验证
 
 训练与转换使用 [锁定的 Megatron-LM checkout](third_party/megatron.toml)。Core、Bridge 和训练 API 从同一干净 checkout 导入。训练环境使用该版本的 CUDA 镜像及依赖，另装 `env/training-constraints.txt` 的项目依赖。官方 HF 自由生成环境使用 Transformers 5.26.0。当前主机上的训练栈与正式 GPU 作业仍待验收。

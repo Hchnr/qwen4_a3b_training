@@ -9,7 +9,7 @@ def action_vl_forward_step(data_iterator, model):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
     batch = next(data_iterator)
-    device = torch.device("cuda", torch.cuda.current_device())
+    device = next(model.parameters()).device
     input_ids = batch.input_ids.to(device)
     labels = batch.labels.to(device)
     loss_mask = batch.loss_mask.to(device)
