@@ -98,9 +98,11 @@ def _build(metadata, stride):
     summary = {
         "action_spaces": pc.unique(episodes["action_space"]).to_pylist(),
         "domains": pc.unique(episodes["action_domain"]).to_pylist(),
-        "domain_embodiments": sorted(
-            set(zip(episodes["action_domain"].to_pylist(), episodes["embodiment_name"].to_pylist(), strict=True))
-        ),
+        "domain_embodiments": [
+            list(pair) for pair in sorted(
+                set(zip(episodes["action_domain"].to_pylist(), episodes["embodiment_name"].to_pylist(), strict=True))
+            )
+        ],
         "native_timeline": bool(pc.any(pc.is_valid(episodes["source_times_path"])).as_py()),
         "storages": pc.unique(pc.struct_field(pc.list_flatten(episodes["video_views"]), "storage")).to_pylist()
         if "storage" in view_type.names

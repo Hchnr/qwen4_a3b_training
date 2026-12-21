@@ -161,6 +161,7 @@ def test_episode_cache_cold_hit_filter_and_invalidation(tmp_path):
     hit = load_episode_metadata(publication, cache_dir=tmp_path / "cache")
     assert not fresh.cache_hit and not cold.cache_hit and hit.cache_hit
     assert fresh.episodes.equals(cold.episodes) and fresh.episodes.equals(hit.episodes)
+    assert fresh.summary == cold.summary == hit.summary
     assert hit.counts.tolist() == [math.ceil(example["duration_seconds"] / 2)]
     assert hit.episodes["episode_index"].to_pylist() == [7]
     pq.write_table(table.slice(1, 1), path)
