@@ -1,0 +1,4 @@
+include = ["benchmark8.toml"]
+
+[parallel]
+ep = 1

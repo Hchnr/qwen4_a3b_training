@@ -98,3 +98,33 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 设置 `train.router_metrics_interval` 为正整数可按更新间隔记录专家负载。每个 DP rank 在 `router_metrics/dp_rank_*.jsonl` 写入实际分发映射的逐层专家计数、预期分配数与遗漏数。每条记录覆盖该次更新的全部 GA 微批，默认值 `0` 关闭采集。
 
 停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。
+
+## 八卡分布式性能对照
+
+`configs/run/benchmark8.toml` 在八卡上重复同一组三个源的真实图文输入。每步 24 条问答，GA=3，运行 20 步，最后同步保存。用相同的初始权重和源码分别运行 EP8、EP4、EP2。较小 EP 可以用包含该配置的 TOML 覆盖 `parallel.ep`。
+
+```bash
+for ep in 8 4 2; do
+  cat > "$OUT/ep${ep}.toml" <<EOF
+include = ["$PWD/configs/run/benchmark8.toml"]
+
+[parallel]
+ep = $ep
+EOF
+  torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+    --config "$OUT/ep${ep}.toml" --init "$INIT" --out "$OUT/ep${ep}" \
+    > "$OUT/ep${ep}.log" 2>&1
+done
+```
+
+PyTorch FSDP2 使用官方 HF Qwen4、Transformers 5.26.0、EP1 和八卡参数分片。每个 rank 从原始 safetensors 读取自己拥有的参数行。冻结 PLE 分成八个连续区间，各区间独立聚合并保留原始行映射。可训练参数以 BF16 计算、FP32 更新，训练与 Megatron 共用数据路径。FSDP2 同步保存自己的模型、优化器、RNG 和数据状态。
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train_fsdp \
+  --config configs/run/benchmark8_fsdp.toml --out "$OUT/fsdp2" > "$OUT/fsdp2.log" 2>&1
+python tools/compare_performance.py --warmup-steps 4 --out "$OUT/performance.json" \
+  --run EP8 "$OUT/ep8" "$OUT/ep8.log" --run EP4 "$OUT/ep4" "$OUT/ep4.log" \
+  --run EP2 "$OUT/ep2" "$OUT/ep2.log" --run FSDP2 "$OUT/fsdp2" "$OUT/fsdp2.log"
+```
+
+性能汇总逐 rank 核对样本、像素和监督分母。稳态每步耗时包含数据读取和训练同步，保存耗时单列。Megatron 与 FSDP2 的吞吐对比同时包含后端实现差异。
