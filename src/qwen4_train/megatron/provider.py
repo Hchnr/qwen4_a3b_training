@@ -34,7 +34,8 @@ class LoaderRuntime:
 @dataclass
 class Action58DatasetConfig(CustomDatasetConfig):
     settings: RunSettings
-    _runtime: LoaderRuntime = field(default_factory=LoaderRuntime, repr=False)
+    # Megatron writes dataset constructor fields to run_config.yaml.
+    _runtime: LoaderRuntime = field(default_factory=LoaderRuntime, init=False, repr=False, compare=False)
 
     allowed_dataloader_types = ("external",)
     required_micro_batch_size = 1

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from qwen4_train.checkpoint import load_completion, publish_completion, truncate_trace
+from qwen4_train.checkpoint import load_completion, prepare_resume_checkpoint, publish_completion, truncate_trace
 
 
 def artifacts(run, iteration):
@@ -50,6 +50,40 @@ def test_completion_rejects_mixed_iteration_or_modified_artifact(tmp_path):
     (model / "metadata.json").unlink()
     with pytest.raises(ValueError, match="native model artifacts differ"):
         load_completion(tmp_path)
+
+
+def test_resume_view_uses_immutable_native_state_when_latest_is_torn(tmp_path):
+    model, files = artifacts(tmp_path, 20)
+    (model / "train_state.pt").write_bytes(b"complete state")
+    (model / "run_config.yaml").write_text("saved: config\n")
+    completion = publish_completion(tmp_path, 20, model_directory=model, rank_states=files, dp_size=2)
+    torn_tracker = model.parent / "latest_train_state.pt"
+    torn_tracker.write_bytes(b"partial write at later step")
+    (model.parent / "latest_checkpointed_iteration.txt").write_text("30")
+
+    view = prepare_resume_checkpoint(tmp_path, load_completion(tmp_path))
+    (view / ".partial-tracker").write_bytes(b"temporary write from another rank")
+    assert view == prepare_resume_checkpoint(tmp_path, completion)
+    assert (view / "latest_train_state.pt").resolve() == model / "train_state.pt"
+    assert (view / "latest_checkpointed_iteration.txt").read_text() == "20\n"
+    assert (view / model.name / "run_config.yaml").read_text() == "saved: config\n"
+    assert torn_tracker.read_bytes() == b"partial write at later step"
+    assert load_completion(tmp_path) == completion
+
+
+def test_resume_view_falls_back_to_text_and_rejects_unexpected_links(tmp_path):
+    model, files = artifacts(tmp_path, 20)
+    completion = publish_completion(tmp_path, 20, model_directory=model, rank_states=files, dp_size=2)
+    view = prepare_resume_checkpoint(tmp_path, completion)
+    assert not (view / "latest_train_state.pt").exists()
+    assert (view / model.name).resolve() == model
+    assert (view / "latest_checkpointed_iteration.txt").read_text() == "20\n"
+
+    (view / model.name).unlink()
+    other, _ = artifacts(tmp_path, 30)
+    (view / model.name).symlink_to(other, target_is_directory=True)
+    with pytest.raises(ValueError, match="unexpected checkpoint resume view entry"):
+        prepare_resume_checkpoint(tmp_path, completion)
 
 
 def test_trace_truncation_drops_uncommitted_and_torn_records(tmp_path):

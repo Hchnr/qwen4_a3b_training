@@ -57,8 +57,7 @@ def _model_inventory(root: Path, directory: Path) -> list[dict]:
     return inventory
 
 
-def _atomic_publish(path: Path, payload: dict) -> None:
-    data = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode()
+def _atomic_publish(path: Path, data: bytes) -> None:
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".partial-", delete=False) as file:
@@ -69,8 +68,8 @@ def _atomic_publish(path: Path, payload: dict) -> None:
         try:
             os.link(temporary, path)
         except FileExistsError:
-            if path.read_bytes() != data:
-                raise ValueError(f"checkpoint iteration already has a distinct completion marker: {path}") from None
+            if path.is_symlink() or path.read_bytes() != data:
+                raise ValueError(f"checkpoint metadata already exists with different contents: {path}") from None
         directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory_fd)
@@ -120,7 +119,10 @@ def publish_completion(
     marker_directory = root / "completed"
     marker_directory.mkdir(exist_ok=True)
     _relative(root, marker_directory)
-    _atomic_publish(marker_directory / f"iteration-{iteration:07d}.json", payload)
+    _atomic_publish(
+        marker_directory / f"iteration-{iteration:07d}.json",
+        (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode(),
+    )
     return Completion(iteration, root / model_path, {int(rank): root / entry["path"] for rank, entry in rank_files.items()})
 
 
@@ -167,6 +169,48 @@ def load_completion(run: Path, iteration: int | None = None, *, expected_dp_size
     if len(set(rank_states.values())) != dp_size:
         raise ValueError("completion marker refers to reused loader state files")
     return Completion(iteration, directory, rank_states)
+
+
+def prepare_resume_checkpoint(run: Path, completion: Completion) -> Path:
+    """Expose the completed iteration to Megatron without its mutable save trackers."""
+    root = Path(run).resolve(strict=True)
+    model_directory = completion.model_directory
+    name = f"iter_{completion.iteration:07d}"
+    if model_directory.name != name or model_directory.is_symlink() or not model_directory.is_dir():
+        raise ValueError(f"invalid completed checkpoint directory: {model_directory}")
+    _relative(root, model_directory)
+
+    view = root / ".resume" / name
+    for directory in (view.parent, view):
+        directory.mkdir(exist_ok=True)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError(f"invalid checkpoint resume view directory: {directory}")
+
+    for link, target in (
+        (view / name, model_directory),
+        (view / "latest_train_state.pt", model_directory / "train_state.pt"),
+    ):
+        # Native checkpoints carry train_state.pt. A legacy checkpoint can
+        # still be selected through the numeric text tracker below.
+        if not target.exists():
+            if link.exists() or link.is_symlink():
+                raise ValueError(f"unexpected checkpoint resume view entry: {link}")
+            continue
+        expected = Path(os.path.relpath(target, link.parent))
+        try:
+            link.symlink_to(expected, target_is_directory=target.is_dir())
+        except FileExistsError:
+            if not link.is_symlink() or link.readlink() != expected:
+                raise ValueError(f"unexpected checkpoint resume view entry: {link}") from None
+
+    # Megatron consults latest_train_state.pt first, even when ckpt_step is set.
+    # The view points that tracker at the per-iteration sidecar.
+    _atomic_publish(view / "latest_checkpointed_iteration.txt", f"{completion.iteration}\n".encode())
+    allowed = {name, "latest_train_state.pt", "latest_checkpointed_iteration.txt"}
+    # Other ranks can be publishing the same tracker concurrently.
+    if any(path.name not in allowed and not path.name.startswith(".partial-") for path in view.iterdir()):
+        raise ValueError(f"unexpected files in checkpoint resume view: {view}")
+    return view
 
 
 def truncate_trace(path: Path, iteration: int, *, expected_slots: int | None = None) -> None:

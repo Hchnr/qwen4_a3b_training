@@ -12,7 +12,7 @@ from importlib import metadata
 from pathlib import Path
 
 from qwen4_train.assets import MEGATRON_REVISION, sha256_file
-from qwen4_train.checkpoint import load_completion
+from qwen4_train.checkpoint import load_completion, prepare_resume_checkpoint
 from qwen4_train.config import load_run_settings
 
 
@@ -114,6 +114,7 @@ def main() -> None:
         if file is not None:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         iteration = None
+        resume_checkpoint = None
         snapshot_path = out / "run_config.json"
         if args.resume:
             if snapshot != json.loads(snapshot_path.read_text()):
@@ -122,6 +123,7 @@ def main() -> None:
             iteration = completion.iteration
             if iteration >= settings.train.train_iters or (stop is not None and stop <= iteration):
                 raise ValueError("Requested stop must follow the completed checkpoint")
+            resume_checkpoint = prepare_resume_checkpoint(out, completion)
         elif rank == 0:
             snapshot_path.write_text(json.dumps(snapshot, indent=2) + "\n")
 
@@ -130,7 +132,8 @@ def main() -> None:
         from qwen4_train.megatron.callbacks import ActionTrainCallback
         from qwen4_train.megatron.step import action_vl_forward_step
 
-        cfg = build_recipe(settings, out, init=args.init, resume_iteration=iteration, stop_iteration=stop)
+        cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
+                           resume_iteration=iteration, stop_iteration=stop)
         runtime = cfg.data.dataset._runtime
         if rank == 0:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")

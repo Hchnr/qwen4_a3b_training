@@ -30,7 +30,8 @@ def keep_last_block(models):
 
 def build_recipe(
     settings: RunSettings, out: Path, *, init: Path | None = None,
-    resume_iteration: int | None = None, stop_iteration: int | None = None,
+    resume_checkpoint: Path | None = None, resume_iteration: int | None = None,
+    stop_iteration: int | None = None,
 ):
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.common.recipes.common import _pretrain_common
@@ -39,6 +40,8 @@ def build_recipe(
     from qwen4_train.megatron.provider import Action58DatasetConfig
 
     settings.validate()
+    if (resume_checkpoint is None) != (resume_iteration is None) or (init is not None and resume_checkpoint is not None):
+        raise ValueError("Resume requires a validated checkpoint path and iteration, and excludes fresh initialization")
     model_path = Path(settings.model.hf_path).resolve(strict=True)
     verify_model_assets(model_path)
     cfg = _pretrain_common()
@@ -109,6 +112,6 @@ def build_recipe(
     cfg.checkpoint.exit_on_missing_checkpoint = True
     cfg.checkpoint.use_tokenizer_model_from_checkpoint_args = False
     cfg.checkpoint.pretrained_checkpoint = str(init) if init is not None else None
-    cfg.checkpoint.load = checkpoint_dir if resume_iteration is not None else None
+    cfg.checkpoint.load = str(resume_checkpoint) if resume_checkpoint is not None else None
     cfg.checkpoint.ckpt_step = resume_iteration
     return cfg

@@ -44,10 +44,12 @@ PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}" QWEN4_MEGATRON_CPU_CONTRACT=1 \
 ```bash
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}"
+python tools/inspect_model.py --hf "$M" --out "$OUT/conversion_preflight"
 python -m qwen4_train.train --config configs/run/debug8.toml --out "$OUT/debug8" --validate-config
 
 torchrun --standalone --nproc-per-node=8 "$MLM/examples/bridge/conversion/run_conversion.py" import \
-  --device gpu --hf-model "$M" --megatron-path "$OUT/import_vl_tp2_ep4" --tp 2 --pp 1 --ep 4 --etp 1
+  --device gpu --hf-model "$M" --trust-remote-code \
+  --megatron-path "$OUT/import_vl_tp2_ep4" --tp 2 --pp 1 --ep 4 --etp 1
 ```
 
 从导入制品回导出到独立目录，使用 `tools/inspect_model.py --compare-export` 检查逐张量名称、dtype、shape 和内容。完成回读与重分片验收后，将 `INIT` 指向已验证的 Megatron 初始权重目录。下列 GPU 命令在已分配的 8 卡节点运行。

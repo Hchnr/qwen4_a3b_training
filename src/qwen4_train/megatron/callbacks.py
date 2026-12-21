@@ -7,8 +7,8 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
-from megatron.training.utils import unwrap_model
 
 from qwen4_train.checkpoint import publish_completion, truncate_trace
 
