@@ -2,6 +2,7 @@ include = ["../data/58src.toml", "../model/qwen4_35b_a3b_vl.toml"]
 
 [data]
 mode = "coverage"
+max_candidate_skips = 100
 
 [train]
 global_batch_size = 8

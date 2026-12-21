@@ -92,6 +92,8 @@ class RunSettings:
         accumulation, remainder = divmod(self.train.global_batch_size, dp_size * self.train.micro_batch_size)
         if remainder or accumulation < 1:
             raise ValueError("Global batch must be divisible by ordinary DP times micro batch size")
+        if self.data.mode == "coverage" and self.train.train_iters * accumulation != self.data.expected_sources:
+            raise ValueError("Coverage requires exactly one microbatch slot per source")
         return accumulation
 
     def validate(self) -> None:

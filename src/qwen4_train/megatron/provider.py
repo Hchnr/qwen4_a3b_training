@@ -116,6 +116,8 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
         window = reader.fetch(candidate.source, candidate.index, candidate.epoch,
                               media_policy=data.camera_policy, augment=data.mode == "weighted")
         if isinstance(window, Drop):
+            if data.mode == "coverage" and window.reason == "no_camera_observation":
+                raise RuntimeError(f"Source {candidate.source}, window {window.key.digest()}: no verified camera")
             raise SkipCandidate(window.reason)
         chunk = select_chunk(
             window.actions, window.loss_mask, window.time_s, seed=data.seed, source_position=candidate.source,
