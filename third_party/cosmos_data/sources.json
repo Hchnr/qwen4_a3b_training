@@ -1,0 +1,35 @@
+{
+  "source_repository": "https://github.com/baai-eai/cosmos-framework-pwm.git",
+  "commit": "e41e0ad0218b0ca80d8dbaf2213d02853e08da01",
+  "original_sha256": {
+    "cosmos_framework/data/generator/action/episode_metadata_cache.py": "8d3eb8cc5406b0dc1f57ea0af4f8e3b8a5ca89658b4143ad78bb6a34a7312e08",
+    "cosmos_framework/data/generator/action/physical_normalization.py": "1f93c0c6cc7ef88b5b74764a118942aeef2cb581721e640ea180b3501433e323",
+    "cosmos_framework/data/generator/action/pretrain_state.py": "823a638bca203b3c252d884ddd084ac1d295e83a8f34c42c3c3500780c0d3224",
+    "cosmos_framework/data/generator/action/projection_routing.py": "684c555e72f41c7a2a7c0d6ae1fd1cc59415eef2ba3c554147fc9bdbe89a21be",
+    "cosmos_framework/data/generator/action/media_timeline.py": "67e785bff54521e24dc54a653670bd8ff34bc0896742e5003af49a72d0f0ee1d",
+    "cosmos_framework/data/generator/action/native_video.py": "d60c55a6e7927ad11c0e95da5633856ee0cc983e7442f698aea283b16c15351d",
+    "cosmos_framework/data/generator/action/zarr_tar_video.py": "fb14d948984df4beaf41f4e0d46da7e826d152f6f8bd48b3a6c54b52950d9ae7",
+    "cosmos_framework/data/generator/media_decode.py": "db16dc6a3742835701ead087e48e369023374a2932e82e1939ffe5936229aa47",
+    "cosmos_framework/data/generator/camera_resize.py": "3fbe8bc59695058babf7f5fb4caa7e8f1b903ff5c57d85d34a723dc4471220bb",
+    "cosmos_framework/data/generator/jpeg_tar.py": "b56f9afb2ca8e5512b5ae5db97d1b4b5c0068c39aaaf25a8988147b60dbce171",
+    "cosmos_framework/data/generator/action/unified_action128.py": "14def323b8dd82228ec4f1f6cf31d29d08e749f944140e7d4e9a27a378aed840",
+    "cosmos_framework/data/generator/first_frame_color_jitter.py": "3e87067bc6da23308486eac4c4083f4f7196732dd61ca91ea5bf918650f4618c",
+    "LICENSE": "6bd3fdb9356edb6e4c1f00ad9cd6639a1cf06ca0a415a5071fd70d68799209e6"
+  },
+  "extractions": [
+    {
+      "source": "cosmos_framework/data/generator/action/unified_action128.py",
+      "destination": "contracts.py",
+      "lines": "48-274"
+    },
+    {
+      "source": "cosmos_framework/data/generator/action/unified_action128.py",
+      "destination": "rows.py",
+      "lines": "280-529"
+    }
+  ],
+  "adaptations": [
+    "Package-local imports and stdlib logging; removed OmegaConf only from stable hashing.",
+    "First-frame-only layout and jitter extracted into media.py. Media readers return actual clocks/indices and add causal selection."
+  ]
+}
