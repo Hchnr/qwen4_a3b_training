@@ -1,0 +1,64 @@
+# Qwen4-35B-A3B Action128 SFT
+
+使用指定 58src 清单训练 Qwen4 原生图文模型。输入为因果多视角首帧、任务指令、State128 文本和行范围，监督为 `act128-v1` 动作文本与回答结束符。设计和验收口径见 [design.md](plans/v0.0.1_kickoff/design.md) 与 [plan.md](plans/v0.0.1_kickoff/plan.md)。
+
+## CPU 验证
+
+`env/cpu-reference.txt` 记录本轮 Python 3.12 测试环境的依赖版本。使用 CPU PyTorch 索引安装锁定的 Torch 和 torchvision。在预装 CUDA 版 PyTorch 的容器内，运行 CPU 环境时清空 `LD_LIBRARY_PATH`，避免加载宿主 PyTorch 的动态库。
+
+```bash
+uv venv --python 3.12 .venv-cpu
+uv pip install --python .venv-cpu/bin/python \
+  --extra-index-url https://download.pytorch.org/whl/cpu \
+  -r env/cpu-reference.txt
+uv pip install --python .venv-cpu/bin/python --no-deps -e .
+source .venv-cpu/bin/activate
+export LD_LIBRARY_PATH='' CUDA_VISIBLE_DEVICES=''
+
+T=/share-mixed/project/eai_pwm/home/hcr/repos/cosmos-framework-pwm/examples/toml/sft_config/action128_pretrain_state_h1_58src_192gpu.toml
+M=/share-mixed/project/eai_pwm/models/Qwen4-35B-A3B
+OUT=$(mktemp -d /tmp/qwen4-kickoff.XXXXXX)
+
+QWEN4_HF_PATH="$M" python -m pytest -q tests/unit tests/contract
+python tools/inspect_58src.py --toml "$T" --check-all-roots --out "$OUT/preflight"
+python tools/check_windows.py --toml "$T" --all-sources \
+  --media-policy causal_first --out "$OUT/windows"
+python tools/profile_text.py --toml "$T" --hf "$M" --windows-per-source 16 \
+  --chunk-rows 1 2 4 --include-whole --real-images --workers 4 --out "$OUT/profile"
+python tools/inspect_model.py --hf "$M" --out "$OUT/model_inventory"
+```
+
+`check_windows.py --compare-legacy` 对照同帧像素。数值对照用旧仓环境运行 `tools/legacy_window_snapshot.py`，再把生成的摘要传给 `check_windows.py --legacy-summary`。扫描脚本保留采样失败与预算溢出的记录，并返回失败状态。`inspect_model.py --hash-shards` 读取并记录全部权重分片的内容摘要。
+
+## Megatron 验证
+
+训练与转换使用 [锁定的 Megatron-LM checkout](third_party/megatron.toml)。Core、Bridge 和训练 API 从同一干净 checkout 导入。训练环境使用该版本的 CUDA 镜像及依赖，另装 `env/training-constraints.txt` 的项目依赖。官方 HF 自由生成环境使用 Transformers 5.26.0。当前主机上的训练栈与正式 GPU 作业仍待验收。
+
+```bash
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}"
+python -m qwen4_train.train --config configs/run/debug8.toml --out "$OUT/debug8" --validate-config
+
+torchrun --standalone --nproc-per-node=8 "$MLM/examples/bridge/conversion/run_conversion.py" import \
+  --device gpu --hf-model "$M" --megatron-path "$OUT/import_vl_tp2_ep4" --tp 2 --pp 1 --ep 4 --etp 1
+```
+
+从导入制品回导出到独立目录，使用 `tools/inspect_model.py --compare-export` 检查逐张量名称、dtype、shape 和内容。完成回读与重分片验收后，将 `INIT` 指向已验证的 Megatron 初始权重目录。下列 GPU 命令在已分配的 8 卡节点运行。
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/debug8.toml --init "$INIT" --out "$OUT/debug8"
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/coverage8.toml --init "$INIT" --out "$OUT/coverage8"
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/weighted8.toml --init "$INIT" --out "$OUT/weighted8"
+
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/weighted8.toml --init "$INIT" --stop-after-save 20 --out "$OUT/restart8"
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/weighted8.toml --resume "$OUT/restart8" --stop-after-step 30 --out "$OUT/restart8"
+python tools/compare_runs.py --baseline "$OUT/weighted8" --resumed "$OUT/restart8" \
+  --from-step 21 --to-step 30 --out "$OUT/resume_check"
+```
+
+停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。

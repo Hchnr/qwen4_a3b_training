@@ -28,7 +28,7 @@ def main() -> int:
             "revision": HF_REVISION, "tensor_count": len(records), "shard_count": len(shards),
             "tensor_bytes": sum(record.size for record in records.values()),
             "expected_mapped": len(records) - len(skipped), "skipped_mtp": skipped,
-            "content_sha256": args.hash_shards,
+            "shard_hashes_requested": args.hash_shards,
             "tensors": {name: asdict(record) for name, record in sorted(records.items())},
         }, stream, indent=2)
     with (args.out / "assets.sha256").open("w") as stream:
@@ -38,6 +38,8 @@ def main() -> int:
             for shard in shards:
                 stream.write(f"{sha256_file(args.hf / shard)}  {shard}\n")
                 stream.flush()
+    if args.hash_shards:
+        (args.out / "shard_hashes_complete.json").write_text(json.dumps({"shard_count": len(shards)}) + "\n")
     print(f"Header inventory: {len(records)} tensors, {len(shards)} shards, {len(skipped)} MTP entries")
     if args.compare_export is not None:
         report = compare_export(args.hf, args.compare_export)
