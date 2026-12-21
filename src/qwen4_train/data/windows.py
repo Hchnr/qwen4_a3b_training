@@ -159,6 +159,11 @@ class WindowReader:
             data = load_episode_metadata(spec.root, stride=DURATION, cache_dir=self.cache_dir)
             if not len(data.episodes):
                 raise CatalogSchemaError(f"source {spec.identity} has no eligible training episodes")
+            if (
+                "indexed_jpeg_tar_v1" in data.summary["storages"]
+                and "image_storage" not in self.registry.source_specs[spec.position]
+            ):
+                raise CatalogSchemaError(f"source {spec.identity}: indexed JPEG publication sidecars are missing")
             for name, embodiment in data.summary["domain_embodiments"]:
                 if name not in self.registry.domains or embodiment != self.registry.domains[name].embodiment:
                     raise CatalogSchemaError(f"source {spec.identity}: inconsistent domain {name}/{embodiment}")
@@ -174,6 +179,25 @@ class WindowReader:
     def episode_spans(self, spec: SourceSpec) -> tuple[tuple[int, int], ...]:
         data = self.metadata(spec)
         return tuple((int(end - count), int(count)) for end, count in zip(data.ends, data.counts, strict=True))
+
+    def first_storage_episode(self, spec: SourceSpec, storage: str) -> tuple[int, int, dict]:
+        """Return the first window index, exclusive end and episode for a media storage type."""
+        import pyarrow.compute as pc
+
+        data = self.metadata(spec)
+        index = 0
+        for chunk in data.episodes["video_views"].chunks:
+            values = pc.struct_field(pc.list_flatten(chunk), "storage")
+            match = pc.index(values, storage).as_py()
+            if match >= 0:
+                slot = index + pc.list_parent_indices(chunk)[match].as_py()
+                return (
+                    int(data.ends[slot] - data.counts[slot]),
+                    int(data.ends[slot]),
+                    data.episodes.slice(slot, 1).to_pylist()[0],
+                )
+            index += len(chunk)
+        raise CatalogSchemaError(f"source {spec.identity} has no {storage} camera episode")
 
     def fetch(self, source_position: int, index: int, epoch: int, **options) -> Window | Drop:
         spec = self.sources[source_position]

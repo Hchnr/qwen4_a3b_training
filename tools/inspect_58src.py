@@ -105,6 +105,13 @@ def main(argv=None) -> int:
                     entry["probe_media"] = _check_files(spec, episode)
                     data = reader.fetch(spec.position, 0, 0, media_policy="none")
                     entry["probe_numeric"] = data.reason if isinstance(data, Drop) else "PASS"
+                    if "indexed_jpeg_tar_v1" in meta.summary["storages"]:
+                        first_window, _, jpeg_episode = reader.first_storage_episode(spec, "indexed_jpeg_tar_v1")
+                        entry["probe_media"].extend(
+                            view for view in _check_files(spec, jpeg_episode)
+                            if view["backend"] == "indexed_jpeg_tar_v1"
+                        )
+                        entry["indexed_jpeg_first_window"] = first_window
                     if any("error" in view for view in entry["probe_media"]):
                         errors.append(spec.position)
             except (OSError, ValueError, KeyError) as error:

@@ -1,6 +1,10 @@
+import io
+
 import av
 import numpy as np
+from PIL import Image
 
+from qwen4_train.data._cosmos.jpeg_tar import IndexedJpegTarReader
 from qwen4_train.data._cosmos.media_decode import decode_video_at_timestamps
 from qwen4_train.data.media import _black_seams, view_layout
 
@@ -38,3 +42,33 @@ def test_camera_layout_existing_order_and_black_seams():
     assert np.all(image[:, boundary - 2:boundary + 2, :] == 0)
     assert np.all(image[:, boundary:, middle - 2:middle + 2] == 0)
     assert image[0, 0, 0] == image[0, -1, -1] == 255
+
+
+def test_jpeg_index_clock_uses_that_decoded_frame(tmp_path):
+    (tmp_path / "meta").mkdir()
+    chunks = []
+    offsets = []
+    position = 0
+    for color in (0, 220):
+        payload = io.BytesIO()
+        Image.new("RGB", (16, 16), (color, color, color)).save(payload, format="JPEG")
+        encoded = payload.getvalue()
+        chunks.append(encoded)
+        offsets.append([[position, len(encoded)]])
+        position += len(encoded)
+    (tmp_path / "pixels.tar").write_bytes(b"".join(chunks))
+    np.save(tmp_path / "meta/jpeg_offsets.npy", np.asarray(offsets, dtype=np.uint64))
+    view = {
+        "storage": "indexed_jpeg_tar_v1", "index_path": "meta/jpeg_offsets.npy",
+        "fps": 10.0, "width": 16, "height": 16, "from_timestamp": 3.0,
+        "frame_count": 2, "jpeg_frame_start": 0, "jpeg_camera_index": 0, "path": "pixels.tar",
+    }
+    decoder = IndexedJpegTarReader(tmp_path)
+    try:
+        first, causal = decoder.decode(view, timestamps_sec=[3.08], causal=True)
+        next_, legacy = decoder.decode(view, timestamps_sec=[3.08])
+    finally:
+        decoder.close()
+    assert causal["timestamps_sec"] == [3.0] and causal["frame_indexes"] == [0]
+    assert legacy["timestamps_sec"] == [3.1] and legacy["frame_indexes"] == [1]
+    assert first[0].max() < next_[0].min()

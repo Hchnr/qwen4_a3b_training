@@ -8,6 +8,7 @@ from pathlib import Path
 import tomllib
 
 from ._cosmos.contracts import _require_published_action128_contract, build_action128_spec, stable_hash
+from ._cosmos.jpeg_tar import image_storage_fingerprint
 from ._cosmos.pretrain_state import load_state_transforms
 from .errors import CatalogSchemaError
 
@@ -199,6 +200,9 @@ def build_registry(sources: list[SourceSpec]) -> Registry:
             "state": stable_hash(state_doc),
             "structural_gate": stable_hash(gate),
         }
+        image_storage = image_storage_fingerprint(source.root)
+        if image_storage is not None:
+            source_specs[source.position]["image_storage"] = image_storage
         for name, record in state_doc["domains"].items():
             transform = record["transform"]
             space = action_doc["domains"][name]["action_space"]

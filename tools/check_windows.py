@@ -75,6 +75,7 @@ def main(argv=None) -> int:
     parser.add_argument("--legacy-summary", type=Path, help="Independently produced numeric baseline JSONL")
     parser.add_argument("--windows-per-source", type=int, default=2)
     parser.add_argument("--max-candidates", type=int, default=8)
+    parser.add_argument("--indexed-jpeg", action="store_true", help="Start with the first indexed JPEG episode")
     parser.add_argument("--cache-dir", default=None)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -104,6 +105,9 @@ def main(argv=None) -> int:
                 first_episode = reader.metadata(spec).counts[0]
                 candidates = list(range(min(first_episode, args.max_candidates)))
                 candidates.extend(range(int(first_episode), min(int(first_episode) + args.max_candidates, reader.window_count(spec))))
+                if args.indexed_jpeg:
+                    start, stop, _ = reader.first_storage_episode(spec, "indexed_jpeg_tar_v1")
+                    candidates = range(start, min(stop, start + args.max_candidates))
                 for index in candidates[:args.max_candidates]:
                     window = reader.fetch(position, index, 0, media_policy=args.media_policy)
                     record = {"source_position": position, "index": index, "window": window.key.digest()}
