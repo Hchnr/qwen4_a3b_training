@@ -102,7 +102,7 @@ def test_trace_truncation_drops_uncommitted_and_torn_records(tmp_path):
     assert path.read_bytes().splitlines() == original.splitlines()[:2]
 
 
-def trace(run, *, different=False):
+def trace(run, *, different=False, diagnostics=False, diagnostic_differences=False):
     for rank in range(2):
         path = run / "trace" / f"dp_rank_{rank:05d}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +117,15 @@ def trace(run, *, different=False):
                 }
                 if different and slot == 5 and rank == 1:
                     record["grid"] = [1, 8, 10]
+                if diagnostics:
+                    changed = diagnostic_differences and rank == 1 and slot >= 3
+                    record.update(
+                        local_loss_sum=20.0 if changed and slot == 5 else 19.0,
+                        local_loss_tokens=19,
+                        parameter_probes={"attention": {
+                            "name": "attention.weight", "sampled_values": 4, "sample_sha256": ("b" if changed else "a") * 64,
+                        }},
+                    )
                 stream.write(json.dumps(record) + "\n")
 
 
@@ -134,6 +143,8 @@ def test_compare_runs_cli(tmp_path):
     subprocess.run(command, check=True, capture_output=True)
     report = json.loads((output / "resume_check.json").read_text())
     assert report["status"] == "PASS" and report["compared_records"] == 6
+    assert report["diagnostics"]["local_ce"]["compared_records"] == 0
+    assert report["diagnostics"]["sampled_parameter_hashes"]["compared_probes"] == 0
     trace(resumed, different=True)
     result = subprocess.run(command, capture_output=True)
     assert result.returncode == 1
@@ -148,3 +159,47 @@ def test_compare_runs_cli(tmp_path):
     assert result.returncode == 1
     report = json.loads((output / "resume_check.json").read_text())
     assert "missing DP rank traces" in report["error"]
+
+
+def test_compare_runs_reports_local_ce_and_one_sample_hash_per_update(tmp_path):
+    baseline, resumed, output = (tmp_path / name for name in ("baseline", "resumed", "compare"))
+    trace(baseline, diagnostics=True)
+    trace(resumed, diagnostics=True, diagnostic_differences=True)
+    command = [
+        sys.executable, str(Path(__file__).resolve().parents[2] / "tools" / "compare_runs.py"),
+        "--baseline", str(baseline), "--resumed", str(resumed), "--from-step", "2", "--to-step", "2",
+        "--out", str(output),
+    ]
+
+    subprocess.run(command, check=True, capture_output=True)
+    report = json.loads((output / "resume_check.json").read_text())
+    assert report["status"] == "PASS" and not report["differences"]
+    local = report["diagnostics"]["local_ce"]
+    assert local["compared_records"] == 6 and local["out_of_tolerance_count"] == 1
+    assert local["max_abs_error"] == pytest.approx(1 / 19)
+    assert local["out_of_tolerance"][0]["global_id"] == 5
+    hashes = report["diagnostics"]["sampled_parameter_hashes"]
+    assert hashes["compared_probes"] == 2 and hashes["mismatched_probes"] == 1
+    assert hashes["by_group"]["attention"] == {"compared": 2, "matched": 1}
+    assert hashes["mismatches"][0]["rank"] == 1 and hashes["mismatches"][0]["iteration"] == 2
+
+    trace(baseline)
+    subprocess.run(command, check=True, capture_output=True)
+    report = json.loads((output / "resume_check.json").read_text())
+    for diagnostic in report["diagnostics"].values():
+        assert not diagnostic["baseline_available"] and diagnostic["resumed_available"]
+
+    path = resumed / "trace" / "dp_rank_00001.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["local_loss_tokens"] = 18
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result = subprocess.run(command, capture_output=True)
+    assert result.returncode == 1
+    assert "invalid rank-local loss" in json.loads((output / "resume_check.json").read_text())["error"]
+
+    rows[-1]["local_loss_tokens"] = 19
+    rows[-1]["parameter_probes"]["attention"]["sample_sha256"] = "a" * 64
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result = subprocess.run(command, capture_output=True)
+    assert result.returncode == 1
+    assert "inconsistent parameter sample hashes" in json.loads((output / "resume_check.json").read_text())["error"]
