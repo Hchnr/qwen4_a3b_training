@@ -1,0 +1,7 @@
+include = ["debug8.toml"]
+
+[train]
+global_batch_size = 24
+train_iters = 20
+warmup_iters = 4
+save_interval = 20
