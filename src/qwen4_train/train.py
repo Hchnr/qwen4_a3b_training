@@ -142,6 +142,11 @@ def main() -> None:
         if rank == 0:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")
             target.write_text(json.dumps(cfg.to_dict(), indent=2, default=str) + "\n")
+        compiler_boundaries = nullcontext()
+        if settings.train.compile:
+            from qwen4_train.megatron.compile import megatron_compiler_boundaries
+
+            compiler_boundaries = megatron_compiler_boundaries()
         try:
             loss_reports = []
             forward_step = partial(action_vl_forward_step, loss_reports=loss_reports)
@@ -149,7 +154,8 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval,
             )
-            pretrain(cfg, forward_step, callbacks=[callback])
+            with compiler_boundaries:
+                pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()
 

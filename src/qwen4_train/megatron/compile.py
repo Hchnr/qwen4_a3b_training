@@ -1,5 +1,20 @@
 """Compile the native vision-language model without changing its parameter layout."""
 
+from contextlib import contextmanager
+from unittest.mock import patch
+
+
+@contextmanager
+def megatron_compiler_boundaries():
+    import torch
+    from megatron.core import utils
+
+    # Megatron creates a rank-1 temporary, then rebinds .data to the input view.
+    # Inductor guards against the rebound shape before that mutation has run.
+    with patch.object(utils, "_kernel_make_viewless_tensor",
+                      torch.compiler.disable(utils._kernel_make_viewless_tensor)):
+        yield
+
 
 def compile_model(models):
     """Install Dynamo at the complete Qwen4 VL stage's call boundary."""
