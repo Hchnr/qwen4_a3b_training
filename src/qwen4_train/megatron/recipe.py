@@ -1,4 +1,4 @@
-"""Assemble the Qwen4-MoE VL configuration and freeze it before native DDP."""
+"""Assemble the Qwen4-MoE VL configuration before native distributed wrapping."""
 
 from functools import partial
 from pathlib import Path
@@ -57,7 +57,12 @@ def build_recipe(
         raise ValueError("Bridge did not select the pinned full Qwen4-35B-A3B architecture")
     cfg.model = model
     cfg.model.seq_length = settings.sft.sequence_length
-    cfg.model.pre_wrap_hooks = [*cfg.model.pre_wrap_hooks, keep_last_block]
+    if settings.model.trainable == "all":
+        from .ep_ngram import enable_full_sft
+
+        cfg.model.pre_wrap_hooks.append(enable_full_sft)
+    else:
+        cfg.model.pre_wrap_hooks.append(keep_last_block)
     transformer.bf16 = True
     transformer.params_dtype = torch.bfloat16
     transformer.pipeline_dtype = torch.bfloat16
@@ -68,6 +73,8 @@ def build_recipe(
     transformer.expert_tensor_parallel_size = settings.parallel.etp
     transformer.sequence_parallel = False
     transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
+    # The pinned builder constructs EP row shards only in its frozen layout.
+    # enable_full_sft attaches the differentiable lookup before DDP.
     transformer.ple_freeze_ngram_embeddings = True
     transformer.ple_embedding_sharding = "ep"
     transformer.calculate_per_token_loss = True
@@ -86,6 +93,10 @@ def build_recipe(
         trust_remote_code=True, tokenizer_hf_no_use_fast=True, vocab_size=model.vocab_size,
     )
     train = settings.train
+    if train.activation_recompute:
+        from .recompute import enable_activation_recompute
+
+        cfg.model.pre_wrap_hooks.append(enable_activation_recompute)
     cfg.train.train_iters = train.train_iters
     cfg.train.micro_batch_size = train.micro_batch_size
     cfg.train.global_batch_size = train.global_batch_size
@@ -98,6 +109,10 @@ def build_recipe(
     cfg.optimizer.min_lr = train.min_lr
     cfg.optimizer.clip_grad = train.clip_grad
     cfg.optimizer.overlap_param_gather = False
+    if train.optimizer_cpu_offload:
+        cfg.optimizer.use_precision_aware_optimizer = True
+        cfg.optimizer.optimizer_cpu_offload = True
+        cfg.optimizer.optimizer_offload_fraction = 1.0
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
@@ -127,4 +142,8 @@ def build_recipe(
         cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
         cfg.checkpoint.ckpt_format = "fsdp_dtensor"
         cfg.checkpoint.pretrained_checkpoint = None
+    if train.compile:
+        from .compile import compile_model
+
+        cfg.model.pre_wrap_hooks.append(compile_model)
     return cfg

@@ -53,8 +53,8 @@ class ModelSettings:
     hf_path: str
     hf_revision: str
     text_only: bool = False
-    trainable: str = "last_block"
-    freeze_ngram_embeddings: bool = True
+    trainable: str = "all"
+    freeze_ngram_embeddings: bool = False
     ple_embedding_sharding: str = "ep"
     mtp: bool = False
 
@@ -83,6 +83,9 @@ class TrainingSettings:
     async_save: bool = False
     strict_dataloader_state_load: bool = True
     router_metrics_interval: int = 0
+    activation_recompute: bool = False
+    compile: bool = False
+    optimizer_cpu_offload: bool = False
 
 
 @dataclass(frozen=True)
@@ -129,14 +132,22 @@ class RunSettings:
             raise ValueError("SFT packing and fixed_length_padding must be booleans, with at least two samples per pack")
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
-        if (model.text_only or model.mtp or model.trainable != "last_block"
-                or not model.freeze_ngram_embeddings or model.ple_embedding_sharding != "ep"
+        if (model.text_only or model.mtp or model.trainable not in {"all", "last_block"}
+                or type(model.freeze_ngram_embeddings) is not bool
+                or model.freeze_ngram_embeddings != (model.trainable == "last_block")
+                or model.ple_embedding_sharding != "ep"
                 or model.hf_revision != HF_REVISION):
             raise ValueError("Unsupported model variant or revision")
         if (parallel.tp, parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1, 1) or parallel.ep < 1:
             raise ValueError("This Qwen4 VL recipe requires TP=PP=CP=ETP=1 and positive EP")
         if type(parallel.megatron_fsdp) is not bool:
             raise ValueError("megatron_fsdp must be a boolean")
+        if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
+            raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if train.activation_recompute and model.trainable != "all":
+            raise ValueError("Full-block activation recomputation requires trainable input embeddings")
+        if parallel.megatron_fsdp and (model.trainable == "all" or train.optimizer_cpu_offload):
+            raise ValueError("Pinned Megatron FSDP v2 does not support the trainable EP table or optimizer CPU offload")
         if (train.precision != "bf16" or train.micro_batch_size != 1
                 or train.async_save or not train.strict_dataloader_state_load):
             raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")

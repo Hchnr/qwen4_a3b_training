@@ -14,12 +14,28 @@ def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
         "debug8.toml", "coverage8.toml", "weighted8.toml",
     )]
     assert [cfg.gradient_accumulation(8) for cfg in (debug, coverage, weighted)] == [1, 1, 3]
+    assert all(cfg.model.trainable == "all" and not cfg.model.freeze_ngram_embeddings
+               for cfg in (debug, coverage, weighted))
+    assert all(cfg.train.activation_recompute and cfg.train.optimizer_cpu_offload
+               for cfg in (debug, coverage, weighted))
     assert len({cfg.data.manifest_sha256 for cfg in (debug, coverage, weighted)}) == 1
     assert len({cfg.fingerprint for cfg in (debug, coverage, weighted)}) == 3
     with pytest.raises(ValueError, match="multiple of EP"):
         weighted.gradient_accumulation(4)
     with pytest.raises(ValueError, match="divisible"):
         weighted.gradient_accumulation(16)
+
+
+def test_full_sft_preset_and_historical_sharded_benchmarks():
+    full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
+    assert full.model.trainable == "all" and full.train.compile
+    assert full.sft.packing and full.sft.fixed_length_padding
+    assert full.sft.sequence_length == 4096
+    assert full.train.global_batch_size * full.sft.samples_per_microbatch == 16
+    for name in ("benchmark8_megatron_fsdp.toml", "benchmark8_fsdp.toml"):
+        historical = load_run_settings(RUN_CONFIGS / name)
+        assert historical.model.trainable == "last_block"
+        assert not historical.train.optimizer_cpu_offload
 
 
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])

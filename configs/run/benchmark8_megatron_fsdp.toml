@@ -1,4 +1,4 @@
-include = ["benchmark8.toml"]
+include = ["benchmark8_last_block.toml"]
 
 [parallel]
 megatron_fsdp = true

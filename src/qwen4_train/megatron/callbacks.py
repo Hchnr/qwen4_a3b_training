@@ -72,6 +72,11 @@ class ActionTrainCallback(Callback):
             "attention": lambda name, p: p.requires_grad and ".self_attention." in name,
             "expert": lambda name, p: p.requires_grad and ".mlp.experts." in name,
             "final_norm": lambda name, p: p.requires_grad and ".decoder.final_norm." in name,
+            "last_attention": lambda name, p: p.requires_grad and ".layers.39.self_attention." in name,
+            "input_embedding": lambda name, p: p.requires_grad and ".word_embeddings." in name,
+            "language_head": lambda name, p: p.requires_grad and ".output_layer." in name,
+            "engram": lambda name, p: p.requires_grad and ".ngram_embedding.weight" in name,
+            "vision": lambda name, p: p.requires_grad and name.startswith("vision_model."),
             "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
         }
         for group, select in probes.items():
