@@ -9,6 +9,7 @@ def megatron_compiler_boundaries():
     import torch
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+    from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
     from torch._inductor import lowering
 
     # Megatron creates a rank-1 temporary, then rebinds .data to the input view.
@@ -25,6 +26,10 @@ def megatron_compiler_boundaries():
         # receiver of Megatron's nested JIT-compiled input preparation.
         patch.object(GatedDeltaNet, "pre_gated_delta_rule",
                      torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
+        # Keep asynchronous host metadata copies, record_stream, and their
+        # event synchronization together outside AOT functionalization.
+        patch.object(MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize",
+                     torch.compiler.disable(MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize)),
     ):
         yield
 
