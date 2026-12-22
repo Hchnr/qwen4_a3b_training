@@ -29,9 +29,9 @@
 | 2 | 14.40 s | 14,498 | 5,343 | 1.189186 |
 | 3，重启后 | 308.39 s | 15,606 | 5,783 | 1.037874 |
 
-八个 rank 每步均观测到语言和视觉 block 反向重放。两次启动均产生 AOT 图，第 3 步每 rank 生成 **154** 张。Engram FP32 主权重中分别有 **17,022**、**18,037** 和 **30,024** 个采样值带非零梯度且发生变化。第 2 步保存了约 **730 GiB** 的模型、AdamW 状态和八份数据游标，保存耗时 **185.21 秒**。词嵌入相比初始权重有 **398 行**发生变化，续训后前两步的轨迹哈希一致。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log) · [词嵌入对照](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/embedding-check.K5sdYb/comparison.json)
+八个 rank 每步均观测到语言和视觉 block 反向重放。两次启动均产生 AOT 图，第 3 步每 rank 生成 **154** 张。Engram FP32 主权重中分别有 **17,022**、**18,037** 和 **30,024** 个采样值带非零梯度且发生变化。词嵌入相比初始权重有 **398 行**发生变化，续训后前两步的轨迹哈希一致。第 2、3 步检查点均校验通过，每份约 **730 GiB**，含模型、AdamW 状态和八份数据游标，保存分别耗时 **185.21 秒**和 **186.59 秒**。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log) · [词嵌入对照](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/embedding-check.K5sdYb/comparison.json) · [三步打包与监督审计](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/action58-independent-audit.json)
 
-第 2 步监督吞吐为 **371 token/s**，峰值显存为 **67.34 GiB**（PyTorch 已分配）。续训读回检查点约 **330 秒**，数据迭代器准备约 **322 秒**。第 3 步步时另含首批 Parquet 等待和冷编译。稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/initial-step-metrics.json)
+第 2 步监督吞吐为 **371 token/s**，前两步峰值显存为 **67.34 GiB**（PyTorch 已分配）。续训读回检查点约 **330 秒**，数据迭代器准备约 **322 秒**。第 3 步步时另含首批 Parquet 等待和冷编译。稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/step-metrics.json)
 
 主权重 CPU→GPU 回拷和恢复时的 GPU→CPU 梯度拷贝按 64 MiB 临时缓冲分块，单卡对照均逐位一致。八卡开启了反向后释放闲置显存缓存和 `expandable_segments`。续训验收通过了原检查点的严格快照校验，测试入口载入提交 `50399ae` 的双向分块拷贝。 [主权重回拷](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/retest.log) · [梯度拷贝](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-d2h-cuda.CWY2uS/run.log) · [续训日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/resume.log)
 
