@@ -1,6 +1,7 @@
 import copy
 import json
 import time
+from threading import Barrier
 
 import numpy as np
 import pytest
@@ -99,7 +100,7 @@ def test_prefetch_and_restart_produce_same_first_300_slots():
     baseline = loader()
     expected = consume(baseline, 1, 100)
     baseline.close()
-    for workers, prefetch in [(2, 2), (16, 8)]:
+    for workers, prefetch in [(2, 2), (4, 8), (16, 8)]:
         before = loader(physical_workers=workers, prefetch_limit=prefetch)
         first = consume(before, 1, 20)
         saved = json.loads(json.dumps(before.save_state()))
@@ -215,3 +216,24 @@ def test_coverage_and_fixed_are_isolated_from_weighted_schedule():
     assert first_three == [next(instance) for _ in range(3)] == [first_three[0]] * 3
     with pytest.raises(ValueError, match="wall-clock"):
         loader(wall_clock_replacement=True)
+
+
+def test_fixed_lookahead_prepares_multiple_slots_of_the_same_stream():
+    ready = Barrier(2, timeout=5)
+
+    def fetch(candidate):
+        if candidate.global_id < 2:
+            ready.wait()
+        return Fetched(candidate.index, "test-key", 0)
+
+    instance = loader(
+        schedule=SourceSchedule([4, 7, 3], mode="fixed", fixed_sources=[1]),
+        fetch=fetch, physical_workers=2, prefetch_limit=4,
+    )
+    try:
+        records = consume(instance, 1, 1)
+        assert [record["global_id"] for record in records] == [0, 1, 2]
+        assert all((record["epoch"], record["position"]) == (0, 0) for record in records)
+        assert len({record["index"] for record in records}) == 1
+    finally:
+        instance.close()

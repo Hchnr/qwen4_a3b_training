@@ -22,6 +22,15 @@ def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
         weighted.gradient_accumulation(16)
 
 
+@pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])
+def test_workers_and_global_prefetch_budget_must_be_enabled_together(workers, depth):
+    settings = load_run_settings(RUN_CONFIGS / "benchmark8_fsdp.toml")
+    assert (settings.data.physical_workers, settings.data.prefetch_limit) == (4, 8)
+    settings = replace(settings, data=replace(settings.data, physical_workers=workers, prefetch_limit=depth))
+    with pytest.raises(ValueError, match="both physical_workers and prefetch_limit"):
+        settings.validate()
+
+
 @pytest.mark.parametrize("interval", [-1, True, 0.5])
 def test_router_metrics_interval_requires_a_nonnegative_integer(interval):
     settings = load_run_settings(RUN_CONFIGS / "weighted8.toml")

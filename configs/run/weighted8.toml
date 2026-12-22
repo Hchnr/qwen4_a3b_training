@@ -2,8 +2,6 @@ include = ["../data/58src.toml", "../model/qwen4_35b_a3b_vl.toml"]
 
 [data]
 mode = "weighted"
-physical_workers = 2
-prefetch_limit = 2
 max_candidate_skips = 100
 
 [train]

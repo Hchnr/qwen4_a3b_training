@@ -95,6 +95,8 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 训练审计从 `run_config.json` 和已提交轨迹复核调度，输出覆盖矩阵、候选跳过原因和按源监督统计。恢复对照的主判定检查精确字段与逐步 CE，局部 CE 超差和参数抽样哈希另有诊断字段。历史轨迹缺少诊断字段时会标记可用性。
 
+58 源训练和八卡性能配置每个 DP rank 使用 4 个 CPU worker 和 8 个在途微批。`data.prefetch_limit` 是整个 rank 的队列上限，包含解码、图文编码和已就绪的微批。它独立于 `data.physical_workers`。两个值都设为 `0` 可复跑同步基线。预取按原调度顺序交付，断点只保存已完成优化器更新的游标。完整 Megatron 严格恢复使用启动时的代码和配置。
+
 设置 `train.router_metrics_interval` 为正整数可按更新间隔记录专家负载。每个 DP rank 在 `router_metrics/dp_rank_*.jsonl` 写入实际分发映射的逐层专家计数、预期分配数与遗漏数。每条记录覆盖该次更新的全部 GA 微批，默认值 `0` 关闭采集。
 
 停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。

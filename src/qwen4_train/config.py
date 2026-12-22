@@ -107,6 +107,8 @@ class RunSettings:
             raise ValueError("Fixed source position is outside the manifest")
         if min(data.max_candidate_skips, data.physical_workers, data.prefetch_limit) < 0:
             raise ValueError("Worker, prefetch and skip limits must be nonnegative")
+        if bool(data.physical_workers) != bool(data.prefetch_limit):
+            raise ValueError("Threaded prefetch requires both physical_workers and prefetch_limit")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
                 or sft.packing or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):

@@ -265,9 +265,11 @@ class TransactionalLoader:
 
         if self._pool is None:
             return
+        fixed = self.schedule.mode == "fixed"
         active_streams = set()
         for slot in self._slots:
-            if slot.stream not in active_streams and slot.future is None:
+            # Fixed slots always read the same window and cannot advance on a skip.
+            if slot.future is None and (fixed or slot.stream not in active_streams):
                 slot.future = self._pool.submit(self._resolve, slot, self._delivered_cursors[slot.stream])
             active_streams.add(slot.stream)
 

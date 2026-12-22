@@ -78,21 +78,28 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         raise RuntimeError("Action58 sources, transforms or episode metadata differ across DP ranks")
 
     sft = settings.sft
-    encoder = Qwen4SFTEncoder.from_pretrained(
-        settings.model.hf_path, vision_token_budget=sft.vision_token_budget,
-        reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
-    )
+
+    def make_encoder():
+        return Qwen4SFTEncoder.from_pretrained(
+            settings.model.hf_path, vision_token_budget=sft.vision_token_budget,
+            reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
+        )
+
+    serial_encoder = None if data.physical_workers else make_encoder()
     thread_data = threading.local()
-    encode_lock = threading.Lock()
+    encoder_init_lock = threading.Lock()
 
     def fetch(candidate):
-        if not data.physical_workers:
-            reader = metadata_reader
+        if serial_encoder is not None:
+            reader, encoder = metadata_reader, serial_encoder
         else:
             if not hasattr(thread_data, "reader"):
+                # Processor initialization uses the shared Transformers module cache.
+                with encoder_init_lock:
+                    thread_data.encoder = make_encoder()
                 thread_data.reader = metadata_reader.fork()
                 runtime.readers.append(thread_data.reader)
-            reader = thread_data.reader
+            reader, encoder = thread_data.reader, thread_data.encoder
         window = reader.fetch(candidate.source, candidate.index, candidate.epoch,
                               media_policy=data.camera_policy, augment=data.mode == "weighted")
         if isinstance(window, Drop):
@@ -106,8 +113,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         )
         key = window.key.digest()
         try:
-            with encode_lock:
-                batch = collate_one(encoder.encode(window, chunk))
+            batch = collate_one(encoder.encode(window, chunk))
         except SequenceBudgetError as exc:
             raise RuntimeError(f"Source {candidate.source}, window {key}: {exc}") from exc
         chunk_mask = window.loss_mask[chunk.row_start:chunk.row_end + 1]
