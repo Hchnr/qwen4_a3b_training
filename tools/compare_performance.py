@@ -41,7 +41,8 @@ _TIMING_NOTES = {
 _HASH_FIELDS = ("key", "input_ids_hash", "labels_hash", "mask_hash", "pixels_hash")
 _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker", "chunk", "grid",
                   "sequence_length", "supervised_tokens", "vision_tokens")
-_PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp"})
+_PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit"})
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
     "train": frozenset({"save_interval", "async_save", "strict_dataloader_state_load"}),
@@ -245,6 +246,7 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
     report = {
         "status": "PASS", "run": str(run), "native_log": str(native_log), "backend": backend,
         "strategy_settings": settings["parallel"],
+        "prefetch_settings": {key: settings["data"][key] for key in sorted(_PREFETCH_FIELDS) if key in settings["data"]},
         "world_size": snapshot["world_size"], "ordinary_dp": dp, "gradient_accumulation": ga, "global_batch_size": batch,
         "steps": len(steps), "warmup_steps": warmup, "step_seconds": steps, "steady": timings,
         "all_native_steps": _throughput(all_rows, math.fsum(steps.values())),
@@ -271,6 +273,7 @@ def _compare_inputs(left, right):
     runtime_differences = [name for name in ("megatron_revision", "packages", "code_sha256")
                            if left_info[name] != right_info[name]]
     backend_differences = []
+    prefetch_differences = []
     left_cfg, right_cfg = left_snapshot["settings"], right_snapshot["settings"]
     for group in sorted(left_cfg.keys() | right_cfg.keys()):
         first, second = left_cfg.get(group, {}), right_cfg.get(group, {})
@@ -279,7 +282,9 @@ def _compare_inputs(left, right):
                 if first.get(key) == second.get(key) or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS):
                     continue
                 field = f"settings.{group}.{key}"
-                if not same_backend and key in _BACKEND_SPECIFIC_FIELDS.get(group, ()):
+                if group == "data" and key in _PREFETCH_FIELDS:
+                    prefetch_differences.append(field)
+                elif not same_backend and key in _BACKEND_SPECIFIC_FIELDS.get(group, ()):
                     backend_differences.append(field)
                 else:
                     differences.append(field)
@@ -300,6 +305,7 @@ def _compare_inputs(left, right):
     return {
         "same_workload": matched, "setting_differences": differences, "compared_microbatches": len(common),
         "same_backend": same_backend, "backend_setting_differences": backend_differences,
+        "prefetch_setting_differences": prefetch_differences,
         "runtime_differences": runtime_differences,
         "unpaired_microbatches": len(left_rows.keys() ^ right_rows.keys()), "sample_mismatches_by_field": dict(mismatches),
         "first_sample_mismatch": first_mismatch,

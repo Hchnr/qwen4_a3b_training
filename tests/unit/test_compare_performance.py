@@ -84,6 +84,16 @@ def test_different_real_microbatch_prevents_speedup(tmp_path):
     assert result["first_sample_mismatch"] == {"rank": 1, "global_id": 4, "fields": ["pixels_hash"]}
 
 
+def test_prefetch_tuning_keeps_identical_microbatches_comparable(tmp_path):
+    baseline = _benchmark(tmp_path / "one", ep=2, step_ms=(10000, 2000, 4000))
+    alternative = _benchmark(tmp_path / "two", ep=2, step_ms=(10000, 1000, 2000))
+    baseline[1]["settings"]["data"].update(physical_workers=0, prefetch_limit=0)
+    alternative[1]["settings"]["data"].update(physical_workers=4, prefetch_limit=8)
+    result = _compare_inputs(baseline, alternative)
+    assert result["same_workload"] and result["steady_supervised_speedup"] == 2
+    assert result["prefetch_setting_differences"] == ["settings.data.physical_workers", "settings.data.prefetch_limit"]
+
+
 @pytest.mark.parametrize("suffix", ["", " MiB"])
 def test_device_memory_accepts_both_nvidia_smi_csv_formats(tmp_path, suffix):
     path = tmp_path / "gpu.csv"
