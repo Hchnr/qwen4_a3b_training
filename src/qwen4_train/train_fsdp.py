@@ -239,8 +239,8 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     settings = load_run_settings(args.config)
-    if settings.parallel.ep != 1 or settings.train.router_metrics_interval:
-        parser.error("PyTorch FSDP2 requires EP=1 and uses its own sharding diagnostics")
+    if settings.parallel.ep != 1 or settings.parallel.megatron_fsdp or settings.train.router_metrics_interval:
+        parser.error("PyTorch FSDP2 requires EP=1 with Megatron FSDP and native router metrics disabled")
     if int(os.environ.get("WORLD_SIZE", "1")) != 8:
         parser.error("Launch the eight-GPU benchmark with torchrun --nproc-per-node=8")
     os.environ["HF_HUB_OFFLINE"] = "1"

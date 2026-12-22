@@ -128,7 +128,10 @@ def main() -> None:
         elif rank == 0:
             snapshot_path.write_text(json.dumps(snapshot, indent=2) + "\n")
 
-        from megatron.training.api import pretrain
+        if settings.parallel.megatron_fsdp:
+            from qwen4_train.megatron.fsdp import pretrain_fsdp as pretrain
+        else:
+            from megatron.training.api import pretrain
 
         from qwen4_train.megatron.callbacks import ActionTrainCallback
         from qwen4_train.megatron.step import action_vl_forward_step

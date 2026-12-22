@@ -56,6 +56,7 @@ class ParallelSettings:
     cp: int = 1
     ep: int = 8
     etp: int = 1
+    megatron_fsdp: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,6 +120,8 @@ class RunSettings:
             raise ValueError("Unsupported model variant or revision")
         if (parallel.tp, parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1, 1) or parallel.ep < 1:
             raise ValueError("This Qwen4 VL recipe requires TP=PP=CP=ETP=1 and positive EP")
+        if type(parallel.megatron_fsdp) is not bool:
+            raise ValueError("megatron_fsdp must be a boolean")
         if (train.precision != "bf16" or train.micro_batch_size != 1
                 or train.async_save or not train.strict_dataloader_state_load):
             raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")

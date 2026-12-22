@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from torch.distributed.tensor import DTensor
 from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
@@ -15,6 +16,8 @@ from qwen4_train.checkpoint import publish_completion, truncate_trace
 
 
 def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if isinstance(tensor, DTensor):
+        tensor = tensor.to_local()
     flat = tensor.detach().reshape(-1)
     return flat[::max(1, flat.numel() // 256)][:256].to(device="cpu", dtype=torch.float32, copy=True)
 
@@ -54,10 +57,14 @@ class ActionTrainCallback(Callback):
         model_params = list(model.named_parameters())
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         audit = self.out / f"parameters_dp_rank_{loader.dp_rank:05d}.json"
-        audit.write_text(json.dumps({
+        parameter_counts = {
             "trainable": selected, "trainable_elements": sum(selected.values()),
             "frozen_elements": sum(param.numel() for _, param in model_params if not param.requires_grad),
-        }, indent=2) + "\n")
+        }
+        if sharded := [param for _, param in model_params if isinstance(param, DTensor)]:
+            parameter_counts["sharded_global_elements"] = sum(param.numel() for param in sharded)
+            parameter_counts["sharded_local_elements"] = sum(param.to_local().numel() for param in sharded)
+        audit.write_text(json.dumps(parameter_counts, indent=2) + "\n")
         if hasattr(model, "vision_model"):
             model.vision_model.register_forward_pre_hook(self._observe_vision)
         probes = {
@@ -67,10 +74,12 @@ class ActionTrainCallback(Callback):
             "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
         }
         for group, select in probes.items():
-            match = next(((name, p) for name, p in model_params if p.ndim >= 2 and select(name, p)), None)
-            if match is not None:
-                name, parameter = match
-                self.param_probes[group] = (name, parameter, _sample_tensor(parameter))
+            for name, parameter in model_params:
+                if parameter.ndim >= 2 and select(name, parameter):
+                    sample = _sample_tensor(parameter)
+                    if sample.numel():
+                        self.param_probes[group] = (name, parameter, sample)
+                        break
 
     def _observe_vision(self, _module, _args):
         self.vision_forwards += 1
@@ -170,12 +179,13 @@ class ActionTrainCallback(Callback):
         for group, (name, parameter, previous) in self.param_probes.items():
             current = _sample_tensor(parameter)
             grad = getattr(parameter, "main_grad", parameter.grad) if parameter.requires_grad else None
+            grad_sample = _sample_tensor(grad) if grad is not None else None
             observations[group] = {
                 "name": name,
                 "changed_values": int(torch.count_nonzero(current != previous)),
                 "sampled_values": current.numel(),
                 "sample_sha256": hashlib.sha256(current.numpy().tobytes()).hexdigest(),
-                "grad_max_abs": float(_sample_tensor(grad).abs().max()) if grad is not None else None,
+                "grad_max_abs": float(grad_sample.abs().max()) if grad_sample is not None and grad_sample.numel() else None,
             }
             self.param_probes[group] = (name, parameter, current)
         if observations.get("frozen_vision", {}).get("changed_values", 0):

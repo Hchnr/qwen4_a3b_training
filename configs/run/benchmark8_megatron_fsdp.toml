@@ -1,0 +1,4 @@
+include = ["benchmark8.toml"]
+
+[parallel]
+megatron_fsdp = true

@@ -1,5 +1,6 @@
 """Assemble the Qwen4-MoE VL configuration and freeze it before native DDP."""
 
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -114,4 +115,16 @@ def build_recipe(
     cfg.checkpoint.pretrained_checkpoint = str(init) if init is not None else None
     cfg.checkpoint.load = str(resume_checkpoint) if resume_checkpoint is not None else None
     cfg.checkpoint.ckpt_step = resume_iteration
+    if settings.parallel.megatron_fsdp:
+        from .fsdp import prepare_fsdp_model
+
+        cfg.model.pre_wrap_hooks.append(partial(prepare_fsdp_model, init=init))
+        transformer.perform_initialization = False
+        cfg.ddp.use_megatron_fsdp = True
+        cfg.ddp.megatron_fsdp_version = 2
+        cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+        cfg.ddp.expert_data_parallel_sharding_strategy = "optim_grads_params"
+        cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
+        cfg.checkpoint.ckpt_format = "fsdp_dtensor"
+        cfg.checkpoint.pretrained_checkpoint = None
     return cfg

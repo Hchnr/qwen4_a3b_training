@@ -123,6 +123,14 @@ done
 
 EP2 示例直接使用上游 CUDA OOM 回退所采用的 CPU 拼接方式，避免在重建 checkpoint 时反复尝试显存分配。训练仍走同一原生路径。
 
+Megatron 原生 FSDP 使用同一个 `qwen4_train.train` 入口。`parallel.megatron_fsdp = true` 启用 Megatron FSDP v2，普通 DP 和专家 DP 均使用 `optim_grads_params`（ZeRO-3）。EP8 的专家 DP 大小为 1，专家权重沿 EP 分布。冻结 PLE 保留其 EP 行分片，断点以全局行布局写入 `fsdp_dtensor`。首次启动从 Bridge `torch_dist` 权重加载，恢复读取本次 Megatron FSDP 作业的断点。
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/benchmark8_megatron_fsdp.toml \
+  --init "$INIT" --out "$OUT/megatron-fsdp-ep8" > "$OUT/megatron-fsdp-ep8.log" 2>&1
+```
+
 PyTorch FSDP2 使用官方 HF Qwen4、Transformers 5.26.0、EP1 和八卡参数分片。每个 rank 从原始 safetensors 读取自己拥有的参数行。冻结 PLE 分成八个连续区间，各区间独立聚合并保留原始行映射。可训练参数以 BF16 计算、FP32 更新，训练与 Megatron 共用数据路径。FSDP2 同步保存自己的模型、优化器、RNG 和数据状态。
 
 ```bash
