@@ -66,3 +66,25 @@ def test_inductor_keeps_viewless_storage_rebinding_eager():
         expected.sum().backward()
     assert utils._kernel_make_viewless_tensor is original_boundary
     torch.testing.assert_close(model.projection.weight.grad, reference.projection.weight.grad)
+
+
+@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+def test_inductor_uses_native_searchsorted_for_packed_boundaries():
+    import torch
+    from torch._inductor import lowering
+
+    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+
+    def positions(offsets, tokens):
+        return torch.searchsorted(offsets.to(torch.int64)[:-1], tokens, right=True) - 1
+
+    searchsorted = torch.ops.aten.searchsorted.Tensor
+    original = lowering.lowerings[searchsorted]
+    offsets = torch.tensor([0, 4, 7, 12], dtype=torch.int32)
+    tokens = torch.arange(12)
+    with megatron_compiler_boundaries():
+        assert lowering.lowerings[searchsorted] is not original
+        compiled = torch.compile(positions, dynamic=True, fullgraph=True)
+        torch.testing.assert_close(compiled(offsets, tokens), positions(offsets, tokens))
+    assert lowering.lowerings[searchsorted] is original

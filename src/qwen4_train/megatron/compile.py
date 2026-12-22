@@ -8,11 +8,19 @@ from unittest.mock import patch
 def megatron_compiler_boundaries():
     import torch
     from megatron.core import utils
+    from torch._inductor import lowering
 
     # Megatron creates a rank-1 temporary, then rebinds .data to the input view.
     # Inductor guards against the rebound shape before that mutation has run.
-    with patch.object(utils, "_kernel_make_viewless_tensor",
-                      torch.compiler.disable(utils._kernel_make_viewless_tensor)):
+    # Packed Qwen4 searches sliced cu_seqlens. The pinned Inductor GPU lowering
+    # reads a stride from its unrealized SliceView, so use native ATen search.
+    searchsorted = torch.ops.aten.searchsorted.Tensor
+    native_searchsorted = lowering.fallback_handler(searchsorted, add_to_fallback_set=False)
+    with (
+        patch.object(utils, "_kernel_make_viewless_tensor",
+                     torch.compiler.disable(utils._kernel_make_viewless_tensor)),
+        patch.dict(lowering.lowerings, {searchsorted: native_searchsorted}),
+    ):
         yield
 
 
