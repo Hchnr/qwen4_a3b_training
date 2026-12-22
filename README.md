@@ -101,14 +101,21 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。
 
-## 八卡分布式性能对照
+## 八卡训练配置
 
-`configs/run/benchmark8.toml` 在八卡上重复同一组三个源的真实图文输入。每步 24 条问答，GA=3，运行 20 步，最后同步保存。用相同的初始权重和源码分别运行 EP8、EP4、EP2。较小 EP 可以用包含该配置的 TOML 覆盖 `parallel.ep`。
+`configs/run/full_sft8.toml` 通过原生 Megatron DDP + EP8 运行全参 Action58 SFT。AdamW 的 FP32 主权重和状态放在 CPU，语言和视觉 block 在反向时逐层重计算。每个微批打包两条独立问答，补齐到 4,096 个位置，并通过 Inductor 编译模型入口。关闭 `sft.fixed_length_padding` 可保留变长 packing。完整更新范围和验证见 [v3 增量报告](plans/v0.0.1_kickoff/report_v3_1223.md)。
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+  --config configs/run/full_sft8.toml --init "$INIT" --out "$OUT/full-sft8"
+```
+
+`configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持 v2 的末层解冻范围。
 
 ```bash
 for ep in 8 4 2; do
   cat > "$OUT/ep${ep}.toml" <<EOF
-include = ["$PWD/configs/run/benchmark8.toml"]
+include = ["$PWD/configs/run/benchmark8_last_block.toml"]
 
 [parallel]
 ep = $ep
@@ -123,7 +130,7 @@ done
 
 EP2 示例直接使用上游 CUDA OOM 回退所采用的 CPU 拼接方式，避免在重建 checkpoint 时反复尝试显存分配。训练仍走同一原生路径。
 
-Megatron 原生 FSDP 使用同一个 `qwen4_train.train` 入口。`parallel.megatron_fsdp = true` 启用 Megatron FSDP v2，普通 DP 和专家 DP 均使用 `optim_grads_params`（ZeRO-3）。EP8 的专家 DP 大小为 1，专家权重沿 EP 分布。冻结 PLE 保留其 EP 行分片，断点以全局行布局写入 `fsdp_dtensor`。首次启动从 Bridge `torch_dist` 权重加载，恢复读取本次 Megatron FSDP 作业的断点。
+v2 的 Megatron 原生 FSDP 对照使用同一个 `qwen4_train.train` 入口。`parallel.megatron_fsdp = true` 启用 Megatron FSDP v2，普通 DP 和专家 DP 均使用 `optim_grads_params`（ZeRO-3）。EP8 的专家 DP 大小为 1，专家权重沿 EP 分布。冻结 PLE 保留其 EP 行分片，断点以全局行布局写入 `fsdp_dtensor`。首次启动从 Bridge `torch_dist` 权重加载，恢复读取本次 Megatron FSDP 作业的断点。锁定版本的 v2 包装器尚未接入可训练的 EP 表和 AdamW CPU offload。
 
 ```bash
 torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \

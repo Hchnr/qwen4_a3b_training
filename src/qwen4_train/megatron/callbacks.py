@@ -57,10 +57,11 @@ class ActionTrainCallback(Callback):
             self._register_router_observers(model, loader.dp_rank, expected)
         model_params = list(model.named_parameters())
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
+        frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
         audit = self.out / f"parameters_dp_rank_{loader.dp_rank:05d}.json"
         parameter_counts = {
             "trainable": selected, "trainable_elements": sum(selected.values()),
-            "frozen_elements": sum(param.numel() for _, param in model_params if not param.requires_grad),
+            "frozen": frozen, "frozen_elements": sum(frozen.values()),
         }
         if sharded := [param for _, param in model_params if isinstance(param, DTensor)]:
             parameter_counts["sharded_global_elements"] = sum(param.numel() for param in sharded)
