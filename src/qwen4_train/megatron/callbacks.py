@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
+from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
 from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
@@ -110,19 +111,19 @@ class ActionTrainCallback(Callback):
                                for module in routers.values()]
 
     def _count_routes(self, module, args, kwargs, output):
-        if not self._observe_routers:
+        if not self._observe_routers or is_activation_recomputing():
             return
         padding_mask = args[1] if len(args) > 1 else kwargs.get("padding_mask")
         _, routing_map = output
-        if (padding_mask is not None or kwargs.get("packed_seq_params") is not None
-                or not isinstance(routing_map, torch.Tensor) or routing_map.dtype != torch.bool
+        if (padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.dtype != torch.bool
                 or routing_map.ndim != 2 or routing_map.shape[1] != module.config.num_moe_experts):
-            raise RuntimeError("Router metrics require an unpacked, unpadded Boolean dispatch map")
+            raise RuntimeError("Router metrics require a Boolean dispatch map over all physical positions")
         counts = routing_map.sum(dim=0, dtype=torch.int64)
         self._router_counts[module.layer_number].append((routing_map.shape[0], counts))
 
     def _router_record(self, loader, iteration: int) -> dict:
-        expected_lengths = [record.trace["sequence_length"] for record in loader.pending]
+        expected_lengths = [record.trace.get("physical_sequence_length", record.trace["sequence_length"])
+                            for record in loader.pending]
         ga = loader.grad_accumulation
         if len(expected_lengths) != ga or any(
             [length for length, _ in microbatches] != expected_lengths

@@ -33,6 +33,7 @@ def _loader():
 
 def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(tmp_path, monkeypatch):
     import torch
+    from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
     from megatron.core.transformer.moe import router
     from megatron.training.callbacks import CallbackContext
     from megatron.training.state import TrainState
@@ -76,6 +77,8 @@ def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(
             for layer in model:
                 if not missing_call or index == 0:
                     layer(routing_map)
+                    with activation_recompute_context():
+                        layer(routing_map)
         callback.on_train_step_end(context)
         context.train_state.iteration += 1
 
