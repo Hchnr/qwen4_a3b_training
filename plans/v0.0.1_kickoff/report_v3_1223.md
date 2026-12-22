@@ -23,7 +23,7 @@
 
 八张 H100 完成了首次全参更新。单步 16 条问答包含 9,922 个有效 token、1,964 个监督 token，补齐后共 32,768 个计算位置。全局 CE 为 **1.331275**，梯度范数 **15.3737**，无跳步或 NaN。每 rank 记录 154 张 AOT 编译图，语言和视觉各一层探针均观察到一次反向重放。Engram 的 FP32 主权重中有 **17,022** 个采样值带非零梯度且实际发生变化。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.aUCbZj/train.log)
 
-第二步的 CPU→GPU 主权重回拷申请了 9.54 GiB 临时显存并失败。已将回拷分块，单次临时缓冲上限为 64 MiB。单卡对照的 BF16 结果逐位一致。八卡复测正在验证连续更新和断点恢复。首步 **366.17 秒**包含冷编译，稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [回拷对照](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/run.log) · [复测日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.Xwhv8A/train.log)
+第二步的 CPU→GPU 主权重回拷申请了 9.54 GiB 临时显存并失败。改用分块回拷后，单次临时缓冲上限为 64 MiB，单卡 BF16 对照逐位一致。随后八卡复测在优化器更新后的 NCCL 设备内存分配处失败。本轮复测开启了反向后释放闲置显存缓存和 `expandable_segments`，正在验证连续更新和断点恢复。首步 **366.17 秒**包含冷编译，稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [回拷对照](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/run.log) · [当前复测日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log)
 
 使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
