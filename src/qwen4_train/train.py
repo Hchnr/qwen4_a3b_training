@@ -151,6 +151,11 @@ def main() -> None:
             from qwen4_train.megatron.compile import megatron_compiler_boundaries
 
             compiler_boundaries = megatron_compiler_boundaries()
+        optimizer_boundaries = nullcontext()
+        if settings.train.optimizer_cpu_offload:
+            from qwen4_train.megatron.optimizer import cpu_offload_copy_bounds
+
+            optimizer_boundaries = cpu_offload_copy_bounds()
         try:
             loss_reports = []
             forward_step = partial(action_vl_forward_step, loss_reports=loss_reports)
@@ -158,7 +163,7 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval,
             )
-            with compiler_boundaries:
+            with compiler_boundaries, optimizer_boundaries:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()
