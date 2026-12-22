@@ -13,7 +13,7 @@
 ## 验证状态
 
 - 按目标 EP8 拓扑在 8 个 CPU/Gloo rank 上用 meta 张量构造原生模型。核对了 **55,951,527,280** 个可训练参数与优化器分组逐一对应，Engram 行分片全部进入专家参数组，语言和视觉的重计算及模型入口 compile 均已接线。 [逐 rank 结果](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft-meta-ep8.uc2oBv/optimizer-summary.json)
-- CPU 项目测试通过 **129 项**，锁定的 Megatron 环境通过 **9 项**契约测试，覆盖逐目标 token 损失归约、激活重计算和 Inductor。两进程 Gloo 验证 Engram 重复 ID、空接收及不等长请求。查表、梯度和 AdamW 更新与未分片参考一致。独立试验恢复了 Engram 行分片与 AdamW 状态，第二次更新逐位一致。
+- CPU 项目测试 **122 项通过、13 项跳过**，锁定的 Megatron 环境通过 **9 项**契约测试，覆盖逐目标 token 损失归约、激活重计算和 Inductor。两进程 Gloo 验证 Engram 重复 ID、空接收及不等长请求。查表、梯度和 AdamW 更新与未分片参考一致。独立试验恢复了 Engram 行分片与 AdamW 状态，第二次更新逐位一致。
 - 真实 Action58 CPU 对照跑通 2 个固定长度 pack、共 4 条问答。图像与网格、逐 token 标签和掩码、原生 mRoPE 及 PLE 的位置与逐条输入一致。QSA 确认每段可走稠密注意力。数据游标恢复后的下一批轨迹一致。 [对照结果](../../../../tmp/qwen4-kickoff-v0.0.1/packing-cpu-r1/result-v2.json)
 - 新增 pack 数值对照。真实 Action58 输入经缩小版原生 PLE 和两路 Engram 分片，参数梯度相对逐条运行的最大绝对误差为 **3.82e-6**。原生 GDN 在 CPU 核参考下，对应误差为 **1.32e-6**。两项对照的补齐位置输入梯度为零。固定源轨迹审计已能检查配置长度、pack 边界和监督分母。 [PLE/Engram 对照](../../../../tmp/qwen4-kickoff-v0.0.1/ple-packed-numeric.qn24vb/result.json) · [GDN 对照](../../../../tmp/qwen4-kickoff-v0.0.1/gdn-packed-cpu.CK3iUS/result.json)
 - 单卡 H100 上，原生 Megatron GDN 的 Inductor 前向与反向和 eager 对齐。FLA 的 gated backward 使用 TileLang 0.1.16，保留镜像的 Torch/Triton 版本。按训练配置的 128×128 头维度对照独立 FP32 递推，两组打包输入的前向与五项梯度最大相对 L2 误差为 **0.38%**。 [编译对照](../../../../tmp/qwen4-kickoff-v0.0.1/gdn-compile-cuda.SRWnzp/tilelang.log) · [FP32 对照](../../../../tmp/qwen4-kickoff-v0.0.1/gdn-compile-cuda.SRWnzp/tilelang-reference.log)
@@ -32,7 +32,7 @@
 
 第 2 步监督吞吐为 **371 token/s**，峰值显存为 **67.34 GiB**（PyTorch 已分配）。该步仍产生了新编译图，稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/initial-step-metrics.json)
 
-CPU→GPU 主权重回拷按 64 MiB 临时缓冲分块，单卡 BF16 对照逐位一致。八卡复测开启了反向后释放闲置显存缓存和 `expandable_segments`。 [回拷对照](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/run.log)
+主权重 CPU→GPU 回拷和恢复时的 GPU→CPU 梯度拷贝按 64 MiB 临时缓冲分块，单卡对照均逐位一致。八卡开启了反向后释放闲置显存缓存和 `expandable_segments`。正从第 2 步复测续训。 [主权重回拷](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/retest.log) · [梯度拷贝](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-d2h-cuda.CWY2uS/run.log) · [续训日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/resume.log)
 
 使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
