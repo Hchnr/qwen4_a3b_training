@@ -21,18 +21,19 @@
 
 ## 八卡实测
 
-八张 H100 用三个真实 Action58 数据源完成两次全参更新。每步 16 条问答、32,768 个计算位置。
+八张 H100 用三个真实 Action58 数据源完成两次全参更新，并从第 2 步恢复后完成第 3 步。每步 16 条问答、32,768 个计算位置。
 
 | 更新 | 步时 | 有效 token | 监督 token | 全局 CE |
 |---|---:|---:|---:|---:|
 | 1，含冷编译 | 166.56 s | 9,922 | 1,964 | 1.331275 |
 | 2 | 14.40 s | 14,498 | 5,343 | 1.189186 |
+| 3，重启后 | 308.39 s | 15,606 | 5,783 | 1.037874 |
 
-八个 rank 每步均观测到语言和视觉 block 反向重放。两步累计每 rank 生成 157–158 张 AOT 图，Engram FP32 主权重中分别有 **17,022** 和 **18,037** 个采样值带非零梯度且发生变化。第 2 步保存了约 **730 GiB** 的模型、AdamW 状态和八份数据游标，保存耗时 **185.21 秒**。词嵌入相比初始权重有 **398 行**发生变化。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log) · [词嵌入对照](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/embedding-check.K5sdYb/comparison.json)
+八个 rank 每步均观测到语言和视觉 block 反向重放。两次启动均产生 AOT 图，第 3 步每 rank 生成 **154** 张。Engram FP32 主权重中分别有 **17,022**、**18,037** 和 **30,024** 个采样值带非零梯度且发生变化。第 2 步保存了约 **730 GiB** 的模型、AdamW 状态和八份数据游标，保存耗时 **185.21 秒**。词嵌入相比初始权重有 **398 行**发生变化，续训后前两步的轨迹哈希一致。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log) · [词嵌入对照](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/embedding-check.K5sdYb/comparison.json)
 
-第 2 步监督吞吐为 **371 token/s**，峰值显存为 **67.34 GiB**（PyTorch 已分配）。该步仍产生了新编译图，稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/initial-step-metrics.json)
+第 2 步监督吞吐为 **371 token/s**，峰值显存为 **67.34 GiB**（PyTorch 已分配）。续训读回检查点约 **330 秒**，数据迭代器准备约 **322 秒**。第 3 步步时另含首批 Parquet 等待和冷编译。稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/initial-step-metrics.json)
 
-主权重 CPU→GPU 回拷和恢复时的 GPU→CPU 梯度拷贝按 64 MiB 临时缓冲分块，单卡对照均逐位一致。八卡开启了反向后释放闲置显存缓存和 `expandable_segments`。正从第 2 步复测续训。 [主权重回拷](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/retest.log) · [梯度拷贝](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-d2h-cuda.CWY2uS/run.log) · [续训日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/resume.log)
+主权重 CPU→GPU 回拷和恢复时的 GPU→CPU 梯度拷贝按 64 MiB 临时缓冲分块，单卡对照均逐位一致。八卡开启了反向后释放闲置显存缓存和 `expandable_segments`。续训验收通过了原检查点的严格快照校验，测试入口载入提交 `50399ae` 的双向分块拷贝。 [主权重回拷](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/retest.log) · [梯度拷贝](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-d2h-cuda.CWY2uS/run.log) · [续训日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/resume.log)
 
 使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
