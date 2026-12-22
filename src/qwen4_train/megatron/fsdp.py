@@ -1,10 +1,25 @@
 """Adapt Qwen4's frozen EP embedding and Bridge weights to native Megatron-FSDP."""
 
+from contextlib import nullcontext
 from functools import partial
+from pathlib import Path
+from unittest.mock import patch
 
 import torch
+import torch.distributed.checkpoint as dcp
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
+
+
+def _load_fsdp_metadata(load, state_dict, *args, checkpoint_id=None, **kwargs):
+    # The pinned metadata probe still requests legacy args from DCP. Native
+    # config runs save their settings in run_config.yaml. Keep all other loads strict.
+    if (checkpoint_id is not None and state_dict.keys() == {"args", "iteration", "checkpoint_version"}
+            and all(value is None for value in state_dict.values())
+            and (Path(checkpoint_id) / "run_config.yaml").is_file()):
+        if "args" not in dcp.FileSystemReader(checkpoint_id).read_metadata().state_dict_metadata:
+            del state_dict["args"]
+    return load(state_dict, *args, checkpoint_id=checkpoint_id, **kwargs)
 
 
 def pretrain_fsdp(config, forward_step, *, callbacks):
@@ -26,7 +41,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         built_on_rank=providers.is_dataset_built_on_rank,
     )
     provider.is_distributed = True
-    pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+    metadata_reader = patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)) if config.checkpoint.load else nullcontext()
+    with metadata_reader:
+        pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
 
 
 def _ple_checkpoint_view(module, state, prefix, _metadata):
