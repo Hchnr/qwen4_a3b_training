@@ -108,8 +108,9 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 在锁定的 H100 镜像上，FLA 使用 `env/training-constraints.txt` 中的 TileLang 执行 GDN 的 gated backward。训练环境需能调用 CUDA 工具包的 `nvcc`。
 
 ```bash
-torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
-  --config configs/run/full_sft8.toml --init "$INIT" --out "$OUT/full-sft8"
+PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
+  tools/train_megatron_cpu_merge.py --config configs/run/full_sft8.toml \
+  --init "$INIT" --out "$OUT/full-sft8"
 ```
 
 `configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持 v2 的末层解冻范围。
