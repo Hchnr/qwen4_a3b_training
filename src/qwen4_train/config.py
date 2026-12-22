@@ -36,6 +36,16 @@ class SFTSettings:
     max_sequence_length: int = 2048
     reasoning_effort: str = "off"
     packing: bool = False
+    samples_per_pack: int = 2
+    fixed_length_padding: bool = False
+
+    @property
+    def samples_per_microbatch(self) -> int:
+        return self.samples_per_pack if self.packing else 1
+
+    @property
+    def sequence_length(self) -> int:
+        return self.max_sequence_length * self.samples_per_microbatch
 
 
 @dataclass(frozen=True)
@@ -111,9 +121,14 @@ class RunSettings:
         if bool(data.physical_workers) != bool(data.prefetch_limit):
             raise ValueError("Threaded prefetch requires both physical_workers and prefetch_limit")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
-                or sft.packing or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
+                or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):
             raise ValueError("Unsupported action text format or invalid input budget")
+        if (type(sft.packing) is not bool or type(sft.fixed_length_padding) is not bool
+                or type(sft.samples_per_pack) is not int or sft.samples_per_pack < 2):
+            raise ValueError("SFT packing and fixed_length_padding must be booleans, with at least two samples per pack")
+        if data.mode == "coverage" and sft.packing:
+            raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
         if (model.text_only or model.mtp or model.trainable != "last_block"
                 or not model.freeze_ngram_embeddings or model.ple_embedding_sharding != "ep"
                 or model.hf_revision != HF_REVISION):

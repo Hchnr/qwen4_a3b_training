@@ -241,6 +241,8 @@ def main():
     settings = load_run_settings(args.config)
     if settings.parallel.ep != 1 or settings.parallel.megatron_fsdp or settings.train.router_metrics_interval:
         parser.error("PyTorch FSDP2 requires EP=1 with Megatron FSDP and native router metrics disabled")
+    if settings.sft.packing:
+        parser.error("THD packing requires the native Megatron training entry point")
     if int(os.environ.get("WORLD_SIZE", "1")) != 8:
         parser.error("Launch the eight-GPU benchmark with torchrun --nproc-per-node=8")
     os.environ["HF_HUB_OFFLINE"] = "1"

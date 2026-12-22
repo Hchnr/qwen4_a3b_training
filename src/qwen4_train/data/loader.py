@@ -8,7 +8,7 @@ import struct
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -54,6 +54,7 @@ class Delivered:
     trace: Mapping[str, Any]
     skips: tuple[tuple[Candidate, str], ...]
     next_worker: int
+    samples: tuple[Delivered, ...] = ()
 
     @property
     def global_id(self) -> int:
@@ -61,7 +62,7 @@ class Delivered:
 
     def to_record(self) -> dict:
         candidate = self.candidate
-        return {
+        record = {
             **self.trace,
             "rank": self.rank,
             "global_id": candidate.global_id,
@@ -77,6 +78,9 @@ class Delivered:
                 for skipped, reason in self.skips
             ],
         }
+        if self.samples:
+            record["samples"] = [sample.to_record() for sample in self.samples]
+        return record
 
 
 @dataclass
@@ -119,11 +123,16 @@ class TransactionalLoader:
         physical_workers: int = 0,
         prefetch_limit: int = 0,
         wall_clock_replacement: bool = False,
+        samples_per_microbatch: int = 1,
+        collate: Callable[[tuple[Fetched, ...]], tuple[Any, Mapping[str, Any]]] | None = None,
     ) -> None:
         if type(dp_size) is not int or type(dp_rank) is not int or not 0 <= dp_rank < dp_size:
             raise ValueError("invalid ordinary DP coordinates")
         if type(grad_accumulation) is not int or grad_accumulation < 1:
             raise ValueError("grad_accumulation must be a positive integer")
+        if (type(samples_per_microbatch) is not int or samples_per_microbatch < 1
+                or (samples_per_microbatch > 1 and collate is None)):
+            raise ValueError("Packing requires a positive sample count and a collator")
         for value in (max_candidate_skips, physical_workers, prefetch_limit):
             if type(value) is not int or value < 0:
                 raise ValueError("skip budget, physical workers and prefetch limit must be nonnegative integers")
@@ -138,6 +147,8 @@ class TransactionalLoader:
         self.dp_size = dp_size
         self.grad_accumulation = grad_accumulation
         self.fetch = fetch
+        self.collate = collate
+        self.samples_per_microbatch = samples_per_microbatch
         self.max_candidate_skips = max_candidate_skips
         self.physical_workers = physical_workers
         self.prefetch_limit = prefetch_limit
@@ -175,6 +186,8 @@ class TransactionalLoader:
             "episode_spans_sha256": span_digest.hexdigest(),
             "settings": _json_copy(dict(execution or {})),
         }
+        if samples_per_microbatch != 1:
+            self._execution["samples_per_microbatch"] = samples_per_microbatch
         self._initial_cursors = {
             (source, worker): (0, -1)
             for source in active_sources
@@ -273,14 +286,7 @@ class TransactionalLoader:
                 slot.future = self._pool.submit(self._resolve, slot, self._delivered_cursors[slot.stream])
             active_streams.add(slot.stream)
 
-    def __next__(self):
-        if self._closed:
-            raise RuntimeError("loader is closed")
-        if len(self._pending) == self.grad_accumulation:
-            raise RuntimeError("optimizer update is awaiting commit")
-        self._started = True
-        if self.physical_workers and self._pool is None:
-            self._pool = ThreadPoolExecutor(max_workers=self.physical_workers, thread_name_prefix="action58-fetch")
+    def _take_sample(self) -> tuple[Fetched, Delivered]:
         self._fill()
         if not self._slots:
             raise StopIteration
@@ -295,9 +301,42 @@ class TransactionalLoader:
             raise
         cursor = delivered.candidate.epoch, delivered.candidate.position
         self._delivered_cursors[slot.stream] = cursor
-        self._pending.append(delivered)
         self._fill()
-        return result.batch
+        return result, delivered
+
+    def __next__(self):
+        if self._closed:
+            raise RuntimeError("loader is closed")
+        if len(self._pending) == self.grad_accumulation:
+            raise RuntimeError("optimizer update is awaiting commit")
+        self._started = True
+        if self.physical_workers and self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self.physical_workers, thread_name_prefix="action58-fetch")
+        result, delivered = self._take_sample()
+        if self.collate is None:
+            self._pending.append(delivered)
+            return result.batch
+        fetched, samples = [result], [delivered]
+        try:
+            for _ in range(1, self.samples_per_microbatch):
+                result, sample = self._take_sample()
+                fetched.append(result)
+                samples.append(sample)
+            batch, trace = self.collate(tuple(fetched))
+            trace = _json_copy(dict(trace))
+        except StopIteration as exc:
+            self.abort()
+            raise RuntimeError("Source schedule ended within a packed microbatch") from exc
+        except BaseException:
+            self.abort()
+            raise
+        if self.samples_per_microbatch > 1:
+            candidate = replace(delivered.candidate, global_id=delivered.global_id // self.samples_per_microbatch)
+            delivered = replace(delivered, candidate=candidate, trace=trace, skips=(), samples=tuple(samples))
+        else:
+            delivered = replace(delivered, trace=trace)
+        self._pending.append(delivered)
+        return batch
 
     def commit_update(self, iteration: int) -> tuple[Delivered, ...]:
         """Called by the trainer after a successful optimizer update."""
@@ -308,11 +347,12 @@ class TransactionalLoader:
         if [record.global_id for record in self._pending] != expected:
             raise RuntimeError(f"optimizer update requires exactly {self.grad_accumulation} consecutive delivered slots")
         committed = tuple(self._pending)
-        for record in committed:
-            candidate = record.candidate
-            self._committed_cursors[candidate.source, candidate.worker] = candidate.epoch, candidate.position
-            self._committed_workers[candidate.source] = record.next_worker
-            self._skip_watermark += len(record.skips)
+        for microbatch in committed:
+            for record in microbatch.samples or (microbatch,):
+                candidate = record.candidate
+                self._committed_cursors[candidate.source, candidate.worker] = candidate.epoch, candidate.position
+                self._committed_workers[candidate.source] = record.next_worker
+                self._skip_watermark += len(record.skips)
         self._committed_global_id = expected[-1]
         self._iteration = iteration
         self._pending.clear()
@@ -390,7 +430,7 @@ class TransactionalLoader:
         self._planned_workers = rotation.copy()
         self._iteration = iteration
         self._committed_global_id = last_slot
-        self._next_global_id = last_slot + 1
+        self._next_global_id = (last_slot + 1) * self.samples_per_microbatch
         self._skip_watermark = skipped
 
     def close(self) -> None:

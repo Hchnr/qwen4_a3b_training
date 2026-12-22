@@ -83,6 +83,42 @@ def test_audit_coverage_exposes_each_rank_and_preserves_legacy_ce_availability(t
     assert [row["rank"] for row in report["coverage_matrix"][1]["ranks"]] == [0, 1]
 
 
+def test_audit_counts_packed_source_slots_and_padding_separately(tmp_path):
+    _run(tmp_path, "weighted")
+    snapshot_path = tmp_path / "run_config.json"
+    snapshot = json.loads(snapshot_path.read_text())
+    snapshot["settings"]["sft"] = {"packing": True, "samples_per_pack": 2}
+    snapshot_path.write_text(json.dumps(snapshot))
+    schedule = SourceSchedule([4, 2], seed=42, mode="weighted")
+    for rank in range(2):
+        trace_path = tmp_path / "trace" / f"dp_rank_{rank:05}.jsonl"
+        rows = [json.loads(line) for line in trace_path.read_text().splitlines()]
+        for slot, record in enumerate(rows):
+            samples = []
+            for sample_id in (slot * 2, slot * 2 + 1):
+                sample = dict(record, global_id=sample_id, source=schedule.source_at(sample_id),
+                              key=hashlib.sha256(f"{rank}/{sample_id}".encode()).hexdigest())
+                samples.append(sample)
+            record.update(
+                source=samples[0]["source"], samples=samples, num_questions=2, padding_tokens=2,
+                physical_sequence_length=12, segment_lengths=[5, 5, 2],
+                grid=samples[0]["grid"] + samples[1]["grid"],
+            )
+            for field in ("supervised_tokens", "local_loss_sum", "local_loss_tokens", "sequence_length",
+                          "vision_tokens", "state_dims", "action_rows", "action_scalars"):
+                record[field] *= 2
+        _write_trace(tmp_path, rank, rows)
+    report = audit_training_run(tmp_path)
+    assert report["totals"]["scheduled_slots"] == 8
+    assert report["totals"]["scheduled_microbatches"] == 8
+    assert report["totals"]["delivered_and_committed_questions"] == 16
+    assert report["totals"]["nonpadding_tokens"] == 80
+    assert report["totals"]["physical_tokens"] == 96
+    assert report["totals"]["padding_tokens"] == 16
+    assert report["max_reconstructed_step_ce_abs_error"] == 0
+    assert all(source["answer_ce"] is None for source in report["per_source"].values())
+
+
 @pytest.mark.parametrize("damage, error", [
     ("source", "source must be"),
     ("slot", "global_id must be"),

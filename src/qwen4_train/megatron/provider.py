@@ -20,7 +20,7 @@ class Action58DatasetConfig(CustomDatasetConfig):
 
     @property
     def sequence_length(self) -> int:
-        return self.settings.sft.max_sequence_length
+        return self.settings.sft.sequence_length
 
     def validate(self) -> None:
         self.settings.validate()

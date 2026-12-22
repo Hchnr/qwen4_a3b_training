@@ -41,6 +41,7 @@ _TIMING_NOTES = {
 _HASH_FIELDS = ("key", "input_ids_hash", "labels_hash", "mask_hash", "pixels_hash")
 _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker", "chunk", "grid",
                   "sequence_length", "supervised_tokens", "vision_tokens")
+_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
 _PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit"})
 _BACKEND_SPECIFIC_FIELDS = {
@@ -70,7 +71,7 @@ def _geometry(snapshot):
     mbs = _integer(settings["train"]["micro_batch_size"], "micro_batch_size", 1)
     batch = _integer(settings["train"]["global_batch_size"], "global_batch_size", 1)
     if remainder or mbs != 1 or batch != dp * ga:
-        raise ValueError("expected ordinary DP × GA global batch size with one question per microbatch")
+        raise ValueError("expected DP × GA global batch size with one sequence row per microbatch")
     return dp, ga, batch
 
 
@@ -130,7 +131,7 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps):
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1):
     rank_paths = {}
     for path in (run / "trace").glob("dp_rank_*.jsonl"):
         match = _TRACE_NAME.fullmatch(path.name)
@@ -162,6 +163,27 @@ def _trace_rows(run, dp, ga, steps):
                 vision = _integer(sample["vision_tokens"], "vision_tokens", 1)
                 if supervised + vision > sequence:
                     raise ValueError(f"inconsistent token counts at {path}:{slot + 1}")
+                questions = _integer(sample.get("num_questions", 1), "num_questions", 1)
+                physical = _integer(sample.get("physical_sequence_length", sequence), "physical_sequence_length", 1)
+                padding = _integer(sample.get("padding_tokens", 0), "padding_tokens")
+                if questions != samples_per_microbatch or physical != sequence + padding:
+                    raise ValueError(f"inconsistent packed sample or padding counts at {path}:{slot + 1}")
+                if questions > 1:
+                    samples = sample.get("samples")
+                    first = slot * questions
+                    if not isinstance(samples, list) or len(samples) != questions or any(
+                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (rank, first + index)
+                        for index, row in enumerate(samples)
+                    ):
+                        raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
+                    lengths = [_integer(row["sequence_length"], "packed sample length", 1) for row in samples]
+                    if (sample.get("segment_lengths") != lengths + ([padding] if padding else [])
+                            or sum(lengths) != sequence
+                            or any(sample[field] != sum(_integer(row[field], field, 1) for row in samples)
+                                   for field in ("supervised_tokens", "vision_tokens"))):
+                        raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
+                elif sample.get("samples") is not None:
+                    raise ValueError(f"unexpected packed samples at {path}:{slot + 1}")
                 allocated = _integer(sample["cuda_peak_allocated"], "cuda_peak_allocated", 1)
                 reserved = _integer(sample["cuda_peak_reserved"], "cuda_peak_reserved", 1)
                 if allocated > reserved:
@@ -173,13 +195,17 @@ def _trace_rows(run, dp, ga, steps):
 
 
 def _throughput(rows, seconds):
-    questions, physical, supervised = len(rows), sum(row["sequence_length"] for row in rows), sum(
-        row["supervised_tokens"] for row in rows
-    )
+    questions = sum(row.get("num_questions", 1) for row in rows)
+    nonpadding = sum(row["sequence_length"] for row in rows)
+    padding = sum(row.get("padding_tokens", 0) for row in rows)
+    physical = nonpadding + padding
+    supervised = sum(row["supervised_tokens"] for row in rows)
     return {
         "seconds": seconds, "questions": questions, "physical_tokens": physical, "supervised_tokens": supervised,
+        "nonpadding_tokens": nonpadding, "padding_tokens": padding, "padding_fraction": padding / physical,
         "questions_per_second": questions / seconds,
         "physical_tokens_per_second": physical / seconds,
+        "nonpadding_tokens_per_second": nonpadding / seconds,
         "supervised_tokens_per_second": supervised / seconds,
     }
 
@@ -229,6 +255,8 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
     if not isinstance(backend, str) or not backend:
         raise ValueError("run_config.json backend must be a nonempty string")
     dp, ga, batch = _geometry(snapshot)
+    sft = settings.get("sft", {})
+    questions = _integer(sft.get("samples_per_pack"), "samples_per_pack", 2) if sft.get("packing") else 1
     plan = _integer(settings["train"]["train_iters"], "train_iters", 1)
     _integer(warmup, "warmup steps")
     steps, checkpoints, loop_seconds, memory_phases = _read_steps(native_log, plan, batch, warmup)
@@ -237,7 +265,7 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
-    rows = _trace_rows(run, dp, ga, len(steps))
+    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions)
     steady = [row for row in rows.values() if row["iteration"] > warmup]
     durations = [seconds for step, seconds in steps.items() if step > warmup]
     timings = _throughput(steady, math.fsum(durations))
@@ -248,6 +276,7 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         "strategy_settings": settings["parallel"],
         "prefetch_settings": {key: settings["data"][key] for key in sorted(_PREFETCH_FIELDS) if key in settings["data"]},
         "world_size": snapshot["world_size"], "ordinary_dp": dp, "gradient_accumulation": ga, "global_batch_size": batch,
+        "samples_per_microbatch": questions, "questions_per_update": batch * questions,
         "steps": len(steps), "warmup_steps": warmup, "step_seconds": steps, "steady": timings,
         "all_native_steps": _throughput(all_rows, math.fsum(steps.values())),
         "training_loop_wall": _throughput(all_rows, loop_seconds) if loop_seconds else None,
@@ -295,7 +324,7 @@ def _compare_inputs(left, right):
     first_mismatch = None
     for rank, slot in sorted(common):
         first, second = left_rows[rank, slot], right_rows[rank, slot]
-        fields = [key for key in _SAMPLE_FIELDS if first[key] != second[key]]
+        fields = [key for key in (*_SAMPLE_FIELDS, *_PACK_FIELDS) if first.get(key) != second.get(key)]
         mismatches.update(fields)
         if fields and first_mismatch is None:
             first_mismatch = {"rank": rank, "global_id": slot, "fields": fields}

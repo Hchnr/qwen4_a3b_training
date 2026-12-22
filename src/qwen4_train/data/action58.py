@@ -14,7 +14,7 @@ from qwen4_train.data.loader import Fetched, SkipCandidate, TransactionalLoader
 from qwen4_train.data.schedule import SourceSchedule
 from qwen4_train.data.windows import Drop, WindowReader
 from qwen4_train.sft.action_text import select_chunk
-from qwen4_train.sft.collate import collate_one
+from qwen4_train.sft.collate import collate_microbatch, collate_one
 from qwen4_train.sft.conversation import Qwen4SFTEncoder, SequenceBudgetError
 
 
@@ -41,6 +41,15 @@ def _sha_tensor(tensor) -> str:
     sha = hashlib.sha256(f"{tensor.dtype}/{tuple(tensor.shape)}\0".encode())
     sha.update(tensor.contiguous().numpy().tobytes())
     return sha.hexdigest()
+
+
+def _batch_trace(batch) -> dict:
+    return {
+        "input_ids_hash": _sha_tensor(batch.input_ids), "labels_hash": _sha_tensor(batch.labels),
+        "mask_hash": _sha_tensor(batch.loss_mask), "pixels_hash": _sha_tensor(batch.pixel_values),
+        "grid": batch.image_grid_thw.tolist(), "supervised_tokens": batch.lengths.answer,
+        "sequence_length": batch.lengths.physical, "vision_tokens": batch.lengths.image,
+    }
 
 
 def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
@@ -118,16 +127,23 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
             raise RuntimeError(f"Source {candidate.source}, window {key}: {exc}") from exc
         chunk_mask = window.loss_mask[chunk.row_start:chunk.row_end + 1]
         return Fetched(batch, key, chunk.row_start // sft.chunk_rows, {
-            "input_ids_hash": _sha_tensor(batch.input_ids), "labels_hash": _sha_tensor(batch.labels),
-            "mask_hash": _sha_tensor(batch.loss_mask), "pixels_hash": _sha_tensor(batch.pixel_values),
-            "grid": batch.image_grid_thw.tolist(), "supervised_tokens": batch.lengths.answer,
-            "sequence_length": batch.lengths.physical, "vision_tokens": batch.lengths.image,
+            **_batch_trace(batch),
             "state_dims": int(window.state_mask.sum()) if window.state_mask is not None else 0,
             "camera_valid": list(window.camera_valid),
             "media_delta_s": [view.get("media_delta_s") for view in window.loader_meta["views"]],
             "action_rows": int(chunk_mask.any(axis=1).sum()), "action_scalars": int(chunk_mask.sum()),
             "requested_rows": [chunk.row_start, chunk.row_end],
         })
+
+    def collate(samples):
+        padding_length = sft.sequence_length if sft.fixed_length_padding else None
+        batch = collate_microbatch(tuple(sample.batch for sample in samples), padding_length=padding_length)
+        trace = dict(samples[0].trace)
+        trace.update(_batch_trace(batch), num_questions=len(samples), padding_tokens=batch.padding_tokens,
+                     physical_sequence_length=batch.input_ids.shape[1], segment_lengths=batch.segment_lengths)
+        for field in ("state_dims", "action_rows", "action_scalars"):
+            trace[field] = sum(sample.trace[field] for sample in samples)
+        return batch, trace
 
     runtime.loader = TransactionalLoader(
         schedule, source_blocks, fetch, dp_rank=dp_rank, dp_size=dp_size, grad_accumulation=accumulation,
@@ -137,6 +153,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         execution={"tp": settings.parallel.tp, "pp": settings.parallel.pp, "cp": settings.parallel.cp,
                    "ep": settings.parallel.ep, "etp": settings.parallel.etp},
         max_candidate_skips=data.max_candidate_skips, physical_workers=data.physical_workers,
-        prefetch_limit=data.prefetch_limit,
+        prefetch_limit=data.prefetch_limit, samples_per_microbatch=sft.samples_per_microbatch,
+        collate=collate if sft.packing or sft.fixed_length_padding else None,
     )
     return runtime.loader

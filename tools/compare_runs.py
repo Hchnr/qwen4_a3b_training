@@ -14,6 +14,7 @@ _EXACT_FIELDS = (
     "iteration", "source", "key", "epoch", "position", "worker", "index", "chunk", "input_ids_hash", "labels_hash",
     "mask_hash", "grid", "pixels_hash", "lr", "optimizer_step", "supervised_tokens", "skips",
 )
+_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
 
 
 def _read_trace(run: Path, first: int, last: int, expected_dp_size: int | None, expected_ga: int | None):
@@ -222,9 +223,10 @@ def compare_runs(
         if left is None or right is None:
             differences.append({**identity, "field": "missing_microbatch", "baseline": bool(left), "resumed": bool(right)})
             continue
-        for field in _EXACT_FIELDS:
-            if left[field] != right[field]:
-                differences.append({**identity, "field": field, "baseline": left[field], "resumed": right[field]})
+        for field in (*_EXACT_FIELDS, *_PACK_FIELDS):
+            if left.get(field) != right.get(field):
+                differences.append({**identity, "field": field, "baseline": left.get(field),
+                                    "resumed": right.get(field)})
         loss_abs_error = abs(left["loss"] - right["loss"])
         max_loss_abs_error = max(max_loss_abs_error, loss_abs_error)
         if loss_abs_error > atol + rtol * abs(left["loss"]):

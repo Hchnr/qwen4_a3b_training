@@ -44,12 +44,10 @@ def _source_schedule(data, manifest):
     return SourceSchedule(ratios, seed=data["seed"], mode=data["mode"])
 
 
-def _validate_batch(record, rank, slot, source, ga, coverage):
+def _validate_sample(record, rank, slot, source):
     if not isinstance(record, dict):
-        raise ValueError("microbatch record must be an object")
-    iteration = slot // ga + 1
-    for field, expected in (("rank", rank), ("global_id", slot), ("source", source), ("iteration", iteration),
-                            ("optimizer_step", iteration), ("vision_forwards", ga)):
+        raise ValueError("sample record must be an object")
+    for field, expected in (("rank", rank), ("global_id", slot), ("source", source)):
         if _int(record[field], field) != expected:
             raise ValueError(f"{field} must be {expected}, found {record[field]}")
     if not isinstance(record["key"], str) or _KEY.fullmatch(record["key"]) is None:
@@ -70,22 +68,53 @@ def _validate_batch(record, rank, slot, source, ga, coverage):
     vision = _int(record["vision_tokens"], "vision_tokens", 1)
     if scalars < rows or _int(record["sequence_length"], "sequence_length", 1) < answer + vision:
         raise ValueError("inconsistent action or token counts")
+    skips = record["skips"]
+    if (not isinstance(skips, list) or any(not isinstance(skip, dict)
+            or not isinstance(skip.get("reason"), str) or not skip["reason"] for skip in skips)):
+        raise ValueError("skip records require a reason")
+
+
+def _validate_batch(record, rank, slot, sources, ga, coverage):
+    first_sample = slot * len(sources)
+    _validate_sample(record, rank, slot, sources[0])
+    iteration = slot // ga + 1
+    for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", ga)):
+        if _int(record[field], field) != expected:
+            raise ValueError(f"{field} must be {expected}, found {record[field]}")
     _nonnegative(record["loss"], "loss")
     _nonnegative(record["grad_norm"], "grad_norm")
     lr = _nonnegative(record["lr"], "lr")
     if coverage and lr == 0:
         raise ValueError("coverage requires a nonzero learning rate")
-    skips = record["skips"]
-    if (not isinstance(skips, list) or any(not isinstance(skip, dict)
-            or not isinstance(skip.get("reason"), str) or not skip["reason"] for skip in skips)):
-        raise ValueError("skip records require a reason")
+    samples = record.get("samples")
+    pad = _int(record.get("padding_tokens", 0), "padding_tokens")
+    real = record["sequence_length"]
+    if record.get("physical_sequence_length", real) != real + pad:
+        raise ValueError("physical sequence length differs from real tokens plus padding")
+    if len(sources) > 1:
+        if not isinstance(samples, list) or len(samples) != len(sources) or record["num_questions"] != len(sources):
+            raise ValueError("sample count differs from the configured packing")
+        for sample_slot, (sample, source) in enumerate(zip(samples, sources, strict=True), start=first_sample):
+            _validate_sample(sample, rank, sample_slot, source)
+        for field in ("sequence_length", "supervised_tokens", "vision_tokens", "action_rows", "action_scalars",
+                      "state_dims"):
+            if record[field] != sum(sample[field] for sample in samples):
+                raise ValueError(f"packed {field} differs from the individual samples")
+        if record["grid"] != [grid for sample in samples for grid in sample["grid"]]:
+            raise ValueError("packed grids differ from the individual samples")
+        segments = [sample["sequence_length"] for sample in samples] + ([pad] if pad else [])
+        if record["segment_lengths"] != segments:
+            raise ValueError("packed sequence boundaries differ from the sample and padding lengths")
+    elif samples is not None or record.get("num_questions", 1) != 1:
+        raise ValueError("unexpected packing in a single-sample run")
     if "local_loss_sum" in record or "local_loss_tokens" in record:
-        if _int(record.get("local_loss_tokens"), "local_loss_tokens", 1) != answer:
+        if _int(record.get("local_loss_tokens"), "local_loss_tokens", 1) != record["supervised_tokens"]:
             raise ValueError("local CE denominator differs from supervised_tokens")
         _nonnegative(record.get("local_loss_sum"), "local_loss_sum")
+    return samples if samples is not None else [record]
 
 
-def _read_batches(run, schedule, dp_size, ga, coverage):
+def _read_batches(run, schedule, dp_size, ga, coverage, samples_per_pack):
     traces = {}
     for path in sorted((run / "trace").glob("dp_rank_*.jsonl")):
         match = _TRACE.fullmatch(path.name)
@@ -96,47 +125,56 @@ def _read_batches(run, schedule, dp_size, ga, coverage):
         raise ValueError(f"expected DP ranks 0 through {dp_size - 1}, found {sorted(traces)}")
 
     window_keys = [set() for _ in schedule]
+    batches = len(schedule) // samples_per_pack
     per_rank = []
     for rank, path in sorted(traces.items()):
         records = []
         with path.open(encoding="utf-8") as stream:
             for slot, line in enumerate(stream):
-                if slot >= len(schedule):
-                    raise ValueError(f"{path}: contains more than {len(schedule)} microbatches")
+                if slot >= batches:
+                    raise ValueError(f"{path}: contains more than {batches} microbatches")
                 try:
                     record = json.loads(line)
-                    _validate_batch(record, rank, slot, schedule[slot], ga, coverage)
-                    key = record["key"]
-                    if key in window_keys[slot]:
-                        raise ValueError("duplicate window key across ranks in the same slot")
-                    window_keys[slot].add(key)
+                    start = slot * samples_per_pack
+                    samples = _validate_batch(record, rank, slot, schedule[start:start + samples_per_pack],
+                                              ga, coverage)
+                    for sample_slot, sample in enumerate(samples, start=start):
+                        key = sample["key"]
+                        if key in window_keys[sample_slot]:
+                            raise ValueError("duplicate window key across ranks in the same slot")
+                        window_keys[sample_slot].add(key)
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"{path}:{slot + 1}: {exc}") from exc
                 records.append(record)
-        if len(records) != len(schedule):
-            raise ValueError(f"{path}: expected {len(schedule)} microbatches, found {len(records)}")
+        if len(records) != batches:
+            raise ValueError(f"{path}: expected {batches} microbatches, found {len(records)}")
         per_rank.append(records)
     return per_rank
 
 
-def _summarize(records, slots, dp_size, local_ce):
-    skips = Counter(skip["reason"] for record in records for skip in record["skips"])
-    answers = sum(record["supervised_tokens"] for record in records)
-    physical = sum(record["sequence_length"] for record in records)
+def _summarize(records, slots, local_ce, *, microbatches):
+    samples = [sample for record in records for sample in record.get("samples", [record])]
+    skips = Counter(skip["reason"] for sample in samples for skip in sample["skips"])
+    answers = sum(sample["supervised_tokens"] for sample in samples)
+    real = sum(sample["sequence_length"] for sample in samples)
+    padding = sum(record.get("padding_tokens", 0) for record in records)
+    physical = real + padding
     loss_sum = math.fsum(record["local_loss_sum"] for record in records) if local_ce else None
     return {
         "scheduled_slots": slots,
-        "scheduled_microbatches": slots * dp_size,
-        "observed_candidate_attempts": len(records) + skips.total(),
+        "scheduled_microbatches": microbatches,
+        "observed_candidate_attempts": len(samples) + skips.total(),
         "skipped_candidates": skips.total(),
         "skip_reasons": dict(sorted(skips.items())),
-        "delivered_and_committed_questions": len(records),
-        "action_rows": sum(record["action_rows"] for record in records),
-        "action_scalars": sum(record["action_scalars"] for record in records),
-        "state_absent_questions": sum(record["state_dims"] == 0 for record in records),
+        "delivered_and_committed_questions": len(samples),
+        "action_rows": sum(sample["action_rows"] for sample in samples),
+        "action_scalars": sum(sample["action_scalars"] for sample in samples),
+        "state_absent_questions": sum(sample["state_dims"] == 0 for sample in samples),
         "supervised_tokens": answers,
         "physical_tokens": physical,
-        "vision_tokens": sum(record["vision_tokens"] for record in records),
+        "nonpadding_tokens": real,
+        "padding_tokens": padding,
+        "vision_tokens": sum(sample["vision_tokens"] for sample in samples),
         "supervision_fraction": answers / physical if physical else None,
         "local_ce_sum": loss_sum,
         "local_ce_tokens": answers if local_ce else None,
@@ -148,6 +186,8 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     snapshot = json.loads((run / "run_config.json").read_text(encoding="utf-8"))
     settings = snapshot["settings"]
     data, train, parallel = (settings[name] for name in ("data", "train", "parallel"))
+    sft = settings.get("sft", {})
+    samples_per_pack = _int(sft.get("samples_per_pack"), "samples_per_pack", 2) if sft.get("packing") else 1
     mode = data["mode"]
     if mode not in ("coverage", "weighted"):
         raise ValueError("P8 trace audit requires a coverage or weighted run")
@@ -161,10 +201,10 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
         raise ValueError("snapshot has inconsistent ordinary DP, MBS or gradient accumulation")
     steps = _int(train["train_iters"], "train_iters", 1)
     schedule = _source_schedule(data, manifest if manifest is not None else Path(data["manifest_toml"]))
-    if mode == "coverage" and (ga != 1 or steps != len(schedule.ratios)):
+    if mode == "coverage" and (ga != 1 or steps != len(schedule.ratios) or samples_per_pack != 1):
         raise ValueError("coverage requires one optimizer update per source with GA=1")
-    sources = [schedule.source_at(slot) for slot in range(steps * ga)]
-    per_rank = _read_batches(run, sources, dp_size, ga, mode == "coverage")
+    sources = [schedule.source_at(slot) for slot in range(steps * ga * samples_per_pack)]
+    per_rank = _read_batches(run, sources, dp_size, ga, mode == "coverage", samples_per_pack)
     records = [record for rank_records in per_rank for record in rank_records]
     if len({"local_loss_sum" in record for record in records}) != 1:
         raise ValueError("rank-local CE fields are present for only part of the run")
@@ -172,7 +212,8 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     grouped = [[] for _ in schedule.ratios]
     by_step = [[] for _ in range(steps)]
     for record in records:
-        grouped[record["source"]].append(record)
+        for sample in record.get("samples", [record]):
+            grouped[sample["source"]].append(sample)
         by_step[record["iteration"] - 1].append(record)
     ce_gaps = []
     for step, microbatches in enumerate(by_step, start=1):
@@ -195,9 +236,11 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
         "observed_sources": sorted(counts),
         "source_by_slot": sources,
         "rank_local_ce_available": local_ce,
+        "samples_per_microbatch": samples_per_pack,
         "max_reconstructed_step_ce_abs_error": max(ce_gaps, default=None),
-        "totals": _summarize(records, len(sources), dp_size, local_ce),
-        "per_source": {str(source): _summarize(rows, counts[source], dp_size, local_ce)
+        "totals": _summarize(records, len(sources), local_ce, microbatches=steps * ga * dp_size),
+        "per_source": {str(source): _summarize(rows, counts[source], local_ce and samples_per_pack == 1,
+                                              microbatches=counts[source] * dp_size if samples_per_pack == 1 else None)
                        for source, rows in enumerate(grouped)},
     }
     if mode == "coverage":

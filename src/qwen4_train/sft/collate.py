@@ -1,12 +1,13 @@
-"""Single-pair CPU batch with one next-token shift."""
+"""Align next-token supervision and assemble native multimodal microbatches."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .action_text import CHAT_END_ID
-from .conversation import EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, SequenceLengths
+from .conversation import EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, PAD_ID, SequenceLengths
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -20,6 +21,12 @@ class TokenBatch:
     pixel_values: Tensor
     image_grid_thw: Tensor
     lengths: SequenceLengths
+    # Empty in the single-sequence path. In THD, any padding forms its own segment.
+    segment_lengths: tuple[int, ...] = ()
+
+    @property
+    def padding_tokens(self) -> int:
+        return self.input_ids.shape[1] - self.lengths.physical
 
     def as_dict(self) -> dict[str, Tensor]:
         return {
@@ -62,4 +69,43 @@ def collate_one(encoded: EncodedSFT) -> TokenBatch:
         encoded.pixel_values,
         encoded.image_grid_thw,
         lengths,
+    )
+
+
+def collate_microbatch(batches: Sequence[TokenBatch], *, padding_length: int | None = None) -> TokenBatch:
+    """Concatenate independently shifted samples and append only trailing padding."""
+    import torch
+
+    if not batches or any(
+        batch.segment_lengths or batch.padding_tokens or batch.input_ids.shape != (1, batch.lengths.physical)
+        for batch in batches
+    ):
+        raise ValueError("Microbatch collation expects unpadded, independently shifted samples")
+    lengths = SequenceLengths(
+        sum(batch.lengths.prompt for batch in batches),
+        sum(batch.lengths.answer for batch in batches),
+        sum(batch.lengths.image for batch in batches),
+        sum(batch.lengths.physical for batch in batches),
+    )
+    pad = 0 if padding_length is None else padding_length - lengths.physical
+    if pad < 0:
+        raise ValueError("The full microbatch exceeds its fixed padding length")
+    if len(batches) == 1 and not pad:
+        return batches[0]
+
+    input_ids = torch.cat([batch.input_ids for batch in batches], dim=1)
+    labels = torch.cat([batch.labels for batch in batches], dim=1)
+    loss_mask = torch.cat([batch.loss_mask for batch in batches], dim=1)
+    if pad:
+        input_ids = torch.nn.functional.pad(input_ids, (0, pad), value=PAD_ID)
+        labels = torch.nn.functional.pad(labels, (0, pad))
+        loss_mask = torch.nn.functional.pad(loss_mask, (0, pad))
+    segments = tuple(batch.lengths.physical for batch in batches) if len(batches) > 1 else ()
+    if segments and pad:
+        segments += (pad,)
+    return TokenBatch(
+        input_ids, labels, loss_mask,
+        torch.cat([batch.pixel_values for batch in batches]),
+        torch.cat([batch.image_grid_thw for batch in batches]),
+        lengths, segments,
     )

@@ -121,6 +121,37 @@ def test_prefetch_and_restart_produce_same_first_300_slots():
         restarted.close()
 
 
+def test_packs_commit_every_sample_cursor_and_resume_prefetch_in_slot_order():
+    def pack(samples):
+        return tuple(sample.batch for sample in samples), {}
+
+    def consume_packs(instance, first, last):
+        rows = []
+        for step in range(first, last + 1):
+            for _ in range(3):
+                assert len(next(instance)) == 2
+            rows.extend(item.to_record() for item in instance.commit_update(step))
+        return rows
+
+    baseline = loader(samples_per_microbatch=2, collate=pack)
+    expected = consume_packs(baseline, 1, 5)
+    assert [record["global_id"] for record in expected] == list(range(15))
+    assert [sample["global_id"] for record in expected for sample in record["samples"]] == list(range(30))
+    baseline.close()
+
+    before = loader(samples_per_microbatch=2, collate=pack, physical_workers=4, prefetch_limit=8)
+    first = consume_packs(before, 1, 3)
+    state = before.save_state()
+    assert state["committed_global_id"] == 8
+    assert state["skip_watermark"] == sum(len(sample["skips"]) for row in first for sample in row["samples"])
+    before.close()
+
+    resumed = loader(samples_per_microbatch=2, collate=pack)
+    resumed.restore_state(state)
+    assert first + consume_packs(resumed, 4, 5) == expected
+    resumed.close()
+
+
 def test_commit_requires_exactly_one_successful_ga():
     instance = loader()
     next(instance)

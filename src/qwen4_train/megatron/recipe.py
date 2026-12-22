@@ -56,7 +56,7 @@ def build_recipe(
     ):
         raise ValueError("Bridge did not select the pinned full Qwen4-35B-A3B architecture")
     cfg.model = model
-    cfg.model.seq_length = settings.sft.max_sequence_length
+    cfg.model.seq_length = settings.sft.sequence_length
     cfg.model.pre_wrap_hooks = [*cfg.model.pre_wrap_hooks, keep_last_block]
     transformer.bf16 = True
     transformer.params_dtype = torch.bfloat16
@@ -67,7 +67,7 @@ def build_recipe(
     transformer.expert_model_parallel_size = settings.parallel.ep
     transformer.expert_tensor_parallel_size = settings.parallel.etp
     transformer.sequence_parallel = False
-    transformer.variable_seq_lengths = True
+    transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
     transformer.ple_freeze_ngram_embeddings = True
     transformer.ple_embedding_sharding = "ep"
     transformer.calculate_per_token_loss = True
