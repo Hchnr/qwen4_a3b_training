@@ -40,7 +40,10 @@ def _run_snapshot(settings, world_size: int) -> dict:
     package = Path(__file__).resolve().parent
     sources = [(str(path.relative_to(package)), sha256_file(path)) for path in sorted(package.rglob("*.py"))]
     packages = {}
-    for name in ("torch", "transformer-engine", "transformers", "numpy", "pyarrow", "av", "tiktoken", "xgrammar"):
+    for name in (
+        "torch", "transformer-engine", "transformers", "numpy", "pyarrow", "av", "tiktoken", "xgrammar",
+        "triton", "flash-linear-attention", "fla-core", "tilelang", "apache-tvm-ffi",
+    ):
         try:
             packages[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -50,6 +53,7 @@ def _run_snapshot(settings, world_size: int) -> dict:
         "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
         "world_size": world_size, "gradient_accumulation": settings.gradient_accumulation(world_size),
         "megatron_revision": MEGATRON_REVISION, "packages": packages,
+        "fla_tilelang": os.environ.get("FLA_TILELANG"),
         "code_sha256": hashlib.sha256(json.dumps(sources).encode()).hexdigest(),
     }
 

@@ -105,6 +105,8 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 `configs/run/full_sft8.toml` 通过原生 Megatron DDP + EP8 运行全参 Action58 SFT。AdamW 的 FP32 主权重和状态放在 CPU，语言和视觉 block 在反向时逐层重计算。每个微批打包两条独立问答，补齐到 4,096 个位置，并通过 Inductor 编译模型入口。关闭 `sft.fixed_length_padding` 可保留变长 packing。完整更新范围和验证见 [v3 增量报告](plans/v0.0.1_kickoff/report_v3_1223.md)。
 
+在锁定的 H100 镜像上，FLA 使用 `env/training-constraints.txt` 中的 TileLang 执行 GDN 的 gated backward。训练环境需能调用 CUDA 工具包的 `nvcc`。
+
 ```bash
 torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
   --config configs/run/full_sft8.toml --init "$INIT" --out "$OUT/full-sft8"
