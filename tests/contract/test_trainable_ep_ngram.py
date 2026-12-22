@@ -27,9 +27,11 @@ def _run_distributed():
     try:
         rank = dist.get_rank()
         weights = torch.arange(24, dtype=torch.float32).view(8, 3) / 10
+        observed_rows = []
         embedding = SimpleNamespace(
             ep_group=dist.group.WORLD, ep_size=2, local_num_embeddings=4, embedding_dim=3,
             weight=torch.nn.Parameter(weights[4 * rank:4 * (rank + 1)].clone()),
+            _observe_training_rows=lambda rows: observed_rows.append(rows.tolist()),
         )
         # Rank 0 receives no requests in the first microbatch. The second includes repeats and both owners.
         batches = [
@@ -43,6 +45,9 @@ def _run_distributed():
             (actual.square().sum() * (rank + 1)).backward()
             sum(reference[ids].square().sum() * (owner + 1)
                 for owner, ids in enumerate(request_by_rank)).backward()
+            expected = [row % 4 for ids in request_by_rank for row in ids.flatten().tolist()
+                        if row // 4 == rank]
+            assert observed_rows[-1] == expected
         torch.testing.assert_close(embedding.weight.grad, reference.grad[4 * rank:4 * (rank + 1)])
         torch.optim.AdamW([embedding.weight], lr=0.1).step()
         torch.optim.AdamW([reference], lr=0.1).step()

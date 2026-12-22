@@ -23,6 +23,77 @@ def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return flat[::max(1, flat.numel() // 256)][:256].to(device="cpu", dtype=torch.float32, copy=True)
 
 
+class _EngramRowsProbe:
+    """Compare requested owner rows in the optimizer's authoritative weight."""
+
+    def __init__(self, name, parameter, optimizer):
+        self.name = name
+        self.parameter = parameter
+        self.weight = parameter
+        self.start = 0
+        for opt in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            owner = getattr(opt, "model_param_group_index_map", {}).get(parameter)
+            if owner is None:
+                continue
+            group, index = owner
+            shard = opt.optimizer.param_groups[group]["params"][index]
+            master = getattr(opt.optimizer, "param_to_inner_param", {}).get(shard)
+            if master is not None and master.dtype == torch.float32:
+                self.weight = master
+                self.start, end = opt._local_param_range(parameter)
+                if self.weight.numel() != end - self.start:
+                    raise RuntimeError("Engram master weight does not match its local optimizer range")
+            break
+        self.reset()
+
+    def reset(self):
+        self.indices = self.before = None
+        self.sampled_rows = 0
+
+    @torch.no_grad()
+    def observe_rows(self, rows):
+        if self.indices is not None or not rows.numel() or is_activation_recomputing():
+            return
+        width = self.parameter.shape[1]
+        samples = rows[::max(1, rows.numel() // 64)][:64].to(self.weight.device).unique()
+        indices = (samples[:, None] * width + torch.arange(width, device=samples.device)).flatten()
+        in_shard = (indices >= self.start) & (indices < self.start + self.weight.numel())
+        indices = indices[in_shard]
+        if indices.numel():
+            self.indices = indices
+            self.sampled_rows = int((indices // width).unique().numel())
+            self.before = self.weight.flatten()[indices - self.start].to(device="cpu", dtype=torch.float32)
+
+    @torch.no_grad()
+    def result(self):
+        current = torch.empty(0, device="cpu", dtype=torch.float32)
+        changed = 0
+        changed_with_grad = None
+        grad_max = None
+        digest = hashlib.sha256()
+        if self.indices is not None:
+            current = self.weight.flatten()[self.indices - self.start].to(device="cpu", dtype=torch.float32)
+            updated = current != self.before
+            changed = int(torch.count_nonzero(updated))
+            digest.update(self.indices.cpu().numpy().tobytes())
+            grad = getattr(self.parameter, "main_grad", self.parameter.grad)
+            if grad is not None:
+                sampled_grad = grad.flatten()[self.indices.to(grad.device)].to(device="cpu", dtype=torch.float32)
+                grad_max = float(sampled_grad.abs().max())
+                changed_with_grad = int(torch.count_nonzero(updated & sampled_grad.ne(0)))
+        digest.update(current.numpy().tobytes())
+        return {
+            "name": self.name,
+            "changed_values": changed,
+            "sampled_values": current.numel(),
+            "sampled_rows": self.sampled_rows,
+            "sample_sha256": digest.hexdigest(),
+            "grad_max_abs": grad_max,
+            "changed_values_with_grad": changed_with_grad,
+            "weight_source": "fp32_master" if self.weight is not self.parameter else "model",
+        }
+
+
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
                  router_metrics_interval: int = 0):
@@ -40,6 +111,7 @@ class ActionTrainCallback(Callback):
         self._router_topk = {}
         self._router_counts = {}
         self._observe_routers = False
+        self._engram = None
 
     def on_train_start(self, context):
         loader = self.runtime.loader
@@ -69,6 +141,11 @@ class ActionTrainCallback(Callback):
         audit.write_text(json.dumps(parameter_counts, indent=2) + "\n")
         if hasattr(model, "vision_model"):
             model.vision_model.register_forward_pre_hook(self._observe_vision)
+        for name, parameter in model_params:
+            if parameter.requires_grad and name.endswith(".ngram_embedding.weight"):
+                self._engram = _EngramRowsProbe(name, parameter, context.optimizer)
+                model.get_submodule(name.removesuffix(".weight"))._observe_training_rows = self._engram.observe_rows
+                break
         probes = {
             "attention": lambda name, p: p.requires_grad and ".self_attention." in name,
             "expert": lambda name, p: p.requires_grad and ".mlp.experts." in name,
@@ -76,7 +153,6 @@ class ActionTrainCallback(Callback):
             "last_attention": lambda name, p: p.requires_grad and ".layers.39.self_attention." in name,
             "input_embedding": lambda name, p: p.requires_grad and ".word_embeddings." in name,
             "language_head": lambda name, p: p.requires_grad and ".output_layer." in name,
-            "engram": lambda name, p: p.requires_grad and ".ngram_embedding.weight" in name,
             "vision": lambda name, p: p.requires_grad and name.startswith("vision_model."),
             "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
         }
@@ -163,6 +239,8 @@ class ActionTrainCallback(Callback):
     def on_train_step_start(self, context):
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
         self.vision_forwards = 0
+        if self._engram is not None:
+            self._engram.reset()
         if self.loss_reports is not None:
             self.loss_reports.clear()
         if self.router_metrics_interval:
@@ -195,6 +273,8 @@ class ActionTrainCallback(Callback):
                 "grad_max_abs": float(grad_sample.abs().max()) if grad_sample is not None and grad_sample.numel() else None,
             }
             self.param_probes[group] = (name, parameter, current)
+        if self._engram is not None:
+            observations["engram"] = self._engram.result()
         if observations.get("frozen_vision", {}).get("changed_values", 0):
             loader.abort()
             raise RuntimeError("Frozen vision parameters changed during the optimizer update")

@@ -31,6 +31,40 @@ def _loader():
     )
 
 
+def test_engram_probe_uses_owned_requested_rows_and_fp32_master():
+    import torch
+    from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
+
+    from qwen4_train.megatron.callbacks import _EngramRowsProbe
+
+    embedding = torch.nn.Parameter(torch.ones(4, 2, dtype=torch.bfloat16))
+    embedding.main_grad = torch.zeros(4, 2)
+    shard = embedding.detach().flatten()[4:]
+    master = shard.float()
+    optimizer = SimpleNamespace(
+        model_param_group_index_map={embedding: (0, 0)},
+        optimizer=SimpleNamespace(param_groups=[{"params": [shard]}], param_to_inner_param={shard: master}),
+        _local_param_range=lambda _: (4, 8),
+    )
+    probe = _EngramRowsProbe("ngram_embedding.weight", embedding, optimizer)
+    probe.observe_rows(torch.tensor([0, 1]))
+    with activation_recompute_context():
+        probe.observe_rows(torch.tensor([2]))
+    assert probe.result()["sampled_values"] == 0
+
+    probe.observe_rows(torch.tensor([0, 2, 3, 3]))
+    master[:2] += 0.0001
+    embedding.main_grad[2, 0] = 0.25
+    report = probe.result()
+    assert report["sampled_rows"] == 2 and report["sampled_values"] == 4
+    assert report["grad_max_abs"] == 0.25
+    assert report["changed_values"] == 2 and report["changed_values_with_grad"] == 1
+    assert report["weight_source"] == "fp32_master"
+    assert torch.all(embedding == 1)
+    probe.reset()
+    assert probe.result()["sampled_values"] == 0
+
+
 def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(tmp_path, monkeypatch):
     import torch
     from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context

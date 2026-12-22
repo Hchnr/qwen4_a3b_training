@@ -13,7 +13,10 @@ from torch.nn import functional as F
 def trainable_lookup(self, row_ids):
     """Fetch owner-local rows and return their gradients to those same owners."""
     rows = row_ids.reshape(-1)
+    observe_rows = getattr(self, "_observe_training_rows", None)
     if self.ep_size == 1:
+        if observe_rows is not None:
+            observe_rows(rows)
         return F.embedding(row_ids, self.weight)
 
     # Hashing upstream produces valid global row IDs on the lookup device.
@@ -27,6 +30,8 @@ def trainable_lookup(self, row_ids):
 
     local_rows = requests.new_empty(sum(receive_splits))
     dist.all_to_all_single(local_rows, requests, receive_splits, send_splits, group=self.ep_group)
+    if observe_rows is not None:
+        observe_rows(local_rows)
     local_values = F.embedding(local_rows, self.weight)
     returned = all_to_all_single(
         local_values.new_empty((rows.numel(), self.embedding_dim)),

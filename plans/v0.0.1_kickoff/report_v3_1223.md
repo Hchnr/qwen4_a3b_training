@@ -12,7 +12,8 @@
 
 ## 验证状态
 
-- CPU 项目测试通过 **128 项**，跳过 3 项可选 Megatron 契约。锁定的 Megatron 环境另跑 **6 项**测试，覆盖逐目标 token 损失归约、激活重计算和 Inductor。两进程 Gloo 对照验证 Engram 重复 ID、空接收及不等长请求，查表、梯度和 AdamW 更新与未分片参考一致。独立试验恢复了 Engram 行分片与 AdamW 状态，第二次更新逐位一致。
+- 按目标 EP8 拓扑在 8 个 CPU/Gloo rank 上用 meta 张量构造原生模型。核对了 **55,951,527,280** 个可训练参数与优化器分组逐一对应，Engram 行分片全部进入专家参数组，语言和视觉的重计算及模型入口 compile 均已接线。 [逐 rank 结果](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft-meta-ep8.uc2oBv/optimizer-summary.json)
+- CPU 项目测试通过 **128 项**，锁定的 Megatron 环境另通过 **7 项**契约测试，覆盖逐目标 token 损失归约、激活重计算和 Inductor。两进程 Gloo 对照验证 Engram 重复 ID、空接收及不等长请求，查表、梯度和 AdamW 更新与未分片参考一致。独立试验恢复了 Engram 行分片与 AdamW 状态，第二次更新逐位一致。运行日志现在从本步实际查表行抽样，检查同一位置的梯度和 FP32 主权重变化。
 - 真实 Action58 CPU 对照跑通 2 个固定长度 pack、共 4 条问答。图像与网格、逐 token 标签和掩码、原生 mRoPE 及 PLE 的位置与逐条输入一致。QSA 确认每段可走稠密注意力。数据游标恢复后的下一批轨迹一致。 [对照结果](../../../../tmp/qwen4-kickoff-v0.0.1/packing-cpu-r1/result-v2.json)
 - **八卡全模型验证待跑。** 当前节点八张 H100 均被占用。全参更新、GPU 断点恢复、稳态吞吐和 MFU 仍需实测。v2 的 **1.56%–1.57%** 对应当时的末层解冻。
 
