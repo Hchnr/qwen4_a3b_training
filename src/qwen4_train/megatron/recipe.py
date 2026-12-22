@@ -113,6 +113,9 @@ def build_recipe(
         cfg.optimizer.use_precision_aware_optimizer = True
         cfg.optimizer.optimizer_cpu_offload = True
         cfg.optimizer.optimizer_offload_fraction = 1.0
+        # Return unused activation-cache blocks before the CPU update, so
+        # NCCL can allocate its device buffers outside PyTorch's allocator.
+        cfg.train.empty_unused_memory_level = 1
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
