@@ -24,7 +24,7 @@ def test_multimodal_pack_preserves_shifted_targets_grid_order_and_padding_bounda
     lengths = (first.lengths.physical, second.lengths.physical)
     total = sum(lengths)
     packed = collate_microbatch((first, second), padding_length=total + 3)
-    assert packed.segment_lengths == (*lengths, 3)
+    assert packed.segment_lengths == (*lengths, 2, 1)
     assert packed.padding_tokens == 3
     assert (packed.lengths.physical, packed.lengths.answer, packed.lengths.image) == (total, 4, 3)
     assert packed.image_grid_thw.tolist() == [[1, 2, 2], [1, 4, 2]]
@@ -42,5 +42,7 @@ def test_multimodal_pack_preserves_shifted_targets_grid_order_and_padding_bounda
     assert pad_only.padding_tokens == lengths[1]
     assert pad_only.labels[pad_only.loss_mask.bool()].tolist() == [40, CHAT_END_ID]
     assert collate_microbatch((first, second)).segment_lengths == lengths
+    short_inputs = collate_microbatch((first, second), padding_length=4096)
+    assert max(short_inputs.segment_lengths) <= 2048
     with pytest.raises(ValueError, match="exceeds"):
         collate_microbatch((first, second), padding_length=total - 1)

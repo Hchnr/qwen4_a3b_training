@@ -101,7 +101,7 @@ def test_audit_counts_packed_source_slots_and_padding_separately(tmp_path):
                 samples.append(sample)
             record.update(
                 source=samples[0]["source"], samples=samples, num_questions=2, padding_tokens=2,
-                physical_sequence_length=12, segment_lengths=[5, 5, 2],
+                physical_sequence_length=12, segment_lengths=[5, 5, 1, 1],
                 grid=samples[0]["grid"] + samples[1]["grid"],
             )
             for field in ("supervised_tokens", "local_loss_sum", "local_loss_tokens", "sequence_length",

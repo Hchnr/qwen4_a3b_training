@@ -177,7 +177,10 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1):
                     ):
                         raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
                     lengths = [_integer(row["sequence_length"], "packed sample length", 1) for row in samples]
-                    if (sample.get("segment_lengths") != lengths + ([padding] if padding else [])
+                    segments = sample.get("segment_lengths")
+                    if (not isinstance(segments, list) or segments[:questions] != lengths
+                            or sum(_integer(length, "padding segment length", 1)
+                                   for length in segments[questions:]) != padding
                             or sum(lengths) != sequence
                             or any(sample[field] != sum(_integer(row[field], field, 1) for row in samples)
                                    for field in ("supervised_tokens", "vision_tokens"))):

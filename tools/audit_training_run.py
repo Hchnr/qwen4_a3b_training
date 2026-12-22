@@ -102,8 +102,10 @@ def _validate_batch(record, rank, slot, sources, ga, coverage):
                 raise ValueError(f"packed {field} differs from the individual samples")
         if record["grid"] != [grid for sample in samples for grid in sample["grid"]]:
             raise ValueError("packed grids differ from the individual samples")
-        segments = [sample["sequence_length"] for sample in samples] + ([pad] if pad else [])
-        if record["segment_lengths"] != segments:
+        segments = record["segment_lengths"]
+        sample_lengths = [sample["sequence_length"] for sample in samples]
+        if (not isinstance(segments, list) or segments[:len(samples)] != sample_lengths
+                or sum(_int(length, "padding segment length", 1) for length in segments[len(samples):]) != pad):
             raise ValueError("packed sequence boundaries differ from the sample and padding lengths")
     elif samples is not None or record.get("num_questions", 1) != 1:
         raise ValueError("unexpected packing in a single-sample run")

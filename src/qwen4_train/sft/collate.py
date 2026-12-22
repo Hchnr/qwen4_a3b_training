@@ -21,7 +21,7 @@ class TokenBatch:
     pixel_values: Tensor
     image_grid_thw: Tensor
     lengths: SequenceLengths
-    # Empty in the single-sequence path. In THD, any padding forms its own segment.
+    # Empty in the single-sequence path. In THD, padding has separate short segments.
     segment_lengths: tuple[int, ...] = ()
 
     @property
@@ -102,7 +102,11 @@ def collate_microbatch(batches: Sequence[TokenBatch], *, padding_length: int | N
         loss_mask = torch.nn.functional.pad(loss_mask, (0, pad))
     segments = tuple(batch.lengths.physical for batch in batches) if len(batches) > 1 else ()
     if segments and pad:
-        segments += (pad,)
+        # No padding segment should exceed the per-sample input budget and
+        # force sparse QSA attention for an otherwise short multimodal pack.
+        count = min(len(segments), pad)
+        width, extra = divmod(pad, count)
+        segments += (width + 1,) * extra + (width,) * (count - extra)
     return TokenBatch(
         input_ids, labels, loss_mask,
         torch.cat([batch.pixel_values for batch in batches]),
