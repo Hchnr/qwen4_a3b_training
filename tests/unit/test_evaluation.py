@@ -53,6 +53,7 @@ def test_unquantized_and_physical_error_report_only_matching_dimensions():
 def test_offline_hf_loading_disables_hub_kernels(monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
+    qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
     config = SimpleNamespace(
         model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"],
         vision_config=object(), text_config=SimpleNamespace(num_mtp_layers=1),
@@ -69,8 +70,8 @@ def test_offline_hf_loading_disables_hub_kernels(monkeypatch, tmp_path):
         assert kwargs["dtype"] == torch.bfloat16
         return model, {}
 
-    monkeypatch.setattr(transformers, "Qwen4MoeForConditionalGeneration",
-                        SimpleNamespace(from_pretrained=load_checkpoint), raising=False)
+    monkeypatch.setattr(qwen4.Qwen4MoeForConditionalGeneration, "from_pretrained",
+                        staticmethod(load_checkpoint))
 
     generator = HFGenerator.from_pretrained(tmp_path, reference=tmp_path, processor=object())
 

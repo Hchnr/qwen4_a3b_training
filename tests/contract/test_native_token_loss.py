@@ -56,7 +56,7 @@ def _run_distributed():
         mask = torch.arange(7) >= (5 - rank - slot)
         return SimpleNamespace(input_ids=tokens[None, :], labels=labels[None, :], loss_mask=mask[None, :].float(),
                                pixel_values=torch.full((4, 8), (rank + slot) / 8),
-                               image_grid_thw=torch.tensor([[1, 2, 2]]))
+                               image_grid_thw=torch.tensor([[1, 2, 2]]), segment_lengths=())
 
     dist.init_process_group("gloo")
     try:
