@@ -72,6 +72,7 @@ def test_inductor_keeps_viewless_storage_rebinding_eager():
                     reason="requires the pinned Megatron checkout")
 def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     import torch
+    from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
     from torch._inductor import lowering
 
     from qwen4_train.megatron.compile import megatron_compiler_boundaries
@@ -81,10 +82,13 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
 
     searchsorted = torch.ops.aten.searchsorted.Tensor
     original = lowering.lowerings[searchsorted]
+    original_gdn = GatedDeltaNet.pre_gated_delta_rule
     offsets = torch.tensor([0, 4, 7, 12], dtype=torch.int32)
     tokens = torch.arange(12)
     with megatron_compiler_boundaries():
         assert lowering.lowerings[searchsorted] is not original
+        assert GatedDeltaNet.pre_gated_delta_rule is not original_gdn
         compiled = torch.compile(positions, dynamic=True, fullgraph=True)
         torch.testing.assert_close(compiled(offsets, tokens), positions(offsets, tokens))
     assert lowering.lowerings[searchsorted] is original
+    assert GatedDeltaNet.pre_gated_delta_rule is original_gdn

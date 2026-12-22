@@ -8,6 +8,7 @@ from unittest.mock import patch
 def megatron_compiler_boundaries():
     import torch
     from megatron.core import utils
+    from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
     from torch._inductor import lowering
 
     # Megatron creates a rank-1 temporary, then rebinds .data to the input view.
@@ -20,6 +21,10 @@ def megatron_compiler_boundaries():
         patch.object(utils, "_kernel_make_viewless_tensor",
                      torch.compiler.disable(utils._kernel_make_viewless_tensor)),
         patch.dict(lowering.lowerings, {searchsorted: native_searchsorted}),
+        # Resuming a traced frame after FLA's convolution misbinds the
+        # receiver of Megatron's nested JIT-compiled input preparation.
+        patch.object(GatedDeltaNet, "pre_gated_delta_rule",
+                     torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
     ):
         yield
 
