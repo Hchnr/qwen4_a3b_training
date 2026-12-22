@@ -83,13 +83,18 @@ def test_audit_coverage_exposes_each_rank_and_preserves_legacy_ce_availability(t
     assert [row["rank"] for row in report["coverage_matrix"][1]["ranks"]] == [0, 1]
 
 
-def test_audit_counts_packed_source_slots_and_padding_separately(tmp_path):
+@pytest.mark.parametrize("mode", ["weighted", "fixed"])
+def test_audit_counts_packed_source_slots_and_padding_separately(tmp_path, mode):
     _run(tmp_path, "weighted")
     snapshot_path = tmp_path / "run_config.json"
     snapshot = json.loads(snapshot_path.read_text())
-    snapshot["settings"]["sft"] = {"packing": True, "samples_per_pack": 2}
+    snapshot["settings"]["sft"] = {
+        "packing": True, "samples_per_pack": 2, "max_sequence_length": 6, "fixed_length_padding": True,
+    }
+    fixed_sources = [1, 0] if mode == "fixed" else []
+    snapshot["settings"]["data"].update(mode=mode, fixed_sources=fixed_sources)
     snapshot_path.write_text(json.dumps(snapshot))
-    schedule = SourceSchedule([4, 2], seed=42, mode="weighted")
+    schedule = SourceSchedule([4, 2], seed=42, mode=mode, fixed_sources=fixed_sources)
     for rank in range(2):
         trace_path = tmp_path / "trace" / f"dp_rank_{rank:05}.jsonl"
         rows = [json.loads(line) for line in trace_path.read_text().splitlines()]
@@ -117,6 +122,13 @@ def test_audit_counts_packed_source_slots_and_padding_separately(tmp_path):
     assert report["totals"]["padding_tokens"] == 16
     assert report["max_reconstructed_step_ce_abs_error"] == 0
     assert all(source["answer_ce"] is None for source in report["per_source"].values())
+    if mode == "fixed":
+        assert report["source_by_slot"] == [1, 0] * 4
+
+    rows[0].update(physical_sequence_length=11, padding_tokens=1, segment_lengths=[5, 5, 1])
+    _write_trace(tmp_path, rank, rows)
+    with pytest.raises(ValueError, match="configured fixed length"):
+        audit_training_run(tmp_path)
 
 
 @pytest.mark.parametrize("damage, error", [

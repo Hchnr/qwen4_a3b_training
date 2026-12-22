@@ -1,4 +1,4 @@
-"""Audit completed P8 coverage or weighted traces without training dependencies."""
+"""Audit completed Action58 traces without training dependencies."""
 
 import argparse
 import hashlib
@@ -9,6 +9,7 @@ import tomllib
 from collections import Counter
 from pathlib import Path
 
+from qwen4_train.config import SFTSettings
 from qwen4_train.data.schedule import SourceSchedule
 
 
@@ -29,7 +30,7 @@ def _nonnegative(value, field):
 
 
 def _source_schedule(data, manifest):
-    # A byte-identical copy of the recipe suffices for replaying its weighted slots.
+    # A byte-identical copy of the recipe suffices for replaying its source slots.
     contents = manifest.read_bytes()
     if hashlib.sha256(contents).hexdigest() != data["manifest_sha256"]:
         raise ValueError("manifest TOML SHA-256 differs from the training snapshot")
@@ -41,7 +42,7 @@ def _source_schedule(data, manifest):
     ratios = [_int(ratio, "source ratio", 1) for _, ratio in pairs]
     if len(ratios) != data["expected_sources"] or sum(ratios) != data["expected_ratio_sum"]:
         raise ValueError("manifest source count or ratio total differs from the training snapshot")
-    return SourceSchedule(ratios, seed=data["seed"], mode=data["mode"])
+    return SourceSchedule(ratios, seed=data["seed"], mode=data["mode"], fixed_sources=data.get("fixed_sources", ()))
 
 
 def _validate_sample(record, rank, slot, source):
@@ -74,7 +75,7 @@ def _validate_sample(record, rank, slot, source):
         raise ValueError("skip records require a reason")
 
 
-def _validate_batch(record, rank, slot, sources, ga, coverage):
+def _validate_batch(record, rank, slot, sources, ga, coverage, sft):
     first_sample = slot * len(sources)
     _validate_sample(record, rank, slot, sources[0])
     iteration = slot // ga + 1
@@ -89,8 +90,15 @@ def _validate_batch(record, rank, slot, sources, ga, coverage):
     samples = record.get("samples")
     pad = _int(record.get("padding_tokens", 0), "padding_tokens")
     real = record["sequence_length"]
-    if record.get("physical_sequence_length", real) != real + pad:
+    physical = _int(record.get("physical_sequence_length", real), "physical_sequence_length", 1)
+    if physical != real + pad:
         raise ValueError("physical sequence length differs from real tokens plus padding")
+    if sft.fixed_length_padding and physical != sft.sequence_length:
+        raise ValueError("physical sequence length differs from the configured fixed length")
+    if not sft.fixed_length_padding and pad:
+        raise ValueError("padding tokens present with fixed length padding disabled")
+    if real > sft.sequence_length:
+        raise ValueError("real token count exceeds the configured sequence length")
     if len(sources) > 1:
         if not isinstance(samples, list) or len(samples) != len(sources) or record["num_questions"] != len(sources):
             raise ValueError("sample count differs from the configured packing")
@@ -107,6 +115,8 @@ def _validate_batch(record, rank, slot, sources, ga, coverage):
         if (not isinstance(segments, list) or segments[:len(samples)] != sample_lengths
                 or sum(_int(length, "padding segment length", 1) for length in segments[len(samples):]) != pad):
             raise ValueError("packed sequence boundaries differ from the sample and padding lengths")
+        if any(_int(length, "segment length", 1) > sft.max_sequence_length for length in segments):
+            raise ValueError("packed segment exceeds the configured per-sample sequence length")
     elif samples is not None or record.get("num_questions", 1) != 1:
         raise ValueError("unexpected packing in a single-sample run")
     if "local_loss_sum" in record or "local_loss_tokens" in record:
@@ -116,7 +126,7 @@ def _validate_batch(record, rank, slot, sources, ga, coverage):
     return samples if samples is not None else [record]
 
 
-def _read_batches(run, schedule, dp_size, ga, coverage, samples_per_pack):
+def _read_batches(run, schedule, dp_size, ga, coverage, sft):
     traces = {}
     for path in sorted((run / "trace").glob("dp_rank_*.jsonl")):
         match = _TRACE.fullmatch(path.name)
@@ -127,6 +137,7 @@ def _read_batches(run, schedule, dp_size, ga, coverage, samples_per_pack):
         raise ValueError(f"expected DP ranks 0 through {dp_size - 1}, found {sorted(traces)}")
 
     window_keys = [set() for _ in schedule]
+    samples_per_pack = sft.samples_per_microbatch
     batches = len(schedule) // samples_per_pack
     per_rank = []
     for rank, path in sorted(traces.items()):
@@ -139,7 +150,7 @@ def _read_batches(run, schedule, dp_size, ga, coverage, samples_per_pack):
                     record = json.loads(line)
                     start = slot * samples_per_pack
                     samples = _validate_batch(record, rank, slot, schedule[start:start + samples_per_pack],
-                                              ga, coverage)
+                                              ga, coverage, sft)
                     for sample_slot, sample in enumerate(samples, start=start):
                         key = sample["key"]
                         if key in window_keys[sample_slot]:
@@ -188,11 +199,12 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     snapshot = json.loads((run / "run_config.json").read_text(encoding="utf-8"))
     settings = snapshot["settings"]
     data, train, parallel = (settings[name] for name in ("data", "train", "parallel"))
-    sft = settings.get("sft", {})
-    samples_per_pack = _int(sft.get("samples_per_pack"), "samples_per_pack", 2) if sft.get("packing") else 1
+    sft = SFTSettings(**settings.get("sft", {}))
+    if sft.packing:
+        _int(sft.samples_per_pack, "samples_per_pack", 2)
+    _int(sft.max_sequence_length, "max_sequence_length", 1)
+    samples_per_pack = sft.samples_per_microbatch
     mode = data["mode"]
-    if mode not in ("coverage", "weighted"):
-        raise ValueError("P8 trace audit requires a coverage or weighted run")
     world = _int(snapshot["world_size"], "world_size", 1)
     ga = _int(snapshot["gradient_accumulation"], "gradient_accumulation", 1)
     dimensions = math.prod(_int(parallel[name], name, 1) for name in ("tp", "pp", "cp"))
@@ -206,7 +218,7 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     if mode == "coverage" and (ga != 1 or steps != len(schedule.ratios) or samples_per_pack != 1):
         raise ValueError("coverage requires one optimizer update per source with GA=1")
     sources = [schedule.source_at(slot) for slot in range(steps * ga * samples_per_pack)]
-    per_rank = _read_batches(run, sources, dp_size, ga, mode == "coverage", samples_per_pack)
+    per_rank = _read_batches(run, sources, dp_size, ga, mode == "coverage", sft)
     records = [record for rank_records in per_rank for record in rank_records]
     if len({"local_loss_sum" in record for record in records}) != 1:
         raise ValueError("rank-local CE fields are present for only part of the run")
