@@ -28,7 +28,9 @@
 | 1，含冷编译 | 166.56 s | 9,922 | 1,964 | 1.331275 |
 | 2 | 14.40 s | 14,498 | 5,343 | 1.189186 |
 
-八个 rank 每步均观测到语言和视觉 block 反向重放。两步累计每 rank 生成 157–158 张 AOT 图，Engram FP32 主权重中分别有 **17,022** 和 **18,037** 个采样值带非零梯度且发生变化。第 2 步的检查点正在保存。监督吞吐第 2 步为 **371 token/s**，该步仍编译了新图，稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log)
+八个 rank 每步均观测到语言和视觉 block 反向重放。两步累计每 rank 生成 157–158 张 AOT 图，Engram FP32 主权重中分别有 **17,022** 和 **18,037** 个采样值带非零梯度且发生变化。第 2 步保存了约 **730 GiB** 的模型、AdamW 状态和八份数据游标，保存耗时 **185.21 秒**。词嵌入相比初始权重有 **398 行**发生变化。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log) · [词嵌入对照](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/embedding-check.K5sdYb/comparison.json)
+
+第 2 步监督吞吐为 **371 token/s**，峰值显存为 **67.34 GiB**（PyTorch 已分配）。该步仍产生了新编译图，稳态 MFU 未测。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/initial-step-metrics.json)
 
 CPU→GPU 主权重回拷按 64 MiB 临时缓冲分块，单卡 BF16 对照逐位一致。八卡复测开启了反向后释放闲置显存缓存和 `expandable_segments`。 [回拷对照](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/run.log)
 
