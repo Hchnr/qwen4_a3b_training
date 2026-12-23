@@ -67,7 +67,7 @@ PyTorch FSDP2 的 12,288 档双步 trace 审计通过，重建 CE 最大绝对�
 
 TP4 + ZeRO-3 v1 每步处理 2 包。16,384 档第 2 步 GPU fused AdamW 阶段约 0.06 s。20,480 和 21,504 两档均完成两次更新。21,504 档第 2 步为 4.33 s、有效 MFU 19.62%、峰值分配 72.64 GiB。
 
-TP4 的 16,384 档首次开启 dynamic compile 时，GDN 的 gated norm 出现参数绑定错误。修复将 norm 调度留在 eager，语言其余可编译操作保留 dynamic Inductor。锁定版 CPU compile 测试 6 项通过。八卡复测同时开启 packing、固定 padding 和重计算，2 次全参更新及 trace 审计通过，含视觉入口和合并层的非零梯度与更新。同批量 eager 控制组已排队。
+TP4 的 16,384 档首次开启 dynamic compile 时，GDN 的 gated norm 出现参数绑定错误。修复将 norm 调度留在 eager，语言其余可编译操作保留 dynamic Inductor。锁定版 CPU compile 测试 6 项通过。八卡复测同时开启 packing、固定 padding 和重计算，2 次全参更新及 trace 审计通过，含视觉入口和合并层的非零梯度与更新。同拓扑、同包长、同样本的 eager 对照在第 2 步耗时 6.83 s，MFU 9.38%；dynamic compile 为 8.49 s、7.55%。当前基线用 eager。
 
 ## 正确性
 
