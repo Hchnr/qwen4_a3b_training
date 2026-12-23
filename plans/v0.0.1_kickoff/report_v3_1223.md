@@ -14,7 +14,7 @@
 ## 测试条件
 
 - 8 张 H100 SXM 80 GB，BF16，CPU AdamW，开启重计算，关闭检查点写入。每步全局 8 个 packed row。ZeRO-3 每 rank 1 个微批，TP2/4/8 每组分别累积 2/4/8 个微批。
-- 长度对照使用同一 Bridge 初始权重和 3 个固定 Action58 数据源（27、30、52），单样本上限 2,048 token。8K 每组跑 12 步，统计第 5–12 步。上一轮长度复测跑 8 步，统计第 5–8 步。本轮 TP 上限每档跑 5 步，统计第 3–5 步。各次完整测试均零跳步、零 NaN。历史 4K 基线采用 58 源加权抽样，统计第 9–24 步。
+- 长度对照使用同一 Bridge 初始权重，在 Action58 数据源 27、30、52 循环读取各流的首个窗口，单样本上限 2,048 token。8K 每组跑 12 步，统计第 5–12 步。上一轮长度复测跑 8 步，统计第 5–8 步。本轮 TP 上限每档跑 5 步，统计第 3–5 步。各次完整测试均零跳步、零 NaN。历史 4K 基线采用 58 源加权抽样，统计第 9–24 步。
 - 有效 MFU = 主算子有效前反向 FLOP ÷（实测步时 × 8 × 989.4 TFLOP/s），分子按真实文本与视觉网格计算，排除 padding 和重计算。 [H100 规格](https://www.nvidia.com/en-us/data-center/h100/)
 
 ## 性能数据
@@ -35,7 +35,7 @@
 
 - **包长确实影响 MFU。** 单独拉长包，ZeRO-3 从 8K 到 12K 的 MFU 相对提高 **20.2%**，TP2 从 8K 到 16K 提高 **62.3%**。单样本最长仍为 1,470 / 1,431 token，增益来自每次更新包含更多独立样本。
 - **剩余开销。** 两组长包的 rank 0 优化器阶段仍分别占 **7.68 / 7.24 秒**。TP2 增加预取并启用长包优化后，取数从原生 16K 的 **4.67 秒**降到 **0.65 秒**。 [ZeRO-3 计时](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/fsdp-20480-max/phase-summary.json) · [TP2 计时](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/tp-28672-max/phase-summary.json)
-- **显存边界。** ZeRO-3 原生 16K 的 CE 申请 **15.16 GiB** FP32 工作区时 OOM。融合 CE 通过 TP1/TP2 的 loss、梯度和掩码对照。直接尝试的 **22,528 / 32,768** 都通过前向，随后在 FLA 归一化反向调优处 OOM。回退到 **20,480 / 28,672** 后两组跑满 8 步，监督与轨迹审计通过。 [TE 数值对照](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/te-tp1/contract.json) · [TP2 TE 数值对照](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/te-tp2/contract.json) · [ZeRO-3 预设](../../configs/run/full_sft8_megatron_fsdp_ep_long.toml) · [TP2 预设](../../configs/run/full_sft8_tp_ep_long.toml)
+- **ZeRO-3 和 TP2 包长边界。** 原生 CE 在 ZeRO-3 的 16K 档申请 15.16 GiB FP32 工作区时 OOM。启用通过 loss、梯度和掩码对照的融合 CE 后，ZeRO-3 的 **20,480** 和 TP2 的 **28,672** 均跑满 8 步并通过审计。**22,528 / 32,768** 在 FLA 反向调优时 OOM。ZeRO-3 开跑前每卡分配 **39.16 GiB**，低于 TP2 的 **47.06 GiB**。当前 ZeRO-3 配置为 TP1，每卡处理完整的本地包，TP2 则用 SP2 分摊部分序列激活。 [TE 数值对照](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/te-tp1/contract.json) · [TP2 TE 数值对照](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/te-tp2/contract.json) · [ZeRO-3 预设](../../configs/run/full_sft8_megatron_fsdp_ep_long.toml) · [TP2 预设](../../configs/run/full_sft8_tp_ep_long.toml)
 
 - **TP4 包长边界。** **61,440** 跑满 5 步并通过监督与轨迹审计。65,536 在首步梯度同步时 NCCL 的 CUDA 分配失败，69,632 在 FLA 反向调优时 OOM。 [TP4 预设](../../configs/run/full_sft8_tp4_ep_long.toml) · [65,536 日志](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/tp4-65536/train.log) · [69,632 日志](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/tp4-69632/train.log)
 - **PP 容量估计。** 在 8 张卡上，TP4+PP2 对应 EP4。均分 40 层时，Engram 所在首级的 BF16 权重与 FP32 梯度约 **54.6 GiB/卡**，TP8+EP8 约 **41.0 GiB/卡**。调整层数可以平衡常驻显存，但 TP4 的单层激活和词表分片仍比 TP8 大，流水线阶段还需保留在途微批。因此该模型预期 TP8 能取得更大的包长。 [参数分片核对](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/meta-tp8/inventory.json) · [Megatron 并行策略](https://docs.nvidia.com/megatron/parallelism-guide)
