@@ -97,6 +97,32 @@ def test_benchmark_counts_variable_samples_and_contiguous_sample_ids(tmp_path):
         _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
 
 
+def test_benchmark_counts_tp_batches_once_and_memory_on_every_lane(tmp_path):
+    run = tmp_path / "run"
+    _benchmark(run, ep=2, step_ms=(10000, 2000, 4000))
+    config = run / "run_config.json"
+    snapshot = json.loads(config.read_text())
+    snapshot["world_size"] = 4
+    snapshot["settings"]["parallel"]["tp"] = 2
+    config.write_text(json.dumps(snapshot))
+    peer_dir = run / "trace" / "tp_rank_00001"
+    peer_dir.mkdir()
+    for primary in (run / "trace").glob("*.jsonl"):
+        rows = [json.loads(line) for line in primary.read_text().splitlines()]
+        for row in rows:
+            row.update(cuda_peak_allocated=4 * 2**30, cuda_peak_reserved=5 * 2**30)
+        peer = peer_dir / primary.name
+        peer.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result, _, _ = _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+    assert result["all_native_steps"]["questions"] == 12
+    assert result["max_trace_allocated_gib"] == 4 and result["max_trace_reserved_gib"] == 5
+
+    rows[0]["pixels_hash"] = "f" * 64
+    peer.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="TP rank 1 has a different microbatch"):
+        _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+
+
 def test_backend_inclusive_timing_keeps_strategy_speedup_unset(tmp_path):
     baseline = _benchmark(tmp_path / "one", ep=2, step_ms=(10000, 2000, 4000))
     alternative = _benchmark(tmp_path / "two", ep=1, step_ms=(10000, 1000, 2000), backend="torch_fsdp2")

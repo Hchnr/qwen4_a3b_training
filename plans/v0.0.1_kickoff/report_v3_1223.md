@@ -68,6 +68,12 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 
 主权重 CPU→GPU 回拷和恢复时的 GPU→CPU 梯度拷贝按 64 MiB 临时缓冲分块，单卡对照均逐位一致。八卡开启了反向后释放闲置显存缓存和 `expandable_segments`。续训验收通过了原检查点的严格快照校验，测试入口载入提交 `50399ae` 的双向分块拷贝。 [主权重回拷](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/retest.log) · [梯度拷贝](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-d2h-cuda.CWY2uS/run.log) · [续训日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/resume.log)
 
+## 按 token 预算打包
+
+上面的 DDP+EP8 指标使用固定两条问答的 4,096 位置配置。新增 `pack_token_budget`，独立配置每个本地微批的总长度。编码完成后按原采样顺序放入尽可能多的完整样本，下一个放不下的样本保留到下一包。每条问答保留独立的 THD 边界与 2,048 token 上限，剩余位置补齐且无监督。断点记录已提交的样本游标。数据预取上限按候选问答计数。 [8,192 位置预算配置](../../configs/run/full_sft8_budget.toml)
+
+真实数据 CPU 对照中，4,096 位置的八个包共装入 31 条问答，填充率 **88.54%**。另一组对照用 8,192 位置跑了两包，各装 9 条问答，填充率 **96.64%**。两组都验证了装箱边界与恢复后一致的批次轨迹。 [4,096 位置对照](../../../../tmp/qwen4-kickoff-v0.0.1/provider_cpu_greedy_4096.json) · [两档预算对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-pack-cpu.UuLtal/result.json)
+
 使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
 ```bash

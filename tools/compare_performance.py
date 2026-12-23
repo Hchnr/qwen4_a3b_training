@@ -131,9 +131,12 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None):
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0):
+    directory = run / "trace"
+    if tp_rank:
+        directory /= f"tp_rank_{tp_rank:05d}"
     rank_paths = {}
-    for path in (run / "trace").glob("dp_rank_*.jsonl"):
+    for path in directory.glob("dp_rank_*.jsonl"):
         match = _TRACE_NAME.fullmatch(path.name)
         if match is None or int(match[1]) in rank_paths:
             raise ValueError(f"invalid or duplicate trace filename {path}")
@@ -278,6 +281,16 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
     rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget)
+    device_rows = list(rows.values())
+    tp = settings["parallel"]["tp"]
+    if any((run / "trace").glob("tp_rank_*")):
+        for tp_rank in range(1, tp):
+            peer_rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions,
+                                    pack_token_budget=pack_budget, tp_rank=tp_rank)
+            for slot, row in rows.items():
+                if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
+                    raise ValueError(f"TP rank {tp_rank} has a different microbatch at DP rank and slot {slot}")
+            device_rows.extend(peer_rows.values())
     steady = [row for row in rows.values() if row["iteration"] > warmup]
     durations = [seconds for step, seconds in steps.items() if step > warmup]
     timings = _throughput(steady, math.fsum(durations))
@@ -295,8 +308,8 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         "process_wall": _throughput(all_rows, _positive(wall_seconds, "process wall seconds"))
                         if wall_seconds is not None else None,
         "checkpoints": checkpoints, "checkpoint_total_seconds": math.fsum(save["seconds"] for save in checkpoints),
-        "max_trace_allocated_gib": max(row["cuda_peak_allocated"] for row in rows.values()) / 1024**3,
-        "max_trace_reserved_gib": max(row["cuda_peak_reserved"] for row in rows.values()) / 1024**3,
+        "max_trace_allocated_gib": max(row["cuda_peak_allocated"] for row in device_rows) / 1024**3,
+        "max_trace_reserved_gib": max(row["cuda_peak_reserved"] for row in device_rows) / 1024**3,
         "sampled_device_memory": _device_memory(gpu_csv, snapshot["world_size"], phases=memory_phases)
                                  if gpu_csv is not None else None,
         "megatron_revision": snapshot.get("megatron_revision"), "packages": snapshot.get("packages"),
