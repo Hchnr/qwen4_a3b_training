@@ -35,7 +35,7 @@
 
 EP8 在三个 Megatron 策略中显存最低，三组稳态吞吐为 1,519–1,531 监督 token/s。EP2 首次在 GPU 拼接加载阶段达到约 79.1 GiB 并反复触发 OOM 回退，训练前终止。表中 EP2 通过同值 CPU checkpoint 拼接路径重跑。 [CPU 拼接入口](../../tools/train_megatron_cpu_merge.py) · [性能原始记录](/share-mixed/project/eai_pwm/home/hcr/tmp/qwen4-kickoff-v0.0.1/perf8-r1/summary.md)
 
-FSDP2 使用官方 HF eager attention 和 grouped-mm 专家路径，从 safetensors 直接读取本 rank 的权重分片，冻结 PLE 保持原始行映射。FSDP2 吞吐比 EP8 高 13.1%，稳态峰值显存高 9.8 GiB，对照同时涉及计算后端和分布式策略。完成了 20 步训练和保存，抽样确认预期训练参数更新、冻结视觉和 PLE 保持一致。断点包含模型、优化器、RNG 和 8 份数据状态。FSDP2 恢复尚未实跑。 [训练入口](../../src/qwen4_train/train_fsdp.py) · [八卡配置](../../configs/run/benchmark8_fsdp.toml) · [断点审计](/share-mixed/project/eai_pwm/home/hcr/tmp/qwen4-kickoff-v0.0.1/perf8-r1/fsdp2-checkpoint-audit.json)
+FSDP2 使用官方 HF eager attention 和 grouped-mm 专家路径，从 safetensors 直接读取本 rank 的权重分片，冻结 PLE 保持原始行映射。FSDP2 吞吐比 EP8 高 13.1%，稳态峰值显存高 9.8 GiB，对照同时涉及计算后端和分布式策略。完成了 20 步训练和保存，抽样确认预期训练参数更新、冻结视觉和 PLE 保持一致。断点包含模型、优化器、RNG 和 8 份数据状态。FSDP2 恢复尚未实跑。 [训练入口](../../src/qwen_sft/train_fsdp.py) · [八卡配置](../../configs/run/benchmark8_fsdp.toml) · [断点审计](/share-mixed/project/eai_pwm/home/hcr/tmp/qwen4-kickoff-v0.0.1/perf8-r1/fsdp2-checkpoint-audit.json)
 
 ## 证据与剩余验收
 

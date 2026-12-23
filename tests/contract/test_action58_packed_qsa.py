@@ -8,7 +8,7 @@ import pytest
 
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1", reason="requires pinned Megatron",
+    os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1", reason="requires pinned Megatron",
 )
 
 

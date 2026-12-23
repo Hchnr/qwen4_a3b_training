@@ -1,4 +1,4 @@
-"""Greedy generation from a native Qwen4 image-text prompt."""
+"""Greedy generation from a native Qwen image-text prompt."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ from pathlib import Path
 from qwen_sft.assets import inspect_weights
 from qwen_sft.sft.action_text import CHAT_END_ID
 from qwen_sft.sft.conversation import PAD_ID, EncodedPrompt
+
+
+_MODEL_ARCHITECTURES = {
+    "qwen4_moe": ("Qwen4MoeForConditionalGeneration", "num_mtp_layers"),
+    "qwen3_5": ("Qwen3_5ForConditionalGeneration", "mtp_num_hidden_layers"),
+}
 
 
 @dataclass(frozen=True)
@@ -45,7 +51,7 @@ class HFGenerator:
     @classmethod
     def from_pretrained(cls, checkpoint: Path, *, reference: Path, processor, device_map: str = "auto") -> HFGenerator:
         import torch
-        from transformers import AutoConfig, Qwen4MoeForConditionalGeneration
+        import transformers
 
         checkpoint = checkpoint.resolve(strict=True)
         reference = reference.resolve(strict=True)
@@ -58,14 +64,19 @@ class HFGenerator:
         if set(loaded) - source.keys():
             raise ValueError("HF checkpoint contains tensors absent from the official snapshot")
 
-        cfg = AutoConfig.from_pretrained(checkpoint, local_files_only=True, trust_remote_code=False)
+        options = {"local_files_only": True, "trust_remote_code": False}
+        cfg = transformers.AutoConfig.from_pretrained(checkpoint, **options)
+        source_cfg = cfg if checkpoint == reference else transformers.AutoConfig.from_pretrained(reference, **options)
+        architecture = _MODEL_ARCHITECTURES.get(source_cfg.model_type)
         if (
-            cfg.model_type != "qwen4_moe" or cfg.architectures != ["Qwen4MoeForConditionalGeneration"]
-            or not cfg.vision_config or getattr(cfg, "language_model_only", False)
+            architecture is None or cfg.model_type != source_cfg.model_type
+            or cfg.architectures != source_cfg.architectures or cfg.architectures != [architecture[0]]
+            or not getattr(cfg, "vision_config", None) or getattr(cfg, "language_model_only", False)
         ):
-            raise ValueError("evaluation requires the original Qwen4 MoE vision-language architecture")
-        cfg.text_config.num_mtp_layers = 0
-        model, loading = Qwen4MoeForConditionalGeneration.from_pretrained(
+            raise ValueError("evaluation checkpoint must match a supported reference Qwen vision-language architecture")
+        model_class, mtp_layers = architecture
+        setattr(cfg.text_config, mtp_layers, 0)
+        model, loading = getattr(transformers, model_class).from_pretrained(
             checkpoint, config=cfg, local_files_only=True, use_safetensors=True, dtype=torch.bfloat16,
             device_map=device_map, output_loading_info=True, use_kernels=False,
         )

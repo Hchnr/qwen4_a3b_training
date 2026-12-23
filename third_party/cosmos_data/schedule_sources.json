@@ -1,7 +1,7 @@
 {
   "source_repository": "https://github.com/baai-eai/cosmos-framework-pwm.git",
   "commit": "e41e0ad0218b0ca80d8dbaf2213d02853e08da01",
-  "destination": "src/qwen4_train/data/schedule.py",
+  "destination": "src/qwen_sft/data/schedule.py",
   "license": "third_party/cosmos_data/LICENSE",
   "sources": {
     "cosmos_framework/data/generator/catalog.py": {

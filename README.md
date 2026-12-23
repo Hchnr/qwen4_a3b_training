@@ -17,7 +17,7 @@ export LD_LIBRARY_PATH='' CUDA_VISIBLE_DEVICES=''
 
 T=/share-mixed/project/eai_pwm/home/hcr/repos/cosmos-framework-pwm/examples/toml/sft_config/action128_pretrain_state_h1_58src_192gpu.toml
 M=/share-mixed/project/eai_pwm/models/Qwen4-35B-A3B
-OUT=$(mktemp -d /tmp/qwen4-kickoff.XXXXXX)
+OUT=$(mktemp -d /tmp/qwen-sft.XXXXXX)
 
 QWEN4_HF_PATH="$M" QWEN38_HF_PATH=/share-mixed/project/eai_pwm/models/Qwen3.8-27B \
   python -m pytest -q tests/unit tests/contract
@@ -34,7 +34,7 @@ python tools/inspect_model.py --hf "$M" --out "$OUT/model_inventory"
 在可导入固定 Megatron 源码的 CPU 环境中，可用 Gloo 运行原生接口契约测试。损失测试用不同回答长度验证 DP=2、GA=1/3 的交叉熵和梯度与串行有效 token 均值一致。
 
 ```bash
-PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}" QWEN4_MEGATRON_CPU_CONTRACT=1 \
+PYTHONPATH="$MLM${PYTHONPATH:+:$PYTHONPATH}" QWEN_MEGATRON_CPU_CONTRACT=1 \
   CUDA_VISIBLE_DEVICES='' python -m pytest -q tests/contract/test_native_*.py
 ```
 
@@ -100,7 +100,7 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 设置 `train.router_metrics_interval` 为正整数可按更新间隔记录专家负载。每个 DP rank 在 `router_metrics/dp_rank_*.jsonl` 写入实际分发映射的逐层专家计数、预期分配数与遗漏数。每条记录覆盖该次更新的全部 GA 微批，默认值 `0` 关闭采集。
 
-停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 从导出的 HF 模型独立贪心解码，`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index` 和可选的 `row_start`、`row_end`。
+停止选项保留原计划步数与学习率曲线。严格恢复使用同一作业目录、代码、依赖和拓扑，选择最新的完整模型与数据断点。`--stop-after-step` 在退出前同步保存。`tools/eval_action_text.py` 使用 `--config` 对应模型的处理器，从官方或导出的 HF 权重独立贪心解码。`--prepare-only` 可在 CPU 上验证真实 prompt 和图像。案例 JSONL 每行提供 `source_position`、`episode_index`、`window_index`、`row_start`、`row_end`。
 
 ## Qwen4 八卡训练配置
 

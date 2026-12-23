@@ -52,7 +52,7 @@ def test_compile_preserves_parameters_and_hooks_installed_after_wrapping():
         torch.testing.assert_close(compiled_param.grad, eager_param.grad)
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_inductor_keeps_viewless_storage_rebinding_eager():
     import torch
@@ -83,7 +83,7 @@ def test_inductor_keeps_viewless_storage_rebinding_eager():
     torch.testing.assert_close(model.projection.weight.grad, reference.projection.weight.grad)
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     import torch
@@ -113,7 +113,7 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     assert MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize is original_dtoh
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     import torch
@@ -156,7 +156,7 @@ def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     assert vl_model.get_rope_index is observe_positions
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
     import torch

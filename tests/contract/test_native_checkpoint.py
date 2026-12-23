@@ -14,8 +14,8 @@ from qwen_sft.data.loader import Fetched, TransactionalLoader
 from qwen_sft.data.schedule import SourceSchedule
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
-    reason="set QWEN4_MEGATRON_CPU_CONTRACT=1 with the pinned Megatron checkout on PYTHONPATH",
+    os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+    reason="set QWEN_MEGATRON_CPU_CONTRACT=1 with the pinned Megatron checkout on PYTHONPATH",
 )
 
 

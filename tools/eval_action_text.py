@@ -85,7 +85,7 @@ def main() -> int:
     )
     registry = build_registry(sources)
     encoder = QwenSFTEncoder.from_pretrained(
-        model_assets, vision_token_budget=sft.vision_token_budget,
+        model_assets, revision=settings.model.hf_revision, vision_token_budget=sft.vision_token_budget,
         reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
     )
     generator = None
@@ -153,6 +153,7 @@ def main() -> int:
         "manifest_toml_sha256": data.manifest_sha256,
         "ordered_pairs_sha256": sources[0].manifest_digest,
         "config_sha256": settings.fingerprint,
+        "hf_revision": settings.model.hf_revision,
         "requests": len(cases),
         "chunk_rows": sft.chunk_rows,
         "answer_token_budget": sft.reserved_answer_tokens,
