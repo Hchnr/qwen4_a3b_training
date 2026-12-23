@@ -45,6 +45,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
     del legacy_params["sft"]["pack_token_budget"]
+    del legacy_params["train"]["te_fused_cross_entropy"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
     settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
@@ -69,6 +70,11 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
     assert tensor.parallel.ep == sharded.parallel.ep == 8
     assert tensor.train.optimizer_cpu_offload and sharded.train.optimizer_cpu_offload
     assert not tensor.train.compile and not sharded.train.compile
+    fused = replace(sharded, train=replace(sharded.train, te_fused_cross_entropy=True))
+    fused.validate()
+    assert fused.fingerprint != sharded.fingerprint
+    with pytest.raises(ValueError, match="te_fused_cross_entropy"):
+        replace(sharded, train=replace(sharded.train, te_fused_cross_entropy=1)).validate()
     with pytest.raises(ValueError, match="CPU AdamW shard adapter"):
         replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
     with pytest.raises(ValueError, match="singleton expert data parallel"):

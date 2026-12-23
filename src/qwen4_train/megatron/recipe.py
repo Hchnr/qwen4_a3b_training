@@ -93,6 +93,9 @@ def build_recipe(
         trust_remote_code=True, tokenizer_hf_no_use_fast=True, vocab_size=model.vocab_size,
     )
     train = settings.train
+    if train.te_fused_cross_entropy:
+        transformer.cross_entropy_loss_fusion = True
+        transformer.cross_entropy_fusion_impl = "te"
     if train.activation_recompute:
         from .recompute import enable_activation_recompute
 

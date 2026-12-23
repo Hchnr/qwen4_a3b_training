@@ -91,6 +91,7 @@ class TrainingSettings:
     activation_recompute: bool = False
     compile: bool = False
     optimizer_cpu_offload: bool = False
+    te_fused_cross_entropy: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,8 @@ class RunSettings:
         if self.sft.pack_token_budget is None:
             # Preserve the fingerprint of existing fixed-count and unpacked runs.
             del settings["sft"]["pack_token_budget"]
+        if not self.train.te_fused_cross_entropy:
+            del settings["train"]["te_fused_cross_entropy"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -174,6 +177,8 @@ class RunSettings:
             raise ValueError("megatron_fsdp must be a boolean")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if type(train.te_fused_cross_entropy) is not bool:
+            raise ValueError("te_fused_cross_entropy must be a boolean")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         if parallel.megatron_fsdp:

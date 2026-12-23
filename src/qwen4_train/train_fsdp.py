@@ -242,9 +242,9 @@ def main():
     if (settings.parallel.ep != 1 or settings.parallel.tp != 1 or settings.parallel.megatron_fsdp
             or settings.train.router_metrics_interval):
         parser.error("PyTorch FSDP2 requires EP=TP=1 with Megatron FSDP and native router metrics disabled")
-    if (settings.model.trainable != "last_block" or settings.train.compile
+    if (settings.model.trainable != "last_block" or settings.train.compile or settings.train.te_fused_cross_entropy
             or settings.train.optimizer_cpu_offload or settings.sft.packing):
-        parser.error("Use the native Megatron entry point for full SFT, compile, CPU optimizer offload or packing")
+        parser.error("Full SFT, compile, fused cross entropy, CPU optimizer offload and packing require native Megatron")
     if int(os.environ.get("WORLD_SIZE", "1")) != 8:
         parser.error("Launch the eight-GPU benchmark with torchrun --nproc-per-node=8")
     os.environ["HF_HUB_OFFLINE"] = "1"
