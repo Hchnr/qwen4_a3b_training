@@ -5,6 +5,8 @@ from torch.distributed.tensor import DTensor
 
 
 _TRANSFER_ELEMENTS = 1 << 24
+CPU_ADAMW_OWNER_KEY = "cpu_adamw_owners"
+QWEN4_CPU_ADAMW_OWNER_KEY = "qwen4_cpu_adamw_owners"
 
 
 def _local(tensor):
@@ -125,7 +127,7 @@ class CPUShardAdamW(torch.optim.Optimizer):
                     tensor.copy_(value)
 
 
-def make_cpu_fsdp_optimizer(native_cls):
+def make_cpu_fsdp_optimizer(native_cls, *, owner_key, load_owner_key):
     """Reuse native FSDP gradient checks, clipping, and parameter refresh."""
 
     class CPUFullyShardedOptimizer(native_cls):
@@ -155,13 +157,13 @@ def make_cpu_fsdp_optimizer(native_cls):
             # keep CPU shards disjoint in DCP; native model preprocessing still handles
             # GPU model DTensors, renamed expert keys, SwiGLU, and packed GDN projections.
             return {"state": {}, "param_to_group_meta": self._param_to_group_meta(),
-                    "qwen4_cpu_adamw_owners": {owner: state}}
+                    (load_owner_key if is_loading else owner_key): {owner: state}}
 
         def load_state_dict(self, state_dict):
             owner = str(torch.distributed.get_rank())
             groups = self._param_groups_from_group_meta(state_dict["param_to_group_meta"])
             self.optimizer.load_local_checkpoint_state(
-                state_dict["qwen4_cpu_adamw_owners"][owner], self._param_to_fqn,
+                state_dict[load_owner_key][owner], self._param_to_fqn,
             )
             for group, restored in zip(self.optimizer.param_groups, groups, strict=True):
                 group.update({key: value for key, value in restored.items() if key != "params"})

@@ -28,12 +28,12 @@ def _load_fsdp_metadata(load, state_dict, *args, checkpoint_id=None, **kwargs):
     return load(state_dict, *args, checkpoint_id=checkpoint_id, **kwargs)
 
 
-def _load_torch_fsdp2_state(load, state_dict, storage_reader, **kwargs):
+def _load_torch_fsdp2_state(load, state_dict, storage_reader, *args, **kwargs):
     # The torch_dcp full resume template also requests the legacy CLI args.
     # Leave every model, optimizer and RNG entry subject to strict loading.
     if {"model", "iteration", "checkpoint_version"} <= state_dict.keys():
         _drop_absent_legacy_args(state_dict, storage_reader)
-    return load(state_dict, storage_reader, **kwargs)
+    return load(state_dict, storage_reader, *args, **kwargs)
 
 
 def pretrain_fsdp(config, forward_step, *, callbacks):
@@ -59,7 +59,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
         raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
-    cpu_optimizer = _fsdp_cpu_adamw() if cpu_owners else nullcontext()
+    cpu_optimizer = _fsdp_cpu_adamw(config.checkpoint, qwen38=settings.model.is_qwen38) if cpu_owners else nullcontext()
     owned_engram = _trainable_engram_sharding() if cpu_owners and not settings.model.is_qwen38 else nullcontext()
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
     with ExitStack() as stack:
@@ -103,12 +103,30 @@ def _torch_fsdp2_token_normalization():
     return patch.object(TorchFullyShardedDataParallel, "scale_gradients", scale_gradients)
 
 
-def _fsdp_cpu_adamw():
+def _fsdp_cpu_adamw(checkpoint, *, qwen38):
     from megatron.core import optimizer
 
-    from .fsdp_optimizer import make_cpu_fsdp_optimizer
+    from .fsdp_optimizer import (
+        CPU_ADAMW_OWNER_KEY,
+        QWEN4_CPU_ADAMW_OWNER_KEY,
+        make_cpu_fsdp_optimizer,
+    )
 
-    return patch.object(optimizer, "FullyShardedOptimizer", make_cpu_fsdp_optimizer(optimizer.FullyShardedOptimizer))
+    owner_key = CPU_ADAMW_OWNER_KEY if qwen38 else QWEN4_CPU_ADAMW_OWNER_KEY
+    load_owner_key = owner_key
+    if qwen38 and checkpoint.load:
+        from megatron.training.checkpointing import get_load_checkpoint_path
+
+        path = get_load_checkpoint_path(checkpoint.load, checkpoint)
+        state_keys = dcp.FileSystemReader(path).read_metadata().state_dict_metadata
+        current = f"optimizer.{owner_key}."
+        legacy = f"optimizer.{QWEN4_CPU_ADAMW_OWNER_KEY}."
+        if not any(key.startswith(current) for key in state_keys) and any(key.startswith(legacy) for key in state_keys):
+            load_owner_key = QWEN4_CPU_ADAMW_OWNER_KEY
+    adapter = make_cpu_fsdp_optimizer(
+        optimizer.FullyShardedOptimizer, owner_key=owner_key, load_owner_key=load_owner_key,
+    )
+    return patch.object(optimizer, "FullyShardedOptimizer", adapter)
 
 
 @contextmanager
