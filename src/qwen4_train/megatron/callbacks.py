@@ -112,25 +112,40 @@ class ActionTrainCallback(Callback):
         self._router_counts = {}
         self._observe_routers = False
         self._engram = None
+        self._tp_rank = 0
+        self._tp_size = 1
+
+    def _trace_directory(self, name: str) -> Path:
+        directory = self.out / name
+        if self._tp_rank:
+            # TP0 owns the DP-level record. Other lanes still cover distinct EP owners.
+            directory /= f"tp_rank_{self._tp_rank:05d}"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
 
     def on_train_start(self, context):
         loader = self.runtime.loader
         expected = self.resume_iteration or 0
         if context.train_state.iteration != expected or loader.save_state()["iteration"] != expected:
             raise RuntimeError("Model and loader disagree on the starting iteration")
-        trace_dir = self.out / "trace"
-        trace_dir.mkdir(exist_ok=True)
-        self.trace = trace_dir / f"dp_rank_{loader.dp_rank:05d}.jsonl"
+        model = unwrap_model(context.model)[0]
+        tp_group = getattr(getattr(model, "pg_collection", None), "tp", None)
+        if tp_group is not None:
+            self._tp_rank = tp_group.rank()
+            self._tp_size = tp_group.size()
+        self.trace = self._trace_directory("trace") / f"dp_rank_{loader.dp_rank:05d}.jsonl"
         if self.resume_iteration is not None:
             truncate_trace(self.trace, expected, expected_slots=expected * loader.grad_accumulation)
 
-        model = unwrap_model(context.model)[0]
         if self.router_metrics_interval:
             self._register_router_observers(model, loader.dp_rank, expected)
         model_params = list(model.named_parameters())
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
-        audit = self.out / f"parameters_dp_rank_{loader.dp_rank:05d}.json"
+        name = f"parameters_dp_rank_{loader.dp_rank:05d}"
+        if self._tp_rank:
+            name += f"_tp_rank_{self._tp_rank:05d}"
+        audit = self.out / f"{name}.json"
         parameter_counts = {
             "trainable": selected, "trainable_elements": sum(selected.values()),
             "frozen": frozen, "frozen_elements": sum(frozen.values()),
@@ -182,9 +197,7 @@ class ActionTrainCallback(Callback):
             routers[layer] = module
         if not routers:
             raise RuntimeError("Router metrics enabled but no native TopKRouter modules were found")
-        directory = self.out / "router_metrics"
-        directory.mkdir(exist_ok=True)
-        self.router_trace = directory / f"dp_rank_{rank:05d}.jsonl"
+        self.router_trace = self._trace_directory("router_metrics") / f"dp_rank_{rank:05d}.jsonl"
         if self.resume_iteration is not None:
             truncate_trace(self.router_trace, expected, expected_slots=expected // self.router_metrics_interval)
         self.router_trace.touch(exist_ok=True)
@@ -205,7 +218,7 @@ class ActionTrainCallback(Callback):
 
     def _router_record(self, loader, iteration: int) -> dict:
         expected_lengths = [record.trace.get("physical_sequence_length", record.trace["sequence_length"])
-                            for record in loader.pending]
+                            // self._tp_size for record in loader.pending]
         ga = loader.grad_accumulation
         if len(expected_lengths) != ga or any(
             [length for length, _ in microbatches] != expected_lengths

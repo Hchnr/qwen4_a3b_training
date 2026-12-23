@@ -72,7 +72,11 @@ def collate_one(encoded: EncodedSFT) -> TokenBatch:
     )
 
 
-def collate_microbatch(batches: Sequence[TokenBatch], *, padding_length: int | None = None) -> TokenBatch:
+def collate_microbatch(
+    batches: Sequence[TokenBatch], *,
+    padding_length: int | None = None,
+    max_segment_length: int | None = None,
+) -> TokenBatch:
     """Concatenate independently shifted samples and append only trailing padding."""
     import torch
 
@@ -90,7 +94,12 @@ def collate_microbatch(batches: Sequence[TokenBatch], *, padding_length: int | N
     pad = 0 if padding_length is None else padding_length - lengths.physical
     if pad < 0:
         raise ValueError("The full microbatch exceeds its fixed padding length")
-    if len(batches) == 1 and not pad:
+    if max_segment_length is not None and (
+        type(max_segment_length) is not int or max_segment_length < 1
+        or any(batch.lengths.physical > max_segment_length for batch in batches)
+    ):
+        raise ValueError("A sample exceeds the packed segment length limit")
+    if len(batches) == 1 and not pad and max_segment_length is None:
         return batches[0]
 
     input_ids = torch.cat([batch.input_ids for batch in batches], dim=1)
@@ -100,11 +109,15 @@ def collate_microbatch(batches: Sequence[TokenBatch], *, padding_length: int | N
         input_ids = torch.nn.functional.pad(input_ids, (0, pad), value=PAD_ID)
         labels = torch.nn.functional.pad(labels, (0, pad))
         loss_mask = torch.nn.functional.pad(loss_mask, (0, pad))
-    segments = tuple(batch.lengths.physical for batch in batches) if len(batches) > 1 else ()
+    segments = (
+        tuple(batch.lengths.physical for batch in batches)
+        if len(batches) > 1 or max_segment_length is not None else ()
+    )
     if segments and pad:
-        # No padding segment should exceed the per-sample input budget and
-        # force sparse QSA attention for an otherwise short multimodal pack.
         count = min(len(segments), pad)
+        if max_segment_length is not None:
+            # Padding must not force sparse QSA attention on a short-document pack.
+            count = max(count, (pad + max_segment_length - 1) // max_segment_length)
         width, extra = divmod(pad, count)
         segments += (width + 1,) * extra + (width,) * (count - extra)
     return TokenBatch(

@@ -65,6 +65,38 @@ def test_comparison_uses_steady_tokens_and_reports_checkpoint_and_device_peaks(t
     assert stats["max_trace_allocated_gib"] == 2 and stats["max_trace_reserved_gib"] == 3
 
 
+def test_benchmark_counts_variable_samples_and_contiguous_sample_ids(tmp_path):
+    run = tmp_path / "run"
+    _benchmark(run, ep=2, step_ms=(10000, 2000, 4000))
+    config = run / "run_config.json"
+    settings = json.loads(config.read_text())
+    settings["settings"]["sft"].update(packing=True, fixed_length_padding=True, pack_token_budget=12)
+    config.write_text(json.dumps(settings))
+    for trace in (run / "trace").glob("*.jsonl"):
+        rows = [json.loads(line) for line in trace.read_text().splitlines()]
+        cursor = 0
+        for slot, row in enumerate(rows):
+            count = 1 + slot % 2
+            samples = [dict(row, global_id=sample_id) for sample_id in range(cursor, cursor + count)]
+            cursor += count
+            lengths = [sample["sequence_length"] for sample in samples]
+            pad = 12 - sum(lengths)
+            row.update(num_questions=count, samples=samples, physical_sequence_length=12,
+                       sequence_length=sum(lengths), padding_tokens=pad,
+                       segment_lengths=[*lengths, *([pad] if pad else [])],
+                       supervised_tokens=row["supervised_tokens"] * count, vision_tokens=count)
+        trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    result, _, _ = _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+    assert result["questions_per_update"] is None
+    assert result["all_native_steps"]["questions"] == 18
+    assert result["steady"]["physical_tokens"] == 96
+
+    rows[2]["samples"][0]["global_id"] += 1
+    trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with pytest.raises(ValueError, match="invalid packed sample order"):
+        _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+
+
 def test_backend_inclusive_timing_keeps_strategy_speedup_unset(tmp_path):
     baseline = _benchmark(tmp_path / "one", ep=2, step_ms=(10000, 2000, 4000))
     alternative = _benchmark(tmp_path / "two", ep=1, step_ms=(10000, 1000, 2000), backend="torch_fsdp2")

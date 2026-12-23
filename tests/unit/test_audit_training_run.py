@@ -131,6 +131,50 @@ def test_audit_counts_packed_source_slots_and_padding_separately(tmp_path, mode)
         audit_training_run(tmp_path)
 
 
+def test_audit_replays_variable_sample_cursors_and_checks_maximal_packs(tmp_path):
+    _run(tmp_path, "weighted")
+    snapshot_path = tmp_path / "run_config.json"
+    snapshot = json.loads(snapshot_path.read_text())
+    snapshot["settings"]["sft"] = {
+        "packing": True, "fixed_length_padding": True, "pack_token_budget": 12, "max_sequence_length": 8,
+    }
+    snapshot_path.write_text(json.dumps(snapshot))
+    schedule = SourceSchedule([4, 2], seed=42, mode="weighted")
+    for rank, packs in enumerate((((7, 5), (8,), (5, 7), (6, 6)), ((8,), (6, 6), (5, 6), (5,)))):
+        trace_path = tmp_path / "trace" / f"dp_rank_{rank:05}.jsonl"
+        rows = [json.loads(line) for line in trace_path.read_text().splitlines()]
+        cursor = 0
+        for record, lengths in zip(rows, packs, strict=True):
+            samples = []
+            for length in lengths:
+                samples.append(dict(record, global_id=cursor, source=schedule.source_at(cursor),
+                                    key=hashlib.sha256(f"{rank}/{cursor}".encode()).hexdigest(),
+                                    sequence_length=length))
+                cursor += 1
+            pad = 12 - sum(lengths)
+            record.update(source=samples[0]["source"], samples=samples, num_questions=len(samples),
+                          padding_tokens=pad, physical_sequence_length=12,
+                          segment_lengths=[*lengths, *([pad] if pad else [])],
+                          grid=[grid for sample in samples for grid in sample["grid"]])
+            for field in ("sequence_length", "vision_tokens", "supervised_tokens", "state_dims", "action_rows",
+                          "action_scalars", "local_loss_sum", "local_loss_tokens"):
+                record[field] = sum(sample[field] for sample in samples)
+        _write_trace(tmp_path, rank, rows)
+
+    report = audit_training_run(tmp_path)
+    assert report["pack_token_budget"] == 12
+    assert report["sample_slots_per_rank"] == [7, 6]
+    assert report["totals"]["delivered_and_committed_questions"] == 13
+    assert report["totals"]["physical_tokens"] == 96
+
+    sample = rows[1]["samples"][0]
+    sample["sequence_length"] = 4
+    rows[1].update(sequence_length=10, segment_lengths=[4, 6, 2], padding_tokens=2)
+    _write_trace(tmp_path, rank, rows)
+    with pytest.raises(ValueError, match="fits in the preceding token budget"):
+        audit_training_run(tmp_path)
+
+
 @pytest.mark.parametrize("damage, error", [
     ("source", "source must be"),
     ("slot", "global_id must be"),

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+import torch.distributed as dist
 from megatron.training.datasets.base import DATASET_PROVIDERS, CustomDatasetConfig
 
 from qwen4_train.config import RunSettings
@@ -34,6 +35,25 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
         raise RuntimeError("Ordinary model data parallel group is required")
     loader = build_action58_loader(dataset.settings, dataset._runtime, dp_group=group)
     return loader, None, None
+
+
+def check_tensor_parallel_batch(runtime: LoaderRuntime, tp_size: int) -> None:
+    """Check all TP replicas before their visual and language collectives."""
+    loader = runtime.loader
+    record = loader.pending[-1]
+    fields = ("input_ids_hash", "labels_hash", "mask_hash", "pixels_hash", "grid", "segment_lengths")
+    identity = (record.global_id, tuple(sample.key for sample in record.samples or (record,)),
+                tuple(record.trace.get(field) for field in fields))
+    gathered = [None] * dist.get_world_size()
+    # Every rank sees any mismatch before entering the shared expert mesh.
+    dist.all_gather_object(gathered, (loader.dp_rank, identity))
+    batches: dict[int, list] = {}
+    for dp_rank, fingerprint in gathered:
+        batches.setdefault(dp_rank, []).append(fingerprint)
+    if len(batches) != loader.dp_size or any(
+        len(peers) != tp_size or any(peer != peers[0] for peer in peers) for peers in batches.values()
+    ):
+        raise RuntimeError("Tensor-parallel peers received different Action58 microbatches")
 
 
 DATASET_PROVIDERS[Action58DatasetConfig] = action58_provider

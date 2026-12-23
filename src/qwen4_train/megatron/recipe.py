@@ -71,7 +71,7 @@ def build_recipe(
     transformer.context_parallel_size = settings.parallel.cp
     transformer.expert_model_parallel_size = settings.parallel.ep
     transformer.expert_tensor_parallel_size = settings.parallel.etp
-    transformer.sequence_parallel = False
+    transformer.sequence_parallel = settings.parallel.tp > 1
     transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
     # The pinned builder constructs EP row shards only in its frozen layout.
     # enable_full_sft attaches the differentiable lookup before DDP.

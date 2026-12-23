@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from functools import partial
 from importlib import metadata
+from math import lcm
 from pathlib import Path
 
 from qwen4_train.assets import MEGATRON_REVISION, sha256_file
@@ -51,7 +52,8 @@ def _run_snapshot(settings, world_size: int) -> dict:
     # Normalize TOML lists and tuples before comparing with the saved JSON snapshot.
     return {
         "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
-        "world_size": world_size, "gradient_accumulation": settings.gradient_accumulation(world_size),
+        "world_size": world_size,
+        "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
         "megatron_revision": MEGATRON_REVISION, "packages": packages,
         "fla_tilelang": os.environ.get("FLA_TILELANG"),
         "code_sha256": hashlib.sha256(json.dumps(sources).encode()).hexdigest(),
@@ -90,7 +92,9 @@ def main() -> None:
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    world_size = settings.parallel.ep if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
+    parallel = settings.parallel
+    minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
+    world_size = minimum_world_size if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
@@ -124,7 +128,7 @@ def main() -> None:
         if args.resume:
             if snapshot != json.loads(snapshot_path.read_text()):
                 raise ValueError("Run settings, topology, code or packages differ from the original run")
-            completion = load_completion(out, expected_dp_size=world_size)
+            completion = load_completion(out, expected_dp_size=settings.ordinary_dp_size(world_size))
             iteration = completion.iteration
             if iteration >= settings.train.train_iters or (stop is not None and stop <= iteration):
                 raise ValueError("Requested stop must follow the completed checkpoint")
@@ -158,7 +162,12 @@ def main() -> None:
             optimizer_boundaries = cpu_offload_copy_bounds()
         try:
             loss_reports = []
-            forward_step = partial(action_vl_forward_step, loss_reports=loss_reports)
+            batch_check = None
+            if parallel.tp > 1:
+                from qwen4_train.megatron.provider import check_tensor_parallel_batch
+
+                batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
+            forward_step = partial(action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check)
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval,

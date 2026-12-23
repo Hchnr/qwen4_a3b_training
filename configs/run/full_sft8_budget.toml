@@ -1,0 +1,4 @@
+include = ["full_sft8.toml"]
+
+[sft]
+pack_token_budget = 8192

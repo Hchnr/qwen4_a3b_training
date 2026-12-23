@@ -38,14 +38,19 @@ class SFTSettings:
     packing: bool = False
     samples_per_pack: int = 2
     fixed_length_padding: bool = False
+    pack_token_budget: int | None = None
 
     @property
-    def samples_per_microbatch(self) -> int:
+    def samples_per_microbatch(self) -> int | None:
+        if self.pack_token_budget is not None:
+            return None
         return self.samples_per_pack if self.packing else 1
 
     @property
     def sequence_length(self) -> int:
-        return self.max_sequence_length * self.samples_per_microbatch
+        if self.pack_token_budget is not None:
+            return self.pack_token_budget
+        return self.max_sequence_length * (self.samples_per_pack if self.packing else 1)
 
 
 @dataclass(frozen=True)
@@ -98,18 +103,30 @@ class RunSettings:
 
     @property
     def fingerprint(self) -> str:
-        encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        settings = asdict(self)
+        if self.sft.pack_token_budget is None:
+            # Preserve the fingerprint of existing fixed-count and unpacked runs.
+            del settings["sft"]["pack_token_budget"]
+        encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()
 
     def gradient_accumulation(self, dp_size: int) -> int:
-        if dp_size < 1 or dp_size % self.parallel.ep:
-            raise ValueError("Ordinary data parallel size must be a positive multiple of EP")
+        if type(dp_size) is not int or dp_size < 1:
+            raise ValueError("Ordinary data parallel size must be positive")
         accumulation, remainder = divmod(self.train.global_batch_size, dp_size * self.train.micro_batch_size)
         if remainder or accumulation < 1:
             raise ValueError("Global batch must be divisible by ordinary DP times micro batch size")
         if self.data.mode == "coverage" and self.train.train_iters * accumulation != self.data.expected_sources:
             raise ValueError("Coverage requires exactly one microbatch slot per source")
         return accumulation
+
+    def ordinary_dp_size(self, world_size: int) -> int:
+        parallel = self.parallel
+        regular_grid = parallel.tp * parallel.pp * parallel.cp
+        expert_grid = parallel.etp * parallel.ep * parallel.pp
+        if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
+            raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
+        return world_size // regular_grid
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
@@ -130,6 +147,11 @@ class RunSettings:
         if (type(sft.packing) is not bool or type(sft.fixed_length_padding) is not bool
                 or type(sft.samples_per_pack) is not int or sft.samples_per_pack < 2):
             raise ValueError("SFT packing and fixed_length_padding must be booleans, with at least two samples per pack")
+        if sft.pack_token_budget is not None and (
+            type(sft.pack_token_budget) is not int or sft.pack_token_budget < 1
+            or not (sft.packing and sft.fixed_length_padding)
+        ):
+            raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
         if (model.text_only or model.mtp or model.trainable not in {"all", "last_block"}
@@ -138,8 +160,14 @@ class RunSettings:
                 or model.ple_embedding_sharding != "ep"
                 or model.hf_revision != HF_REVISION):
             raise ValueError("Unsupported model variant or revision")
-        if (parallel.tp, parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1, 1) or parallel.ep < 1:
-            raise ValueError("This Qwen4 VL recipe requires TP=PP=CP=ETP=1 and positive EP")
+        if (
+            type(parallel.tp) is not int or parallel.tp not in (1, 2)
+            or (parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1)
+            or type(parallel.ep) is not int or parallel.ep < 1
+        ):
+            raise ValueError("This Qwen4 VL recipe requires TP=1 or 2, PP=CP=ETP=1 and positive EP")
+        if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
+            raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
         if type(parallel.megatron_fsdp) is not bool:
             raise ValueError("megatron_fsdp must be a boolean")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):

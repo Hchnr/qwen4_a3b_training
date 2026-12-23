@@ -6,7 +6,7 @@ import json
 import math
 import re
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from qwen4_train.config import SFTSettings
@@ -75,8 +75,7 @@ def _validate_sample(record, rank, slot, source):
         raise ValueError("skip records require a reason")
 
 
-def _validate_batch(record, rank, slot, sources, ga, coverage, sft):
-    first_sample = slot * len(sources)
+def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft):
     _validate_sample(record, rank, slot, sources[0])
     iteration = slot // ga + 1
     for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", ga)):
@@ -99,7 +98,7 @@ def _validate_batch(record, rank, slot, sources, ga, coverage, sft):
         raise ValueError("padding tokens present with fixed length padding disabled")
     if real > sft.sequence_length:
         raise ValueError("real token count exceeds the configured sequence length")
-    if len(sources) > 1:
+    if sft.packing:
         if not isinstance(samples, list) or len(samples) != len(sources) or record["num_questions"] != len(sources):
             raise ValueError("sample count differs from the configured packing")
         for sample_slot, (sample, source) in enumerate(zip(samples, sources, strict=True), start=first_sample):
@@ -126,7 +125,7 @@ def _validate_batch(record, rank, slot, sources, ga, coverage, sft):
     return samples if samples is not None else [record]
 
 
-def _read_batches(run, schedule, dp_size, ga, coverage, sft):
+def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft):
     traces = {}
     for path in sorted((run / "trace").glob("dp_rank_*.jsonl")):
         match = _TRACE.fullmatch(path.name)
@@ -136,26 +135,36 @@ def _read_batches(run, schedule, dp_size, ga, coverage, sft):
     if set(traces) != set(range(dp_size)):
         raise ValueError(f"expected DP ranks 0 through {dp_size - 1}, found {sorted(traces)}")
 
-    window_keys = [set() for _ in schedule]
+    window_keys = defaultdict(set)
     samples_per_pack = sft.samples_per_microbatch
-    batches = len(schedule) // samples_per_pack
     per_rank = []
     for rank, path in sorted(traces.items()):
         records = []
+        first_sample = 0
+        previous_real = None
         with path.open(encoding="utf-8") as stream:
             for slot, line in enumerate(stream):
                 if slot >= batches:
                     raise ValueError(f"{path}: contains more than {batches} microbatches")
                 try:
                     record = json.loads(line)
-                    start = slot * samples_per_pack
-                    samples = _validate_batch(record, rank, slot, schedule[start:start + samples_per_pack],
-                                              ga, coverage, sft)
-                    for sample_slot, sample in enumerate(samples, start=start):
+                    count = samples_per_pack
+                    if count is None:
+                        count = _int(record["num_questions"], "num_questions", 1)
+                        if count > sft.sequence_length:
+                            raise ValueError("sample count exceeds the token budget")
+                    sources = [schedule.source_at(position) for position in range(first_sample, first_sample + count)]
+                    samples = _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft)
+                    if samples_per_pack is None and previous_real is not None:
+                        if previous_real + samples[0]["sequence_length"] <= sft.sequence_length:
+                            raise ValueError("first sample of this batch fits in the preceding token budget")
+                    previous_real = record["sequence_length"]
+                    for sample_slot, sample in enumerate(samples, start=first_sample):
                         key = sample["key"]
                         if key in window_keys[sample_slot]:
                             raise ValueError("duplicate window key across ranks in the same slot")
                         window_keys[sample_slot].add(key)
+                    first_sample += len(samples)
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"{path}:{slot + 1}: {exc}") from exc
                 records.append(record)
@@ -217,8 +226,9 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     schedule = _source_schedule(data, manifest if manifest is not None else Path(data["manifest_toml"]))
     if mode == "coverage" and (ga != 1 or steps != len(schedule.ratios) or samples_per_pack != 1):
         raise ValueError("coverage requires one optimizer update per source with GA=1")
-    sources = [schedule.source_at(slot) for slot in range(steps * ga * samples_per_pack)]
-    per_rank = _read_batches(run, sources, dp_size, ga, mode == "coverage", sft)
+    per_rank = _read_batches(run, schedule, steps * ga, dp_size, ga, mode == "coverage", sft)
+    slots_per_rank = [sum(row.get("num_questions", 1) for row in rows) for rows in per_rank]
+    sources = [schedule.source_at(slot) for slot in range(max(slots_per_rank))]
     records = [record for rank_records in per_rank for record in rank_records]
     if len({"local_loss_sum" in record for record in records}) != 1:
         raise ValueError("rank-local CE fields are present for only part of the run")
@@ -257,6 +267,9 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
                                               microbatches=counts[source] * dp_size if samples_per_pack == 1 else None)
                        for source, rows in enumerate(grouped)},
     }
+    if samples_per_pack is None:
+        report["pack_token_budget"] = sft.sequence_length
+        report["sample_slots_per_rank"] = slots_per_rank
     if mode == "coverage":
         fields = ("rank", "key", "grid", "camera_valid", "media_delta_s", "state_dims", "supervised_tokens",
                   "action_rows", "action_scalars", "vision_forwards", "lr", "loss", "local_loss_sum",

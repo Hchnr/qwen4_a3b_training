@@ -239,8 +239,9 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     settings = load_run_settings(args.config)
-    if settings.parallel.ep != 1 or settings.parallel.megatron_fsdp or settings.train.router_metrics_interval:
-        parser.error("PyTorch FSDP2 requires EP=1 with Megatron FSDP and native router metrics disabled")
+    if (settings.parallel.ep != 1 or settings.parallel.tp != 1 or settings.parallel.megatron_fsdp
+            or settings.train.router_metrics_interval):
+        parser.error("PyTorch FSDP2 requires EP=TP=1 with Megatron FSDP and native router metrics disabled")
     if (settings.model.trainable != "last_block" or settings.train.compile
             or settings.train.optimizer_cpu_offload or settings.sft.packing):
         parser.error("Use the native Megatron entry point for full SFT, compile, CPU optimizer offload or packing")

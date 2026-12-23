@@ -1,4 +1,6 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -20,8 +22,9 @@ def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
                for cfg in (debug, coverage, weighted))
     assert len({cfg.data.manifest_sha256 for cfg in (debug, coverage, weighted)}) == 1
     assert len({cfg.fingerprint for cfg in (debug, coverage, weighted)}) == 3
-    with pytest.raises(ValueError, match="multiple of EP"):
-        weighted.gradient_accumulation(4)
+    assert weighted.gradient_accumulation(4) == 6
+    with pytest.raises(ValueError, match="positive"):
+        weighted.gradient_accumulation(0)
     with pytest.raises(ValueError, match="divisible"):
         weighted.gradient_accumulation(16)
 
@@ -36,6 +39,26 @@ def test_full_sft_preset_and_historical_sharded_benchmarks():
         historical = load_run_settings(RUN_CONFIGS / name)
         assert historical.model.trainable == "last_block"
         assert not historical.train.optimizer_cpu_offload
+
+
+def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
+    full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
+    legacy_params = asdict(full)
+    del legacy_params["sft"]["pack_token_budget"]
+    legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert full.fingerprint == legacy_hash
+    settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
+    settings.validate()
+    assert settings.sft.sequence_length == 6144 and settings.sft.max_sequence_length == 2048
+    assert settings.sft.samples_per_microbatch is None
+    assert settings.ordinary_dp_size(8) == 4 and settings.gradient_accumulation(4) == 2
+    assert settings.fingerprint != full.fingerprint
+    with pytest.raises(ValueError, match="multiple of both"):
+        settings.ordinary_dp_size(4)
+    with pytest.raises(ValueError, match="divisible by TP"):
+        replace(settings, sft=replace(settings.sft, pack_token_budget=6143)).validate()
+    with pytest.raises(ValueError, match="pack_token_budget"):
+        replace(settings, sft=replace(settings.sft, fixed_length_padding=False)).validate()
 
 
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])

@@ -46,3 +46,18 @@ def test_multimodal_pack_preserves_shifted_targets_grid_order_and_padding_bounda
     assert max(short_inputs.segment_lengths) <= 2048
     with pytest.raises(ValueError, match="exceeds"):
         collate_microbatch((first, second), padding_length=total - 1)
+
+
+def test_variable_pack_keeps_one_document_and_padding_in_bounded_segments():
+    first = sample(2, 40)
+    physical = first.lengths.physical
+    batch = collate_microbatch((first,), padding_length=32, max_segment_length=physical)
+    assert batch.segment_lengths[0] == physical
+    assert sum(batch.segment_lengths) == 32 and max(batch.segment_lengths) == physical
+    assert batch.padding_tokens == 32 - physical
+    assert batch.labels[batch.loss_mask.bool()].tolist() == [40, CHAT_END_ID]
+    assert not batch.loss_mask[0, physical:].any()
+    exact = collate_microbatch((first,), padding_length=physical, max_segment_length=physical)
+    assert exact.segment_lengths == (physical,)
+    with pytest.raises(ValueError, match="segment length"):
+        collate_microbatch((first,), padding_length=32, max_segment_length=physical - 1)

@@ -133,11 +133,14 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
             "media_delta_s": [view.get("media_delta_s") for view in window.loader_meta["views"]],
             "action_rows": int(chunk_mask.any(axis=1).sum()), "action_scalars": int(chunk_mask.sum()),
             "requested_rows": [chunk.row_start, chunk.row_end],
-        })
+        }, token_count=batch.lengths.physical)
 
     def collate(samples):
         padding_length = sft.sequence_length if sft.fixed_length_padding else None
-        batch = collate_microbatch(tuple(sample.batch for sample in samples), padding_length=padding_length)
+        batch = collate_microbatch(
+            tuple(sample.batch for sample in samples), padding_length=padding_length,
+            max_segment_length=sft.max_sequence_length if sft.pack_token_budget is not None else None,
+        )
         trace = dict(samples[0].trace)
         trace.update(_batch_trace(batch), num_questions=len(samples), padding_tokens=batch.padding_tokens,
                      physical_sequence_length=batch.input_ids.shape[1], segment_lengths=batch.segment_lengths)
@@ -153,7 +156,8 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         execution={"tp": settings.parallel.tp, "pp": settings.parallel.pp, "cp": settings.parallel.cp,
                    "ep": settings.parallel.ep, "etp": settings.parallel.etp},
         max_candidate_skips=data.max_candidate_skips, physical_workers=data.physical_workers,
-        prefetch_limit=data.prefetch_limit, samples_per_microbatch=sft.samples_per_microbatch,
+        prefetch_limit=data.prefetch_limit, samples_per_microbatch=sft.samples_per_microbatch or 1,
+        pack_token_budget=sft.pack_token_budget,
         collate=collate if sft.packing or sft.fixed_length_padding else None,
     )
     return runtime.loader

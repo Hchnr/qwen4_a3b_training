@@ -131,7 +131,7 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1):
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None):
     rank_paths = {}
     for path in (run / "trace").glob("dp_rank_*.jsonl"):
         match = _TRACE_NAME.fullmatch(path.name)
@@ -143,6 +143,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1):
 
     rows = {}
     for rank, path in sorted(rank_paths.items()):
+        first_sample = 0
         with path.open(encoding="utf-8") as stream:
             for slot, line in enumerate(stream):
                 sample = json.loads(line)
@@ -166,13 +167,15 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1):
                 questions = _integer(sample.get("num_questions", 1), "num_questions", 1)
                 physical = _integer(sample.get("physical_sequence_length", sequence), "physical_sequence_length", 1)
                 padding = _integer(sample.get("padding_tokens", 0), "padding_tokens")
-                if questions != samples_per_microbatch or physical != sequence + padding:
+                if ((samples_per_microbatch is not None and questions != samples_per_microbatch)
+                        or physical != sequence + padding):
                     raise ValueError(f"inconsistent packed sample or padding counts at {path}:{slot + 1}")
-                if questions > 1:
+                if pack_token_budget is not None and physical != pack_token_budget:
+                    raise ValueError(f"packed batch differs from the token budget at {path}:{slot + 1}")
+                if samples_per_microbatch != 1:
                     samples = sample.get("samples")
-                    first = slot * questions
                     if not isinstance(samples, list) or len(samples) != questions or any(
-                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (rank, first + index)
+                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (rank, first_sample + index)
                         for index, row in enumerate(samples)
                     ):
                         raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
@@ -187,6 +190,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1):
                         raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
                 elif sample.get("samples") is not None:
                     raise ValueError(f"unexpected packed samples at {path}:{slot + 1}")
+                first_sample += questions
                 allocated = _integer(sample["cuda_peak_allocated"], "cuda_peak_allocated", 1)
                 reserved = _integer(sample["cuda_peak_reserved"], "cuda_peak_reserved", 1)
                 if allocated > reserved:
@@ -259,7 +263,12 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("run_config.json backend must be a nonempty string")
     dp, ga, batch = _geometry(snapshot)
     sft = settings.get("sft", {})
-    questions = _integer(sft.get("samples_per_pack"), "samples_per_pack", 2) if sft.get("packing") else 1
+    pack_budget = sft.get("pack_token_budget")
+    if pack_budget is not None:
+        _integer(pack_budget, "pack_token_budget", 1)
+        questions = None
+    else:
+        questions = _integer(sft.get("samples_per_pack"), "samples_per_pack", 2) if sft.get("packing") else 1
     plan = _integer(settings["train"]["train_iters"], "train_iters", 1)
     _integer(warmup, "warmup steps")
     steps, checkpoints, loop_seconds, memory_phases = _read_steps(native_log, plan, batch, warmup)
@@ -268,7 +277,7 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
-    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions)
+    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget)
     steady = [row for row in rows.values() if row["iteration"] > warmup]
     durations = [seconds for step, seconds in steps.items() if step > warmup]
     timings = _throughput(steady, math.fsum(durations))
@@ -279,7 +288,7 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         "strategy_settings": settings["parallel"],
         "prefetch_settings": {key: settings["data"][key] for key in sorted(_PREFETCH_FIELDS) if key in settings["data"]},
         "world_size": snapshot["world_size"], "ordinary_dp": dp, "gradient_accumulation": ga, "global_batch_size": batch,
-        "samples_per_microbatch": questions, "questions_per_update": batch * questions,
+        "samples_per_microbatch": questions, "questions_per_update": batch * questions if questions else None,
         "steps": len(steps), "warmup_steps": warmup, "step_seconds": steps, "steady": timings,
         "all_native_steps": _throughput(all_rows, math.fsum(steps.values())),
         "training_loop_wall": _throughput(all_rows, loop_seconds) if loop_seconds else None,
