@@ -2,9 +2,9 @@
 
 相对 [v2](report_v2_1222.md)，训练主配置已切换到全参 Action58 SFT。视觉塔、词嵌入、40 层语言主干及其专家、最终 mixer、LM head 和 Engram 表都参与 Action CE 训练，按权重形状统计约 **55.95B** 个可训练参数。Engram 仍按 EP 切行，每个拥有者接收其查表行的梯度。约 13.1M 个 QSA indexer 参数随模型加载，原生硬 top-k 索引在 `no_grad` 中生成，Action CE 对它们没有梯度。
 
-## 性能与 MFU
+## 原始基线性能与 MFU
 
-**八张 H100 全功能配置的有效 MFU 为 0.40%。** 按 58 源权重抽样跑完 24 步，从第 9–24 步取 16 步计时。该窗口有 256 条问答、19 个实际数据源，每步 8 行 × 4,096 位置。激活重计算、模型入口 compile、两条问答 packing、固定长度 padding、CPU AdamW 和每 rank 4 worker / 8 微批预取均已启用。实测窗口关闭了检查点写入。 [计时配置](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/config.toml) · [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/train.log)
+**原始八张 H100 DDP+EP8 基线的有效 MFU 为 0.40%。** 按 58 源权重抽样跑完 24 步，从第 9–24 步取 16 步计时。该窗口有 256 条问答、19 个实际数据源，每步 8 行 × 4,096 位置。激活重计算、模型入口 compile、两条问答 packing、固定长度 padding、CPU AdamW 和每 rank 4 worker / 8 条候选问答预取均已启用。实测窗口关闭了检查点写入。 [计时配置](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/config.toml) · [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/train.log)
 
 | 平均步时 | P50 / P95 步时 | 有效 token/s | 监督 token/s | padding 占比 | 峰值显存（已分配） |
 |---:|---:|---:|---:|---:|---:|
@@ -14,9 +14,9 @@
 
 24 步共 384 条问答，覆盖加权样本中的 23 个源。逐 rank 监督 token 分母和全局 CE 审计通过。 [加权轨迹审计](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-trace-audit.json)
 
-## 八卡分布式策略
+## 原始基线分布式策略
 
-当前配置是 **Megatron DDP + 分布式 AdamW + EP8**。普通 DP=8，专家 DP=1，TP=PP=CP=ETP=1，`megatron_fsdp=false`。每卡独立处理一个装有两条问答的微批。下表是按实际权重形状计算的每卡静态存储，单位为 GiB。 [训练配置](../../configs/run/full_sft8.toml) · [逐 rank 形状与分组](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft-meta-ep8.uc2oBv/optimizer-summary.json)
+原始基线使用 **Megatron DDP + 分布式 AdamW + EP8**。普通 DP=8，专家 DP=1，TP=PP=CP=ETP=1，`megatron_fsdp=false`。每卡独立处理一个装有两条问答的微批。下表是按实际权重形状计算的每卡静态存储，单位为 GiB。 [训练配置](../../configs/run/full_sft8.toml) · [逐 rank 形状与分组](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft-meta-ep8.uc2oBv/optimizer-summary.json)
 
 | 参数 | BF16 权重如何放置 | GPU 权重 | GPU FP32 梯度缓冲 | CPU FP32 主权重与 Adam 状态 |
 |---|---|---:|---:|---:|
@@ -26,15 +26,15 @@
 
 普通参数的 FP32 梯度做 reduce-scatter，每卡的 CPU AdamW 更新所拥有的切片，再 all-gather BF16 权重供下一步使用。各卡持续持有普通参数副本与完整梯度缓冲。路由专家和 Engram 的前反向请求走 EP all-to-all，专家 DP=1。CPU 状态数字含 FP32 主权重和两个 Adam 矩，梯度传输缓冲另计。
 
-### FSDP 与 TP 的取舍
+### 原始基线的显存分析
 
-当前 4,096 位置且开启重计算的配置，首步前 PyTorch 已分配 **55.07 GiB/卡**，前两步峰值 **67.34 GiB/卡**。约 12.27 GiB 的峰值增量同时包含激活、算子工作区与通信缓冲。现有显存主要用于常驻权重和梯度。下一步优先验证 **Megatron ZeRO-3 + EP8，TP=1**，保留 AdamW CPU offload。
+4,096 位置且开启重计算的基线，首步前 PyTorch 已分配 **55.07 GiB/卡**，前两步峰值 **67.34 GiB/卡**。约 12.27 GiB 的峰值增量同时包含激活、算子工作区与通信缓冲。基线显存主要用于常驻权重和梯度。
 
-同一 EP8 拓扑下，ZeRO-3 将普通参数的常驻权重和梯度切到 DP8，理论可省约 **15.9 GiB/卡**，实际峰值还要计入逐层参数 all-gather 的缓冲。专家 DP=1，路由专家和 Engram 仍占约 **36.8 GiB/卡** 的 GPU 权重与梯度。FP32 主权重和 Adam 矩若放到 GPU，连同分片权重和梯度的静态下界约 **117 GiB/卡**。当前锁定的全参入口还需接通原生 FSDP v2 的可训练 Engram 分片和优化器 CPU offload。v2 的 ZeRO-3 数据来自末层解冻。 [Megatron FSDP 分片策略](https://docs.nvidia.com/megatron/megatron-fsdp#data-parallel-sharding-strategies)
+同一 EP8 拓扑下，ZeRO-3 将普通参数的常驻权重和梯度切到 DP8，理论可省约 **15.9 GiB/卡**，实际峰值还要计入逐层参数 all-gather 的缓冲。专家 DP=1，路由专家和 Engram 仍占约 **36.8 GiB/卡** 的 GPU 权重与梯度。FP32 主权重和 Adam 矩若放到 GPU，连同分片权重和梯度的静态下界约 **117 GiB/卡**。v2 的 ZeRO-3 数据来自末层解冻。本轮全参实测见下方。 [Megatron FSDP 分片策略](https://docs.nvidia.com/megatron/megatron-fsdp#data-parallel-sharding-strategies)
 
-TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可保留八路普通 DP。若八卡改成 TP2 + EP4 + ETP1，每卡的路由专家和 Engram 行数都会翻倍，即使普通权重和梯度理想减半，当前 DDP 口径的静态显存也约 **82.7 GiB/卡**。等序列拉长、单层临时张量成为容量瓶颈，或同负载实测表明 TP 有收益时，再引入 TP。 [Megatron 并行策略](https://docs.nvidia.com/megatron-core/developer-guide/0.18.1/user-guide/parallelism-guide.html)
+TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可保留八路普通 DP。若八卡采用 TP2 + EP4 + ETP1，每卡的路由专家和 Engram 行数都会翻倍，即使普通权重和梯度理想减半，基线口径的静态显存也约 **82.7 GiB/卡**。本轮 TP2 采用原生独立专家网格，保留 EP8。 [Megatron 并行策略](https://docs.nvidia.com/megatron-core/developer-guide/0.18.1/user-guide/parallelism-guide.html)
 
-## 功能
+## 原始基线功能
 
 | 功能 | 本轮实现 |
 |---|---|
@@ -73,6 +73,19 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 上面的 DDP+EP8 指标使用固定两条问答的 4,096 位置配置。新增 `pack_token_budget`，独立配置每个本地微批的总长度。编码完成后按原采样顺序放入尽可能多的完整样本，下一个放不下的样本保留到下一包。每条问答保留独立的 THD 边界与 2,048 token 上限，剩余位置补齐且无监督。断点记录已提交的样本游标。数据预取上限按候选问答计数。 [8,192 位置预算配置](../../configs/run/full_sft8_budget.toml)
 
 真实数据 CPU 对照中，4,096 位置的八个包共装入 31 条问答，填充率 **88.54%**。另一组对照用 8,192 位置跑了两包，各装 9 条问答，填充率 **96.64%**。两组都验证了装箱边界与恢复后一致的批次轨迹。 [4,096 位置对照](../../../../tmp/qwen4-kickoff-v0.0.1/provider_cpu_greedy_4096.json) · [两档预算对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-pack-cpu.UuLtal/result.json)
+
+### 八卡全参 SFT，8,192 位置
+
+两种配置各用三个固定 Action58 源，保持每步 8 个 packed row、合计 65,536 个位置。激活重计算、固定长度补齐和 CPU AdamW 均开启，性能试验关闭写盘。两种普通 DP 拓扑分别取样，问题序列并非逐步配对。表中取 12 步的第 5–12 步，显存为全程各卡已分配峰值。 [ZeRO-3+EP8 配置](../../configs/run/full_sft8_megatron_fsdp_ep.toml) · [TP2+EP8 配置](../../configs/run/full_sft8_tp_ep.toml)
+
+| 策略 | 模型入口 compile | P50 / P95 步时 | 有效 token/s | 监督 token/s | Padding | 有效 MFU | 峰值显存 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Megatron ZeRO-3 + EP8 | 关 | 15.13 / 15.35 s | 4,259 | 1,363 | 2.27% | **1.287%** | 61.53 GiB |
+
+- **Megatron ZeRO-3 + EP8** 用 TP1、普通 DP8、专家 DP1，每个 rank 每步处理一包。普通 BF16 权重和 FP32 梯度由 Megatron FSDP 按 DP8 分片，前反向按需聚合。路由专家和 Engram 按 EP8 分别持有完整本地专家和本地表行。主权重和 Adam 矩驻留 CPU。首步前 PyTorch 已分配 39.16 GiB/卡。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/train.log)
+- **TP2 + EP8** 用普通 DP4、序列并行 SP2、专家 DP1，每个 TP 组处理相同的一包，每步累积两包。普通线性层按 TP2 切分，未作 TP 切分的普通参数在组内复制。普通 DP4 用分布式 AdamW 保有优化器分片。独立 EP8 网格把路由专家和 Engram 分给八卡，ETP1 保持本地专家完整。 [原生配置](../../configs/run/full_sft8_tp_ep.toml)
+
+ZeRO-3 计时窗共完成 628 条问答。`MFU = 12,252.07 TFLOP ÷ (120.2942 s × 8 × 989.4 TFLOP/s) = 1.287%`，沿用原始基线的有效 FLOP 口径。12 步全程 0 跳步、0 NaN，监督 token 加权重算的每步 CE 最大绝对误差为 **7.16e-8**。采样到早晚层注意力、路由专家、视觉塔、最终 mixer、LM head 和 Engram 的梯度及参数更新。两 GPU 的原生 FSDP+EP 另验证了专家、Engram 归属和优化器更新。八卡计时试验未写入检查点。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/trace-audit.json) · [两卡原生校验](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep2-contract.uWEzR4/run-v2.log)
 
 使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
