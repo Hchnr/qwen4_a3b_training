@@ -97,6 +97,10 @@ def build_recipe(
         from .recompute import enable_activation_recompute
 
         cfg.model.pre_wrap_hooks.append(enable_activation_recompute)
+    if settings.sft.packing:
+        from .qsa import enable_action58_packed_qsa
+
+        cfg.model.pre_wrap_hooks.append(enable_action58_packed_qsa)
     cfg.train.train_iters = train.train_iters
     cfg.train.micro_batch_size = train.micro_batch_size
     cfg.train.global_batch_size = train.global_batch_size
