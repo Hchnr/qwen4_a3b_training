@@ -1,1 +1,1 @@
-"""Text and vision preprocessing for Qwen4 action SFT."""
+"""Text and vision preprocessing for Qwen Action58 SFT."""
