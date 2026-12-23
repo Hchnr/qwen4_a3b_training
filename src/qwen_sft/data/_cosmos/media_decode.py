@@ -692,7 +692,7 @@ class SupervisedVideoDecoder:
         command = (
             sys.executable,
             "-m",
-            "qwen4_train.data._cosmos.media_decode",
+            "qwen_sft.data._cosmos.media_decode",
             "--helper",
             "--socket-fd",
             str(child.fileno()),

@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from qwen4_train.sft.conversation import IMAGE_TOKEN_ID
-from qwen4_train.train_fsdp import _answer_loss, learning_rate
+from qwen_sft.sft.conversation import IMAGE_TOKEN_ID
+from qwen_sft.train_fsdp import _answer_loss, learning_rate
 
 
 def test_fsdp_loss_uses_action58_shifted_labels_and_only_answer_positions():

@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from qwen4_train.data.windows import WindowKey
-from qwen4_train.sft.conversation import SequenceLengths
+from qwen_sft.data.windows import WindowKey
+from qwen_sft.sft.conversation import SequenceLengths
 from tools import profile_text
 
 

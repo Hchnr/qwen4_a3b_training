@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from qwen4_train.sft.action_text import ActionChunk, ActionTextError, CHAT_END_ID, parse_actions
+from qwen_sft.sft.action_text import ActionChunk, ActionTextError, CHAT_END_ID, parse_actions
 
 
 @dataclass

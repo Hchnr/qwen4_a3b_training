@@ -9,8 +9,8 @@ import tomllib
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from qwen4_train.config import SFTSettings
-from qwen4_train.data.schedule import SourceSchedule
+from qwen_sft.config import SFTSettings
+from qwen_sft.data.schedule import SourceSchedule
 
 
 _TRACE = re.compile(r"dp_rank_(\d{5,})\.jsonl\Z")

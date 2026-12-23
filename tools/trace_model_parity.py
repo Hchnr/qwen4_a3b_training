@@ -12,7 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import patch
 
-from qwen4_train.assets import HF_REVISION, MEGATRON_REVISION, sha256_file, verify_model_assets
+from qwen_sft.assets import HF_REVISION, MEGATRON_REVISION, sha256_file, verify_model_assets
 
 
 _DEFAULT_LAYERS = (1, 2, 3, 4, 8, 16, 24, 32, 40)
@@ -127,8 +127,8 @@ def _probe(args, case, dtype, torch):
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.qwen.qwen4_moe.validation import image_text
 
-    from qwen4_train.evaluation.parity import compare_routers, compare_tensors
-    from qwen4_train.train import _verify_megatron
+    from qwen_sft.evaluation.parity import compare_routers, compare_tensors
+    from qwen_sft.train import _verify_megatron
 
     _verify_megatron()
     if int(os.environ.get("WORLD_SIZE", "1")) != 8:

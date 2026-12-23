@@ -6,13 +6,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from qwen4_train.data import catalogs
-from qwen4_train.data._cosmos.episode_metadata_cache import load_episode_metadata
-from qwen4_train.data._cosmos.media_timeline import MediaTimeline, causal_indices, nearest_indices
-from qwen4_train.data._cosmos.rows import BoundedRows
-from qwen4_train.data.catalogs import Domain, Registry
-from qwen4_train.data.errors import CatalogSchemaError
-from qwen4_train.data.windows import Drop, WindowKey, WindowReader, _action_window, select_state
+from qwen_sft.data import catalogs
+from qwen_sft.data._cosmos.episode_metadata_cache import load_episode_metadata
+from qwen_sft.data._cosmos.media_timeline import MediaTimeline, causal_indices, nearest_indices
+from qwen_sft.data._cosmos.rows import BoundedRows
+from qwen_sft.data.catalogs import Domain, Registry
+from qwen_sft.data.errors import CatalogSchemaError
+from qwen_sft.data.windows import Drop, WindowKey, WindowReader, _action_window, select_state
 
 
 def transform(*, clip=True):
@@ -217,7 +217,7 @@ def test_worker_reader_forks_episode_snapshot_and_compact_spans(monkeypatch, tmp
         calls.append(root)
         return snapshot
 
-    monkeypatch.setattr("qwen4_train.data.windows.load_episode_metadata", load)
+    monkeypatch.setattr("qwen_sft.data.windows.load_episode_metadata", load)
     with WindowReader([spec], Registry({}, {}, "fixture", {})) as parent:
         spans = parent.compact_episode_spans(spec)
         assert spans.tolist() == [[0, 2], [2, 3], [5, 2]]

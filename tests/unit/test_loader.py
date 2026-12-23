@@ -8,8 +8,8 @@ from threading import Barrier
 import numpy as np
 import pytest
 
-from qwen4_train.data.loader import Fetched, SkipCandidate, TransactionalLoader
-from qwen4_train.data.schedule import EpisodeSharder, SourceSchedule, stable_seed
+from qwen_sft.data.loader import Fetched, SkipCandidate, TransactionalLoader
+from qwen_sft.data.schedule import EpisodeSharder, SourceSchedule, stable_seed
 
 
 def spans(count):

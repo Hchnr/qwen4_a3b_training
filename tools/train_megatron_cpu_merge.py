@@ -11,7 +11,7 @@ def main():
     from megatron.core.tensor_parallel import gtp_ckpt_util
     from megatron.core.transformer import mlp, utils as transformer_utils
 
-    from qwen4_train.train import main as train
+    from qwen_sft.train import main as train
 
     @torch.no_grad()
     def concat_on_cpu(parts):

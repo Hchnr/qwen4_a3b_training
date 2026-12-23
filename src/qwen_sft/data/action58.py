@@ -7,15 +7,15 @@ from dataclasses import dataclass, field
 
 import torch.distributed as dist
 
-from qwen4_train.assets import MEGATRON_REVISION
-from qwen4_train.config import RunSettings
-from qwen4_train.data.catalogs import build_registry, load_manifest
-from qwen4_train.data.loader import Fetched, SkipCandidate, TransactionalLoader
-from qwen4_train.data.schedule import SourceSchedule
-from qwen4_train.data.windows import Drop, WindowReader
-from qwen4_train.sft.action_text import select_chunk
-from qwen4_train.sft.collate import collate_microbatch, collate_one
-from qwen4_train.sft.conversation import Qwen4SFTEncoder, SequenceBudgetError
+from qwen_sft.assets import MEGATRON_REVISION
+from qwen_sft.config import RunSettings
+from qwen_sft.data.catalogs import build_registry, load_manifest
+from qwen_sft.data.loader import Fetched, SkipCandidate, TransactionalLoader
+from qwen_sft.data.schedule import SourceSchedule
+from qwen_sft.data.windows import Drop, WindowReader
+from qwen_sft.sft.action_text import select_chunk
+from qwen_sft.sft.collate import collate_microbatch, collate_one
+from qwen_sft.sft.conversation import QwenSFTEncoder, SequenceBudgetError
 
 
 @dataclass
@@ -89,7 +89,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
     sft = settings.sft
 
     def make_encoder():
-        return Qwen4SFTEncoder.from_pretrained(
+        return QwenSFTEncoder.from_pretrained(
             settings.model.hf_path, vision_token_budget=sft.vision_token_budget,
             reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
         )

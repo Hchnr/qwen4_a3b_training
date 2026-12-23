@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from qwen4_train.assets import HF_REVISION, compare_export, inspect_weights, sha256_file, verify_model_assets
+from qwen_sft.assets import HF_REVISION, compare_export, inspect_weights, sha256_file, verify_model_assets
 
 
 def main() -> int:

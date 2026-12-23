@@ -4,10 +4,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from qwen4_train.evaluation.generate import HFGenerator
-from qwen4_train.evaluation.metrics import score_answer, summarize_answers
-from qwen4_train.sft.action_text import ActionChunk, CHAT_END_ID
-from qwen4_train.sft.conversation import EncodedPrompt, IMAGE_TOKEN_ID
+from qwen_sft.evaluation.generate import HFGenerator
+from qwen_sft.evaluation.metrics import score_answer, summarize_answers
+from qwen_sft.sft.action_text import ActionChunk, CHAT_END_ID
+from qwen_sft.sft.conversation import EncodedPrompt, IMAGE_TOKEN_ID
 
 
 def test_metrics_keep_invalid_answers_and_missed_dimensions_in_the_denominator():
@@ -60,7 +60,7 @@ def test_offline_hf_loading_disables_hub_kernels(monkeypatch, tmp_path):
     )
     model = SimpleNamespace(eval=lambda: model)
     weights = {"model.weight": SimpleNamespace(dtype="BF16", shape=(2, 2))}
-    monkeypatch.setattr("qwen4_train.evaluation.generate.inspect_weights", lambda path: weights)
+    monkeypatch.setattr("qwen_sft.evaluation.generate.inspect_weights", lambda path: weights)
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: config)
 
     def load_checkpoint(path, **kwargs):

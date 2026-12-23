@@ -13,7 +13,7 @@ from megatron.core.activation_policy.recompute.checkpointing import is_activatio
 from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
-from qwen4_train.checkpoint import publish_completion, truncate_trace
+from qwen_sft.checkpoint import publish_completion, truncate_trace
 
 
 def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:

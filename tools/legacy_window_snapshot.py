@@ -11,8 +11,8 @@ import numpy as np
 import pyarrow.compute as pc
 import torch
 
-from qwen4_train.data.catalogs import load_manifest, resolve_path
-from qwen4_train.data.windows import WindowKey
+from qwen_sft.data.catalogs import load_manifest, resolve_path
+from qwen_sft.data.windows import WindowKey
 
 
 def _tensor_hash(tensor):

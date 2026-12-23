@@ -10,7 +10,7 @@ from torch.distributed import DeviceMesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
-from qwen4_train.assets import inspect_weights, verify_model_assets
+from qwen_sft.assets import inspect_weights, verify_model_assets
 
 
 _PLE_WEIGHT = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"

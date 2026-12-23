@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from qwen4_train.assets import HF_REVISION
+from qwen_sft.assets import HF_REVISION
 
 
 @dataclass(frozen=True)

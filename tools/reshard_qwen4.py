@@ -10,7 +10,7 @@ from datetime import timedelta
 from itertools import accumulate
 from pathlib import Path
 
-from qwen4_train.assets import HF_REVISION, inspect_weights, verify_model_assets
+from qwen_sft.assets import HF_REVISION, inspect_weights, verify_model_assets
 
 
 _TABLE_KEY = re.compile(r"(.+\.ple\.ple_embedding)\.ngram_embedding\.shard_(\d+)\.weight$")

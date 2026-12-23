@@ -3,8 +3,8 @@
 import torch
 import torch.distributed as dist
 
-from qwen4_train.data.loader import TransactionalLoader
-from qwen4_train.sft.collate import TokenBatch
+from qwen_sft.data.loader import TransactionalLoader
+from qwen_sft.sft.collate import TokenBatch
 
 
 class TensorParallelBatchIterator:

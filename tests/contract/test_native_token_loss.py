@@ -26,7 +26,7 @@ def _run_distributed():
     from megatron.core.transformer.transformer_config import TransformerConfig
     from megatron.training.global_vars import set_run_config
 
-    from qwen4_train.megatron.step import action_vl_forward_step
+    from qwen_sft.megatron.step import action_vl_forward_step
 
     class TinyVL(torch.nn.Module):
         def __init__(self):

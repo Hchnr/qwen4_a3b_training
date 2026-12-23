@@ -125,7 +125,7 @@ def _image_offset(ids: list[int]) -> int:
     return offset
 
 
-class Qwen4SFTEncoder:
+class QwenSFTEncoder:
     """Use the pinned Python chat tokenizer and multimodal processor."""
 
     def __init__(
@@ -170,9 +170,9 @@ class Qwen4SFTEncoder:
         }
 
     @classmethod
-    def from_pretrained(cls, hf_path: str | Path, **kwargs) -> Qwen4SFTEncoder:
+    def from_pretrained(cls, hf_path: str | Path, **kwargs) -> QwenSFTEncoder:
         """Verify the local Python and preprocessing assets before loading custom code."""
-        from qwen4_train.assets import verify_model_assets
+        from qwen_sft.assets import verify_model_assets
         from transformers import AutoProcessor
 
         directory = Path(hf_path).resolve(strict=True)

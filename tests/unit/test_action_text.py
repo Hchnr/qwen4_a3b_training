@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from qwen4_train.sft.action_text import (
+from qwen_sft.sft.action_text import (
     ActionTextError,
     CHAT_END_ID,
     encode_actions,

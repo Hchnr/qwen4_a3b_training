@@ -3,7 +3,7 @@ requires = ["setuptools>=80"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "qwen4-a3b-training"
+name = "qwen-action58-sft"
 version = "0.0.1"
 description = "Megatron vision-language SFT for the 58-source Action128 data contract"
 requires-python = ">=3.12"

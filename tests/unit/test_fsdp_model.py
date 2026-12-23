@@ -3,7 +3,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from qwen4_train.fsdp_model import _BucketedEmbedding
+from qwen_sft.fsdp_model import _BucketedEmbedding
 
 
 def test_ple_bucket_selection_is_bitwise_equal_at_all_boundaries():

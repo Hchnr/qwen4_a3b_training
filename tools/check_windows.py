@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-from qwen4_train.data.catalogs import load_manifest
-from qwen4_train.data.windows import Drop, WindowReader
+from qwen_sft.data.catalogs import load_manifest
+from qwen_sft.data.windows import Drop, WindowReader
 
 
 def _array_hash(array):

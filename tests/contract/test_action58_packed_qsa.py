@@ -18,7 +18,7 @@ def test_action58_short_documents_use_the_same_native_dense_attention(monkeypatc
     from megatron.bridge.models.qwen.qwen4_exp.modeling import qsa
     from megatron.core.transformer.module import MegatronModule
 
-    from qwen4_train.megatron import qsa as action58_qsa
+    from qwen_sft.megatron import qsa as action58_qsa
 
     action58_packed_seq_params = action58_qsa.action58_packed_seq_params
 

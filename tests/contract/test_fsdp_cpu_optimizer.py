@@ -22,7 +22,7 @@ def _run_distributed(checkpoint):
     import torch.distributed.checkpoint as dcp
     from torch.distributed.tensor import DTensor, DeviceMesh, Shard
 
-    from qwen4_train.megatron.fsdp_optimizer import CPUShardAdamW
+    from qwen_sft.megatron.fsdp_optimizer import CPUShardAdamW
 
     # Native FSDP 2 sharded parameters accept a gradient dtype independent of
     # the optimizer-facing weight dtype. Mirror that storage contract on CPU.

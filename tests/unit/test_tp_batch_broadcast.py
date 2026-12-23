@@ -7,11 +7,11 @@ def _run_rank(rank, address):
     import torch
     import torch.distributed as dist
 
-    from qwen4_train.data.loader import Fetched, SkipCandidate, TransactionalLoader
-    from qwen4_train.data.schedule import SourceSchedule
-    from qwen4_train.megatron.batch_broadcast import TensorParallelBatchIterator
-    from qwen4_train.sft.collate import TokenBatch, collate_microbatch
-    from qwen4_train.sft.conversation import SequenceLengths
+    from qwen_sft.data.loader import Fetched, SkipCandidate, TransactionalLoader
+    from qwen_sft.data.schedule import SourceSchedule
+    from qwen_sft.megatron.batch_broadcast import TensorParallelBatchIterator
+    from qwen_sft.sft.collate import TokenBatch, collate_microbatch
+    from qwen_sft.sft.conversation import SequenceLengths
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=address, rank=rank, world_size=2, timeout=timedelta(seconds=30))

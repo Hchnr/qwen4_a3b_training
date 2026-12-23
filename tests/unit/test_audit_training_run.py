@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from qwen4_train.data.schedule import SourceSchedule
+from qwen_sft.data.schedule import SourceSchedule
 from tools.audit_training_run import audit_training_run
 
 

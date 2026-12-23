@@ -8,12 +8,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from qwen4_train.sft.action_text import ActionChunk, CHAT_END_ID
-from qwen4_train.sft.collate import collate_one
-from qwen4_train.sft.conversation import (
+from qwen_sft.sft.action_text import ActionChunk, CHAT_END_ID
+from qwen_sft.sft.collate import collate_one
+from qwen_sft.sft.conversation import (
     IGNORE_INDEX,
     IMAGE_TOKEN_ID,
-    Qwen4SFTEncoder,
+    QwenSFTEncoder,
     SequenceBudgetError,
     format_prompt,
 )
@@ -31,7 +31,7 @@ def encoder():
     model = os.environ.get("QWEN4_HF_PATH")
     if not model:
         pytest.skip("set QWEN4_HF_PATH to exercise the official Qwen4 processor")
-    return Qwen4SFTEncoder.from_pretrained(model)
+    return QwenSFTEncoder.from_pretrained(model)
 
 
 def _window(camera_columns=1, with_state=True):

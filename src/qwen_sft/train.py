@@ -13,9 +13,9 @@ from importlib import metadata
 from math import lcm
 from pathlib import Path
 
-from qwen4_train.assets import MEGATRON_REVISION, sha256_file
-from qwen4_train.checkpoint import load_completion, prepare_resume_checkpoint
-from qwen4_train.config import load_run_settings
+from qwen_sft.assets import MEGATRON_REVISION, sha256_file
+from qwen_sft.checkpoint import load_completion, prepare_resume_checkpoint
+from qwen_sft.config import load_run_settings
 
 
 def _verify_megatron() -> Path:
@@ -104,7 +104,7 @@ def main() -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("Native vision-language training requires CUDA")
 
-    from qwen4_train.megatron.recipe import build_recipe
+    from qwen_sft.megatron.recipe import build_recipe
 
     if args.validate_config:
         cfg = build_recipe(settings, out)
@@ -137,12 +137,12 @@ def main() -> None:
             snapshot_path.write_text(json.dumps(snapshot, indent=2) + "\n")
 
         if settings.parallel.megatron_fsdp:
-            from qwen4_train.megatron.fsdp import pretrain_fsdp as pretrain
+            from qwen_sft.megatron.fsdp import pretrain_fsdp as pretrain
         else:
             from megatron.training.api import pretrain
 
-        from qwen4_train.megatron.callbacks import ActionTrainCallback
-        from qwen4_train.megatron.step import action_vl_forward_step
+        from qwen_sft.megatron.callbacks import ActionTrainCallback
+        from qwen_sft.megatron.step import action_vl_forward_step
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
                            resume_iteration=iteration, stop_iteration=stop)
@@ -152,19 +152,19 @@ def main() -> None:
             target.write_text(json.dumps(cfg.to_dict(), indent=2, default=str) + "\n")
         compiler_boundaries = nullcontext()
         if settings.train.compile:
-            from qwen4_train.megatron.compile import megatron_compiler_boundaries
+            from qwen_sft.megatron.compile import megatron_compiler_boundaries
 
             compiler_boundaries = megatron_compiler_boundaries(tensor_parallel=parallel.tp > 1)
         optimizer_boundaries = nullcontext()
         if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:
-            from qwen4_train.megatron.optimizer import cpu_offload_copy_bounds
+            from qwen_sft.megatron.optimizer import cpu_offload_copy_bounds
 
             optimizer_boundaries = cpu_offload_copy_bounds()
         try:
             loss_reports = []
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
-                from qwen4_train.megatron.provider import check_tensor_parallel_batch
+                from qwen_sft.megatron.provider import check_tensor_parallel_batch
 
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
             forward_step = partial(action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check)

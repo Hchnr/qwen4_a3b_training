@@ -2,9 +2,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from qwen4_train.sft.action_text import CHAT_END_ID
-from qwen4_train.sft.collate import collate_microbatch, collate_one
-from qwen4_train.sft.conversation import EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, PAD_ID, SequenceLengths
+from qwen_sft.sft.action_text import CHAT_END_ID
+from qwen_sft.sft.collate import collate_microbatch, collate_one
+from qwen_sft.sft.conversation import EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, PAD_ID, SequenceLengths
 
 
 def sample(image_rows, answer):

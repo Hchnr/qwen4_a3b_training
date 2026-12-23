@@ -17,9 +17,9 @@ import sys
 
 import numpy as np
 
-from qwen4_train.data.catalogs import load_manifest
-from qwen4_train.data.windows import Drop, WindowReader
-from qwen4_train.sft.action_text import (
+from qwen_sft.data.catalogs import load_manifest
+from qwen_sft.data.windows import Drop, WindowReader
+from qwen_sft.sft.action_text import (
     ActionChunk,
     CHAT_END_ID,
     FORMAT,
@@ -28,7 +28,7 @@ from qwen4_train.sft.action_text import (
     merge_chunks,
     parse_actions,
 )
-from qwen4_train.sft.conversation import Qwen4SFTEncoder
+from qwen_sft.sft.conversation import QwenSFTEncoder
 
 _METRICS = ("prompt", "image", "state", "body_structure", "body_values", "answer", "physical")
 _PERCENTILES = (50, 90, 95, 99)
@@ -293,7 +293,7 @@ def _worker(sources, selected, args):
     import torch
 
     torch.set_num_threads(args.cpu_threads_per_worker)
-    encoder = Qwen4SFTEncoder.from_pretrained(
+    encoder = QwenSFTEncoder.from_pretrained(
         args.hf,
         vision_token_budget=args.vision_token_budget,
         reserved_answer_tokens=args.reserved_answer_tokens,

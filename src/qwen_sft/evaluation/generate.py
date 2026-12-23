@@ -6,9 +6,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from qwen4_train.assets import inspect_weights
-from qwen4_train.sft.action_text import CHAT_END_ID
-from qwen4_train.sft.conversation import PAD_ID, EncodedPrompt
+from qwen_sft.assets import inspect_weights
+from qwen_sft.sft.action_text import CHAT_END_ID
+from qwen_sft.sft.conversation import PAD_ID, EncodedPrompt
 
 
 @dataclass(frozen=True)

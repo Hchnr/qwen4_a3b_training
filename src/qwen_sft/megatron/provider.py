@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 import torch.distributed as dist
 from megatron.training.datasets.base import DATASET_PROVIDERS, CustomDatasetConfig
 
-from qwen4_train.config import RunSettings
-from qwen4_train.data.action58 import LoaderRuntime, build_action58_loader
+from qwen_sft.config import RunSettings
+from qwen_sft.data.action58 import LoaderRuntime, build_action58_loader
 
 
 @dataclass

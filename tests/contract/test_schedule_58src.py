@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qwen4_train.data.schedule import SourceSchedule
+from qwen_sft.data.schedule import SourceSchedule
 
 
 _DEFAULT = (

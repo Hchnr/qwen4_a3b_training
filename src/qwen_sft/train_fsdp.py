@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from qwen4_train.config import load_run_settings
+from qwen_sft.config import load_run_settings
 
 
 def learning_rate(train, completed_updates):
@@ -47,7 +47,7 @@ def _clip_sharded_gradients(parameters, limit, torch, dist):
 
 
 def _answer_loss(model, batch, device, torch):
-    from qwen4_train.sft.conversation import IMAGE_TOKEN_ID
+    from qwen_sft.sft.conversation import IMAGE_TOKEN_ID
 
     tokens = batch.input_ids.to(device)
     labels, mask = batch.labels.to(device), batch.loss_mask.to(device).bool()
@@ -81,7 +81,7 @@ def _save(out, step, model, optimizer, loader, torch, dist):
     from torch.distributed.checkpoint import save
     from torch.distributed.checkpoint.state_dict import get_state_dict
 
-    from qwen4_train.checkpoint import publish_completion
+    from qwen_sft.checkpoint import publish_completion
 
     folder = f"iter_{step:07d}"
     model_dir = out / "checkpoints" / folder
@@ -108,9 +108,9 @@ def _save(out, step, model, optimizer, loader, torch, dist):
 def _run(args, settings, device, torch, dist):
     from torch.distributed.tensor import DTensor, Shard
 
-    from qwen4_train.data.action58 import LoaderRuntime, build_action58_loader
-    from qwen4_train.fsdp_model import load_fsdp_qwen4
-    from qwen4_train.train import _run_snapshot
+    from qwen_sft.data.action58 import LoaderRuntime, build_action58_loader
+    from qwen_sft.fsdp_model import load_fsdp_qwen4
+    from qwen_sft.train import _run_snapshot
 
     rank, world = dist.get_rank(), dist.get_world_size()
     train = settings.train

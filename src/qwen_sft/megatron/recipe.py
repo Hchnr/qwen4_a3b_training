@@ -5,8 +5,8 @@ from pathlib import Path
 
 import torch
 
-from qwen4_train.assets import verify_model_assets
-from qwen4_train.config import RunSettings
+from qwen_sft.assets import verify_model_assets
+from qwen_sft.config import RunSettings
 
 
 def keep_last_block(models):
@@ -38,7 +38,7 @@ def build_recipe(
     from megatron.bridge.models.common.recipes.common import _pretrain_common
     from megatron.training.config import DataloaderConfig, TokenizerConfig
 
-    from qwen4_train.megatron.provider import Action58DatasetConfig
+    from qwen_sft.megatron.provider import Action58DatasetConfig
 
     settings.validate()
     if (resume_checkpoint is None) != (resume_iteration is None) or (init is not None and resume_checkpoint is not None):

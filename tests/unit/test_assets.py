@@ -1,6 +1,6 @@
 import pytest
 
-from qwen4_train.assets import compare_export, inspect_weights
+from qwen_sft.assets import compare_export, inspect_weights
 
 
 def test_roundtrip_compares_values_and_detects_truncated_shard(tmp_path):
