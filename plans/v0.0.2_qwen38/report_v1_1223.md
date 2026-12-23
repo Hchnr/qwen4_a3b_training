@@ -16,20 +16,23 @@ TP 沿头或线性投影维度分权重，词嵌入和 LM head 沿词表分片�
 |---|---:|---:|---:|---:|---:|---|
 | Megatron TP4 + SP，DP1 | 4 | 16,384 | 11.57 s | 51.02 | 10.82% | 2 次更新通过，计第 2 步 |
 | Megatron TP4 + SP，DP2 | 8 | 16,384 | 14.11 s | 51.02 | 17.76% | 8 次更新通过，计第 2–8 步 |
+| Megatron TP4 + SP，DP2 | 8 | 49,152 | 19.58 s | 64.51 | 19.78% | 4 次更新通过，计第 2–4 步 |
 | Megatron TP8 + SP，DP1 | 8 | 32,768 | 45.57 s | 30.75 | 11.33% | 8 次更新通过，计第 2–8 步 |
 | Megatron ZeRO-3，DP8 | 8 | 16,384 | 15.27 s | 77.47 | 16.73% | 8 次更新通过，计第 2–8 步 |
 | PyTorch FSDP2，DP8 | 8 | 8,192 | 6.43 s | 77.47 | 19.69% | 3 次更新通过，计第 2–3 步 |
 | Megatron TP2 + SP + ZeRO-3 v1，DP4 | 8 | 8,192 | — | — | — | 审计回调已修复，复测排队 |
-| Megatron TP4 + SP + ZeRO-3 v1，DP2 | 8 | 16,384 | — | — | — | CPU 预检通过，GPU 已排队 |
+| Megatron TP4 + SP + ZeRO-3 v1，DP2 | 8 | 16,384 | — | — | — | GPU 运行中 |
 | Megatron DDP，DP8 | 8 | 16,384 | — | — | — | 每卡仅 BF16 权重和 FP32 梯度约 152.9 GiB |
 
 横线表示该指标尚无实测值，各行的状态列区分运行、待测和显存限制。表中 SeqLen 是试验的固定包长。
 
-TP + ZeRO-3 使用支持 DP×TP mesh 的 Megatron FSDP v1。Megatron FSDP v2 保留 TP1 路线。首次容量测试目标为 TP4 + DP2 49,152、TP8 131,072、ZeRO-3 v2 17,408、PyTorch FSDP2 12,288。容量结果按完成全参更新的最大已测包长和最小失败包长记录。
+TP + ZeRO-3 使用支持 DP×TP mesh 的 Megatron FSDP v1。Megatron FSDP v2 保留 TP1 路线。下一轮容量目标为 TP4 + DP2 65,536、TP8 131,072、ZeRO-3 v2 17,408、PyTorch FSDP2 12,288。容量结果按完成全参更新的最大已测包长和最小失败包长记录。
 
 有效 MFU 使用实测稳态窗口的有效 FLOPs ÷（稳态步时之和 × GPU 数 × 989.4 TFLOP/s）。按有效文本长度、各问答段的因果配对数、GDN 状态维度和真实视觉网格计数。 [NVIDIA H100 规格](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
 
 八卡 TP4 稳态共 878,808 有效位置、139,203.02 TFLOP、99.02 s，padding 4.22%。估算计算量中稠密 MLP 占 64.8%，GDN 占 21.6%，语言注意力占 6.7%，LM head 占 4.8%，视觉占 2.0%。按各步最慢 rank 的中位数，前反向 10.11 s，含取数 0.66 s，优化器 3.25 s，释放缓存 0.71 s。
+
+TP4 的 49,152 档每步处理 4 包，使用 8 worker 和 128 条预取。稳态 padding 1.12%，采样设备峰值 71.26 GiB。取数耗时 1.08 s，优化器耗时 3.54 s，其中实际 fused AdamW 调用耗时 2.89 s。
 
 ZeRO-3 稳态共 887,757 有效位置、140,816.53 TFLOP、106.34 s，padding 3.24%。分片完成后 rank 0 已分配 19.22 GiB，权重重建峰值为 77.47 GiB，稳态采样设备峰值为 77.08 GiB。前反向 9.36 s，含取数 0.26 s，优化器 3.63 s，释放缓存 2.66 s。
 
