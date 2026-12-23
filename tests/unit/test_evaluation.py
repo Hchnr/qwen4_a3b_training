@@ -50,6 +50,34 @@ def test_unquantized_and_physical_error_report_only_matching_dimensions():
     assert score.normalized.report()["rmse"] == pytest.approx(math.sqrt((0.1**2 + 0.0004**2) / 2))
 
 
+def test_offline_hf_loading_disables_hub_kernels(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    config = SimpleNamespace(
+        model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"],
+        vision_config=object(), text_config=SimpleNamespace(num_mtp_layers=1),
+    )
+    model = SimpleNamespace(eval=lambda: model)
+    weights = {"model.weight": SimpleNamespace(dtype="BF16", shape=(2, 2))}
+    monkeypatch.setattr("qwen4_train.evaluation.generate.inspect_weights", lambda path: weights)
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    def load_checkpoint(path, **kwargs):
+        assert path == tmp_path
+        assert kwargs["local_files_only"] and not kwargs["use_kernels"]
+        assert kwargs["config"].text_config.num_mtp_layers == 0
+        assert kwargs["dtype"] == torch.bfloat16
+        return model, {}
+
+    monkeypatch.setattr(qwen4.Qwen4MoeForConditionalGeneration, "from_pretrained",
+                        staticmethod(load_checkpoint))
+
+    generator = HFGenerator.from_pretrained(tmp_path, reference=tmp_path, processor=object())
+
+    assert generator.model is model
+
+
 @pytest.mark.parametrize("ends", [True, False])
 def test_hf_greedy_generation_uses_prompt_only_and_observes_exact_end_id(ends):
     torch = pytest.importorskip("torch")

@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Compare distributed training speed on the same committed Qwen4 microbatches."""
+
+import argparse
+import csv
+import json
+import math
+import re
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from statistics import median
+
+
+_TRACE_NAME = re.compile(r"dp_rank_(\d{5,})\.jsonl\Z")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_DATETIME = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?"
+_LOG_TIMESTAMP = re.compile(rf"^\s*\[({_DATETIME})\]")
+_STEP = re.compile(
+    r"\biteration\s+(\d+)/\s*(\d+)\s*\| consumed samples:\s*(\d+) .*?"
+    r"elapsed time per iteration \(ms\):\s*([\d.]+).*?global batch size:\s*(\d+)"
+    r".*?number of skipped iterations:\s*(\d+)\s*\| number of nan iterations:\s*(\d+)"
+)
+_CHECKPOINT = re.compile(
+    rf"\[(?P<time>{_DATETIME})\]\s*"
+    r"(?P<event>saving checkpoint at|successfully saved checkpoint from) iteration\s+(?P<step>\d+)\b"
+)
+_TIMING_NOTES = {
+    "native_step_seconds": "Megatron interval-time per logged update. Includes input wait and training synchronization. "
+                           "Megatron stops this timer around checkpoint saves.",
+    "training_loop_wall_seconds": "Elapsed time between native before/after training markers. Includes warmup and "
+                                  "anything between those markers, including observed checkpoint saves there.",
+    "process_wall_seconds": "Optional caller-measured elapsed time for the torchrun process.",
+    "checkpoint_seconds": "Elapsed time between Megatron's save-start and save-complete messages; "
+                          "excludes work outside those messages.",
+    "cuda_trace_peaks": "Cumulative PyTorch allocated/reserved peaks sampled on ordinary DP trace-writing ranks.",
+    "sampled_device_memory": "Optional nvidia-smi device memory peak, including other device allocations and processes. "
+                             "Timestamped phases cover setup before training, post-warmup steps, and observed saves. "
+                             "Checkpoint samples are excluded from the steady phase and phase sample counts count device rows.",
+}
+_HASH_FIELDS = ("key", "input_ids_hash", "labels_hash", "mask_hash", "pixels_hash")
+_SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker", "chunk", "grid",
+                  "sequence_length", "supervised_tokens", "vision_tokens")
+_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
+_PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit"})
+_BACKEND_SPECIFIC_FIELDS = {
+    "model": frozenset({"ple_embedding_sharding"}),
+    "train": frozenset({"save_interval", "async_save", "strict_dataloader_state_load"}),
+}
+
+
+def _integer(value, field, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{field} must be an integer >= {minimum}")
+    return value
+
+
+def _positive(value, field):
+    if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field} must be finite and positive")
+    return value
+
+
+def _geometry(snapshot):
+    settings = snapshot["settings"]
+    world = _integer(snapshot["world_size"], "world_size", 1)
+    ga = _integer(snapshot["gradient_accumulation"], "gradient_accumulation", 1)
+    model_parallel = math.prod(_integer(settings["parallel"][axis], axis, 1) for axis in ("tp", "pp", "cp"))
+    dp, remainder = divmod(world, model_parallel)
+    mbs = _integer(settings["train"]["micro_batch_size"], "micro_batch_size", 1)
+    batch = _integer(settings["train"]["global_batch_size"], "global_batch_size", 1)
+    if remainder or mbs != 1 or batch != dp * ga:
+        raise ValueError("expected DP × GA global batch size with one sequence row per microbatch")
+    return dp, ga, batch
+
+
+def _read_steps(log, plan_steps, batch, warmup):
+    steps, step_timestamps, markers = {}, {}, {}
+    checkpoint_starts, checkpoint_seconds, checkpoint_windows = {}, [], []
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            match = _STEP.search(line)
+            if match:
+                step, planned, consumed = map(int, match.groups()[:3])
+                milliseconds = float(match[4])
+                size, skipped, nonfinite = map(int, match.groups()[4:])
+                if (step != len(steps) + 1 or planned != plan_steps or consumed != step * batch
+                        or size != batch or skipped or nonfinite):
+                    raise ValueError(f"inconsistent benchmark step {step}; require one log per successful update from step 1")
+                steps[step] = _positive(milliseconds, "step time in ms") / 1000
+                timestamp = _LOG_TIMESTAMP.match(line)
+                if timestamp:
+                    step_timestamps[step] = datetime.fromisoformat(timestamp[1])
+            for tag, name in (("[before the start of training step] datetime: ", "start"),
+                              ("[after training is done] datetime: ", "finish")):
+                if tag in line:
+                    if name in markers:
+                        raise ValueError(f"multiple {name} markers in {log}")
+                    markers[name] = datetime.fromisoformat(line.partition(tag)[2].strip())
+            match = _CHECKPOINT.search(line)
+            if match:
+                step = int(match["step"])
+                time = datetime.fromisoformat(match["time"])
+                if match["event"].startswith("saving"):
+                    if step in checkpoint_starts:
+                        raise ValueError(f"duplicate checkpoint start for step {step}")
+                    checkpoint_starts[step] = time
+                else:
+                    if step not in checkpoint_starts or time < checkpoint_starts[step]:
+                        raise ValueError(f"checkpoint end precedes start for step {step}")
+                    begin = checkpoint_starts.pop(step)
+                    checkpoint_seconds.append({"iteration": step, "seconds": (time - begin).total_seconds()})
+                    checkpoint_windows.append((begin, time))
+    if not steps or checkpoint_starts:
+        raise ValueError("benchmark log is missing per-step measurements or has an incomplete checkpoint save")
+    training_wall = None
+    if {"start", "finish"} <= markers.keys():
+        training_wall = _positive((markers["finish"] - markers["start"]).total_seconds(), "training loop wall seconds")
+    # A save can occur between two measured steps. Classify its device samples first.
+    windows = {"checkpoint": checkpoint_windows} if checkpoint_windows else {}
+    start = markers.get("start")
+    # nvidia-smi supplies local timestamps with no explicit offset.
+    if start is not None and start.tzinfo is None:
+        windows["setup"] = [(None, start)]
+    else:
+        start = None
+    steady_start, steady_end = step_timestamps.get(warmup) if warmup else start, step_timestamps.get(len(steps))
+    if steady_start is not None and steady_end is not None and steady_start <= steady_end:
+        windows["steady"] = [(steady_start, steady_end)]
+    return steps, checkpoint_seconds, training_wall, windows
+
+
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0):
+    directory = run / "trace"
+    if tp_rank:
+        directory /= f"tp_rank_{tp_rank:05d}"
+    rank_paths = {}
+    for path in directory.glob("dp_rank_*.jsonl"):
+        match = _TRACE_NAME.fullmatch(path.name)
+        if match is None or int(match[1]) in rank_paths:
+            raise ValueError(f"invalid or duplicate trace filename {path}")
+        rank_paths[int(match[1])] = path
+    if rank_paths.keys() != set(range(dp)):
+        raise ValueError(f"expected ordinary DP ranks 0 through {dp - 1} in {directory}, found {sorted(rank_paths)}")
+
+    rows = {}
+    for rank, path in sorted(rank_paths.items()):
+        first_sample = 0
+        with path.open(encoding="utf-8") as stream:
+            for slot, line in enumerate(stream):
+                sample = json.loads(line)
+                if not isinstance(sample, dict):
+                    raise ValueError(f"expected a trace object at {path}:{slot + 1}")
+                missing = set(_SAMPLE_FIELDS) - sample.keys()
+                if missing:
+                    raise ValueError(f"missing sample fields {sorted(missing)} at {path}:{slot + 1}")
+                step = slot // ga + 1
+                expected = {"rank": rank, "global_id": slot, "iteration": step, "optimizer_step": step}
+                if step > steps or any(_integer(sample[name], name) != value for name, value in expected.items()):
+                    raise ValueError(f"invalid or out-of-order row at {path}:{slot + 1}")
+                for key in _HASH_FIELDS:
+                    if type(sample[key]) is not str or _DIGEST.fullmatch(sample[key]) is None:
+                        raise ValueError(f"invalid {key} at {path}:{slot + 1}")
+                sequence = _integer(sample["sequence_length"], "sequence_length", 1)
+                supervised = _integer(sample["supervised_tokens"], "supervised_tokens", 1)
+                vision = _integer(sample["vision_tokens"], "vision_tokens", 1)
+                if supervised + vision > sequence:
+                    raise ValueError(f"inconsistent token counts at {path}:{slot + 1}")
+                questions = _integer(sample.get("num_questions", 1), "num_questions", 1)
+                physical = _integer(sample.get("physical_sequence_length", sequence), "physical_sequence_length", 1)
+                padding = _integer(sample.get("padding_tokens", 0), "padding_tokens")
+                if ((samples_per_microbatch is not None and questions != samples_per_microbatch)
+                        or physical != sequence + padding):
+                    raise ValueError(f"inconsistent packed sample or padding counts at {path}:{slot + 1}")
+                if pack_token_budget is not None and physical != pack_token_budget:
+                    raise ValueError(f"packed batch differs from the token budget at {path}:{slot + 1}")
+                if samples_per_microbatch != 1:
+                    samples = sample.get("samples")
+                    if not isinstance(samples, list) or len(samples) != questions or any(
+                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (rank, first_sample + index)
+                        for index, row in enumerate(samples)
+                    ):
+                        raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
+                    lengths = [_integer(row["sequence_length"], "packed sample length", 1) for row in samples]
+                    segments = sample.get("segment_lengths")
+                    if (not isinstance(segments, list) or segments[:questions] != lengths
+                            or sum(_integer(length, "padding segment length", 1)
+                                   for length in segments[questions:]) != padding
+                            or sum(lengths) != sequence
+                            or any(sample[field] != sum(_integer(row[field], field, 1) for row in samples)
+                                   for field in ("supervised_tokens", "vision_tokens"))):
+                        raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
+                elif sample.get("samples") is not None:
+                    raise ValueError(f"unexpected packed samples at {path}:{slot + 1}")
+                first_sample += questions
+                allocated = _integer(sample["cuda_peak_allocated"], "cuda_peak_allocated", 1)
+                reserved = _integer(sample["cuda_peak_reserved"], "cuda_peak_reserved", 1)
+                if allocated > reserved:
+                    raise ValueError(f"allocated CUDA peak exceeds reserved peak at {path}:{slot + 1}")
+                rows[rank, slot] = sample
+        if (rank, steps * ga - 1) not in rows:
+            raise ValueError(f"missing committed microbatches in {path}")
+    return rows
+
+
+def _throughput(rows, seconds):
+    questions = sum(row.get("num_questions", 1) for row in rows)
+    nonpadding = sum(row["sequence_length"] for row in rows)
+    padding = sum(row.get("padding_tokens", 0) for row in rows)
+    physical = nonpadding + padding
+    supervised = sum(row["supervised_tokens"] for row in rows)
+    return {
+        "seconds": seconds, "questions": questions, "physical_tokens": physical, "supervised_tokens": supervised,
+        "nonpadding_tokens": nonpadding, "padding_tokens": padding, "padding_fraction": padding / physical,
+        "questions_per_second": questions / seconds,
+        "physical_tokens_per_second": physical / seconds,
+        "nonpadding_tokens_per_second": nonpadding / seconds,
+        "supervised_tokens_per_second": supervised / seconds,
+    }
+
+
+def _percentile95(durations):
+    ordered = sorted(durations)
+    position = 0.95 * (len(ordered) - 1)
+    low, high = math.floor(position), math.ceil(position)
+    return ordered[low] + (position - low) * (ordered[high] - ordered[low])
+
+
+def _device_memory(path, world, *, phases=None):
+    peaks, phase_peaks, phase_counts = {}, {}, Counter()
+    with path.open(encoding="utf-8") as stream:
+        for row in csv.DictReader(stream, skipinitialspace=True):
+            device = _integer(int(row["index"]), "GPU index")
+            used = _integer(int(row["memory.used [MiB]"].strip().removesuffix(" MiB")), "GPU used memory")
+            peaks[device] = max(peaks.get(device, 0), used)
+            if not phases or not row.get("timestamp"):
+                continue
+            try:
+                timestamp = datetime.fromisoformat(row["timestamp"].strip().replace("/", "-", 2))
+            except ValueError:
+                continue
+            if timestamp.tzinfo is not None:
+                continue
+            for phase, windows in phases.items():
+                if any(timestamp < end if begin is None else begin <= timestamp <= end for begin, end in windows):
+                    devices = phase_peaks.setdefault(phase, {})
+                    devices[device] = max(devices.get(device, 0), used)
+                    phase_counts[phase] += 1
+                    break
+    if len(peaks) != world:
+        raise ValueError(f"expected {world} sampled GPUs in {path}, found {len(peaks)}")
+    result = {"max_used_mib": max(peaks.values()), "by_gpu_mib": dict(sorted(peaks.items()))}
+    if phase_peaks:
+        result["phases"] = {name: {"max_used_mib": max(devices.values()), "by_gpu_mib": dict(sorted(devices.items())),
+                                   "sample_count": phase_counts[name]}
+                            for name, devices in phase_peaks.items()}
+    return result
+
+
+def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
+    snapshot = json.loads((run / "run_config.json").read_text(encoding="utf-8"))
+    settings = snapshot["settings"]
+    backend = snapshot.get("backend", "megatron")
+    if not isinstance(backend, str) or not backend:
+        raise ValueError("run_config.json backend must be a nonempty string")
+    dp, ga, batch = _geometry(snapshot)
+    sft = settings.get("sft", {})
+    pack_budget = sft.get("pack_token_budget")
+    if pack_budget is not None:
+        _integer(pack_budget, "pack_token_budget", 1)
+        questions = None
+    else:
+        questions = _integer(sft.get("samples_per_pack"), "samples_per_pack", 2) if sft.get("packing") else 1
+    plan = _integer(settings["train"]["train_iters"], "train_iters", 1)
+    _integer(warmup, "warmup steps")
+    steps, checkpoints, loop_seconds, memory_phases = _read_steps(native_log, plan, batch, warmup)
+    completed = (run / "completed" / f"iteration-{len(steps):07d}.json").is_file()
+    if not completed and (len(steps) != plan or loop_seconds is None):
+        raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
+    if warmup >= len(steps):
+        raise ValueError(f"require at least one measured step after {warmup} warmup steps")
+    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget)
+    device_rows = list(rows.values())
+    tp = settings["parallel"]["tp"]
+    for tp_rank in range(1, tp):
+        peer_rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions,
+                                pack_token_budget=pack_budget, tp_rank=tp_rank)
+        for slot, row in rows.items():
+            if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
+                raise ValueError(f"TP rank {tp_rank} has a different microbatch at DP rank and slot {slot}")
+        device_rows.extend(peer_rows.values())
+    steady = [row for row in rows.values() if row["iteration"] > warmup]
+    durations = [seconds for step, seconds in steps.items() if step > warmup]
+    timings = _throughput(steady, math.fsum(durations))
+    timings.update(steps=len(durations), step_p50_seconds=median(durations), step_p95_seconds=_percentile95(durations))
+    all_rows = list(rows.values())
+    report = {
+        "status": "PASS", "run": str(run), "native_log": str(native_log), "backend": backend,
+        "strategy_settings": settings["parallel"],
+        "prefetch_settings": {key: settings["data"][key] for key in sorted(_PREFETCH_FIELDS) if key in settings["data"]},
+        "world_size": snapshot["world_size"], "ordinary_dp": dp, "gradient_accumulation": ga, "global_batch_size": batch,
+        "samples_per_microbatch": questions, "questions_per_update": batch * questions if questions else None,
+        "steps": len(steps), "warmup_steps": warmup, "step_seconds": steps, "steady": timings,
+        "all_native_steps": _throughput(all_rows, math.fsum(steps.values())),
+        "training_loop_wall": _throughput(all_rows, loop_seconds) if loop_seconds else None,
+        "process_wall": _throughput(all_rows, _positive(wall_seconds, "process wall seconds"))
+                        if wall_seconds is not None else None,
+        "checkpoints": checkpoints, "checkpoint_total_seconds": math.fsum(save["seconds"] for save in checkpoints),
+        "max_trace_allocated_gib": max(row["cuda_peak_allocated"] for row in device_rows) / 1024**3,
+        "max_trace_reserved_gib": max(row["cuda_peak_reserved"] for row in device_rows) / 1024**3,
+        "sampled_device_memory": _device_memory(gpu_csv, snapshot["world_size"], phases=memory_phases)
+                                 if gpu_csv is not None else None,
+        "megatron_revision": snapshot.get("megatron_revision"), "packages": snapshot.get("packages"),
+        "code_sha256": snapshot.get("code_sha256"),
+    }
+    return report, snapshot, rows
+
+
+def _compare_inputs(left, right):
+    left_info, left_snapshot, left_rows = left
+    right_info, right_snapshot, right_rows = right
+    same_backend = left_info["backend"] == right_info["backend"]
+    differences = [name for name in ("world_size", "ordinary_dp", "gradient_accumulation", "global_batch_size", "steps")
+                   if left_info[name] != right_info[name]]
+    runtime_differences = [name for name in ("megatron_revision", "packages", "code_sha256")
+                           if left_info[name] != right_info[name]]
+    backend_differences = []
+    prefetch_differences = []
+    left_cfg, right_cfg = left_snapshot["settings"], right_snapshot["settings"]
+    for group in sorted(left_cfg.keys() | right_cfg.keys()):
+        first, second = left_cfg.get(group, {}), right_cfg.get(group, {})
+        if isinstance(first, dict) and isinstance(second, dict):
+            for key in sorted(first.keys() | second.keys()):
+                if first.get(key) == second.get(key) or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS):
+                    continue
+                field = f"settings.{group}.{key}"
+                if group == "data" and key in _PREFETCH_FIELDS:
+                    prefetch_differences.append(field)
+                elif not same_backend and key in _BACKEND_SPECIFIC_FIELDS.get(group, ()):
+                    backend_differences.append(field)
+                else:
+                    differences.append(field)
+        elif first != second:
+            differences.append(f"settings.{group}")
+    common = left_rows.keys() & right_rows.keys()
+    mismatches = Counter()
+    first_mismatch = None
+    for rank, slot in sorted(common):
+        first, second = left_rows[rank, slot], right_rows[rank, slot]
+        fields = [key for key in (*_SAMPLE_FIELDS, *_PACK_FIELDS) if first.get(key) != second.get(key)]
+        mismatches.update(fields)
+        if fields and first_mismatch is None:
+            first_mismatch = {"rank": rank, "global_id": slot, "fields": fields}
+    matched = not differences and left_rows.keys() == right_rows.keys() and not mismatches
+    ratio = (right_info["steady"]["supervised_tokens_per_second"]
+             / left_info["steady"]["supervised_tokens_per_second"]) if matched else None
+    return {
+        "same_workload": matched, "setting_differences": differences, "compared_microbatches": len(common),
+        "same_backend": same_backend, "backend_setting_differences": backend_differences,
+        "prefetch_setting_differences": prefetch_differences,
+        "runtime_differences": runtime_differences,
+        "unpaired_microbatches": len(left_rows.keys() ^ right_rows.keys()), "sample_mismatches_by_field": dict(mismatches),
+        "first_sample_mismatch": first_mismatch,
+        "steady_supervised_speedup": ratio if same_backend and not runtime_differences else None,
+        "backend_inclusive_steady_supervised_throughput_ratio": ratio if not same_backend else None,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", nargs=3, action="append", required=True, metavar=("LABEL", "RUN_DIR", "NATIVE_LOG"),
+                        help="repeat once per run, starting with the baseline")
+    parser.add_argument("--warmup-steps", type=int, default=1)
+    parser.add_argument("--wall-seconds", nargs=2, action="append", default=[], metavar=("LABEL", "SECONDS"))
+    parser.add_argument("--gpu-csv", nargs=2, action="append", default=[], metavar=("LABEL", "NVIDIA_SMI_CSV"))
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    labels = [run[0] for run in args.run]
+    wall_seconds, gpu_csv = dict(args.wall_seconds), dict(args.gpu_csv)
+    for entries in (args.wall_seconds, args.gpu_csv):
+        if len({key for key, _ in entries}) != len(entries) or any(key not in labels for key, _ in entries):
+            parser.error("optional measurements need unique labels matching --run")
+    if len(set(labels)) != len(labels) or args.warmup_steps < 0:
+        parser.error("run labels must be unique and warmup steps must be nonnegative")
+
+    report = {"status": "PASS", "baseline": labels[0], "timing_notes": _TIMING_NOTES, "runs": {}, "comparisons": {}}
+    successful = {}
+    for label, run, log in args.run:
+        try:
+            wall = float(wall_seconds[label]) if label in wall_seconds else None
+            csv_path = Path(gpu_csv[label]) if label in gpu_csv else None
+            result = _run_result(Path(run), Path(log), args.warmup_steps, wall, csv_path)
+            successful[label] = result
+            report["runs"][label] = result[0]
+        except (OSError, TypeError, KeyError, ValueError) as exc:
+            report["runs"][label] = {"status": "FAIL", "error": str(exc)}
+            report["status"] = "FAIL"
+    if labels[0] in successful:
+        for label in labels[1:]:
+            if label not in successful:
+                continue
+            comparison = _compare_inputs(successful[labels[0]], successful[label])
+            report["comparisons"][label] = comparison
+            if not comparison["same_workload"] and report["status"] == "PASS":
+                report["status"] = "NOT_COMPARABLE"
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(f"{report['status']} {args.out}")
+    return int(report["status"] != "PASS")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

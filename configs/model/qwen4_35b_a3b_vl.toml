@@ -2,8 +2,8 @@
 hf_path = "/share-mixed/project/eai_pwm/models/Qwen4-35B-A3B"
 hf_revision = "849378c8db0d4537b7c6731738147378729d8920"
 text_only = false
-trainable = "last_block"
-freeze_ngram_embeddings = true
+trainable = "all"
+freeze_ngram_embeddings = false
 ple_embedding_sharding = "ep"
 mtp = false
 

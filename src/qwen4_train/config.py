@@ -24,6 +24,7 @@ class DataSettings:
     physical_workers: int = 0
     prefetch_limit: int = 0
     max_candidate_skips: int = 0
+    tp_batch_broadcast: bool = False
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,21 @@ class SFTSettings:
     max_sequence_length: int = 2048
     reasoning_effort: str = "off"
     packing: bool = False
+    samples_per_pack: int = 2
+    fixed_length_padding: bool = False
+    pack_token_budget: int | None = None
+
+    @property
+    def samples_per_microbatch(self) -> int | None:
+        if self.pack_token_budget is not None:
+            return None
+        return self.samples_per_pack if self.packing else 1
+
+    @property
+    def sequence_length(self) -> int:
+        if self.pack_token_budget is not None:
+            return self.pack_token_budget
+        return self.max_sequence_length * (self.samples_per_pack if self.packing else 1)
 
 
 @dataclass(frozen=True)
@@ -43,8 +59,8 @@ class ModelSettings:
     hf_path: str
     hf_revision: str
     text_only: bool = False
-    trainable: str = "last_block"
-    freeze_ngram_embeddings: bool = True
+    trainable: str = "all"
+    freeze_ngram_embeddings: bool = False
     ple_embedding_sharding: str = "ep"
     mtp: bool = False
 
@@ -56,6 +72,7 @@ class ParallelSettings:
     cp: int = 1
     ep: int = 8
     etp: int = 1
+    megatron_fsdp: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +88,12 @@ class TrainingSettings:
     clip_grad: float = 1.0
     async_save: bool = False
     strict_dataloader_state_load: bool = True
+    router_metrics_interval: int = 0
+    activation_recompute: bool = False
+    compile: bool = False
+    optimizer_cpu_offload: bool = False
+    te_fused_cross_entropy: bool = False
+    overlap_cpu_optimizer_d2h_h2d: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,18 +106,38 @@ class RunSettings:
 
     @property
     def fingerprint(self) -> str:
-        encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        settings = asdict(self)
+        # Transport does not change the samples, cursor, or loss seen by the model.
+        del settings["data"]["tp_batch_broadcast"]
+        if self.sft.pack_token_budget is None:
+            # Preserve the fingerprint of existing fixed-count and unpacked runs.
+            del settings["sft"]["pack_token_budget"]
+        if not self.train.te_fused_cross_entropy:
+            del settings["train"]["te_fused_cross_entropy"]
+        if not self.train.overlap_cpu_optimizer_d2h_h2d:
+            del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
+        encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()
 
     def gradient_accumulation(self, dp_size: int) -> int:
-        if dp_size < 1 or dp_size % self.parallel.ep:
-            raise ValueError("Ordinary data parallel size must be a positive multiple of EP")
+        if type(dp_size) is not int or dp_size < 1:
+            raise ValueError("Ordinary data parallel size must be positive")
         accumulation, remainder = divmod(self.train.global_batch_size, dp_size * self.train.micro_batch_size)
         if remainder or accumulation < 1:
             raise ValueError("Global batch must be divisible by ordinary DP times micro batch size")
         if self.data.mode == "coverage" and self.train.train_iters * accumulation != self.data.expected_sources:
             raise ValueError("Coverage requires exactly one microbatch slot per source")
         return accumulation
+
+    def ordinary_dp_size(self, world_size: int) -> int:
+        parallel = self.parallel
+        regular_grid = parallel.tp * parallel.pp * parallel.cp
+        expert_grid = parallel.etp * parallel.ep * parallel.pp
+        if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
+            raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
+        if parallel.megatron_fsdp and self.train.optimizer_cpu_offload and world_size != expert_grid:
+            raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
+        return world_size // regular_grid
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
@@ -106,22 +149,63 @@ class RunSettings:
             raise ValueError("Fixed source position is outside the manifest")
         if min(data.max_candidate_skips, data.physical_workers, data.prefetch_limit) < 0:
             raise ValueError("Worker, prefetch and skip limits must be nonnegative")
+        if bool(data.physical_workers) != bool(data.prefetch_limit):
+            raise ValueError("Threaded prefetch requires both physical_workers and prefetch_limit")
+        if type(data.tp_batch_broadcast) is not bool:
+            raise ValueError("tp_batch_broadcast must be a boolean")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
-                or sft.packing or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
+                or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):
             raise ValueError("Unsupported action text format or invalid input budget")
-        if (model.text_only or model.mtp or model.trainable != "last_block"
-                or not model.freeze_ngram_embeddings or model.ple_embedding_sharding != "ep"
+        if (type(sft.packing) is not bool or type(sft.fixed_length_padding) is not bool
+                or type(sft.samples_per_pack) is not int or sft.samples_per_pack < 2):
+            raise ValueError("SFT packing and fixed_length_padding must be booleans, with at least two samples per pack")
+        if sft.pack_token_budget is not None and (
+            type(sft.pack_token_budget) is not int or sft.pack_token_budget < 1
+            or not (sft.packing and sft.fixed_length_padding)
+        ):
+            raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
+        if data.mode == "coverage" and sft.packing:
+            raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
+        if (model.text_only or model.mtp or model.trainable not in {"all", "last_block"}
+                or type(model.freeze_ngram_embeddings) is not bool
+                or model.freeze_ngram_embeddings != (model.trainable == "last_block")
+                or model.ple_embedding_sharding != "ep"
                 or model.hf_revision != HF_REVISION):
             raise ValueError("Unsupported model variant or revision")
-        if (parallel.tp, parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1, 1) or parallel.ep < 1:
-            raise ValueError("This Qwen4 VL recipe requires TP=PP=CP=ETP=1 and positive EP")
+        if (
+            type(parallel.tp) is not int or parallel.tp not in (1, 2, 4, 8)
+            or (parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1)
+            or type(parallel.ep) is not int or parallel.ep < 1
+        ):
+            raise ValueError("This Qwen4 VL recipe requires TP in {1, 2, 4, 8}, PP=CP=ETP=1 and positive EP")
+        if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
+            raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
+        if type(parallel.megatron_fsdp) is not bool:
+            raise ValueError("megatron_fsdp must be a boolean")
+        if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
+            raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if type(train.te_fused_cross_entropy) is not bool:
+            raise ValueError("te_fused_cross_entropy must be a boolean")
+        if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
+            raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
+        if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
+            raise ValueError("Overlapping CPU optimizer transfers requires the native hybrid optimizer")
+        if train.activation_recompute and model.trainable != "all":
+            raise ValueError("Full-block activation recomputation requires trainable input embeddings")
+        if parallel.megatron_fsdp:
+            if parallel.tp != 1:
+                raise ValueError("Native Megatron FSDP v2 requires TP=1")
+            if (model.trainable == "all") != train.optimizer_cpu_offload:
+                raise ValueError("Full Megatron FSDP SFT requires the CPU AdamW shard adapter")
         if (train.precision != "bf16" or train.micro_batch_size != 1
                 or train.async_save or not train.strict_dataloader_state_load):
             raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+        if type(train.router_metrics_interval) is not int or train.router_metrics_interval < 0:
+            raise ValueError("router_metrics_interval must be a nonnegative integer")
 
 
 def _read_config(path: Path, ancestors: tuple[Path, ...] = ()) -> dict:

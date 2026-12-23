@@ -7,3 +7,5 @@ ordered_pairs_sha256 = "5f1c2e97378ada897857c29f632bb1f866f1814472e36c95fba22375
 episode_cache = "/share-mixed/project/eai_pwm/cache/action128_episode_metadata_v1"
 seed = 42
 camera_policy = "causal_first"
+physical_workers = 4
+prefetch_limit = 8

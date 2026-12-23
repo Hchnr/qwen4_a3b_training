@@ -9,3 +9,5 @@ global_batch_size = 8
 train_iters = 58
 warmup_iters = 0
 save_interval = 20
+activation_recompute = true
+optimizer_cpu_offload = true

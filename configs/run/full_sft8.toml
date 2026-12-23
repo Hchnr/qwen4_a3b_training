@@ -1,0 +1,11 @@
+include = ["weighted8.toml"]
+
+[sft]
+packing = true
+samples_per_pack = 2
+fixed_length_padding = true
+
+[train]
+# Megatron counts 8 packed rows, or 16 Action58 samples, per optimizer update.
+global_batch_size = 8
+compile = true

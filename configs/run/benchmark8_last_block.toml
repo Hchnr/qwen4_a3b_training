@@ -1,0 +1,9 @@
+include = ["benchmark8.toml"]
+
+[model]
+trainable = "last_block"
+freeze_ngram_embeddings = true
+
+[train]
+activation_recompute = false
+optimizer_cpu_offload = false

@@ -1,0 +1,163 @@
+"""Build the shared Action58 loader for an ordinary data-parallel group."""
+
+import hashlib
+import json
+import threading
+from dataclasses import dataclass, field
+
+import torch.distributed as dist
+
+from qwen4_train.assets import MEGATRON_REVISION
+from qwen4_train.config import RunSettings
+from qwen4_train.data.catalogs import build_registry, load_manifest
+from qwen4_train.data.loader import Fetched, SkipCandidate, TransactionalLoader
+from qwen4_train.data.schedule import SourceSchedule
+from qwen4_train.data.windows import Drop, WindowReader
+from qwen4_train.sft.action_text import select_chunk
+from qwen4_train.sft.collate import collate_microbatch, collate_one
+from qwen4_train.sft.conversation import Qwen4SFTEncoder, SequenceBudgetError
+
+
+@dataclass
+class LoaderRuntime:
+    loader: TransactionalLoader | None = None
+    readers: list[WindowReader] = field(default_factory=list)
+
+    def close(self) -> None:
+        if self.loader is not None:
+            self.loader.close()
+        for reader in self.readers:
+            reader.close()
+
+
+def _source_fingerprint(sources, spec_hash: str) -> str:
+    sha = hashlib.sha256(spec_hash.encode())
+    for spec in sources:
+        sha.update(f"\0{spec.position}\0{spec.catalog_sha256}\0{spec.published_root}\0{spec.root}".encode())
+    return sha.hexdigest()
+
+
+def _sha_tensor(tensor) -> str:
+    sha = hashlib.sha256(f"{tensor.dtype}/{tuple(tensor.shape)}\0".encode())
+    sha.update(tensor.contiguous().numpy().tobytes())
+    return sha.hexdigest()
+
+
+def _batch_trace(batch) -> dict:
+    return {
+        "input_ids_hash": _sha_tensor(batch.input_ids), "labels_hash": _sha_tensor(batch.labels),
+        "mask_hash": _sha_tensor(batch.loss_mask), "pixels_hash": _sha_tensor(batch.pixel_values),
+        "grid": batch.image_grid_thw.tolist(), "supervised_tokens": batch.lengths.answer,
+        "sequence_length": batch.lengths.physical, "vision_tokens": batch.lengths.image,
+    }
+
+
+def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
+                          dp_group: dist.ProcessGroup | None = None) -> TransactionalLoader:
+    """Create the same rank-local slots for any backend using this ordinary DP group."""
+    if runtime.loader is not None:
+        raise RuntimeError("Action58 provider was initialized twice")
+    if not dist.is_initialized():
+        raise RuntimeError("Action58 requires an initialized distributed process group")
+    settings.validate()
+    dp_rank, dp_size = dist.get_rank(dp_group), dist.get_world_size(dp_group)
+    accumulation = settings.gradient_accumulation(dp_size)
+
+    data = settings.data
+    sources = load_manifest(
+        data.manifest_toml, expected_count=data.expected_sources, expected_ratio_sum=data.expected_ratio_sum,
+        expected_toml_sha256=data.manifest_sha256, expected_manifest_sha256=data.ordered_pairs_sha256,
+    )
+    registry = build_registry(sources)
+    schedule = SourceSchedule([source.ratio for source in sources], seed=data.seed, mode=data.mode,
+                              fixed_sources=data.fixed_sources)
+    active = sorted(set(data.fixed_sources)) if data.mode == "fixed" else range(len(sources))
+    cache_dir = data.episode_cache
+    metadata_reader = WindowReader(sources, registry=registry, cache_dir=cache_dir)
+    runtime.readers.append(metadata_reader)
+    source_blocks = {position: metadata_reader.compact_episode_spans(sources[position]) for position in active}
+    metadata_hash = hashlib.sha256()
+    for position in active:
+        metadata = metadata_reader.metadata(sources[position]).metadata
+        metadata_hash.update(json.dumps([position, metadata], separators=(",", ":"), default=str).encode())
+    identity = (_source_fingerprint(sources, registry.spec_hash), metadata_hash.hexdigest())
+    rank_identities = [None] * dp_size
+    dist.all_gather_object(rank_identities, identity, group=dp_group)
+    if any(value != identity for value in rank_identities):
+        raise RuntimeError("Action58 sources, transforms or episode metadata differ across DP ranks")
+
+    sft = settings.sft
+
+    def make_encoder():
+        return Qwen4SFTEncoder.from_pretrained(
+            settings.model.hf_path, vision_token_budget=sft.vision_token_budget,
+            reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
+        )
+
+    serial_encoder = None if data.physical_workers else make_encoder()
+    thread_data = threading.local()
+    encoder_init_lock = threading.Lock()
+
+    def fetch(candidate):
+        if serial_encoder is not None:
+            reader, encoder = metadata_reader, serial_encoder
+        else:
+            if not hasattr(thread_data, "reader"):
+                # Processor initialization uses the shared Transformers module cache.
+                with encoder_init_lock:
+                    thread_data.encoder = make_encoder()
+                thread_data.reader = metadata_reader.fork()
+                runtime.readers.append(thread_data.reader)
+            reader, encoder = thread_data.reader, thread_data.encoder
+        window = reader.fetch(candidate.source, candidate.index, candidate.epoch,
+                              media_policy=data.camera_policy, augment=data.mode == "weighted")
+        if isinstance(window, Drop):
+            if data.mode == "coverage" and window.reason == "no_camera_observation":
+                raise RuntimeError(f"Source {candidate.source}, window {window.key.digest()}: no verified camera")
+            raise SkipCandidate(window.reason)
+        chunk = select_chunk(
+            window.actions, window.loss_mask, window.time_s, seed=data.seed, source_position=candidate.source,
+            episode_index=window.key.episode_index, window_index=window.key.window_index, epoch=candidate.epoch,
+            rows_per_chunk=sft.chunk_rows, numeric_scale=sft.numeric_scale,
+        )
+        key = window.key.digest()
+        try:
+            batch = collate_one(encoder.encode(window, chunk))
+        except SequenceBudgetError as exc:
+            raise RuntimeError(f"Source {candidate.source}, window {key}: {exc}") from exc
+        chunk_mask = window.loss_mask[chunk.row_start:chunk.row_end + 1]
+        return Fetched(batch, key, chunk.row_start // sft.chunk_rows, {
+            **_batch_trace(batch),
+            "state_dims": int(window.state_mask.sum()) if window.state_mask is not None else 0,
+            "camera_valid": list(window.camera_valid),
+            "media_delta_s": [view.get("media_delta_s") for view in window.loader_meta["views"]],
+            "action_rows": int(chunk_mask.any(axis=1).sum()), "action_scalars": int(chunk_mask.sum()),
+            "requested_rows": [chunk.row_start, chunk.row_end],
+        }, token_count=batch.lengths.physical)
+
+    def collate(samples):
+        padding_length = sft.sequence_length if sft.fixed_length_padding else None
+        batch = collate_microbatch(
+            tuple(sample.batch for sample in samples), padding_length=padding_length,
+            max_segment_length=sft.max_sequence_length if sft.pack_token_budget is not None else None,
+        )
+        trace = dict(samples[0].trace)
+        trace.update(_batch_trace(batch), num_questions=len(samples), padding_tokens=batch.padding_tokens,
+                     physical_sequence_length=batch.input_ids.shape[1], segment_lengths=batch.segment_lengths)
+        for field in ("state_dims", "action_rows", "action_scalars"):
+            trace[field] = sum(sample.trace[field] for sample in samples)
+        return batch, trace
+
+    runtime.loader = TransactionalLoader(
+        schedule, source_blocks, fetch, dp_rank=dp_rank, dp_size=dp_size, grad_accumulation=accumulation,
+        fingerprints={"run": settings.fingerprint, "manifest": sources[0].manifest_digest,
+                      "source_specs": identity[0], "episode_metadata": identity[1],
+                      "megatron": MEGATRON_REVISION, "hf": settings.model.hf_revision},
+        execution={"tp": settings.parallel.tp, "pp": settings.parallel.pp, "cp": settings.parallel.cp,
+                   "ep": settings.parallel.ep, "etp": settings.parallel.etp},
+        max_candidate_skips=data.max_candidate_skips, physical_workers=data.physical_workers,
+        prefetch_limit=data.prefetch_limit, samples_per_microbatch=sft.samples_per_microbatch or 1,
+        pack_token_budget=sft.pack_token_budget,
+        collate=collate if sft.packing or sft.fixed_length_padding else None,
+    )
+    return runtime.loader

@@ -8,7 +8,7 @@ import struct
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -43,6 +43,7 @@ class Fetched:
     key: str
     chunk: int
     trace: Mapping[str, Any] = field(default_factory=dict)
+    token_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class Delivered:
     trace: Mapping[str, Any]
     skips: tuple[tuple[Candidate, str], ...]
     next_worker: int
+    samples: tuple[Delivered, ...] = ()
 
     @property
     def global_id(self) -> int:
@@ -61,7 +63,7 @@ class Delivered:
 
     def to_record(self) -> dict:
         candidate = self.candidate
-        return {
+        record = {
             **self.trace,
             "rank": self.rank,
             "global_id": candidate.global_id,
@@ -77,6 +79,9 @@ class Delivered:
                 for skipped, reason in self.skips
             ],
         }
+        if self.samples:
+            record["samples"] = [sample.to_record() for sample in self.samples]
+        return record
 
 
 @dataclass
@@ -85,6 +90,7 @@ class _Slot:
     source: int
     worker: int
     future: Future | None = None
+    prepared: tuple[Fetched, Delivered] | None = None
 
     @property
     def stream(self) -> tuple[int, int]:
@@ -119,11 +125,22 @@ class TransactionalLoader:
         physical_workers: int = 0,
         prefetch_limit: int = 0,
         wall_clock_replacement: bool = False,
+        samples_per_microbatch: int = 1,
+        pack_token_budget: int | None = None,
+        collate: Callable[[tuple[Fetched, ...]], tuple[Any, Mapping[str, Any]]] | None = None,
     ) -> None:
         if type(dp_size) is not int or type(dp_rank) is not int or not 0 <= dp_rank < dp_size:
             raise ValueError("invalid ordinary DP coordinates")
         if type(grad_accumulation) is not int or grad_accumulation < 1:
             raise ValueError("grad_accumulation must be a positive integer")
+        if (type(samples_per_microbatch) is not int or samples_per_microbatch < 1
+                or (samples_per_microbatch > 1 and collate is None)):
+            raise ValueError("Packing requires a positive sample count and a collator")
+        if pack_token_budget is not None and (
+            type(pack_token_budget) is not int or pack_token_budget < 1 or collate is None
+            or samples_per_microbatch != 1 or schedule.mode == "coverage"
+        ):
+            raise ValueError("Variable packing requires a positive token budget, a collator and a repeating schedule")
         for value in (max_candidate_skips, physical_workers, prefetch_limit):
             if type(value) is not int or value < 0:
                 raise ValueError("skip budget, physical workers and prefetch limit must be nonnegative integers")
@@ -138,6 +155,9 @@ class TransactionalLoader:
         self.dp_size = dp_size
         self.grad_accumulation = grad_accumulation
         self.fetch = fetch
+        self.collate = collate
+        self.samples_per_microbatch = samples_per_microbatch
+        self.pack_token_budget = pack_token_budget
         self.max_candidate_skips = max_candidate_skips
         self.physical_workers = physical_workers
         self.prefetch_limit = prefetch_limit
@@ -175,6 +195,10 @@ class TransactionalLoader:
             "episode_spans_sha256": span_digest.hexdigest(),
             "settings": _json_copy(dict(execution or {})),
         }
+        if samples_per_microbatch != 1:
+            self._execution["samples_per_microbatch"] = samples_per_microbatch
+        if pack_token_budget is not None:
+            self._execution["pack_token_budget"] = pack_token_budget
         self._initial_cursors = {
             (source, worker): (0, -1)
             for source in active_sources
@@ -186,6 +210,7 @@ class TransactionalLoader:
         self._planned_workers = [0] * source_count
         self._next_global_id = 0
         self._committed_global_id = -1
+        self._committed_sample_global_id = -1
         self._iteration = 0
         self._skip_watermark = 0
         self._pending: list[Delivered] = []
@@ -265,11 +290,62 @@ class TransactionalLoader:
 
         if self._pool is None:
             return
+        fixed = self.schedule.mode == "fixed"
         active_streams = set()
         for slot in self._slots:
-            if slot.stream not in active_streams and slot.future is None:
+            # Fixed slots always read the same window and cannot advance on a skip.
+            if slot.prepared is None and slot.future is None and (fixed or slot.stream not in active_streams):
                 slot.future = self._pool.submit(self._resolve, slot, self._delivered_cursors[slot.stream])
             active_streams.add(slot.stream)
+
+    def _peek_sample(self) -> tuple[Fetched, Delivered]:
+        self._fill()
+        if not self._slots:
+            raise StopIteration
+        slot = self._slots[0]
+        if slot.prepared is None:
+            try:
+                if slot.future is None:
+                    slot.prepared = self._resolve(slot, self._delivered_cursors[slot.stream])
+                else:
+                    slot.prepared = slot.future.result()
+            except BaseException:
+                self.abort()
+                raise
+        return slot.prepared
+
+    def _take_sample(self) -> tuple[Fetched, Delivered]:
+        result, delivered = self._peek_sample()
+        slot = self._slots.popleft()
+        cursor = delivered.candidate.epoch, delivered.candidate.position
+        self._delivered_cursors[slot.stream] = cursor
+        self._fill()
+        return result, delivered
+
+    @staticmethod
+    def _token_count(result: Fetched, sample: Delivered) -> int:
+        count = result.token_count
+        if type(count) is not int or count < 1:
+            raise ValueError(f"Source {sample.candidate.source}, window {sample.key}: missing positive sample token count")
+        return count
+
+    def _add_fitting_samples(self, fetched: list[Fetched], samples: list[Delivered], budget: int) -> None:
+        tokens = self._token_count(fetched[0], samples[0])
+        if tokens > budget:
+            sample = samples[0]
+            raise ValueError(
+                f"Source {sample.candidate.source}, window {sample.key}: sample length {tokens} "
+                f"exceeds pack token budget {budget}"
+            )
+        while tokens < budget:
+            result, sample = self._peek_sample()
+            count = self._token_count(result, sample)
+            if tokens + count > budget:
+                break
+            self._take_sample()
+            fetched.append(result)
+            samples.append(sample)
+            tokens += count
 
     def __next__(self):
         if self._closed:
@@ -279,23 +355,45 @@ class TransactionalLoader:
         self._started = True
         if self.physical_workers and self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=self.physical_workers, thread_name_prefix="action58-fetch")
-        self._fill()
-        if not self._slots:
-            raise StopIteration
-        slot = self._slots.popleft()
+        result, delivered = self._take_sample()
+        if self.collate is None:
+            self._pending.append(delivered)
+            return result.batch
+        fetched, samples = [result], [delivered]
         try:
-            if slot.future is None:
-                result, delivered = self._resolve(slot, self._delivered_cursors[slot.stream])
+            if self.pack_token_budget is not None:
+                self._add_fitting_samples(fetched, samples, self.pack_token_budget)
             else:
-                result, delivered = slot.future.result()
+                for _ in range(1, self.samples_per_microbatch):
+                    result, sample = self._take_sample()
+                    fetched.append(result)
+                    samples.append(sample)
+            batch, trace = self.collate(tuple(fetched))
+            trace = _json_copy(dict(trace))
+        except StopIteration as exc:
+            self.abort()
+            raise RuntimeError("Source schedule ended within a packed microbatch") from exc
         except BaseException:
             self.abort()
             raise
-        cursor = delivered.candidate.epoch, delivered.candidate.position
-        self._delivered_cursors[slot.stream] = cursor
+        if self.samples_per_microbatch > 1 or self.pack_token_budget is not None:
+            microbatch_id = self._committed_global_id + 1 + len(self._pending)
+            candidate = replace(delivered.candidate, global_id=microbatch_id)
+            delivered = replace(delivered, candidate=candidate, trace=trace, skips=(), samples=tuple(samples))
+        else:
+            delivered = replace(delivered, trace=trace)
         self._pending.append(delivered)
-        self._fill()
-        return result.batch
+        return batch
+
+    def stage_replica(self, record: Delivered) -> None:
+        """Stage a batch already produced by the tensor-parallel loader owner."""
+        if self._closed or len(self._pending) == self.grad_accumulation:
+            raise RuntimeError("Replica loader cannot deliver another batch before commit")
+        expected_slot = self._committed_global_id + 1 + len(self._pending)
+        if record.rank != self.dp_rank or record.global_id != expected_slot:
+            raise ValueError("Replica batch does not match the loader's DP rank and next slot")
+        self._started = True
+        self._pending.append(record)
 
     def commit_update(self, iteration: int) -> tuple[Delivered, ...]:
         """Called by the trainer after a successful optimizer update."""
@@ -306,11 +404,13 @@ class TransactionalLoader:
         if [record.global_id for record in self._pending] != expected:
             raise RuntimeError(f"optimizer update requires exactly {self.grad_accumulation} consecutive delivered slots")
         committed = tuple(self._pending)
-        for record in committed:
-            candidate = record.candidate
-            self._committed_cursors[candidate.source, candidate.worker] = candidate.epoch, candidate.position
-            self._committed_workers[candidate.source] = record.next_worker
-            self._skip_watermark += len(record.skips)
+        for microbatch in committed:
+            for record in microbatch.samples or (microbatch,):
+                candidate = record.candidate
+                self._committed_cursors[candidate.source, candidate.worker] = candidate.epoch, candidate.position
+                self._committed_workers[candidate.source] = record.next_worker
+                self._skip_watermark += len(record.skips)
+                self._committed_sample_global_id = record.global_id
         self._committed_global_id = expected[-1]
         self._iteration = iteration
         self._pending.clear()
@@ -319,7 +419,7 @@ class TransactionalLoader:
     def save_state(self) -> dict:
         if self._closed or self._pending:
             raise RuntimeError("save_state requires an open loader at a committed optimizer boundary")
-        return _json_copy({
+        state = {
             "schema": 1,
             "iteration": self._iteration,
             "committed_global_id": self._committed_global_id,
@@ -333,7 +433,10 @@ class TransactionalLoader:
             ],
             "rng": "stateless-window-seed-v1",
             "skip_watermark": self._skip_watermark,
-        })
+        }
+        if self.pack_token_budget is not None:
+            state["committed_sample_global_id"] = self._committed_sample_global_id
+        return _json_copy(state)
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
         if self._started or self._closed:
@@ -354,6 +457,15 @@ class TransactionalLoader:
             raise ValueError("invalid loader state counters")
         if last_slot != iteration * self.grad_accumulation - 1:
             raise ValueError("loader checkpoint is not at a complete accumulation boundary")
+        if self.pack_token_budget is None:
+            last_sample = (last_slot + 1) * self.samples_per_microbatch - 1
+        else:
+            last_sample = state.get("committed_sample_global_id")
+            if (
+                type(last_sample) is not int
+                or not last_slot <= last_sample < (last_slot + 1) * self.pack_token_budget
+            ):
+                raise ValueError("invalid committed sample position for variable packing")
         rotation = state.get("next_workers")
         if not isinstance(rotation, list) or len(rotation) != len(self._workers) or any(
             type(worker) is not int or not 0 <= worker < count
@@ -388,7 +500,8 @@ class TransactionalLoader:
         self._planned_workers = rotation.copy()
         self._iteration = iteration
         self._committed_global_id = last_slot
-        self._next_global_id = last_slot + 1
+        self._committed_sample_global_id = last_sample
+        self._next_global_id = last_sample + 1
         self._skip_watermark = skipped
 
     def close(self) -> None:

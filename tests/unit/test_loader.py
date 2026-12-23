@@ -1,6 +1,9 @@
 import copy
 import json
 import time
+from collections import Counter
+from dataclasses import replace
+from threading import Barrier
 
 import numpy as np
 import pytest
@@ -99,7 +102,7 @@ def test_prefetch_and_restart_produce_same_first_300_slots():
     baseline = loader()
     expected = consume(baseline, 1, 100)
     baseline.close()
-    for workers, prefetch in [(2, 2), (16, 8)]:
+    for workers, prefetch in [(2, 2), (4, 8), (16, 8)]:
         before = loader(physical_workers=workers, prefetch_limit=prefetch)
         first = consume(before, 1, 20)
         saved = json.loads(json.dumps(before.save_state()))
@@ -118,6 +121,119 @@ def test_prefetch_and_restart_produce_same_first_300_slots():
         assert restarted.save_state() == saved
         assert first + consume(restarted, 21, 100) == expected
         restarted.close()
+
+
+def test_packs_commit_every_sample_cursor_and_resume_prefetch_in_slot_order():
+    def pack(samples):
+        return tuple(sample.batch for sample in samples), {}
+
+    def consume_packs(instance, first, last):
+        rows = []
+        for step in range(first, last + 1):
+            for _ in range(3):
+                assert len(next(instance)) == 2
+            rows.extend(item.to_record() for item in instance.commit_update(step))
+        return rows
+
+    baseline = loader(samples_per_microbatch=2, collate=pack)
+    expected = consume_packs(baseline, 1, 5)
+    assert [record["global_id"] for record in expected] == list(range(15))
+    assert [sample["global_id"] for record in expected for sample in record["samples"]] == list(range(30))
+    baseline.close()
+
+    before = loader(samples_per_microbatch=2, collate=pack, physical_workers=4, prefetch_limit=8)
+    first = consume_packs(before, 1, 3)
+    state = before.save_state()
+    assert state["committed_global_id"] == 8
+    assert state["skip_watermark"] == sum(len(sample["skips"]) for row in first for sample in row["samples"])
+    before.close()
+
+    resumed = loader(samples_per_microbatch=2, collate=pack)
+    resumed.restore_state(state)
+    assert first + consume_packs(resumed, 4, 5) == expected
+    resumed.close()
+
+
+def test_variable_packing_retains_lookahead_and_restores_rank_local_sample_position():
+    tokens = (4, 3, 6, 1, 3, 6, 5)
+    decoded = Counter()
+
+    def fetch(candidate):
+        result = fake_fetch(candidate)
+        decoded[candidate.global_id] += 1
+        return replace(result, batch=candidate.global_id, token_count=tokens[candidate.global_id % len(tokens)])
+
+    def pack(samples):
+        return tuple(sample.batch for sample in samples), {"num_questions": len(samples)}
+
+    def run(instance, first, last):
+        batches = []
+        records = []
+        for step in range(first, last + 1):
+            batches.extend(next(instance) for _ in range(3))
+            records.extend(item.to_record() for item in instance.commit_update(step))
+        return batches, records
+
+    settings = dict(fetch=fetch, pack_token_budget=10, collate=pack)
+    baseline = loader(**settings)
+    try:
+        first_batches, first_records = run(baseline, 1, 1)
+        assert first_batches == [(0, 1), (2, 3, 4), (5,)]
+        assert decoded == dict.fromkeys(range(7), 1)
+        state = baseline.save_state()
+        assert state["committed_global_id"] == 2
+        assert state["committed_sample_global_id"] == 5
+        assert state["skip_watermark"] == sum(
+            len(sample["skips"]) for row in first_records for sample in row["samples"]
+        )
+        tail = run(baseline, 2, 4)
+        assert tail[0][0][0] == 6
+        assert max(decoded.values()) == 1
+        final = baseline.save_state()
+    finally:
+        baseline.close()
+
+    threaded = loader(**settings, physical_workers=4, prefetch_limit=8)
+    try:
+        assert run(threaded, 1, 1) == (first_batches, first_records)
+        assert threaded.save_state() == state
+    finally:
+        threaded.close()
+    resumed = loader(**settings, physical_workers=2, prefetch_limit=2)
+    try:
+        resumed.restore_state(state)
+        assert run(resumed, 2, 4) == tail
+        assert resumed.save_state() == final
+    finally:
+        resumed.close()
+
+    rows = first_records + tail[1]
+    flattened = [sample for row in rows for sample in row["samples"]]
+    assert [row["global_id"] for row in rows] == list(range(12))
+    assert [sample["global_id"] for sample in flattened] == list(range(len(flattened)))
+    assert all(sum(tokens[i % len(tokens)] for i in batch) <= 10 for batch in first_batches + tail[0])
+    invalid = {key: value for key, value in state.items() if key != "committed_sample_global_id"}
+    with pytest.raises(ValueError, match="committed sample position"):
+        loader(**settings).restore_state(invalid)
+    with pytest.raises(ValueError, match="loader state differs"):
+        loader(samples_per_microbatch=2, collate=pack).restore_state(state)
+
+
+def test_oversize_lookahead_fails_when_it_is_the_next_pack_start():
+    def fetch(candidate):
+        return Fetched(None, f"window-{candidate.global_id}", 0, token_count=4 if candidate.global_id == 0 else 20)
+
+    instance = loader(
+        fetch=fetch, grad_accumulation=1, pack_token_budget=10,
+        collate=lambda samples: (len(samples), {}),
+    )
+    assert next(instance) == 1
+    instance.commit_update(1)
+    assert instance.save_state()["committed_sample_global_id"] == 0
+    with pytest.raises(ValueError, match="window-1.*length 20 exceeds pack token budget 10"):
+        next(instance)
+    with pytest.raises(RuntimeError, match="open loader"):
+        instance.save_state()
 
 
 def test_commit_requires_exactly_one_successful_ga():
@@ -215,3 +331,24 @@ def test_coverage_and_fixed_are_isolated_from_weighted_schedule():
     assert first_three == [next(instance) for _ in range(3)] == [first_three[0]] * 3
     with pytest.raises(ValueError, match="wall-clock"):
         loader(wall_clock_replacement=True)
+
+
+def test_fixed_lookahead_prepares_multiple_slots_of_the_same_stream():
+    ready = Barrier(2, timeout=5)
+
+    def fetch(candidate):
+        if candidate.global_id < 2:
+            ready.wait()
+        return Fetched(candidate.index, "test-key", 0)
+
+    instance = loader(
+        schedule=SourceSchedule([4, 7, 3], mode="fixed", fixed_sources=[1]),
+        fetch=fetch, physical_workers=2, prefetch_limit=4,
+    )
+    try:
+        records = consume(instance, 1, 1)
+        assert [record["global_id"] for record in records] == [0, 1, 2]
+        assert all((record["epoch"], record["position"]) == (0, 0) for record in records)
+        assert len({record["index"] for record in records}) == 1
+    finally:
+        instance.close()

@@ -1,0 +1,7 @@
+include = ["full_sft8_budget.toml"]
+
+[parallel]
+tp = 2
+
+[train]
+compile = false

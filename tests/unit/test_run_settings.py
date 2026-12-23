@@ -1,3 +1,6 @@
+from dataclasses import asdict, replace
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -13,12 +16,120 @@ def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
         "debug8.toml", "coverage8.toml", "weighted8.toml",
     )]
     assert [cfg.gradient_accumulation(8) for cfg in (debug, coverage, weighted)] == [1, 1, 3]
+    assert all(cfg.model.trainable == "all" and not cfg.model.freeze_ngram_embeddings
+               for cfg in (debug, coverage, weighted))
+    assert all(cfg.train.activation_recompute and cfg.train.optimizer_cpu_offload
+               for cfg in (debug, coverage, weighted))
     assert len({cfg.data.manifest_sha256 for cfg in (debug, coverage, weighted)}) == 1
     assert len({cfg.fingerprint for cfg in (debug, coverage, weighted)}) == 3
-    with pytest.raises(ValueError, match="multiple of EP"):
-        weighted.gradient_accumulation(4)
+    assert weighted.gradient_accumulation(4) == 6
+    with pytest.raises(ValueError, match="positive"):
+        weighted.gradient_accumulation(0)
     with pytest.raises(ValueError, match="divisible"):
         weighted.gradient_accumulation(16)
+
+
+def test_full_sft_preset_and_historical_sharded_benchmarks():
+    full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
+    assert full.model.trainable == "all" and full.train.compile
+    assert full.sft.packing and full.sft.fixed_length_padding
+    assert full.sft.sequence_length == 4096
+    assert full.train.global_batch_size * full.sft.samples_per_microbatch == 16
+    for name in ("benchmark8_megatron_fsdp.toml", "benchmark8_fsdp.toml"):
+        historical = load_run_settings(RUN_CONFIGS / name)
+        assert historical.model.trainable == "last_block"
+        assert not historical.train.optimizer_cpu_offload
+
+
+def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
+    full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
+    legacy_params = asdict(full)
+    del legacy_params["data"]["tp_batch_broadcast"]
+    del legacy_params["sft"]["pack_token_budget"]
+    del legacy_params["train"]["te_fused_cross_entropy"]
+    del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
+    legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert full.fingerprint == legacy_hash
+    settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
+    settings.validate()
+    assert settings.sft.sequence_length == 6144 and settings.sft.max_sequence_length == 2048
+    assert settings.sft.samples_per_microbatch is None
+    assert settings.ordinary_dp_size(8) == 4 and settings.gradient_accumulation(4) == 2
+    assert settings.fingerprint != full.fingerprint
+    assert replace(settings, data=replace(settings.data, tp_batch_broadcast=True)).fingerprint == settings.fingerprint
+    with pytest.raises(ValueError, match="multiple of both"):
+        settings.ordinary_dp_size(4)
+    with pytest.raises(ValueError, match="divisible by TP"):
+        replace(settings, sft=replace(settings.sft, pack_token_budget=6143)).validate()
+    with pytest.raises(ValueError, match="pack_token_budget"):
+        replace(settings, sft=replace(settings.sft, fixed_length_padding=False)).validate()
+
+
+def test_full_training_strategy_presets_share_the_large_pack_budget():
+    tensor = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep.toml")
+    sharded = load_run_settings(RUN_CONFIGS / "full_sft8_megatron_fsdp_ep.toml")
+    assert tensor.sft == sharded.sft and tensor.sft.sequence_length == 8192
+    assert tensor.ordinary_dp_size(8) == 4 and sharded.ordinary_dp_size(8) == 8
+    assert tensor.parallel.ep == sharded.parallel.ep == 8
+    assert tensor.train.optimizer_cpu_offload and sharded.train.optimizer_cpu_offload
+    assert not tensor.train.compile and not sharded.train.compile
+    replace(tensor, train=replace(tensor.train, overlap_cpu_optimizer_d2h_h2d=True)).validate()
+    with pytest.raises(ValueError, match="native hybrid optimizer"):
+        replace(sharded, train=replace(sharded.train, overlap_cpu_optimizer_d2h_h2d=True)).validate()
+    fused = replace(sharded, train=replace(sharded.train, te_fused_cross_entropy=True))
+    fused.validate()
+    assert fused.fingerprint != sharded.fingerprint
+    with pytest.raises(ValueError, match="te_fused_cross_entropy"):
+        replace(sharded, train=replace(sharded.train, te_fused_cross_entropy=1)).validate()
+    with pytest.raises(ValueError, match="CPU AdamW shard adapter"):
+        replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        sharded.ordinary_dp_size(16)
+
+
+@pytest.mark.parametrize(("tp", "dp", "accumulation"), [(4, 2, 4), (8, 1, 8)])
+def test_wider_tensor_parallel_groups_keep_ep8_on_eight_ranks(tp, dp, accumulation):
+    preset = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    settings = replace(preset, parallel=replace(preset.parallel, tp=tp))
+    settings.validate()
+    assert settings.parallel.ep == 8
+    assert settings.ordinary_dp_size(8) == dp
+    assert settings.gradient_accumulation(dp) == accumulation
+    with pytest.raises(ValueError, match="divisible by TP"):
+        replace(settings, sft=replace(settings.sft, pack_token_budget=28673)).validate()
+
+
+@pytest.mark.parametrize(("name", "budget", "prefetch", "dp"), [
+    ("full_sft8_megatron_fsdp_ep_long.toml", 20480, 32, 8),
+    ("full_sft8_tp_ep_long.toml", 28672, 64, 4),
+    ("full_sft8_tp4_ep_long.toml", 61440, 128, 2),
+    ("full_sft8_tp8_ep_long.toml", 110592, 128, 1),
+])
+def test_long_pack_presets_use_validated_lengths_and_fused_cross_entropy(name, budget, prefetch, dp):
+    settings = load_run_settings(RUN_CONFIGS / name)
+    assert settings.sft.sequence_length == budget and settings.sft.max_sequence_length == 2048
+    assert settings.sft.packing and settings.sft.fixed_length_padding
+    assert settings.ordinary_dp_size(8) == dp
+    assert settings.data.physical_workers == 4 and settings.data.prefetch_limit == prefetch
+    assert settings.train.te_fused_cross_entropy
+
+
+@pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])
+def test_workers_and_global_prefetch_budget_must_be_enabled_together(workers, depth):
+    settings = load_run_settings(RUN_CONFIGS / "benchmark8_fsdp.toml")
+    assert (settings.data.physical_workers, settings.data.prefetch_limit) == (4, 8)
+    settings = replace(settings, data=replace(settings.data, physical_workers=workers, prefetch_limit=depth))
+    with pytest.raises(ValueError, match="both physical_workers and prefetch_limit"):
+        settings.validate()
+
+
+@pytest.mark.parametrize("interval", [-1, True, 0.5])
+def test_router_metrics_interval_requires_a_nonnegative_integer(interval):
+    settings = load_run_settings(RUN_CONFIGS / "weighted8.toml")
+    assert settings.train.router_metrics_interval == 0
+    settings = replace(settings, train=replace(settings.train, router_metrics_interval=interval))
+    with pytest.raises(ValueError, match="router_metrics_interval"):
+        settings.validate()
 
 
 def test_last_block_freeze_preserves_native_frozen_parameters():
