@@ -81,6 +81,18 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
         sharded.ordinary_dp_size(16)
 
 
+@pytest.mark.parametrize(("tp", "dp", "accumulation"), [(4, 2, 4), (8, 1, 8)])
+def test_wider_tensor_parallel_groups_keep_ep8_on_eight_ranks(tp, dp, accumulation):
+    preset = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    settings = replace(preset, parallel=replace(preset.parallel, tp=tp))
+    settings.validate()
+    assert settings.parallel.ep == 8
+    assert settings.ordinary_dp_size(8) == dp
+    assert settings.gradient_accumulation(dp) == accumulation
+    with pytest.raises(ValueError, match="divisible by TP"):
+        replace(settings, sft=replace(settings.sft, pack_token_budget=28673)).validate()
+
+
 @pytest.mark.parametrize(("name", "budget", "prefetch", "dp"), [
     ("full_sft8_megatron_fsdp_ep_long.toml", 20480, 32, 8),
     ("full_sft8_tp_ep_long.toml", 28672, 64, 4),

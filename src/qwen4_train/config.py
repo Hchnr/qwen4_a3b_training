@@ -166,11 +166,11 @@ class RunSettings:
                 or model.hf_revision != HF_REVISION):
             raise ValueError("Unsupported model variant or revision")
         if (
-            type(parallel.tp) is not int or parallel.tp not in (1, 2)
+            type(parallel.tp) is not int or parallel.tp not in (1, 2, 4, 8)
             or (parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1)
             or type(parallel.ep) is not int or parallel.ep < 1
         ):
-            raise ValueError("This Qwen4 VL recipe requires TP=1 or 2, PP=CP=ETP=1 and positive EP")
+            raise ValueError("This Qwen4 VL recipe requires TP in {1, 2, 4, 8}, PP=CP=ETP=1 and positive EP")
         if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
             raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
         if type(parallel.megatron_fsdp) is not bool:
