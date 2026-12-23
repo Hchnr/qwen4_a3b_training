@@ -81,6 +81,19 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
         sharded.ordinary_dp_size(16)
 
 
+@pytest.mark.parametrize(("name", "budget", "prefetch", "dp"), [
+    ("full_sft8_megatron_fsdp_ep_long.toml", 20480, 32, 8),
+    ("full_sft8_tp_ep_long.toml", 28672, 64, 4),
+])
+def test_long_pack_presets_use_validated_lengths_and_fused_cross_entropy(name, budget, prefetch, dp):
+    settings = load_run_settings(RUN_CONFIGS / name)
+    assert settings.sft.sequence_length == budget and settings.sft.max_sequence_length == 2048
+    assert settings.sft.packing and settings.sft.fixed_length_padding
+    assert settings.ordinary_dp_size(8) == dp
+    assert settings.data.physical_workers == 4 and settings.data.prefetch_limit == prefetch
+    assert settings.train.te_fused_cross_entropy
+
+
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])
 def test_workers_and_global_prefetch_budget_must_be_enabled_together(workers, depth):
     settings = load_run_settings(RUN_CONFIGS / "benchmark8_fsdp.toml")

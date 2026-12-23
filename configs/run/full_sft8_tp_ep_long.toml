@@ -1,0 +1,10 @@
+include = ["full_sft8_tp_ep.toml"]
+
+[data]
+prefetch_limit = 64
+
+[sft]
+pack_token_budget = 28672
+
+[train]
+te_fused_cross_entropy = true
