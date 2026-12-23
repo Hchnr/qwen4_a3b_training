@@ -1,6 +1,6 @@
 # Qwen3.8-27B Action58 SFT
 
-[简体中文](README.zh-CN.md)
+[简体中文 README](README.zh-CN.md)
 
 Run full-parameter vision-language SFT on a single node with eight 80 GB H100 GPUs. The TP4 quickstart runs eight BF16 training steps with fixed 16,384-token packs.
 

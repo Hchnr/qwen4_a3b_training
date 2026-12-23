@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B 训练与复跑
 
-[Qwen3.8 Quickstart](../README.zh-CN.md) · [设计](../plans/v0.0.1_kickoff/design.md) · [计划](../plans/v0.0.1_kickoff/plan.md) · [全参训练与性能报告](../plans/v0.0.1_kickoff/report_v3_1223.md)
+[Qwen3.8 Quickstart](../README.zh-CN.md)
 
 ## 环境与权重转换
 
@@ -79,7 +79,9 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 ## 全参八卡配置
 
-[DDP + EP8 配置](../configs/run/full_sft8.toml) 将 AdamW 的 FP32 主权重和状态放在 CPU，语言与视觉 block 在反向时逐层重计算。每个微批打包两条独立问答，补齐到 4,096 个位置，并启用 Inductor 编译。关闭 `sft.fixed_length_padding` 可保留变长 packing。TP2/4/8 + EP8 和 ZeRO-3 + EP8 的全参长包配置见 [性能报告](../plans/v0.0.1_kickoff/report_v3_1223.md#性能数据)。
+[DDP + EP8 配置](../configs/run/full_sft8.toml) 将 AdamW 的 FP32 主权重和状态放在 CPU，语言与视觉 block 在反向时逐层重计算。每个微批打包两条独立问答，补齐到 4,096 个位置，并启用 Inductor 编译。关闭 `sft.fixed_length_padding` 可保留变长 packing。
+
+全参长包配方见 [TP2 + EP8](../configs/run/full_sft8_tp_ep_long.toml)、[TP4 + EP8](../configs/run/full_sft8_tp4_ep_long.toml)、[TP8 + EP8](../configs/run/full_sft8_tp8_ep_long.toml) 和 [ZeRO-3 + EP8](../configs/run/full_sft8_megatron_fsdp_ep_long.toml)。
 
 ```bash
 PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
