@@ -2,6 +2,18 @@
 
 相对 [v2](report_v2_1222.md)，训练主配置已切换到全参 Action58 SFT。视觉塔、词嵌入、40 层语言主干及其专家、最终 mixer、LM head 和 Engram 表都参与 Action CE 训练，按权重形状统计约 **55.95B** 个可训练参数。Engram 仍按 EP 切行，每个拥有者接收其查表行的梯度。约 13.1M 个 QSA indexer 参数随模型加载，原生硬 top-k 索引在 `no_grad` 中生成，Action CE 对它们没有梯度。
 
+## 性能与 MFU
+
+**八张 H100 全功能配置的有效 MFU 为 0.40%。** 按 58 源权重抽样跑完 24 步，从第 9–24 步取 16 步计时。该窗口有 256 条问答、19 个实际数据源，每步 8 行 × 4,096 位置。激活重计算、模型入口 compile、两条问答 packing、固定长度 padding、CPU AdamW 和每 rank 4 worker / 8 微批预取均已启用。实测窗口关闭了检查点写入。 [计时配置](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/config.toml) · [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/train.log)
+
+| 平均步时 | P50 / P95 步时 | 有效 token/s | 监督 token/s | padding 占比 | 峰值显存（已分配） |
+|---:|---:|---:|---:|---:|---:|
+| 11.13 s | 10.97 / 12.30 s | 1,344 | 491 | 54.35% | 67.34 GiB/卡 |
+
+`MFU = 5,623.00 TFLOP ÷ (178.04 s × 8 × 989.4 TFLOP/s) = 0.399%`。分子按真实语言序列、图像 patch 网格和模块形状估算主算子的全参前反向 FLOP，包含 top-8 路由专家、共享专家、GDN/QSA、视觉塔与 LM head。分母用实测步时，计入取数、padding、重计算、通信和 CPU 优化器。计入 padding 位置的模型算术估算为 **0.81%**。计时窗口记录的 Dynamo 重编译次数为 0，仅取第 13–24 步时有效 MFU 为 **0.42%**。v2 的 **1.56%–1.57%** 对应末层解冻、不同批量和输入分布。 [逐步计时](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/step-metrics.json) · [第 9–24 步核算](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [第 13–24 步核算](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-13-24.json) · [H100 峰值规格](https://www.nvidia.com/en-us/data-center/h100/)
+
+24 步共 384 条问答，覆盖加权样本中的 23 个源。逐 rank 监督 token 分母和全局 CE 审计通过。 [加权轨迹审计](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-trace-audit.json)
+
 ## 八卡分布式策略
 
 当前配置是 **Megatron DDP + 分布式 AdamW + EP8**。普通 DP=8，专家 DP=1，TP=PP=CP=ETP=1，`megatron_fsdp=false`。每卡独立处理一个装有两条问答的微批。下表是按实际权重形状计算的每卡静态存储，单位为 GiB。 [训练配置](../../configs/run/full_sft8.toml) · [逐 rank 形状与分组](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft-meta-ep8.uc2oBv/optimizer-summary.json)
@@ -40,7 +52,7 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 - 单卡 H100 上，原生 Megatron GDN 的 Inductor 前向与反向和 eager 对齐。FLA 的 gated backward 使用 TileLang 0.1.16，保留镜像的 Torch/Triton 版本。按训练配置的 128×128 头维度对照独立 FP32 递推，两组打包输入的前向与五项梯度最大相对 L2 误差为 **0.38%**。 [编译对照](../../../../tmp/qwen4-kickoff-v0.0.1/gdn-compile-cuda.SRWnzp/tilelang.log) · [FP32 对照](../../../../tmp/qwen4-kickoff-v0.0.1/gdn-compile-cuda.SRWnzp/tilelang-reference.log)
 - 单卡 H100 上分开触发 MoE 元数据拷贝与等待。六项 CPU 结果均与独立计数一致，拷贝前后的编译图输出和梯度与 eager 对齐。 [跨流对照](../../../../tmp/qwen4-kickoff-v0.0.1/moe-stream-cuda.hN4gh1/run.log)
 
-## 八卡实测
+## 八卡断点验收
 
 八张 H100 用三个真实 Action58 数据源完成两次全参更新，并从第 2 步恢复后完成第 3 步。每步 16 条问答、32,768 个计算位置。
 
@@ -52,7 +64,7 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 
 八个 rank 每步均观测到语言和视觉 block 反向重放。两次启动均产生 AOT 图，第 3 步每 rank 生成 **154** 张。Engram FP32 主权重中分别有 **17,022**、**18,037** 和 **30,024** 个采样值带非零梯度且发生变化。词嵌入相比初始权重有 **398 行**发生变化，续训后前两步的轨迹哈希一致。第 2、3 步检查点均校验通过，每份约 **730 GiB**，含模型、AdamW 状态和八份数据游标，保存分别耗时 **185.21 秒**和 **186.59 秒**。 [八卡训练日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.5ohZtM/train.log) · [词嵌入对照](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/embedding-check.K5sdYb/comparison.json) · [三步打包与监督审计](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/action58-independent-audit.json)
 
-第 2 步监督吞吐为 **371 token/s**，有效 MFU 单步估算为 **0.30%**（`342.54 TFLOP ÷ 14.4042 s ÷ (8 × 989.4 TFLOP/s)`）。分子按各问答的有效语言位置、视觉 patch 和全参前反向主算子计算。前两步峰值显存为 **67.34 GiB**（PyTorch 已分配）。续训读回检查点约 **330 秒**，数据迭代器准备约 **322 秒**。第 3 步步时另含首批 Parquet 等待和冷编译。v2 的 **1.56%–1.57%** 是末层解冻的结果。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/step-metrics.json) · [单步 FLOP 核算](../../../../tmp/qwen4-kickoff-v0.0.1/mfu-shapes.upANBQ/v3-useful-mfu.json) · [H100 峰值规格](https://www.nvidia.com/en-us/data-center/h100/#specifications)
+独立断点验收的第 2 步有效 MFU 为 **0.30%**，监督吞吐为 **371 token/s**。续训读回检查点约 **330 秒**，数据迭代器准备约 **322 秒**。第 3 步步时另含首批 Parquet 等待和冷编译。 [逐步性能](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/step-metrics.json) · [单步 FLOP 核算](../../../../tmp/qwen4-kickoff-v0.0.1/mfu-shapes.upANBQ/v3-useful-mfu.json)
 
 主权重 CPU→GPU 回拷和恢复时的 GPU→CPU 梯度拷贝按 64 MiB 临时缓冲分块，单卡对照均逐位一致。八卡开启了反向后释放闲置显存缓存和 `expandable_segments`。续训验收通过了原检查点的严格快照校验，测试入口载入提交 `50399ae` 的双向分块拷贝。 [主权重回拷](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-copy-cuda.yZVyY5/retest.log) · [梯度拷贝](../../../../tmp/qwen4-kickoff-v0.0.1/optimizer-d2h-cuda.CWY2uS/run.log) · [续训日志](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-smoke.Yl1Mby/detached.yZS7nt/resume.log)
 
