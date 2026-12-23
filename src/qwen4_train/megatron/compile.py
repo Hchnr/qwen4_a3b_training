@@ -1,14 +1,15 @@
 """Compile the native vision-language model without changing its parameter layout."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 
 
 @contextmanager
-def megatron_compiler_boundaries():
+def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
     import torch
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+    from megatron.core.tensor_parallel import random as tp_random
     from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
     from torch._inductor import lowering
 
@@ -18,6 +19,13 @@ def megatron_compiler_boundaries():
     # reads a stride from its unrealized SliceView, so use native ATen search.
     searchsorted = torch.ops.aten.searchsorted.Tensor
     native_searchsorted = lowering.fallback_handler(searchsorted, add_to_fallback_set=False)
+    rng_boundary = nullcontext()
+    if tensor_parallel:
+        # CUDA invokes the RNG callback under its initialization lock. Dynamo
+        # restores RNG state while compiling, which would reacquire that lock.
+        rng_boundary = patch.object(
+            tp_random, "_set_cuda_rng_state", torch.compiler.disable(tp_random._set_cuda_rng_state),
+        )
     with (
         patch.object(utils, "_kernel_make_viewless_tensor",
                      torch.compiler.disable(utils._kernel_make_viewless_tensor)),
@@ -30,6 +38,7 @@ def megatron_compiler_boundaries():
         # event synchronization together outside AOT functionalization.
         patch.object(MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize",
                      torch.compiler.disable(MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize)),
+        rng_boundary,
     ):
         yield
 

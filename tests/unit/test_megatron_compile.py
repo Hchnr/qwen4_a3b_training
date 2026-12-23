@@ -96,3 +96,31 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     assert lowering.lowerings[searchsorted] is original
     assert GatedDeltaNet.pre_gated_delta_rule is original_gdn
     assert MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize is original_dtoh
+
+
+@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
+    import torch
+    from megatron.core.tensor_parallel import random as tp_random
+
+    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+
+    compiling = []
+
+    def set_rng_state(_state):
+        compiling.append(torch.compiler.is_compiling())
+
+    def forward(inputs):
+        tp_random._set_cuda_rng_state(inputs)
+        return inputs.sin()
+
+    monkeypatch.setattr(tp_random, "_set_cuda_rng_state", set_rng_state)
+    with megatron_compiler_boundaries():
+        assert tp_random._set_cuda_rng_state is set_rng_state
+    compiled = torch.compile(forward, backend="eager")
+    with megatron_compiler_boundaries(tensor_parallel=True):
+        value = torch.arange(4, dtype=torch.float32)
+        torch.testing.assert_close(compiled(value), value.sin())
+    assert compiling == [False]
+    assert tp_random._set_cuda_rng_state is set_rng_state
