@@ -76,7 +76,7 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 
 ### 八卡全参 SFT，8,192 位置
 
-两种配置各用三个固定 Action58 源，保持每步 8 个 packed row、合计 65,536 个位置。激活重计算、固定长度补齐和 CPU AdamW 均开启，性能试验关闭写盘。两种普通 DP 拓扑分别取样，问题序列并非逐步配对。表中取 12 步的第 5–12 步，显存为全程各卡已分配峰值。 [ZeRO-3+EP8 配置](../../configs/run/full_sft8_megatron_fsdp_ep.toml) · [TP2+EP8 配置](../../configs/run/full_sft8_tp_ep.toml)
+两种配置各用三个 Action58 源的固定窗口，保持每步 8 个 packed row、合计 65,536 个位置。激活重计算、固定长度补齐和 CPU AdamW 均开启，性能试验关闭写盘。普通 DP8 和 DP4 各自切分数据流，实际批次随拓扑变化。表中取 12 步的第 5–12 步，显存为全程各卡已分配峰值。 [ZeRO-3+EP8 配置](../../configs/run/full_sft8_megatron_fsdp_ep.toml) · [TP2+EP8 配置](../../configs/run/full_sft8_tp_ep.toml)
 
 | 策略 | 模型入口 compile | P50 / P95 步时 | 有效 token/s | 监督 token/s | Padding | 有效 MFU | 峰值显存 |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -85,7 +85,9 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 - **Megatron ZeRO-3 + EP8** 用 TP1、普通 DP8、专家 DP1，每个 rank 每步处理一包。普通 BF16 权重和 FP32 梯度由 Megatron FSDP 按 DP8 分片，前反向按需聚合。路由专家和 Engram 按 EP8 分别持有完整本地专家和本地表行。主权重和 Adam 矩驻留 CPU。首步前 PyTorch 已分配 39.16 GiB/卡。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/train.log)
 - **TP2 + EP8** 用普通 DP4、序列并行 SP2、专家 DP1，每个 TP 组处理相同的一包，每步累积两包。普通线性层按 TP2 切分，未作 TP 切分的普通参数在组内复制。普通 DP4 用分布式 AdamW 保有优化器分片。独立 EP8 网格把路由专家和 Engram 分给八卡，ETP1 保持本地专家完整。 [原生配置](../../configs/run/full_sft8_tp_ep.toml)
 
-ZeRO-3 计时窗共完成 628 条问答。`MFU = 12,252.07 TFLOP ÷ (120.2942 s × 8 × 989.4 TFLOP/s) = 1.287%`，沿用原始基线的有效 FLOP 口径。12 步全程 0 跳步、0 NaN，监督 token 加权重算的每步 CE 最大绝对误差为 **7.16e-8**。采样到早晚层注意力、路由专家、视觉塔、最终 mixer、LM head 和 Engram 的梯度及参数更新。两 GPU 的原生 FSDP+EP 另验证了专家、Engram 归属和优化器更新。八卡计时试验未写入检查点。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/trace-audit.json) · [两卡原生校验](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep2-contract.uWEzR4/run-v2.log)
+ZeRO-3 计时窗每包 **9–14 条问答**，共完成 628 条。`MFU = 12,252.07 TFLOP ÷ (120.2942 s × 8 × 989.4 TFLOP/s) = 1.287%`，沿用原始基线的有效 FLOP 口径。12 步全程 0 跳步、0 NaN，监督 token 加权重算的每步 CE 最大绝对误差为 **7.16e-8**。采样到早晚层注意力、路由专家、视觉塔、最终 mixer、LM head 和 Engram 的梯度及参数更新。两 GPU 的原生 FSDP+EP 另验证了专家、Engram 归属和优化器更新。八卡计时试验未写入检查点。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/trace-audit.json) · [两卡原生校验](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep2-contract.uWEzR4/run-v2.log)
+
+历史诊断跑次保留在共享目录。TP eager 在 8,192 位置完成 7 步，验证了两条 TP lane 的输入与局部损失一致，以及早晚层、视觉塔、路由专家和 Engram 参数更新，随后收到段错误。该跑次及早前的两种策略编译试验都在周期全线程栈输出附近中断。后续性能复测用标准训练入口，移除了周期抓栈。 [TP eager 原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager/train.log) · [CPython 相关记录](https://github.com/python/cpython/issues/158200)
 
 使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
