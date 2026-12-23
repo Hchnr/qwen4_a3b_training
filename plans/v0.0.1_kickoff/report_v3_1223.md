@@ -57,4 +57,14 @@
 
 QSA 的 QK 和加权求和单独只占 **1.1%**。Packing 保留样本边界，注意力按各样本长度单独计数。TP8 81,920 的 padding 只占 0.14%。FLOP 占比衡量有用算术量，通信、访存和重计算的耗时由运行轨迹核算。 [TP2 算量明细](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/tp-28672-max/mfu.json) · [TP8 算量明细](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/tp8-81920/mfu.json)
 
+### GPU 时间线
+
+- **Attention 后端。** 实测 Transformer Engine 选择 cuDNN 9.21 FusedAttention。语言 QSA 输入为 `thd_thd_thd`，最大分段 1,431 token，训练入口 `attention_mask=None`。长包性能档位的整模 `torch.compile` 均关闭。 [运行日志](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/nsys-tp2-28672/train.log) · [Transformer Engine 后端选择](https://docs.nvidia.com/deeplearning/transformer-engine/envvars.html)
+
+| 策略、包长 | 原生步时 | NCCL 无计算重叠 | 计算 kernel 活跃 | 无 GPU 活动 | 优化器阶段 |
+|---|---:|---:|---:|---:|---:|
+| TP2 + EP8，28,672 | 23.08 s | 5.94 s | 4.48 s | 11.34 s | 7.51 s |
+
+Nsight 采集第 3 步，表中的值取八卡中位数。TP2 的 NCCL 无计算重叠时间占步时约 **26%**，`SendRecv` 是累计耗时最大的 NCCL kernel，优化器阶段约占 **33%**。优化器内的 CPU 更新、GPU 拷贝和集合通信已计入同一步的时间线。 [TP2 GPU 轨迹统计](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/nsys-tp2-28672/gpu-timeline.json) · [Nsight 指标口径](https://docs.nvidia.com/nsight-systems/AnalysisGuide/)
+
 [历史 4K 数据](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [8K 基准与原始日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR) · [长度复测原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y) · [TP4/TP8 原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12) · [上一版完整报告](https://github.com/Hchnr/qwen4_a3b_training/blob/14998d4836413ddc9f7e222a0508bacea0b0e669/plans/v0.0.1_kickoff/report_v3_1223.md)
