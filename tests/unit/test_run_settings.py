@@ -97,6 +97,7 @@ def test_wider_tensor_parallel_groups_keep_ep8_on_eight_ranks(tp, dp, accumulati
     ("full_sft8_megatron_fsdp_ep_long.toml", 20480, 32, 8),
     ("full_sft8_tp_ep_long.toml", 28672, 64, 4),
     ("full_sft8_tp4_ep_long.toml", 61440, 128, 2),
+    ("full_sft8_tp8_ep_long.toml", 110592, 128, 1),
 ])
 def test_long_pack_presets_use_validated_lengths_and_fused_cross_entropy(name, budget, prefetch, dp):
     settings = load_run_settings(RUN_CONFIGS / name)
