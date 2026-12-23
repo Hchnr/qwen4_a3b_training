@@ -126,6 +126,8 @@ class RunSettings:
         expert_grid = parallel.etp * parallel.ep * parallel.pp
         if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
+        if parallel.megatron_fsdp and self.train.optimizer_cpu_offload and world_size != expert_grid:
+            raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
         return world_size // regular_grid
 
     def validate(self) -> None:
@@ -174,8 +176,11 @@ class RunSettings:
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
-        if parallel.megatron_fsdp and (model.trainable == "all" or train.optimizer_cpu_offload):
-            raise ValueError("Pinned Megatron FSDP v2 does not support the trainable EP table or optimizer CPU offload")
+        if parallel.megatron_fsdp:
+            if parallel.tp != 1:
+                raise ValueError("Native Megatron FSDP v2 requires TP=1")
+            if (model.trainable == "all") != train.optimizer_cpu_offload:
+                raise ValueError("Full Megatron FSDP SFT requires the CPU AdamW shard adapter")
         if (train.precision != "bf16" or train.micro_batch_size != 1
                 or train.async_save or not train.strict_dataloader_state_load):
             raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")

@@ -111,8 +111,9 @@ def build_recipe(
     cfg.optimizer.overlap_param_gather = False
     if train.optimizer_cpu_offload:
         cfg.optimizer.use_precision_aware_optimizer = True
-        cfg.optimizer.optimizer_cpu_offload = True
-        cfg.optimizer.optimizer_offload_fraction = 1.0
+        if not settings.parallel.megatron_fsdp:
+            cfg.optimizer.optimizer_cpu_offload = True
+            cfg.optimizer.optimizer_offload_fraction = 1.0
         # Return unused activation-cache blocks before the CPU update, so
         # NCCL can allocate its device buffers outside PyTorch's allocator.
         cfg.train.empty_unused_memory_level = 1
@@ -136,12 +137,16 @@ def build_recipe(
     if settings.parallel.megatron_fsdp:
         from .fsdp import prepare_fsdp_model
 
-        cfg.model.pre_wrap_hooks.append(partial(prepare_fsdp_model, init=init))
+        full = settings.model.trainable == "all"
+        cfg.model.pre_wrap_hooks.append(partial(prepare_fsdp_model, init=init, trainable_engram=full))
         transformer.perform_initialization = False
         cfg.ddp.use_megatron_fsdp = True
         cfg.ddp.megatron_fsdp_version = 2
+        cfg.optimizer.use_distributed_optimizer = False
         cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
         cfg.ddp.expert_data_parallel_sharding_strategy = "optim_grads_params"
+        if full:
+            cfg.ddp.megatron_fsdp_main_params_dtype = torch.bfloat16
         cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
         cfg.checkpoint.ckpt_format = "fsdp_dtensor"
         cfg.checkpoint.pretrained_checkpoint = None

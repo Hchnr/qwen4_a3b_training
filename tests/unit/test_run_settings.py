@@ -61,6 +61,19 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
         replace(settings, sft=replace(settings.sft, fixed_length_padding=False)).validate()
 
 
+def test_full_training_strategy_presets_share_the_large_pack_budget():
+    tensor = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep.toml")
+    sharded = load_run_settings(RUN_CONFIGS / "full_sft8_megatron_fsdp_ep.toml")
+    assert tensor.sft == sharded.sft and tensor.sft.sequence_length == 8192
+    assert tensor.ordinary_dp_size(8) == 4 and sharded.ordinary_dp_size(8) == 8
+    assert tensor.parallel.ep == sharded.parallel.ep == 8
+    assert tensor.train.optimizer_cpu_offload and sharded.train.optimizer_cpu_offload
+    with pytest.raises(ValueError, match="CPU AdamW shard adapter"):
+        replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        sharded.ordinary_dp_size(16)
+
+
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])
 def test_workers_and_global_prefetch_budget_must_be_enabled_together(workers, depth):
     settings = load_run_settings(RUN_CONFIGS / "benchmark8_fsdp.toml")

@@ -1,6 +1,6 @@
-"""Adapt Qwen4's frozen EP embedding and Bridge weights to native Megatron-FSDP."""
+"""Adapt Qwen4's EP embedding and Bridge weights to native Megatron-FSDP."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -42,24 +42,83 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     )
     provider.is_distributed = True
     metadata_reader = patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)) if config.checkpoint.load else nullcontext()
-    with metadata_reader:
+    cpu_owners = config.data.dataset.settings.train.optimizer_cpu_offload
+    if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
+        raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
+    owned_parameters = _trainable_engram_and_cpu_adamw() if cpu_owners else nullcontext()
+    with metadata_reader, owned_parameters:
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+
+
+@contextmanager
+def _trainable_engram_and_cpu_adamw():
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core import optimizer
+    from megatron.core.distributed.fsdp import mcore_adapter_v2
+
+    from .fsdp_optimizer import make_cpu_fsdp_optimizer
+
+    collect = mcore_adapter_v2.FsdpUnitCollector.collect
+    fully_shard = mcore_adapter_v2.fully_shard
+
+    def collect_with_engram(collector, model):
+        units = collect(collector, model)
+        engram, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
+        if not engram.weight.requires_grad or engram in units or engram.expt_dp_group.size() != 1:
+            raise ValueError("Trainable FSDP Engram requires one independent EP owner per shard")
+        # Register the child before the native collector's containing transformer.
+        # Its parameters must never join that transformer's ordinary-DP FSDP unit.
+        return [engram, *units]
+
+    def shard_with_engram_placement(module, **kwargs):
+        if isinstance(module, FrozenEPNgramEmbedding):
+            mesh = DeviceMesh.from_group(module.expt_dp_group, "cuda", mesh_dim_names=("expert_dp",))
+            placement = mcore_adapter_v2._DATA_PARALLEL_PLACEMENTS["optim_grads_params"]
+            kwargs.update(
+                mesh=mesh,
+                placements=mcore_adapter_v2.Placements(
+                    dp_axes=[0], parameter=[placement.parameter], gradient=[placement.gradient],
+                    optimizer=[placement.optimizer],
+                ),
+                grad_scale=1.0,
+            )
+        return fully_shard(module, **kwargs)
+
+    with (
+        patch.object(mcore_adapter_v2.FsdpUnitCollector, "collect", collect_with_engram),
+        patch.object(mcore_adapter_v2, "fully_shard", shard_with_engram_placement),
+        patch.object(optimizer, "FullyShardedOptimizer", make_cpu_fsdp_optimizer(optimizer.FullyShardedOptimizer)),
+    ):
+        yield
 
 
 def _ple_checkpoint_view(module, state, prefix, _metadata):
     # Each EP rank owns different rows. DCP needs the global layout to save them all.
     key = prefix + "weight"
-    state[key] = DTensor.from_local(state[key], module.ple_checkpoint_mesh, (Shard(0),), run_check=False)
+    value = state[key]
+    local = value.to_local() if isinstance(value, DTensor) else value
+    if local.shape != (module.local_num_embeddings, module.embedding_dim):
+        raise ValueError("Engram checkpoint must expose the complete rows of its EP owner")
+    state[key] = DTensor.from_local(local, module.ple_checkpoint_mesh, (Shard(0),), run_check=False)
 
 
 def _ple_restore_local_rows(module, state, prefix, *_):
     key = prefix + "weight"
     if key in state and isinstance(state[key], DTensor):
-        state[key] = state[key].to_local()
+        local_rows = state[key].to_local()
+        if isinstance(module.weight, DTensor):
+            # Native FSDP registered its optimizer view on the owner-local mesh.
+            # Convert the checkpoint's full EP mesh view back to that exact storage.
+            current = module.weight.detach()
+            with torch.no_grad():
+                current.to_local().copy_(local_rows)
+            state[key] = current
+        else:
+            state[key] = local_rows
 
 
 @torch.no_grad()
-def prepare_fsdp_model(models, *, init):
+def prepare_fsdp_model(models, *, init, trainable_engram=False):
     """Load torch_dist weights before wrapping and keep PLE rows on their owners."""
     from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
@@ -79,13 +138,13 @@ def prepare_fsdp_model(models, *, init):
 
     embedding, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
     local_shape = (embedding.local_num_embeddings, embedding.embedding_dim)
-    if embedding.weight.requires_grad or embedding.weight.shape != local_shape:
-        raise ValueError("Expected the frozen Qwen4 EP row shard before Megatron-FSDP wrapping")
-    # The table already uses token requests across EP. FSDP's ordinary DP
-    # placement would gather fragments of unrelated row shards into one table.
-    local_weight = embedding.weight.detach()
-    del embedding.weight
-    embedding.register_buffer("weight", local_weight)
+    if embedding.weight.requires_grad != trainable_engram or embedding.weight.shape != local_shape:
+        raise ValueError("Qwen4 EP row shard layout differs from its Megatron-FSDP training mode")
+    if not trainable_engram:
+        # Keep the historical frozen rows outside native FSDP parameter ownership.
+        local_weight = embedding.weight.detach()
+        del embedding.weight
+        embedding.register_buffer("weight", local_weight)
     embedding.ple_checkpoint_mesh = DeviceMesh.from_group(embedding.ep_group, "cuda", mesh_dim_names=("ep",))
     embedding.register_state_dict_post_hook(_ple_checkpoint_view)
     embedding.register_load_state_dict_pre_hook(_ple_restore_local_rows)

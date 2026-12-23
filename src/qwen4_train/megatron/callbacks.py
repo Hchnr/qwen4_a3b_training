@@ -29,9 +29,17 @@ class _EngramRowsProbe:
     def __init__(self, name, parameter, optimizer):
         self.name = name
         self.parameter = parameter
-        self.weight = parameter
+        self.weight = parameter.detach().to_local() if isinstance(parameter, DTensor) else parameter
+        self.weight_source = "model"
         self.start = 0
         for opt in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            local_master = getattr(opt, "local_master_weight", None)
+            if local_master is not None and (master := local_master(parameter)) is not None:
+                if master.dtype != torch.float32 or master.shape != self.weight.shape:
+                    raise RuntimeError("Engram CPU master does not match its native FSDP row shard")
+                self.weight = master
+                self.weight_source = "fp32_master"
+                break
             owner = getattr(opt, "model_param_group_index_map", {}).get(parameter)
             if owner is None:
                 continue
@@ -40,6 +48,7 @@ class _EngramRowsProbe:
             master = getattr(opt.optimizer, "param_to_inner_param", {}).get(shard)
             if master is not None and master.dtype == torch.float32:
                 self.weight = master
+                self.weight_source = "fp32_master"
                 self.start, end = opt._local_param_range(parameter)
                 if self.weight.numel() != end - self.start:
                     raise RuntimeError("Engram master weight does not match its local optimizer range")
@@ -78,6 +87,8 @@ class _EngramRowsProbe:
             digest.update(self.indices.cpu().numpy().tobytes())
             grad = getattr(self.parameter, "main_grad", self.parameter.grad)
             if grad is not None:
+                if isinstance(grad, DTensor):
+                    grad = grad.to_local()
                 sampled_grad = grad.flatten()[self.indices.to(grad.device)].to(device="cpu", dtype=torch.float32)
                 grad_max = float(sampled_grad.abs().max())
                 changed_with_grad = int(torch.count_nonzero(updated & sampled_grad.ne(0)))
@@ -90,7 +101,7 @@ class _EngramRowsProbe:
             "sample_sha256": digest.hexdigest(),
             "grad_max_abs": grad_max,
             "changed_values_with_grad": changed_with_grad,
-            "weight_source": "fp32_master" if self.weight is not self.parameter else "model",
+            "weight_source": self.weight_source,
         }
 
 

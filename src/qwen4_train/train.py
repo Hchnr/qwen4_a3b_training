@@ -156,7 +156,7 @@ def main() -> None:
 
             compiler_boundaries = megatron_compiler_boundaries()
         optimizer_boundaries = nullcontext()
-        if settings.train.optimizer_cpu_offload:
+        if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:
             from qwen4_train.megatron.optimizer import cpu_offload_copy_bounds
 
             optimizer_boundaries = cpu_offload_copy_bounds()
