@@ -26,7 +26,10 @@
 | TP2 + EP8 | 关 | 8,192 | 7,950 | 1,431 | 16.61 s | 3,812 | 1,325 | **1.140%** | 59.32 GiB |
 | TP2 + EP8 | 开 | 8,192 | 7,950 | 1,431 | 16.74 s | 3,802 | 1,321 | 1.137% | 60.72 GiB |
 | ZeRO-3 + EP8 | 关 | 12,288 | 11,769 | 1,470 | 18.39 s | 5,120 | 1,638 | **1.547%** | 69.05 GiB |
+| TP2 + EP8 | 关 | 16,384 | 15,900 | 1,431 | 20.62 s | 6,187 | 2,150 | **1.850%** | 66.13 GiB |
 
 ZeRO-3 从 8K 到 12K 的 MFU 相对提高 **20.2%**。两档最长样本均为 1,470 token，增加的是每包独立样本数。12K 的 rank 0 主机计时中，优化器阶段中位数 **7.27 秒**，其中 CPU AdamW 计算 **5.35 秒**，取数 **1.49 秒**。更大的包能摊薄每步更新成本。 [12K 阶段计时](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/fsdp-12288/phase-summary.json)
+
+TP2 从 8K 到 16K 的 MFU 相对提高 **62.3%**。16K 每步两次取数中位共 **4.67 秒**，优化器阶段 **6.96 秒**。ZeRO-3 的原生 16K 在首步交叉熵计算申请 **15.16 GiB** FP32 工作区时 OOM。TE 融合交叉熵已通过 TP1/TP2 的 loss、投影梯度与掩码数值对照。 [TP2 阶段计时](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/tp-16384/phase-summary.json) · [ZeRO-3 OOM 日志](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/fsdp-16384/train.log)
 
 [历史 4K 数据](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [8K 基准与原始日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR) · [长度复测原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y) · [上一版完整报告](https://github.com/Hchnr/qwen4_a3b_training/blob/14998d4836413ddc9f7e222a0508bacea0b0e669/plans/v0.0.1_kickoff/report_v3_1223.md)
