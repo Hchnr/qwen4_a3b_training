@@ -1,17 +1,15 @@
 """Compile the native language model inside the eager vision-language stage."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from unittest.mock import patch
 
 
 @contextmanager
-def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
+def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool = True):
     import torch
-    from megatron.bridge.models.qwen.qwen4_exp.modeling import vl_model
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
     from megatron.core.tensor_parallel import random as tp_random
-    from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
     from torch._inductor import lowering
 
     # Megatron creates a rank-1 temporary, then rebinds .data to the input view.
@@ -28,6 +26,7 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
             tp_random, "_set_cuda_rng_state", torch.compiler.disable(tp_random._set_cuda_rng_state),
         )
     with (
+        ExitStack() as model_boundaries,
         patch.object(utils, "_kernel_make_viewless_tensor",
                      torch.compiler.disable(utils._kernel_make_viewless_tensor)),
         patch.dict(lowering.lowerings, {searchsorted: native_searchsorted}),
@@ -35,15 +34,20 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
         # receiver of Megatron's nested JIT-compiled input preparation.
         patch.object(GatedDeltaNet, "pre_gated_delta_rule",
                      torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
-        # Keep asynchronous host metadata copies, record_stream, and their
-        # event synchronization together outside AOT functionalization.
-        patch.object(MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize",
-                     torch.compiler.disable(MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize)),
-        # Packed multimodal position construction walks token IDs in Python.
-        # Tracing that walk specializes the graph on individual token values.
-        patch.object(vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index)),
         rng_boundary,
     ):
+        if qwen4:
+            from megatron.bridge.models.qwen.qwen4_exp.modeling import vl_model
+            from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+
+            # Keep Qwen4's async MoE metadata and position-ID walk outside the compiled graph.
+            synchronize = MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize
+            model_boundaries.enter_context(patch.object(
+                MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize", torch.compiler.disable(synchronize),
+            ))
+            model_boundaries.enter_context(patch.object(
+                vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index),
+            ))
         yield
 
 

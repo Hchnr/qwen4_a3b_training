@@ -155,7 +155,9 @@ def main() -> None:
         if settings.train.compile:
             from qwen_sft.megatron.compile import megatron_compiler_boundaries
 
-            compiler_boundaries = megatron_compiler_boundaries(tensor_parallel=parallel.tp > 1)
+            compiler_boundaries = megatron_compiler_boundaries(
+                tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_qwen38,
+            )
         optimizer_boundaries = nullcontext()
         if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:
             from qwen_sft.megatron.optimizer import cpu_offload_copy_bounds
