@@ -50,7 +50,7 @@ TP + ZeRO-3 使用支持 DP×TP mesh 的 Megatron FSDP v1。Megatron FSDP v2 保
 | ZeRO-3 v2，DP8 | 18,432 | 20,480 | 已夹在 2,048 token 区间内 |
 | PyTorch FSDP2，DP8 | 12,288 | 14,336 | 已夹在 2,048 token 区间内 |
 | TP2 + ZeRO-3 v1，DP4 | 7,168 | 8,192 | 已夹在 1,024 token 区间内 |
-| TP4 + ZeRO-3 v1，DP2 | 24,576 | 28,672 | 26,624 |
+| TP4 + ZeRO-3 v1，DP2 | 24,576 | 26,624 | 已夹在 2,048 token 区间内 |
 
 有效 MFU 使用实测稳态窗口的有效 FLOPs ÷（稳态步时之和 × GPU 数 × 989.4 TFLOP/s）。按有效文本长度、各问答段的因果配对数、GDN 状态维度和真实视觉网格计数。 [NVIDIA H100 规格](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
 
@@ -76,7 +76,7 @@ PyTorch FSDP2 稳态测到 126,317 有效位置。GPU fused AdamW 耗时 0.15 s�
 
 PyTorch FSDP2 的 12,288 档双步 trace 审计通过，重建 CE 最大绝对误差为 2.3 × 10⁻⁸，稳态采样设备峰值为 78.76 GiB。14,336 和 16,384 档均在第二步 OOM。
 
-TP4 + ZeRO-3 v1 每步处理 2 包。16,384 档第 2 步 GPU fused AdamW 阶段约 0.06 s。20,480、21,504、22,528 和 24,576 均完成两次更新。22,528 档有效 MFU 为 20.47%。24,576 档的设备峰值为 78.33 GiB。28,672 档在第 2 步反向申请 2.37 GiB 梯度 bucket 时 OOM。
+TP4 + ZeRO-3 v1 每步处理 2 包。16,384 档第 2 步 GPU fused AdamW 阶段约 0.06 s。20,480、21,504、22,528 和 24,576 均完成两次更新。22,528 档有效 MFU 为 20.47%。24,576 档的设备峰值为 78.33 GiB。26,624 和 28,672 档均在第 2 步反向申请 2.37 GiB 梯度 bucket 时 OOM。
 
 TP4 的 16,384 档首次开启 dynamic compile 时，GDN 的 gated norm 出现参数绑定错误。修复将 norm 调度留在 eager，语言其余可编译操作保留 dynamic Inductor。锁定版 CPU compile 测试 6 项通过。八卡复测同时开启 packing、固定 padding 和重计算，2 次全参更新及 trace 审计通过，含视觉入口和合并层的非零梯度与更新。同拓扑、同包长、同样本的 eager 对照在第 2 步耗时 6.83 s，MFU 9.38%；dynamic compile 为 8.49 s、7.55%。当前基线用 eager。
 
