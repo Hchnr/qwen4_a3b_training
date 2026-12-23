@@ -18,6 +18,7 @@ TP 沿头或线性投影维度分权重，词嵌入和 LM head 沿词表分片�
 | Megatron TP4 + SP，DP2 | 8 | 16,384 | 14.11 s | 51.02 | 17.76% | 8 次更新通过，计第 2–8 步 |
 | Megatron TP4 + SP，DP2 | 8 | 49,152 | 19.58 s | 64.51 | 19.78% | 4 次更新通过，计第 2–4 步 |
 | Megatron TP4 + SP，DP2 | 8 | 65,536 | 17.78 s | 73.18 | 14.64% | 2 次更新通过，计第 2 步 |
+| Megatron TP4 + SP，DP2，dynamic compile | 8 | 16,384 | 8.49 s | 51.02 | 7.55% | 每步 2 包，2 次更新通过，计第 2 步 |
 | Megatron TP8 + SP，DP1 | 8 | 32,768 | 45.57 s | 30.75 | 11.33% | 8 次更新通过，计第 2–8 步 |
 | Megatron TP8 + SP，DP1，12 worker | 8 | 32,768 | 33.32 s | 30.75 | 15.66% | 4 次更新通过，计第 2–4 步 |
 | Megatron ZeRO-3，DP8 | 8 | 16,384 | 15.27 s | 77.47 | 16.73% | 8 次更新通过，计第 2–8 步 |
@@ -62,7 +63,7 @@ PyTorch FSDP2 的 12,288 档双步 trace 审计通过，重建 CE 最大绝对�
 
 TP4 + ZeRO-3 v1 每步处理 2 包。16,384 档采样设备峰值 76.10 GiB，第 2 步 GPU fused AdamW 阶段约 0.06 s。20,480 档采样设备峰值升至 78.88 GiB，继续上探 21,504。
 
-TP4 的 16,384 档开启 dynamic compile 后，首次前向在 GDN 的 gated norm 参数绑定处出错。修复将 norm 调度留在 eager，语言其余可编译操作保留 dynamic Inductor。锁定版 CPU compile 测试 6 项通过，八卡复测已排队。表中的性能均来自 eager 基线。
+TP4 的 16,384 档首次开启 dynamic compile 时，GDN 的 gated norm 出现参数绑定错误。修复将 norm 调度留在 eager，语言其余可编译操作保留 dynamic Inductor。锁定版 CPU compile 测试 6 项通过。八卡复测同时开启 packing、固定 padding 和重计算，2 次全参更新及 trace 审计通过，含视觉入口和合并层的非零梯度与更新。同批量 eager 控制组已排队。
 
 ## 正确性
 
