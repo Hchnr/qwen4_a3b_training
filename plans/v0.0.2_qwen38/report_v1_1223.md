@@ -26,6 +26,7 @@ TP 沿头或线性投影维度分权重，词嵌入和 LM head 沿词表分片�
 | PyTorch FSDP2，DP8 | 8 | 12,288 | 9.68 s | 77.47 | 19.88% | 2 次更新通过，计第 2 步 |
 | Megatron TP2 + SP + ZeRO-3 v1，DP4 | 8 | 8,192 | — | — | — | 第 1 步通过，第 2 步显存不足 |
 | Megatron TP2 + SP + ZeRO-3 v1，DP4 | 8 | 6,144 | 3.01 s | 71.71 | 15.69% | 2 次更新通过，计第 2 步 |
+| Megatron TP2 + SP + ZeRO-3 v1，DP4 | 8 | 7,168 | 3.23 s | 72.52 | 16.77% | 2 次更新通过，计第 2 步 |
 | Megatron TP4 + SP + ZeRO-3 v1，DP2 | 8 | 16,384 | 3.62 s | 70.98 | 17.73% | 2 次更新通过，计第 2 步 |
 | Megatron TP4 + SP + ZeRO-3 v1，DP2 | 8 | 20,480 | 4.36 s | 72.05 | 18.59% | 2 次更新通过，计第 2 步 |
 | Megatron DDP，DP8 | 8 | 16,384 | — | — | — | 每卡仅 BF16 权重和 FP32 梯度约 152.9 GiB |
@@ -40,7 +41,7 @@ TP + ZeRO-3 使用支持 DP×TP mesh 的 Megatron FSDP v1。Megatron FSDP v2 保
 | TP8，DP1 | 32,768 | 待测 | 131,072 |
 | ZeRO-3 v2，DP8 | 16,384 | 待测 | 17,408 |
 | PyTorch FSDP2，DP8 | 12,288 | 待测 | 16,384 |
-| TP2 + ZeRO-3 v1，DP4 | 6,144 | 8,192 | 7,168 |
+| TP2 + ZeRO-3 v1，DP4 | 7,168 | 8,192 | 已夹在 1,024 token 区间内 |
 | TP4 + ZeRO-3 v1，DP2 | 21,504 | 待测 | 22,528 |
 
 有效 MFU 使用实测稳态窗口的有效 FLOPs ÷（稳态步时之和 × GPU 数 × 989.4 TFLOP/s）。按有效文本长度、各问答段的因果配对数、GDN 状态维度和真实视觉网格计数。 [NVIDIA H100 规格](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
@@ -79,7 +80,9 @@ PyTorch FSDP2 的三步 trace 审计通过，重建 CE 最大绝对误差为 1.4
 
 TP2 + ZeRO-3 v1 首次运行到首步优化器之后，审计回调因额外包装层读取了错误的视觉调用数。修复后按实际图文模型记录前向次数和 TP lane，相关 CPU 契约 6 项通过。
 
-TP2 + ZeRO-3 v1 的 6,144 档双步 trace 审计通过，重建 CE 最大绝对误差为 5.8 × 10⁻⁸，设备峰值 77.58 GiB。8,192 档在 AdamW 状态分配后的第二步重计算反向中 OOM。
+TP2 + ZeRO-3 v1 的 6,144 档双步 trace 审计通过，重建 CE 最大绝对误差为 5.8 × 10⁻⁸。7,168 档也完成两次更新，设备峰值 78.15 GiB。8,192 档在 AdamW 状态分配后的第二步重计算反向中 OOM。
+
+CE 复算在单次训练内使用每 rank 的损失和及监督 token 数。比如 16,384 档首步，TP4 + DP2 与 ZeRO-3 DP8 分别监督 44,864 和 41,367 个 token，属于不同输入。跨策略数值等价需要复用同一全局微批及初始权重，再对齐逐 token CE、归一化梯度和单步参数更新。
 
 TP4 + ZeRO-3 v1 双步 trace 审计通过，重建 CE 最大绝对误差为 6.5 × 10⁻⁸。rank 0 约持有 34.22 亿本地参数元素，全局 273.57 亿参数均可训练。
 
