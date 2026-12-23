@@ -1,0 +1,28 @@
+# Qwen3.8-27B Action58 SFT 进展
+
+## 实现
+
+- 训练包与公共入口改为 `qwen_sft`，仓内工具和测试同步迁移。Qwen4 的 PLE、QSA 和 EP 审计保留原有模型命名。
+- 复用 Action58 的首帧与数据调度。State128 表示为有效维度和整数值文本，动作按行、时间和有效维度序列化。官方 Qwen3.8 图文模板关闭思考，只监督动作和结束符。
+- Megatron TP/SP、DDP、ZeRO-3 和 PyTorch FSDP2 共用稠密图文模型和 THD packing。每包在固定 token 预算内填入完整问答，补齐位置独立分段且无监督。语言和视觉逐层重计算，语言主干可选 dynamic compile。CUDA Graph 暂缓。
+
+## 测试条件与阶段结果
+
+H100 SXM 80 GB，BF16，Action58 固定源 27、30、52，单条样本上限 2,048 token。Megatron 锁定在 `5c5da12`，权重锁定在 `1d4bf0f2`。Qwen3.8 是稠密模型，所有路线均为 EP1。原始快照的 1,199 个张量和 18 个权重分片通过清单检查，TP4 Bridge 导入完成。原始快照的 15 个 MTP 张量随转换保存，SFT 初始化只装载视觉、语言和 LM head 对应的权重。
+
+| 路线 | 卡数 | SeqLen 每包 | 阶段状态 | 有效 MFU |
+|---|---:|---:|---|---:|
+| Megatron TP4 + SP，DP1 | 4 | 16,384 | 已加载权重，首轮长包全参验证进行中 | 待测 |
+| Megatron TP4 + SP，DP2 | 8 | 16,384 | 配置通过 | 待测 |
+| Megatron TP8 + SP，DP1 | 8 | 32,768 | 配置通过 | 待测 |
+| Megatron ZeRO-3，DP8 | 8 | 16,384 | 配置通过 | 待测 |
+| PyTorch FSDP2，DP8 | 8 | 8,192 | 配置通过 | 待测 |
+| Megatron DDP，DP8 | 8 | 16,384 | 配置通过，整模型 BF16 权重加 FP32 梯度约 152.9 GiB 每卡 | — |
+
+有效 MFU 使用实测稳态窗口的有效 FLOPs ÷（稳态步时之和 × GPU 数 × 989.4 TFLOP/s）。按有效文本长度、各问答段的因果配对数、GDN 状态维度和真实视觉网格计数。 [NVIDIA H100 规格](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
+
+## 正确性
+
+CPU 回归 144 通过、13 跳过。已用两个模型的官方 processor 验证视觉 token 数、prompt 前缀、动作和结束符的标签移位。四卡 TP4 加载后每 rank 约 68.43 亿可训练参数，冻结参数为零。模型更新、跨策略数值对照和严格恢复以实测为准。
+
+原始记录位于 `/share-mixed/project/eai_pwm/home/hcr/tmp/qwen38-v0.0.2.myeh1V`。

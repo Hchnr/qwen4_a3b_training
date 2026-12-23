@@ -153,3 +153,25 @@ python tools/compare_performance.py --warmup-steps 4 --out "$OUT/performance.jso
 ```
 
 性能汇总逐 rank 核对样本、像素和监督分母。稳态每步耗时包含数据读取和训练同步，保存耗时单列。Megatron 与 FSDP2 的吞吐对比同时包含后端实现差异。
+
+## Qwen3.8-27B 八卡训练
+
+Qwen3.8 使用官方图文模板关闭思考，保留独立问答分段、固定 token 预算和按答案 token 归一化。全参 SFT 覆盖视觉塔、视觉合并层和语言模型。各配置使用 EP1。训练与测试状态见 [阶段报告](plans/v0.0.2_qwen38/report_v1_1223.md)。
+
+| 配置 | 权重和梯度布局 | 每包位置 |
+|---|---|---:|
+| [TP4](configs/run/qwen38_8gpu_tp4.toml) | TP4 + SP，DP2 | 16,384 |
+| [TP8](configs/run/qwen38_8gpu_tp8.toml) | TP8 + SP，DP1 | 32,768 |
+| [Megatron ZeRO-3](configs/run/qwen38_8gpu_zero3.toml) | DP8，Megatron FSDP v2 | 16,384 |
+| [PyTorch FSDP2](configs/run/qwen38_8gpu_torch_fsdp2.toml) | DP8，PyTorch 参数、梯度和优化器分片 | 8,192 |
+
+```bash
+MODEL=/share-mixed/project/eai_pwm/models/Qwen3.8-27B
+torchrun --standalone --nproc-per-node=4 "$MLM/examples/bridge/conversion/run_conversion.py" import \
+  --device gpu --hf-model "$MODEL" --megatron-path "$OUT/qwen38_init" --tp 4 --pp 1 --ep 1 --etp 1
+CUDA_DEVICE_MAX_CONNECTIONS=1 PYTORCH_ALLOC_CONF=expandable_segments:True \
+  torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/qwen38_8gpu_tp4.toml --init "$OUT/qwen38_init" --out "$OUT/qwen38_tp4"
+```
+
+`train.compile = true` 启用语言主干的 dynamic Inductor 编译。运行 Megatron ZeRO-3 或 PyTorch FSDP2 时使用默认的 `CUDA_DEVICE_MAX_CONNECTIONS`。完整测试日志和每步 trace 可交给 `tools/compare_performance.py --peak-bf16-tflops 989.4` 计算 H100 SXM 有效 MFU。

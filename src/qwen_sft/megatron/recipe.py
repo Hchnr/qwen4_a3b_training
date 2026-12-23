@@ -168,24 +168,34 @@ def build_recipe(
     cfg.checkpoint.pretrained_checkpoint = str(init) if init is not None else None
     cfg.checkpoint.load = str(resume_checkpoint) if resume_checkpoint is not None else None
     cfg.checkpoint.ckpt_step = resume_iteration
-    if settings.parallel.megatron_fsdp:
+    if settings.parallel.megatron_fsdp or settings.parallel.torch_fsdp2:
         from .fsdp import prepare_fsdp_model
 
-        full = settings.model.trainable == "all"
         cfg.model.pre_wrap_hooks.append(partial(
-            prepare_fsdp_model, init=init, has_engram=not qwen38, trainable_engram=full and not qwen38,
+            prepare_fsdp_model, init=init, has_engram=not qwen38,
+            trainable_engram=settings.model.trainable == "all" and not qwen38,
         ))
         transformer.perform_initialization = False
+        cfg.optimizer.use_distributed_optimizer = False
+        cfg.checkpoint.pretrained_checkpoint = None
+    if settings.parallel.megatron_fsdp:
         cfg.ddp.use_megatron_fsdp = True
         cfg.ddp.megatron_fsdp_version = 2
-        cfg.optimizer.use_distributed_optimizer = False
         cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
         cfg.ddp.expert_data_parallel_sharding_strategy = "optim_grads_params"
-        if full:
+        if settings.model.trainable == "all":
             cfg.ddp.megatron_fsdp_main_params_dtype = torch.bfloat16
         cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
         cfg.checkpoint.ckpt_format = "fsdp_dtensor"
-        cfg.checkpoint.pretrained_checkpoint = None
+    if settings.parallel.torch_fsdp2:
+        from megatron.core.distributed import TorchFullyShardedDataParallelConfig
+
+        from .fsdp import configure_torch_fsdp2_units
+
+        cfg.model.pre_wrap_hooks.append(configure_torch_fsdp2_units)
+        transformer.gradient_accumulation_fusion = False
+        cfg.ddp = TorchFullyShardedDataParallelConfig(reshard_after_forward=True, check_for_nan_in_grad=True)
+        cfg.checkpoint.ckpt_format = "torch_dcp"
     if train.compile:
         from .compile import compile_model
 

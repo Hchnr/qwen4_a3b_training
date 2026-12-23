@@ -77,6 +77,7 @@ class ParallelSettings:
     ep: int = 8
     etp: int = 1
     megatron_fsdp: bool = False
+    torch_fsdp2: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,8 @@ class RunSettings:
         settings = asdict(self)
         # Transport does not change the samples, cursor, or loss seen by the model.
         del settings["data"]["tp_batch_broadcast"]
+        if not self.parallel.torch_fsdp2:
+            del settings["parallel"]["torch_fsdp2"]
         if self.sft.pack_token_budget is None:
             # Preserve the fingerprint of existing fixed-count and unpacked runs.
             del settings["sft"]["pack_token_budget"]
@@ -188,8 +191,10 @@ class RunSettings:
             raise ValueError("Qwen3.8 training requires dense full SFT with EP=1 and no router metrics")
         if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
             raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
-        if type(parallel.megatron_fsdp) is not bool:
-            raise ValueError("megatron_fsdp must be a boolean")
+        if any(type(flag) is not bool for flag in (parallel.megatron_fsdp, parallel.torch_fsdp2)):
+            raise ValueError("FSDP flags must be booleans")
+        if parallel.torch_fsdp2 and (not model.is_qwen38 or parallel.megatron_fsdp or parallel.tp != 1):
+            raise ValueError("Native Torch FSDP2 requires Qwen3.8, TP=1 and Megatron FSDP disabled")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
         if type(train.te_fused_cross_entropy) is not bool:
@@ -198,6 +203,8 @@ class RunSettings:
             raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
         if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
             raise ValueError("Overlapping CPU optimizer transfers requires the native hybrid optimizer")
+        if parallel.torch_fsdp2 and train.optimizer_cpu_offload:
+            raise ValueError("Torch FSDP2 uses its native optimizer shards")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         if parallel.megatron_fsdp:

@@ -31,7 +31,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     from megatron.training.training import pretrain
 
     # The convenience API currently accepts torch_dist only. The native loop
-    # supports fsdp_dtensor and accepts the registered external data provider.
+    # also supports fsdp_dtensor and torch_dcp with the external data provider.
     config.validate()
     set_run_config(config)
     provider = partial(
@@ -41,15 +41,47 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         built_on_rank=providers.is_dataset_built_on_rank,
     )
     provider.is_distributed = True
-    metadata_reader = patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)) if config.checkpoint.load else nullcontext()
+    metadata_reader = nullcontext()
+    if config.checkpoint.load and config.checkpoint.ckpt_format == "fsdp_dtensor":
+        metadata_reader = patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load))
     settings = config.data.dataset.settings
     cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
         raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
     cpu_optimizer = _fsdp_cpu_adamw() if cpu_owners else nullcontext()
     owned_engram = _trainable_engram_sharding() if cpu_owners and not settings.model.is_qwen38 else nullcontext()
-    with metadata_reader, cpu_optimizer, owned_engram:
+    token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
+    with metadata_reader, cpu_optimizer, owned_engram, token_normalization:
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+
+
+def configure_torch_fsdp2_units(models):
+    """Shard each hybrid and vision layer independently of the root VL module."""
+    model, = models
+    language_layers = model.language_model.decoder.layers
+    vision_layers = model.vision_model.decoder.layers
+    model._fsdp_modules = {
+        *(type(layer) for layer in language_layers),
+        *(type(layer) for layer in vision_layers),
+        type(model.vision_model.merger),
+        type(model.language_model.output_layer),
+    }
+    return models
+
+
+def _torch_fsdp2_token_normalization():
+    from megatron.core.distributed import TorchFullyShardedDataParallel
+
+    @torch.no_grad()
+    def scale_gradients(wrapper, scaling_factor):
+        # PyTorch's FSDP2 reduces by the DP mean. Megatron computes a
+        # global answer-token denominator and expects summed gradients.
+        factor = scaling_factor * wrapper.process_group.size()
+        grads = [param.grad.to_local() for param in wrapper.parameters() if param.grad is not None]
+        if grads:
+            torch._foreach_mul_(grads, factor)
+
+    return patch.object(TorchFullyShardedDataParallel, "scale_gradients", scale_gradients)
 
 
 def _fsdp_cpu_adamw():

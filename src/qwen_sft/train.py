@@ -53,6 +53,7 @@ def _run_snapshot(settings, world_size: int) -> dict:
     return {
         "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
         "world_size": world_size,
+        **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
         "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
         "megatron_revision": MEGATRON_REVISION, "packages": packages,
         "fla_tilelang": os.environ.get("FLA_TILELANG"),
@@ -136,7 +137,7 @@ def main() -> None:
         elif rank == 0:
             snapshot_path.write_text(json.dumps(snapshot, indent=2) + "\n")
 
-        if settings.parallel.megatron_fsdp:
+        if parallel.megatron_fsdp or parallel.torch_fsdp2:
             from qwen_sft.megatron.fsdp import pretrain_fsdp as pretrain
         else:
             from megatron.training.api import pretrain

@@ -317,6 +317,64 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
     return report, snapshot, rows
 
 
+def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
+    """Estimate useful forward and backward FLOPs for dense Qwen3.8 SFT."""
+    from qwen_sft.assets import QWEN38_HF_REVISION, inspect_weights, verify_model_assets
+
+    model = snapshot["settings"]["model"]
+    if model["hf_revision"] != QWEN38_HF_REVISION or model["trainable"] != "all":
+        raise ValueError("MFU accounting requires the pinned dense Qwen3.8 full SFT model")
+    root = Path(model["hf_path"])
+    verify_model_assets(root, QWEN38_HF_REVISION)
+    cfg = json.loads((root / "config.json").read_text())
+    text, vision = cfg["text_config"], cfg["vision_config"]
+    weights = {name: math.prod(record.shape) for name, record in inspect_weights(root).items()
+               if len(record.shape) >= 2}
+    sizes = Counter()
+    for name, count in weights.items():
+        if name.startswith("model.language_model.layers."):
+            sizes[name.split(".")[4]] += count
+        elif name.startswith(("model.visual.blocks.", "model.visual.patch_embed.")):
+            sizes["vision_patches"] += count
+        elif name.startswith("model.visual.merger."):
+            sizes["vision_merger"] += count
+    full_attention = text["layer_types"].count("full_attention")
+    linear_attention = text["layer_types"].count("linear_attention")
+    query_channels = text["num_attention_heads"] * text["head_dim"]
+    gdn_state_size = text["linear_num_value_heads"] * text["linear_key_head_dim"] * text["linear_value_head_dim"]
+    layer_types = (full_attention, linear_attention)
+    if layer_types != (16, 48) or not all(sizes[name] for name in ("mlp", "linear_attn", "self_attn", "vision_patches", "vision_merger")):
+        raise ValueError("Unexpected dense Qwen3.8 weights or layer types")
+
+    warmup = report["warmup_steps"]
+    steady_rows = [row for row in rows.values() if row["iteration"] > warmup]
+    tokens = sum(row["sequence_length"] for row in steady_rows)
+    samples = [sample for row in steady_rows for sample in row.get("samples", [row])]
+    causal_pairs = sum(sample["sequence_length"] * (sample["sequence_length"] + 1) // 2 for sample in samples)
+    patch_counts = [math.prod(grid) for sample in samples for grid in sample["grid"]]
+    merge_tokens = sum(patch_counts) // vision["spatial_merge_size"]**2
+    useful = {
+        "dense_mlp": 6 * sizes["mlp"] * tokens,
+        "gdn": (6 * sizes["linear_attn"] + 21 * linear_attention * gdn_state_size) * tokens,
+        "language_attention": 6 * sizes["self_attn"] * tokens + 12 * full_attention * query_channels * causal_pairs,
+        "lm_head": 6 * weights["lm_head.weight"] * tokens,
+        "vision": (6 * (sizes["vision_patches"] * sum(patch_counts) + sizes["vision_merger"] * merge_tokens)
+                   + 12 * vision["depth"] * vision["hidden_size"] * sum(n**2 for n in patch_counts)),
+    }
+    total = sum(useful.values())
+    seconds = math.fsum(seconds for step, seconds in report["step_seconds"].items() if step > warmup)
+    return {
+        "useful_mfu_percent": 100 * total / (peak_bf16_tflops * 1e12 * report["world_size"] * seconds),
+        "useful_tflop_sum": total / 1e12,
+        "peak_bf16_tflops_per_gpu": peak_bf16_tflops,
+        "useful_flops_share_percent": {name: 100 * count / total for name, count in useful.items()},
+        "timed_seconds_sum": seconds,
+        "method": "6 FLOPs per dense weight application, 12 per attention pair and query channel, "
+                  "21 per recurrent GDN state element per token. Includes real vision grids. "
+                  "Excludes text padding, replay, normalization and elementwise kernels.",
+    }
+
+
 def _compare_inputs(left, right):
     left_info, left_snapshot, left_rows = left
     right_info, right_snapshot, right_rows = right
@@ -374,6 +432,7 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--wall-seconds", nargs=2, action="append", default=[], metavar=("LABEL", "SECONDS"))
     parser.add_argument("--gpu-csv", nargs=2, action="append", default=[], metavar=("LABEL", "NVIDIA_SMI_CSV"))
+    parser.add_argument("--peak-bf16-tflops", type=float, help="Dense BF16 peak per GPU for the Qwen3.8 MFU estimate")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     labels = [run[0] for run in args.run]
@@ -391,6 +450,9 @@ def main():
             wall = float(wall_seconds[label]) if label in wall_seconds else None
             csv_path = Path(gpu_csv[label]) if label in gpu_csv else None
             result = _run_result(Path(run), Path(log), args.warmup_steps, wall, csv_path)
+            if args.peak_bf16_tflops is not None:
+                peak = _positive(args.peak_bf16_tflops, "peak BF16 TFLOPS")
+                result[0]["mfu"] = _qwen38_mfu(*result, peak)
             successful[label] = result
             report["runs"][label] = result[0]
         except (OSError, TypeError, KeyError, ValueError) as exc:
