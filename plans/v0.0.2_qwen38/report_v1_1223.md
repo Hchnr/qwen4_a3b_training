@@ -27,4 +27,6 @@ H100 SXM 80 GB，BF16，Action58 固定源 27、30、52，单条样本上限 2,0
 
 CPU 回归 144 通过、13 跳过。两个模型的官方 processor 均通过视觉 token 数、prompt 前缀和标签移位验证。四卡 TP4 每 rank 约 68.43 亿可训练参数，冻结参数为零。训练 trace 审计通过，重建 CE 最大绝对误差为 6.4 × 10⁻⁸。GDN、最后注意力层、视觉入口、视觉合并层和 LM head 采样到非零梯度与实际更新。跨策略数值对照和严格恢复待测。
 
+Bridge 初始化权重抽核 7 个张量，共 1,780,320 个 BF16 元素，重组 TP 分片后与官方权重逐字节一致。CPU 验证两条图文问答打包后的各段 MRoPE 与独立编码完全一致。原生注意力和 GDN 均接收同一组 `cu_seqlens`。
+
 原始记录位于 `/share-mixed/project/eai_pwm/home/hcr/tmp/qwen38-v0.0.2.myeh1V`。

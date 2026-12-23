@@ -1,6 +1,6 @@
 """Load Bridge weights and route optimizer ownership through native Megatron FSDP."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -11,15 +11,29 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 
 
+def _drop_absent_legacy_args(state_dict, reader):
+    path = getattr(reader, "path", None)
+    if ("args" in state_dict and state_dict["args"] is None and path is not None
+            and (Path(path) / "run_config.yaml").is_file()
+            and "args" not in reader.read_metadata().state_dict_metadata):
+        del state_dict["args"]
+
+
 def _load_fsdp_metadata(load, state_dict, *args, checkpoint_id=None, **kwargs):
-    # The pinned metadata probe still requests legacy args from DCP. Native
-    # config runs save their settings in run_config.yaml. Keep all other loads strict.
-    if (checkpoint_id is not None and state_dict.keys() == {"args", "iteration", "checkpoint_version"}
-            and all(value is None for value in state_dict.values())
-            and (Path(checkpoint_id) / "run_config.yaml").is_file()):
-        if "args" not in dcp.FileSystemReader(checkpoint_id).read_metadata().state_dict_metadata:
-            del state_dict["args"]
+    # Native config runs save run_config.yaml instead of a CLI args namespace.
+    if (checkpoint_id is not None and state_dict.keys() in (
+            {"args", "iteration"}, {"args", "iteration", "checkpoint_version"},
+    ) and all(value is None for value in state_dict.values())):
+        _drop_absent_legacy_args(state_dict, dcp.FileSystemReader(checkpoint_id))
     return load(state_dict, *args, checkpoint_id=checkpoint_id, **kwargs)
+
+
+def _load_torch_fsdp2_state(load, state_dict, storage_reader, **kwargs):
+    # The torch_dcp full resume template also requests the legacy CLI args.
+    # Leave every model, optimizer and RNG entry subject to strict loading.
+    if {"model", "iteration", "checkpoint_version"} <= state_dict.keys():
+        _drop_absent_legacy_args(state_dict, storage_reader)
+    return load(state_dict, storage_reader, **kwargs)
 
 
 def pretrain_fsdp(config, forward_step, *, callbacks):
@@ -41,9 +55,6 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         built_on_rank=providers.is_dataset_built_on_rank,
     )
     provider.is_distributed = True
-    metadata_reader = nullcontext()
-    if config.checkpoint.load and config.checkpoint.ckpt_format == "fsdp_dtensor":
-        metadata_reader = patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load))
     settings = config.data.dataset.settings
     cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
@@ -51,7 +62,15 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     cpu_optimizer = _fsdp_cpu_adamw() if cpu_owners else nullcontext()
     owned_engram = _trainable_engram_sharding() if cpu_owners and not settings.model.is_qwen38 else nullcontext()
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
-    with metadata_reader, cpu_optimizer, owned_engram, token_normalization:
+    with ExitStack() as stack:
+        if config.checkpoint.load:
+            stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
+            if config.checkpoint.ckpt_format == "torch_dcp":
+                stack.enter_context(patch.object(dcp, "load_state_dict",
+                                                 partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
+        stack.enter_context(cpu_optimizer)
+        stack.enter_context(owned_engram)
+        stack.enter_context(token_normalization)
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
 
 
