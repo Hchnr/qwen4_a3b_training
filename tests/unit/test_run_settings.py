@@ -91,7 +91,7 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
 
 @pytest.mark.parametrize(
     ("tp", "dp", "sequence_length"),
-    [(2, 4, 8192), (4, 2, 16384)],
+    [(2, 4, 6144), (4, 2, 16384)],
 )
 def test_qwen38_tensor_parallel_megatron_zero3_uses_v1(tp, dp, sequence_length):
     settings = load_run_settings(RUN_CONFIGS / f"qwen38_8gpu_zero3_tp{tp}.toml")

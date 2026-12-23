@@ -8,7 +8,8 @@ megatron_fsdp_version = 1
 tp_batch_broadcast = true
 
 [sft]
-pack_token_budget = 8192
+pack_token_budget = 6144
 
 [train]
+global_batch_size = 4
 optimizer_cpu_offload = false

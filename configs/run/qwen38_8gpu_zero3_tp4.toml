@@ -5,3 +5,6 @@ tp = 4
 
 [sft]
 pack_token_budget = 16384
+
+[train]
+global_batch_size = 2
