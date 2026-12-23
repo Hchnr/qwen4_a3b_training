@@ -81,20 +81,23 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 | 策略 | 模型入口 compile | P50 / P95 步时 | 有效 token/s | 监督 token/s | Padding | 有效 MFU | 峰值显存 |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Megatron ZeRO-3 + EP8 | 关 | 15.13 / 15.35 s | 4,259 | 1,363 | 2.27% | **1.287%** | 61.53 GiB |
+| Megatron ZeRO-3 + EP8 | 开 | 15.64 / 16.11 s | 4,094 | 1,310 | 2.27% | **1.237%** | 60.40 GiB |
 | TP2 + EP8 | 关 | 16.61 / 17.13 s | 3,812 | 1,325 | 2.95% | **1.140%** | 59.32 GiB |
 
 - **Megatron ZeRO-3 + EP8** 用 TP1、普通 DP8、专家 DP1，每个 rank 每步处理一包。普通 BF16 权重和 FP32 梯度由 Megatron FSDP 按 DP8 分片，前反向按需聚合。路由专家和 Engram 按 EP8 分别持有完整本地专家和本地表行。主权重和 Adam 矩驻留 CPU。首步前 PyTorch 已分配 39.16 GiB/卡。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/train.log)
 - **TP2 + EP8** 用普通 DP4、语言序列并行 SP2、专家 DP1，每个 TP 组处理相同的一包，每步累积两包。普通线性层按 TP2 切分，未作 TP 切分的普通参数在组内复制。普通 DP4 用分布式 AdamW 保有优化器分片。独立 EP8 网格把路由专家和 Engram 分给八卡，ETP1 保持本地专家完整。首步前 PyTorch 已分配 47.06 GiB/卡。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/train.log)
 
-在这组固定窗口上，ZeRO-3 的有效 token 吞吐更高，首步前少分配 **7.90 GiB/卡**，全程峰值比 TP2 高 **2.21 GiB/卡**。TP2 的全程峰值出现在初始化阶段。两种策略都保留 EP8 归属，专家与 Engram 的 BF16 权重和 FP32 梯度合计约 **36.81 GiB/卡**。首步前的差值主要来自普通参数的放置。训练峰值还包含激活、逐层参数聚合和算子工作区。
+在这组 eager 对照中，ZeRO-3 的有效 token 吞吐更高，首步前少分配 **7.90 GiB/卡**，全程峰值比 TP2 高 **2.21 GiB/卡**。TP2 的全程峰值出现在初始化阶段。两种策略都保留 EP8 归属，专家与 Engram 的 BF16 权重和 FP32 梯度合计约 **36.81 GiB/卡**。首步前的差值主要来自普通参数的放置。训练峰值还包含激活、逐层参数聚合和算子工作区。
 
 ZeRO-3 计时窗每包 **9–14 条问答**，共完成 628 条。`MFU = 12,252.07 TFLOP ÷ (120.2942 s × 8 × 989.4 TFLOP/s) = 1.287%`，沿用原始基线的有效 FLOP 口径。12 步全程 0 跳步、0 NaN，监督 token 加权重算的每步 CE 最大绝对误差为 **7.16e-8**。采样到早晚层注意力、路由专家、视觉塔、最终 mixer、LM head 和 Engram 的梯度及参数更新。两 GPU 的原生 FSDP+EP 另验证了专家、Engram 归属和优化器更新。八卡计时试验未写入检查点。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/trace-audit.json) · [两卡原生校验](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep2-contract.uWEzR4/run-v2.log)
+
+ZeRO-3 的编译版同样跑满 12 步，0 跳步、0 NaN。输入与 eager 对齐，计时窗无 Dynamo 重编译日志。相同的 12,252.07 TFLOP 实测用时 125.1367 秒，MFU **1.237%**，比 eager 低 0.050 个百分点，峰值低 1.13 GiB。编译版采样到了输入嵌入的权重更新。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/train.log) · [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/trace-audit.json)
 
 TP2 计时窗每包 **9 条问答**，共完成 576 条。`MFU = 12,043.44 TFLOP ÷ (133.4815 s × 8 × 989.4 TFLOP/s) = 1.140%`。12 步全程 0 跳步、0 NaN，逐包验证两条 TP lane 的输入一致。每个逻辑包只计一次，显存峰值涵盖八个 rank。监督 token 加权重算的每步 CE 最大绝对误差为 **9.54e-8**。早晚层注意力、专家、视觉塔、最终 mixer、LM head 和 Engram 都有采样权重更新。两种拓扑首步可配对的四个包，答案平均 CE 最大绝对差为 **0.01055**。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/trace-audit.json) · [首步 CE 对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp-fsdp-eager-initial-loss-parity.json)
 
 历史诊断跑次保留在共享目录。TP eager 在 8,192 位置完成 7 步，验证了两条 TP lane 的输入与局部损失一致，以及早晚层、视觉塔、路由专家和 Engram 参数更新，随后收到段错误。该跑次及早前的两种策略编译试验都在周期全线程栈输出附近中断。后续性能复测用标准训练入口，移除了周期抓栈。 [TP eager 原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager/train.log) · [CPython 相关记录](https://github.com/python/cpython/issues/158200)
 
-使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
+复现原始 DDP+EP8 断点验收时，使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
 ```bash
 PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
