@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
 from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV1
 from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
@@ -139,7 +140,12 @@ class ActionTrainCallback(Callback):
         expected = self.resume_iteration or 0
         if context.train_state.iteration != expected or loader.save_state()["iteration"] != expected:
             raise RuntimeError("Model and loader disagree on the starting iteration")
-        model = unwrap_model(context.model)[0]
+        wrapped_model = context.model[0]
+        model = unwrap_model(wrapped_model)
+        if isinstance(wrapped_model, FullyShardedDataParallelV1):
+            # V1's adapter wraps the inner MegatronFSDP engine, whose .module
+            # can still be a Float16Module. Observe the actual VL stage.
+            model = unwrap_model(model.module)
         tp_group = getattr(getattr(model, "pg_collection", None), "tp", None)
         if tp_group is not None:
             self._tp_rank = tp_group.rank()
@@ -308,7 +314,10 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Frozen vision parameters changed during the optimizer update")
         if self.param_probes and self.vision_forwards != loader.grad_accumulation:
             loader.abort()
-            raise RuntimeError("Vision forward count differs from the delivered multimodal microbatches")
+            raise RuntimeError(
+                "Vision forward count differs from the delivered multimodal microbatches "
+                f"(observed {self.vision_forwards}, expected {loader.grad_accumulation})"
+            )
         local_loss = [{} for _ in loader.pending]
         if self.loss_reports is not None:
             if len(self.loss_reports) != len(loader.pending):

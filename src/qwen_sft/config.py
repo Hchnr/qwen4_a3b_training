@@ -77,6 +77,7 @@ class ParallelSettings:
     ep: int = 8
     etp: int = 1
     megatron_fsdp: bool = False
+    megatron_fsdp_version: int = 2
     torch_fsdp2: bool = False
 
 
@@ -114,6 +115,8 @@ class RunSettings:
         settings = asdict(self)
         # Transport does not change the samples, cursor, or loss seen by the model.
         del settings["data"]["tp_batch_broadcast"]
+        if self.parallel.megatron_fsdp_version == 2:
+            del settings["parallel"]["megatron_fsdp_version"]
         if not self.parallel.torch_fsdp2:
             del settings["parallel"]["torch_fsdp2"]
         if self.sft.pack_token_budget is None:
@@ -193,6 +196,10 @@ class RunSettings:
             raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
         if any(type(flag) is not bool for flag in (parallel.megatron_fsdp, parallel.torch_fsdp2)):
             raise ValueError("FSDP flags must be booleans")
+        if type(parallel.megatron_fsdp_version) is not int or parallel.megatron_fsdp_version not in (1, 2):
+            raise ValueError("megatron_fsdp_version must be 1 or 2")
+        if parallel.megatron_fsdp_version == 1 and not parallel.megatron_fsdp:
+            raise ValueError("Megatron FSDP v1 requires megatron_fsdp")
         if parallel.torch_fsdp2 and (not model.is_qwen38 or parallel.megatron_fsdp or parallel.tp != 1):
             raise ValueError("Native Torch FSDP2 requires Qwen3.8, TP=1 and Megatron FSDP disabled")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
@@ -208,10 +215,16 @@ class RunSettings:
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         if parallel.megatron_fsdp:
-            if parallel.tp != 1:
-                raise ValueError("Native Megatron FSDP v2 requires TP=1")
-            if (model.trainable == "all") != train.optimizer_cpu_offload:
-                raise ValueError("Full Megatron FSDP SFT requires the CPU AdamW shard adapter")
+            if parallel.megatron_fsdp_version == 1:
+                if not model.is_qwen38 or parallel.tp not in (2, 4):
+                    raise ValueError("The Megatron FSDP v1 recipe requires dense Qwen3.8 with TP=2 or TP=4")
+                if train.optimizer_cpu_offload:
+                    raise ValueError("Megatron FSDP v1 uses the native device optimizer")
+            else:
+                if parallel.tp != 1:
+                    raise ValueError("Native Megatron FSDP v2 requires TP=1")
+                if (model.trainable == "all") != train.optimizer_cpu_offload:
+                    raise ValueError("Full Megatron FSDP SFT requires the CPU AdamW shard adapter")
         if (train.precision != "bf16" or train.micro_batch_size != 1
                 or train.async_save or not train.strict_dataloader_state_load):
             raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")

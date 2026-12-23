@@ -163,6 +163,8 @@ Qwen3.8 使用官方图文模板关闭思考，保留独立问答分段、固定
 | [TP4](configs/run/qwen38_8gpu_tp4.toml) | TP4 + SP，DP2 | 16,384 |
 | [TP8](configs/run/qwen38_8gpu_tp8.toml) | TP8 + SP，DP1 | 32,768 |
 | [Megatron ZeRO-3](configs/run/qwen38_8gpu_zero3.toml) | DP8，Megatron FSDP v2 | 16,384 |
+| [TP2 + Megatron ZeRO-3](configs/run/qwen38_8gpu_zero3_tp2.toml) | TP2 + SP，DP4，Megatron FSDP v1 | 6,144 |
+| [TP4 + Megatron ZeRO-3](configs/run/qwen38_8gpu_zero3_tp4.toml) | TP4 + SP，DP2，Megatron FSDP v1 | 16,384 |
 | [PyTorch FSDP2](configs/run/qwen38_8gpu_torch_fsdp2.toml) | DP8，PyTorch 参数、梯度和优化器分片 | 8,192 |
 
 ```bash

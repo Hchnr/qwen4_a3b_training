@@ -1,0 +1,10 @@
+include = ["qwen38_8gpu_zero3_tp2.toml"]
+
+[parallel]
+tp = 4
+
+[sft]
+pack_token_budget = 16384
+
+[train]
+global_batch_size = 2
