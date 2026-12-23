@@ -2,9 +2,30 @@
 
 相对 [v2](report_v2_1222.md)，训练主配置已切换到全参 Action58 SFT。视觉塔、词嵌入、40 层语言主干及其专家、最终 mixer、LM head 和 Engram 表都参与 Action CE 训练，按权重形状统计约 **55.95B** 个可训练参数。Engram 仍按 EP 切行，每个拥有者接收其查表行的梯度。约 13.1M 个 QSA indexer 参数随模型加载，原生硬 top-k 索引在 `no_grad` 中生成，Action CE 对它们没有梯度。
 
+## 八卡分布式策略
+
+当前配置是 **Megatron DDP + 分布式 AdamW + EP8**。普通 DP=8，专家 DP=1，TP=PP=CP=ETP=1，`megatron_fsdp=false`。每卡独立处理一个装有两条问答的微批。下表是按实际权重形状计算的每卡静态存储，单位为 GiB。 [训练配置](../../configs/run/full_sft8.toml) · [逐 rank 形状与分组](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft-meta-ep8.uc2oBv/optimizer-summary.json)
+
+| 参数 | BF16 权重如何放置 | GPU 权重 | GPU FP32 梯度缓冲 | CPU FP32 主权重与 Adam 状态 |
+|---|---|---:|---:|---:|
+| 视觉塔、词嵌入、LM head、注意力、路由器、共享专家等 | 普通 DP 八卡各存一份 | 6.07 | 12.14 | 4.55，按普通 DP 切八份 |
+| 路由专家 | EP8 每卡持有每个 MoE 层的 32 个完整专家 | 7.50 | 15.00 | 45.00，随专家归属 |
+| Engram 表 | 按 EP 切行，每卡持有约 2,000 万行 | 4.77 | 9.54 | 28.61，随表行归属 |
+
+普通参数的 FP32 梯度做 reduce-scatter，每卡的 CPU AdamW 更新所拥有的切片，再 all-gather BF16 权重供下一步使用。各卡持续持有普通参数副本与完整梯度缓冲。路由专家和 Engram 的前反向请求走 EP all-to-all，专家 DP=1。CPU 状态数字含 FP32 主权重和两个 Adam 矩，梯度传输缓冲另计。
+
+### FSDP 与 TP 的取舍
+
+当前 4,096 位置且开启重计算的配置，首步前 PyTorch 已分配 **55.07 GiB/卡**，前两步峰值 **67.34 GiB/卡**。约 12.27 GiB 的峰值增量同时包含激活、算子工作区与通信缓冲。现有显存主要用于常驻权重和梯度。下一步优先验证 **Megatron ZeRO-3 + EP8，TP=1**，保留 AdamW CPU offload。
+
+同一 EP8 拓扑下，ZeRO-3 将普通参数的常驻权重和梯度切到 DP8，理论可省约 **15.9 GiB/卡**，实际峰值还要计入逐层参数 all-gather 的缓冲。专家 DP=1，路由专家和 Engram 仍占约 **36.8 GiB/卡** 的 GPU 权重与梯度。FP32 主权重和 Adam 矩若放到 GPU，连同分片权重和梯度的静态下界约 **117 GiB/卡**。当前锁定的全参入口还需接通原生 FSDP v2 的可训练 Engram 分片和优化器 CPU offload。v2 的 ZeRO-3 数据来自末层解冻。 [Megatron FSDP 分片策略](https://docs.nvidia.com/megatron/megatron-fsdp#data-parallel-sharding-strategies)
+
+TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可保留八路普通 DP。若八卡改成 TP2 + EP4 + ETP1，每卡的路由专家和 Engram 行数都会翻倍，即使普通权重和梯度理想减半，当前 DDP 口径的静态显存也约 **82.7 GiB/卡**。等序列拉长、单层临时张量成为容量瓶颈，或同负载实测表明 TP 有收益时，再引入 TP。 [Megatron 并行策略](https://docs.nvidia.com/megatron-core/developer-guide/0.18.1/user-guide/parallelism-guide.html)
+
+## 功能
+
 | 功能 | 本轮实现 |
 |---|---|
-| 全参八卡配置 | Megatron DDP + EP8。分布式 AdamW 的 FP32 主权重和优化器状态放在 CPU，梯度缓冲保留 FP32。v2 的原生 ZeRO-3 与 PyTorch FSDP2 配置保留末层解冻以复现实验。锁定的 Megatron FSDP v2 尚未接入可训练 EP 表和优化器 CPU offload。 |
 | 激活重计算 | 语言和视觉 transformer 均启用原生逐 block 重计算。CUDA Graph 延后。 |
 | Compile | 模型入口启用 `torch.compile`/Inductor，保留参数对象与断点键。Engram all-to-all、视觉 storage 重绑、GDN 输入准备及 MoE 的跨流元数据拷贝在 eager 中执行。打包边界的 `searchsorted` 使用原生 ATen 算子。 |
 | Packing | 将两条独立 Action58 问答放入一个原生 THD 微批。mRoPE、注意力和 Engram 使用独立序列边界，图像和移位标签保持原配对。每卡 MBS=1 指一条 packed row。 |
