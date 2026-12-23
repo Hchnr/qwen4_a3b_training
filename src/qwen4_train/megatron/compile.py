@@ -1,6 +1,6 @@
 """Compile the native vision-language model without changing its parameter layout."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 
@@ -9,6 +9,7 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
     import torch
     from megatron.bridge.models.qwen.qwen4_exp.modeling import vl_model
     from megatron.core import utils
+    from megatron.core.models.common.language_module.language_module import LanguageModule
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
     from megatron.core.tensor_parallel import random as tp_random
     from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
@@ -20,13 +21,6 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
     # reads a stride from its unrealized SliceView, so use native ATen search.
     searchsorted = torch.ops.aten.searchsorted.Tensor
     native_searchsorted = lowering.fallback_handler(searchsorted, add_to_fallback_set=False)
-    rng_boundary = nullcontext()
-    if tensor_parallel:
-        # CUDA invokes the RNG callback under its initialization lock. Dynamo
-        # restores RNG state while compiling, which would reacquire that lock.
-        rng_boundary = patch.object(
-            tp_random, "_set_cuda_rng_state", torch.compiler.disable(tp_random._set_cuda_rng_state),
-        )
     with (
         patch.object(utils, "_kernel_make_viewless_tensor",
                      torch.compiler.disable(utils._kernel_make_viewless_tensor)),
@@ -42,8 +36,20 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
         # Packed multimodal position construction walks token IDs in Python.
         # Tracing that walk specializes the graph on individual token values.
         patch.object(vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index)),
-        rng_boundary,
+        ExitStack() as tp_boundaries,
     ):
+        if tensor_parallel:
+            # CUDA invokes the RNG callback under its initialization lock. Dynamo
+            # restores RNG state while compiling, which would reacquire that lock.
+            tp_boundaries.enter_context(patch.object(
+                tp_random, "_set_cuda_rng_state", torch.compiler.disable(tp_random._set_cuda_rng_state),
+            ))
+            # Keep the native vocabulary-shard reductions and indexing together
+            # outside Inductor GPU autotuning at large packed shapes.
+            tp_boundaries.enter_context(patch.object(
+                LanguageModule, "compute_language_model_loss",
+                torch.compiler.disable(LanguageModule.compute_language_model_loss),
+            ))
         yield
 
 

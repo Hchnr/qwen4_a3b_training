@@ -167,3 +167,57 @@ def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
         torch.testing.assert_close(compiled(value), value.sin())
     assert compiling == [False]
     assert tp_random._set_cuda_rng_state is set_rng_state
+
+
+@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+def test_tensor_parallel_compiles_around_native_language_model_loss():
+    import torch
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.model import Qwen4ExpHybridModel
+    from megatron.core.models.common.language_module.language_module import LanguageModule
+    from torch._dynamo.testing import CompileCounter
+
+    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+
+    compiling = []
+
+    class Stage(torch.nn.Module):
+        tp_group = None
+
+        def __init__(self):
+            super().__init__()
+            self.projection = torch.nn.Linear(4, 7)
+
+        def vocab_parallel_cross_entropy(self, logits, labels, _group):
+            compiling.append(torch.compiler.is_compiling())
+            losses = torch.nn.functional.cross_entropy(
+                logits.squeeze(1), labels.squeeze(1), reduction="none",
+            )
+            return losses.unsqueeze(1)
+
+        def forward(self, inputs, labels):
+            logits = self.projection(inputs).unsqueeze(1)
+            return Qwen4ExpHybridModel.compute_language_model_loss(self, labels, logits).square()
+
+    native_loss = LanguageModule.compute_language_model_loss
+    assert Qwen4ExpHybridModel.compute_language_model_loss is native_loss
+    with megatron_compiler_boundaries():
+        assert Qwen4ExpHybridModel.compute_language_model_loss is native_loss
+
+    model = Stage()
+    reference = deepcopy(model)
+    inputs = torch.randn(5, 4)
+    labels = torch.arange(5).unsqueeze(0)
+    expected = reference(inputs, labels)
+    expected.sum().backward()
+    compiling.clear()
+
+    counter = CompileCounter()
+    compiled = torch.compile(model, backend=counter, dynamic=True)
+    with megatron_compiler_boundaries(tensor_parallel=True):
+        actual = compiled(inputs, labels)
+        actual.sum().backward()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(model.projection.weight.grad, reference.projection.weight.grad)
+    assert compiling == [False] and counter.frame_count > 0
+    assert Qwen4ExpHybridModel.compute_language_model_loss is native_loss
