@@ -43,4 +43,17 @@
 - **TP8 正确性。** 81,920 完成 5 步，轨迹审计通过，重算交叉熵最大绝对误差为 5.1×10⁻⁸。非零学习率步骤的探针确认视觉塔、首尾语言层、专家、LM head 和 Engram 行有更新。 [TP8 轨迹审计](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/tp8-81920/trace-audit.json)
 - **PP 容量估计。** 在 8 张卡上，TP4+PP2 对应 EP4。均分 40 层时，Engram 所在首级的 BF16 权重与 FP32 梯度约 **54.6 GiB/卡**，TP8+EP8 约 **41.0 GiB/卡**。调整层数可以平衡常驻显存，但 TP4 的单层激活和词表分片仍比 TP8 大，流水线阶段还需保留在途微批。因此该模型预期 TP8 能取得更大的包长。 [参数分片核对](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/meta-tp8/inventory.json) · [Megatron 并行策略](https://docs.nvidia.com/megatron/parallelism-guide)
 
+### 有效 FLOP 分布
+
+| 算子 | TP2，28,672（TFLOP/步） | TP8，81,920（TFLOP/步） | 占比约 |
+|---|---:|---:|---:|
+| MoE（路由专家、共享专家、router） | 1,564 | 4,530 | 29.2% |
+| Gated DeltaNet | 1,457 | 4,219 | 27.2% |
+| 视觉塔 | 718 | 2,088 | 13.5% |
+| LM head | 690 | 1,997 | 12.9% |
+| 残差 mixer 和 Engram 投影 | 493 | 1,427 | 9.2% |
+| QSA（含 QKV 和输出投影） | 428 | 1,240 | 8.0% |
+
+QSA 的 QK 和加权求和单独只占 **1.1%**。Packing 保留样本边界，注意力按各样本长度单独计数。TP8 81,920 的 padding 只占 0.14%。FLOP 占比衡量有用算术量，通信、访存和重计算的耗时由运行轨迹核算。 [TP2 算量明细](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/tp-28672-max/mfu.json) · [TP8 算量明细](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/tp8-81920/mfu.json)
+
 [历史 4K 数据](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [8K 基准与原始日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR) · [长度复测原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y) · [TP4/TP8 原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12) · [上一版完整报告](https://github.com/Hchnr/qwen4_a3b_training/blob/14998d4836413ddc9f7e222a0508bacea0b0e669/plans/v0.0.1_kickoff/report_v3_1223.md)
