@@ -18,14 +18,14 @@ TP 沿头或线性投影维度分权重，词嵌入和 LM head 沿词表分片�
 | Megatron TP4 + SP，DP2 | 8 | 16,384 | 14.11 s | 51.02 | 17.76% | 8 次更新通过，计第 2–8 步 |
 | Megatron TP8 + SP，DP1 | 8 | 32,768 | 45.57 s | 30.75 | 11.33% | 8 次更新通过，计第 2–8 步 |
 | Megatron ZeRO-3，DP8 | 8 | 16,384 | 15.27 s | 77.47 | 16.73% | 8 次更新通过，计第 2–8 步 |
-| PyTorch FSDP2，DP8 | 8 | 8,192 | — | — | — | 运行中 |
+| PyTorch FSDP2，DP8 | 8 | 8,192 | 6.43 s | 77.47 | 19.69% | 3 次更新通过，计第 2–3 步 |
 | Megatron TP2 + SP + ZeRO-3 v1，DP4 | 8 | 8,192 | — | — | — | CPU 预检通过 |
 | Megatron TP4 + SP + ZeRO-3 v1，DP2 | 8 | 16,384 | — | — | — | CPU 预检通过 |
 | Megatron DDP，DP8 | 8 | 16,384 | — | — | — | 每卡仅 BF16 权重和 FP32 梯度约 152.9 GiB |
 
 横线表示该指标尚无实测值，各行的状态列区分运行、待测和显存限制。表中 SeqLen 是试验的固定包长。
 
-TP + ZeRO-3 使用支持 DP×TP mesh 的 Megatron FSDP v1。Megatron FSDP v2 保留 TP1 路线。首次容量测试目标为 TP4 + DP2 49,152、TP8 131,072、ZeRO-3 v2 17,408。容量结果按完成全参更新的最大已测包长和最小失败包长记录。
+TP + ZeRO-3 使用支持 DP×TP mesh 的 Megatron FSDP v1。Megatron FSDP v2 保留 TP1 路线。首次容量测试目标为 TP4 + DP2 49,152、TP8 131,072、ZeRO-3 v2 17,408、PyTorch FSDP2 12,288。容量结果按完成全参更新的最大已测包长和最小失败包长记录。
 
 有效 MFU 使用实测稳态窗口的有效 FLOPs ÷（稳态步时之和 × GPU 数 × 989.4 TFLOP/s）。按有效文本长度、各问答段的因果配对数、GDN 状态维度和真实视觉网格计数。 [NVIDIA H100 规格](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)
 
@@ -35,13 +35,17 @@ ZeRO-3 稳态共 887,757 有效位置、140,816.53 TFLOP、106.34 s，padding 3.
 
 TP 路线的原生混合优化器和 ZeRO-3 v2 的 CPU shard 优化器均使用 fused CPU AdamW。TP8 32,768 的稳态前反向 41.34 s，其中取数 15.81 s，约占整步 35%。优化器 3.70 s，约占 8%。同包长复测把批次拥有者的 worker 从 4 调到 12，在途样本上限从 96 调到 384。
 
+PyTorch FSDP2 稳态测到 126,317 有效位置。GPU fused AdamW 耗时 0.15 s，取数 0.14 s，稳态采样设备峰值为 79.10 GiB。该路线用 GPU 优化器分片，表中的峰值分配包含启动时的权重重建。
+
 ## 正确性
 
-CPU 回归 149 通过、13 跳过，另启用 Megatron CPU 契约的定向检查 11 项通过。两个模型的官方 processor 均通过视觉 token 数、prompt 前缀和标签移位验证。八卡 TP4 每 rank 约 68.43 亿可训练参数，冻结参数为零。训练 trace 审计通过，重建 CE 最大绝对误差为 4.1 × 10⁻⁸。GDN、稠密 MLP、最后注意力层、视觉入口、视觉合并层和 LM head 采样到非零梯度与实际更新。跨策略数值对照和 GPU 断点恢复待测。
+CPU 回归 151 通过、13 跳过，另启用 Megatron CPU 契约的定向检查 11 项通过。两个模型的官方 processor 均通过视觉 token 数、prompt 前缀和标签移位验证。八卡 TP4 每 rank 约 68.43 亿可训练参数，冻结参数为零。训练 trace 审计通过，重建 CE 最大绝对误差为 4.1 × 10⁻⁸。GDN、稠密 MLP、最后注意力层、视觉入口、视觉合并层和 LM head 采样到非零梯度与实际更新。跨策略数值对照和 GPU 断点恢复待测。
 
 Bridge 初始化权重抽核 7 个张量，共 1,780,320 个 BF16 元素，重组 TP 分片后与官方权重逐字节一致。CPU 验证两条图文问答打包后的各段 MRoPE 与独立编码完全一致。原生注意力和 GDN 均接收同一组 `cu_seqlens`。
 
 ZeRO-3 的 273.57 亿参数均可训练。八卡 trace 审计通过，重建 CE 最大绝对误差为 1.0 × 10⁻⁷，也抽到了词嵌入的非零梯度和更新。
+
+PyTorch FSDP2 的三步 trace 审计通过，重建 CE 最大绝对误差为 1.4 × 10⁻⁷。视觉、视觉合并、词嵌入、GDN、稠密 MLP、注意力和 LM head 均采样到权重变化。
 
 58 个数据源各抽一条真实图文窗口，都通过两行动作序列化和预算校验。加权单样本长度 P50 为 703、P95 为 1,414，最大 1,460 token。
 
