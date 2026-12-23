@@ -18,12 +18,12 @@ git -C "$MEGATRON_DIR" checkout --detach 5c5da125f91bad5503894347972bfd876f38e60
 
 uv venv --seed --system-site-packages --python "$(command -v python)" .venv-gpu
 source .venv-gpu/bin/activate
-uv pip install --python "$(command -v python)" \
-  flask-restful==0.3.10 gigatoken==0.11.0 nvidia-cudnn-frontend==1.35.0 \
-  omegaconf==2.4.0 sentencepiece==0.2.3
+uv pip install --python "$(command -v python)" -c env/training-constraints.txt \
+  flask-restful==0.3.10 gigatoken==0.11.0 omegaconf==2.4.0 sentencepiece==0.2.3 \
+  huggingface-hub==2.8.0 tokenizers==0.23.3 safetensors==0.8.0
 uv pip install --python "$(command -v python)" --no-deps -r env/training-constraints.txt \
-  fla-core==0.6.0 accelerate==1.16.0 huggingface-hub==2.8.0 tokenizers==0.23.3 \
-  safetensors==0.8.0 pydantic-core==2.46.5 typing-inspection==0.4.5
+  fla-core==0.6.0 accelerate==1.16.0 pydantic-core==2.46.5 typing-inspection==0.4.5 \
+  nvidia-cudnn-frontend==1.35.0 onnxscript==0.7.2
 uv pip install --python "$(command -v python)" --no-deps -e .
 
 TE_DIR="$PWD/../TransformerEngine"
