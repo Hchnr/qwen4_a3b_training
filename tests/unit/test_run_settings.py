@@ -45,6 +45,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
     del legacy_params["data"]["tp_batch_broadcast"]
+    del legacy_params["parallel"]["megatron_fsdp_version"]
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["te_fused_cross_entropy"]
@@ -86,6 +87,26 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
         replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
     with pytest.raises(ValueError, match="singleton expert data parallel"):
         sharded.ordinary_dp_size(16)
+
+
+@pytest.mark.parametrize(
+    ("tp", "dp", "sequence_length"),
+    [(2, 4, 8192), (4, 2, 16384)],
+)
+def test_qwen38_tensor_parallel_megatron_zero3_uses_v1(tp, dp, sequence_length):
+    settings = load_run_settings(RUN_CONFIGS / f"qwen38_8gpu_zero3_tp{tp}.toml")
+    assert settings.model.is_qwen38 and settings.model.trainable == "all"
+    assert settings.parallel.megatron_fsdp and settings.parallel.megatron_fsdp_version == 1
+    assert (settings.parallel.tp, settings.parallel.ep, settings.ordinary_dp_size(8)) == (tp, 1, dp)
+    assert settings.sft.packing and settings.sft.fixed_length_padding
+    assert settings.sft.sequence_length == sequence_length
+    assert settings.data.tp_batch_broadcast and settings.train.activation_recompute
+    assert settings.train.te_fused_cross_entropy and not settings.train.optimizer_cpu_offload
+    replace(settings, train=replace(settings.train, compile=True)).validate()
+    with pytest.raises(ValueError, match="v2 requires TP=1"):
+        replace(settings, parallel=replace(settings.parallel, megatron_fsdp_version=2)).validate()
+    with pytest.raises(ValueError, match="native device optimizer"):
+        replace(settings, train=replace(settings.train, optimizer_cpu_offload=True)).validate()
 
 
 @pytest.mark.parametrize(("tp", "dp", "accumulation"), [(4, 2, 4), (8, 1, 8)])

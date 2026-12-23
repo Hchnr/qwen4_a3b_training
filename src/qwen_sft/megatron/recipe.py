@@ -180,10 +180,15 @@ def build_recipe(
         cfg.checkpoint.pretrained_checkpoint = None
     if settings.parallel.megatron_fsdp:
         cfg.ddp.use_megatron_fsdp = True
-        cfg.ddp.megatron_fsdp_version = 2
+        cfg.ddp.megatron_fsdp_version = settings.parallel.megatron_fsdp_version
         cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
         cfg.ddp.expert_data_parallel_sharding_strategy = "optim_grads_params"
-        if settings.model.trainable == "all":
+        if cfg.ddp.megatron_fsdp_version == 1:
+            # V1 exposes GPU FP32 optimizer shards through DistributedOptimizer.
+            # Its wrapper enables parameter-gather and gradient-reduction overlap.
+            cfg.optimizer.use_distributed_optimizer = True
+            cfg.ddp.megatron_fsdp_main_params_dtype = torch.float32
+        elif settings.model.trainable == "all":
             cfg.ddp.megatron_fsdp_main_params_dtype = torch.bfloat16
         cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
         cfg.checkpoint.ckpt_format = "fsdp_dtensor"
