@@ -1,0 +1,83 @@
+# Qwen3.8-27B 训练参考
+
+[English Quickstart](../README.md) · [中文快速开始](../README.zh-CN.md)
+
+Action58 全参数 SFT 更新视觉塔、视觉合并层和语言模型。官方图文模板关闭思考，只监督动作文本与结束符。固定长度 packing 保留各问答的独立因果边界，语言注意力和 GDN 共用分段。 [模型与数据设计](../plans/v0.0.2_qwen38/plan.md)
+
+## 训练环境
+
+八卡结果来自 H100 SXM 80 GB、Python 3.12、NVIDIA PyTorch 26.04/CUDA 13.2 环境，Transformer Engine 使用 `2.22.0+d05e4b8`。训练使用镜像的 PyTorch、Triton、CUDA、NCCL 和 `nvcc`。 [版本锁定](../third_party/megatron.toml) · [项目依赖](../env/training-constraints.txt)
+
+The tested stack uses NVIDIA PyTorch 26.04, CUDA 13.2, and a source build of Transformer Engine `2.22.0+d05e4b8`. Use an existing matching environment or use these commands in the NVIDIA image to reconstruct its dependency layers. The commands preserve the image's PyTorch, Triton and NCCL.
+
+```bash
+# Run from the repository root. Choose fresh checkout paths.
+MEGATRON_DIR="$PWD/../Megatron-LM"
+git clone https://github.com/yifeis7/Megatron-LM.git "$MEGATRON_DIR"
+git -C "$MEGATRON_DIR" checkout --detach 5c5da125f91bad5503894347972bfd876f38e60d
+
+uv venv --seed --system-site-packages --python "$(command -v python)" .venv-gpu
+source .venv-gpu/bin/activate
+uv pip install --python "$(command -v python)" \
+  flask-restful==0.3.10 gigatoken==0.11.0 nvidia-cudnn-frontend==1.35.0 \
+  omegaconf==2.4.0 sentencepiece==0.2.3
+uv pip install --python "$(command -v python)" --no-deps -r env/training-constraints.txt \
+  fla-core==0.6.0 accelerate==1.16.0 huggingface-hub==2.8.0 tokenizers==0.23.3 \
+  safetensors==0.8.0 pydantic-core==2.46.5 typing-inspection==0.4.5
+uv pip install --python "$(command -v python)" --no-deps -e .
+
+TE_DIR="$PWD/../TransformerEngine"
+git clone https://github.com/NVIDIA/TransformerEngine.git "$TE_DIR"
+git -C "$TE_DIR" checkout --detach d05e4b83f3da7035e0bfae2d635608be86829bed
+git -C "$TE_DIR" submodule update --init --recursive
+NVTE_FRAMEWORK=pytorch NVTE_CUDA_ARCHS=90 \
+  uv pip install --python "$(command -v python)" --no-build-isolation --no-deps "$TE_DIR"
+
+export PYTHONPATH="$MEGATRON_DIR${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Megatron Core、Bridge 和 training API 均从这个干净的 checkout 导入。FLA 的 GDN 反向使用 TileLang 0.1.16 和 Apache TVM FFI 0.1.12。可先运行这一命令检查实际导入的 checkout 和训练配方。 This check runs without GPUs and before importing a checkpoint.
+
+```bash
+python -m qwen_sft.train --config configs/run/qwen38_8gpu_tp4.toml \
+  --out "$PWD/outputs/qwen38-validate" --validate-config
+```
+
+默认模型目录写在 `model.hf_path`，对应 Hugging Face 版本 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`。在其他挂载点运行时，将 `hf_path` 和快速开始中的 `MODEL` 指向同一份权重。`data.manifest_toml` 和 `data.episode_cache` 指向 58 源清单和缓存，训练会校验清单字节、样本来源顺序和采样权重。 [模型配置](../configs/model/qwen3_8_27b_vl.toml) · [数据配置](../configs/data/58src.toml) · [数据检查](validation.md)
+
+## 八卡训练配方
+
+以下为仓库预设的每包 token 预算。长包性能和显存边界使用单独的测试配置。 [八卡测试报告](../plans/v0.0.2_qwen38/report_v1_1223.md)
+
+| 配方 | 并行布局 | AdamW | 每包 token |
+|---|---|---|---:|
+| [Megatron TP4](../configs/run/qwen38_8gpu_tp4.toml) | TP4 + SP，DP2 | CPU | 16,384 |
+| [Megatron TP8](../configs/run/qwen38_8gpu_tp8.toml) | TP8 + SP，DP1 | CPU | 32,768 |
+| [Megatron ZeRO-3](../configs/run/qwen38_8gpu_zero3.toml) | TP1，DP8，Megatron FSDP v2 | CPU | 16,384 |
+| [TP2 + Megatron ZeRO-3](../configs/run/qwen38_8gpu_zero3_tp2.toml) | TP2 + SP，DP4，Megatron FSDP v1 | GPU | 6,144 |
+| [TP4 + Megatron ZeRO-3](../configs/run/qwen38_8gpu_zero3_tp4.toml) | TP4 + SP，DP2，Megatron FSDP v1 | GPU | 16,384 |
+| [PyTorch FSDP2](../configs/run/qwen38_8gpu_torch_fsdp2.toml) | TP1，DP8 | GPU | 8,192 |
+
+各配方共用 `qwen_sft.train` 和快速开始转换出的 TP4 Bridge 初始权重 `INIT`。TP8 沿用快速开始的环境变量。Megatron ZeRO-3 与 PyTorch FSDP2 使用默认的 `CUDA_DEVICE_MAX_CONNECTIONS`，例如以下 TP4 + ZeRO-3 启动命令。使用新的输出目录。
+
+```bash
+RUN_DIR="$RUN_ROOT/zero3-tp4"
+set -o pipefail
+env -u CUDA_DEVICE_MAX_CONNECTIONS PYTORCH_ALLOC_CONF=expandable_segments:True \
+  python -m torch.distributed.run --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/qwen38_8gpu_zero3_tp4.toml --init "$INIT" --out "$RUN_DIR" \
+  2>&1 | tee "${RUN_DIR}.log"
+```
+
+`train.compile = true` 对语言主干启用 dynamic Inductor。预设使用 eager，static compile 和 CUDA Graph 尚未接入。`data.physical_workers` 控制取数并发，`data.prefetch_limit` 控制每 rank 的在途上限。TP8 预设使用 12 worker、384 条预取。 [编译入口](../src/qwen_sft/megatron/compile.py) · [TP8 配置](../configs/run/qwen38_8gpu_tp8.toml)
+
+## 性能复跑
+
+保留训练日志和输出目录中的逐步 trace。下面的示例跳过第 1 步，用 H100 SXM 的 989.4 TFLOP/s BF16 峰值计算有效 MFU。 [性能脚本](../tools/compare_performance.py)
+
+```bash
+python tools/compare_performance.py --warmup-steps 1 --peak-bf16-tflops 989.4 \
+  --run zero3-tp4 "$RUN_DIR" "${RUN_DIR}.log" --out "$RUN_ROOT/zero3-tp4-performance.json"
+```
+
+按相同输入、训练设置和稳态窗口对照数据预取或编译开关。性能报告记录有效 token/s、MFU、显存上界和跨策略数值验收的状态。 [Qwen3.8 阶段报告](../plans/v0.0.2_qwen38/report_v1_1223.md)

@@ -1,0 +1,130 @@
+# Qwen4-35B-A3B 训练与复跑
+
+[Qwen3.8 Quickstart](../README.zh-CN.md) · [设计](../plans/v0.0.1_kickoff/design.md) · [计划](../plans/v0.0.1_kickoff/plan.md) · [全参训练与性能报告](../plans/v0.0.1_kickoff/report_v3_1223.md)
+
+## 环境与权重转换
+
+在仓库根目录运行。训练和转换使用同一干净的 [锁定 Megatron-LM checkout](../third_party/megatron.toml)。按 [训练环境](qwen3.8.md#训练环境) 配置 CUDA、Torch、Transformer Engine 和项目依赖。H100 上的 FLA gated backward 依赖 TileLang，环境需能调用 CUDA 工具包的 `nvcc`。官方 Hugging Face 参考输出和自由生成使用 [CPU 参考环境](validation.md#cpu-回归) 中锁定的 Transformers 5.26.0。
+
+```bash
+MLM=/path/to/pinned/Megatron-LM
+MODEL=/share-mixed/project/eai_pwm/models/Qwen4-35B-A3B
+mkdir -p outputs
+OUT=$(mktemp -d "$PWD/outputs/qwen4.XXXXXX")
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export PYTHONPATH="$MLM:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+
+python tools/inspect_model.py --hf "$MODEL" --out "$OUT/conversion_preflight"
+python -m qwen_sft.train --config configs/run/debug8.toml --out "$OUT/debug8" --validate-config
+torchrun --standalone --nproc-per-node=8 "$MLM/examples/bridge/conversion/run_conversion.py" import \
+  --device gpu --hf-model "$MODEL" --trust-remote-code \
+  --megatron-path "$OUT/import_vl_tp2_ep4" --tp 2 --pp 1 --ep 4 --etp 1
+```
+
+默认训练配置使用 [Qwen4 模型配置](../configs/model/qwen4_35b_a3b_vl.toml) 的 `model.hf_path`。权重位于其他目录时，同步修改所用训练配置的这一项。
+
+## 重分片与数值对照
+
+用 TP1/EP8 重载导入制品，检查冻结 PLE 的行归属、哈希缓冲区和实际查询。导出的 HF 权重单独进行逐张量名称、dtype、shape 和字节对照。
+
+```bash
+torchrun --standalone --nproc-per-node=8 tools/reshard_qwen4.py \
+  --hf "$MODEL" --megatron-path "$OUT/import_vl_tp2_ep4" \
+  --report "$OUT/reshard_audit.json" --out "$OUT/hf_ep8"
+python tools/inspect_model.py --hf "$MODEL" --compare-export "$OUT/hf_ep8" --out "$OUT/weight_readback"
+```
+
+`CASE` 指向固定数值样本目录。`tokens.json` 包含单条未填充 `input_ids`，`targets.pt` 包含移位后的 `labels` 和 `loss_mask`，图文样本另用 `visual.pt` 提供 `pixel_values` 和 `image_grid_thw`。先在 Hugging Face 参考环境中保存选定层和专家选择，再用锁定的八卡训练环境捕获同一输入的原生与重放路径。正式的原生路由数值门槛仍待验收。
+
+```bash
+CASE=/path/to/parity-case
+CUDA_VISIBLE_DEVICES='' python tools/trace_model_parity.py reference \
+  --hf "$MODEL" --case "$CASE" --out "$OUT/hf-layer-reference.pt"
+env -u TORCH_ALLOW_TF32_CUBLAS_OVERRIDE NVIDIA_TF32_OVERRIDE=0 TRITON_F32_DEFAULT=ieee \
+  torchrun --standalone --nproc-per-node=8 tools/trace_model_parity.py probe \
+  --hf "$MODEL" --init "$OUT/import_vl_tp2_ep4" --case "$CASE" \
+  --reference "$OUT/hf-layer-reference.pt" --out "$OUT/layer-parity.json"
+```
+
+报告包含逐层输出、路由输入和分数误差、实测专家交集，以及 top-k 边界间隔。
+
+## 训练与恢复对照
+
+权重回读和重分片验收后，将 `INIT` 指向已验证的 Megatron 初始权重目录。在已分配的八卡节点运行。
+
+```bash
+INIT="$OUT/import_vl_tp2_ep4"
+
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/debug8.toml --init "$INIT" --out "$OUT/debug8"
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/coverage8.toml --init "$INIT" --out "$OUT/coverage8"
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/weighted8.toml --init "$INIT" --out "$OUT/weighted8"
+
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/weighted8.toml --init "$INIT" --stop-after-save 20 --out "$OUT/restart8"
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/weighted8.toml --resume "$OUT/restart8" --stop-after-step 30 --out "$OUT/restart8"
+python tools/compare_runs.py --baseline "$OUT/weighted8" --resumed "$OUT/restart8" \
+  --from-step 21 --to-step 30 --out "$OUT/resume_check"
+
+python tools/audit_training_run.py --run "$OUT/coverage8" --out "$OUT/coverage-audit.json"
+python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-audit.json"
+```
+
+58 源训练和历史八卡性能配置每个 DP rank 使用 4 个 CPU worker 和 8 个在途微批。`data.prefetch_limit` 是整个 rank 的队列上限，包含解码、图文编码和已就绪的微批，与 `data.physical_workers` 独立。两项均设为 `0` 可复跑同步基线。预取按原调度顺序交付，断点只保存已完成优化器更新的游标。更多检查见 [训练审计与恢复对照](validation.md#训练审计与恢复对照)。
+
+将 `train.router_metrics_interval` 设为正整数可按更新间隔记录专家负载。每个 DP rank 在 `router_metrics/dp_rank_*.jsonl` 写入实际分发映射的逐层专家计数、预期分配数与遗漏数。每条记录覆盖该次更新的全部 GA 微批，默认值 `0` 关闭采集。
+
+## 全参八卡配置
+
+[DDP + EP8 配置](../configs/run/full_sft8.toml) 将 AdamW 的 FP32 主权重和状态放在 CPU，语言与视觉 block 在反向时逐层重计算。每个微批打包两条独立问答，补齐到 4,096 个位置，并启用 Inductor 编译。关闭 `sft.fixed_length_padding` 可保留变长 packing。TP2/4/8 + EP8 和 ZeRO-3 + EP8 的全参长包配置见 [性能报告](../plans/v0.0.1_kickoff/report_v3_1223.md#性能数据)。
+
+```bash
+PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
+  tools/train_megatron_cpu_merge.py --config configs/run/full_sft8.toml \
+  --init "$INIT" --out "$OUT/full-sft8"
+```
+
+## 历史八卡对照
+
+`configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持末层解冻范围。
+
+```bash
+for ep in 8 4 2; do
+  cat > "$OUT/ep${ep}.toml" <<EOF
+include = ["$PWD/configs/run/benchmark8_last_block.toml"]
+
+[parallel]
+ep = $ep
+EOF
+  entry=(-m qwen_sft.train)
+  if [ "$ep" -eq 2 ]; then entry=(tools/train_megatron_cpu_merge.py); fi
+  torchrun --standalone --nproc-per-node=8 "${entry[@]}" \
+    --config "$OUT/ep${ep}.toml" --init "$INIT" --out "$OUT/ep${ep}" \
+    > "$OUT/ep${ep}.log" 2>&1
+done
+```
+
+EP2 示例直接复用上游 CUDA OOM 回退的 CPU 拼接方式，避免重建 checkpoint 时反复尝试显存分配，训练仍走同一原生路径。
+
+历史 Megatron FSDP v2 对照在普通 DP 和专家 DP 上均使用 `optim_grads_params`（ZeRO-3）和 GPU AdamW。EP8 的专家 DP 大小为 1，专家权重沿 EP 分布，冻结 PLE 保留 EP 行分片。首次启动加载 Bridge `torch_dist` 权重，续跑读取按全局行布局保存的 `fsdp_dtensor` 断点。
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
+  --config configs/run/benchmark8_megatron_fsdp.toml \
+  --init "$INIT" --out "$OUT/megatron-fsdp-ep8" > "$OUT/megatron-fsdp-ep8.log" 2>&1
+```
+
+历史 PyTorch FSDP2 对照使用官方 HF Qwen4、Transformers 5.26.0、EP1 和八卡参数分片。每个 rank 读取原始 safetensors 中自己的参数行。冻结 PLE 分成八个连续区间，各区间独立聚合并保留原始行映射。可训练参数以 BF16 计算、FP32 更新。FSDP2 与 Megatron 共用数据路径，同步保存模型、优化器、随机数和数据状态。
+
+```bash
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train_fsdp \
+  --config configs/run/benchmark8_fsdp.toml --out "$OUT/fsdp2" > "$OUT/fsdp2.log" 2>&1
+python tools/compare_performance.py --warmup-steps 4 --out "$OUT/performance.json" \
+  --run EP8 "$OUT/ep8" "$OUT/ep8.log" --run EP4 "$OUT/ep4" "$OUT/ep4.log" \
+  --run EP2 "$OUT/ep2" "$OUT/ep2.log" --run FSDP2 "$OUT/fsdp2" "$OUT/fsdp2.log"
+```
+
+性能汇总逐 rank 核对样本、像素和监督分母。稳态步时包含数据读取和训练同步，保存耗时单列。Megatron 与 FSDP2 的吞吐差异包含后端实现的影响。
