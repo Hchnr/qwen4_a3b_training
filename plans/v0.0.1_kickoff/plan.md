@@ -47,7 +47,7 @@ qwen4_a3b_training/
     data/58src.toml             # 指向原始 T 和预期摘要，不复制 58 行权重
     model/qwen4_35b_a3b_vl.toml
     run/{proxy,debug8,coverage8,weighted8,scale32}.toml
-  src/qwen4_train/
+  src/qwen_sft/
     config.py                   # 显式区分数据继承字段、任务设置和 Megatron 配置
     data/
       catalogs.py               # catalog、根路径、发布契约、全局注册表
@@ -146,7 +146,7 @@ PY
 
 ## 3. P1　建立清单，打通各节点路径
 
-**入口**为 `tools/inspect_58src.py` 和 `src/qwen4_train/data/catalogs.py`。只解析 `T[dataloader_train]` 及其子项。数据清单、源处理语义、训练预算三类配置分开校验，禁止把 192 GPU 文件名当作 world size 配置。
+**入口**为 `tools/inspect_58src.py` 和 `src/qwen_sft/data/catalogs.py`。只解析 `T[dataloader_train]` 及其子项。数据清单、源处理语义、训练预算三类配置分开校验，禁止把 192 GPU 文件名当作 world size 配置。
 
 - [ ] 实现 `load_manifest(path) -> list[SourceSpec]`。保留原始位置、dataset、catalog_path、ratio、发布 root 和解析后的 I/O root。同名与子集以原始顺序区分，校验每个 catalog 的行数、type、adapter、schema、过滤器、窗口与尾窗策略。与 [设计附录](./design.md) 全部 58 行逐项比对。
 - [ ] 逐节点探测 `/share/mixed/{project,projset}/eai_pwm` 与 `/share-mixed` 对应目录的一致性。旧前缀影响位置 25–43。先检查挂载再走读取器，沿着 episode 中的绝对路径、相对路径、symlink 实际打开一个数值文件、命令索引和每种已声明媒体。只映射 root 无法修复绝对软链。无法解析时输出节点、源、字段、原路径与 errno，禁止重分配比例。
@@ -447,16 +447,16 @@ python tools/profile_text.py --toml "$T" --hf "$M" --windows-per-source 128 \
   --chunk-rows 1 2 4 --include-whole --real-images --out "$OUT/profile"
 python -m pytest tests/unit tests/contract
 
-torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
   --config configs/run/debug8.toml --init "$INIT" --out "$OUT/debug8"
-torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
   --config configs/run/coverage8.toml --init "$INIT" --out "$OUT/coverage8"
-torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
   --config configs/run/weighted8.toml --init "$INIT" --out "$OUT/weighted8"
 
-torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
   --config configs/run/weighted8.toml --init "$INIT" --stop-after-save 20 --out "$OUT/restart8"
-torchrun --standalone --nproc-per-node=8 -m qwen4_train.train \
+torchrun --standalone --nproc-per-node=8 -m qwen_sft.train \
   --config configs/run/weighted8.toml --resume "$OUT/restart8" --stop-after-step 30 --out "$OUT/restart8"
 python tools/compare_runs.py --baseline "$OUT/weighted8" --resumed "$OUT/restart8" \
   --from-step 21 --to-step 30 --out "$OUT/resume_check"

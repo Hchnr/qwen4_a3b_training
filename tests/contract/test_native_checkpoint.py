@@ -8,14 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from qwen4_train.checkpoint import load_completion, prepare_resume_checkpoint
-from qwen4_train.config import load_run_settings
-from qwen4_train.data.loader import Fetched, TransactionalLoader
-from qwen4_train.data.schedule import SourceSchedule
+from qwen_sft.checkpoint import load_completion, prepare_resume_checkpoint
+from qwen_sft.config import load_run_settings
+from qwen_sft.data.loader import Fetched, TransactionalLoader
+from qwen_sft.data.schedule import SourceSchedule
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
-    reason="set QWEN4_MEGATRON_CPU_CONTRACT=1 with the pinned Megatron checkout on PYTHONPATH",
+    os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+    reason="set QWEN_MEGATRON_CPU_CONTRACT=1 with the pinned Megatron checkout on PYTHONPATH",
 )
 
 
@@ -35,7 +35,7 @@ def test_engram_probe_uses_owned_requested_rows_and_fp32_master():
     import torch
     from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
 
-    from qwen4_train.megatron.callbacks import _EngramRowsProbe
+    from qwen_sft.megatron.callbacks import _EngramRowsProbe
 
     embedding = torch.nn.Parameter(torch.ones(4, 2, dtype=torch.bfloat16))
     embedding.main_grad = torch.zeros(4, 2)
@@ -72,7 +72,7 @@ def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(
     from megatron.training.callbacks import CallbackContext
     from megatron.training.state import TrainState
 
-    from qwen4_train.megatron.callbacks import ActionTrainCallback
+    from qwen_sft.megatron.callbacks import ActionTrainCallback
 
     class ExampleRouter(torch.nn.Module):
         def __init__(self, layer):
@@ -170,8 +170,8 @@ def test_native_checkpoint_saves_config_and_resumes_external_iterator(tmp_path):
     from megatron.training.config.container import ConfigContainerBase
     from megatron.training.state import TrainState
 
-    from qwen4_train.megatron.callbacks import ActionTrainCallback
-    from qwen4_train.megatron.provider import Action58DatasetConfig
+    from qwen_sft.megatron.callbacks import ActionTrainCallback
+    from qwen_sft.megatron.provider import Action58DatasetConfig
 
     @dataclass
     class CheckpointConfigHarness(ConfigContainerBase):

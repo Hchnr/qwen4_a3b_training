@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scan deterministic source samples with the pinned Qwen4 encoder."""
+"""Scan deterministic source samples with a pinned Qwen encoder."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -17,9 +17,10 @@ import sys
 
 import numpy as np
 
-from qwen4_train.data.catalogs import load_manifest
-from qwen4_train.data.windows import Drop, WindowReader
-from qwen4_train.sft.action_text import (
+from qwen_sft.assets import QWEN38_HF_REVISION, model_revision
+from qwen_sft.data.catalogs import load_manifest
+from qwen_sft.data.windows import Drop, WindowReader
+from qwen_sft.sft.action_text import (
     ActionChunk,
     CHAT_END_ID,
     FORMAT,
@@ -28,7 +29,7 @@ from qwen4_train.sft.action_text import (
     merge_chunks,
     parse_actions,
 )
-from qwen4_train.sft.conversation import Qwen4SFTEncoder
+from qwen_sft.sft.conversation import QwenSFTEncoder
 
 _METRICS = ("prompt", "image", "state", "body_structure", "body_values", "answer", "physical")
 _PERCENTILES = (50, 90, 95, 99)
@@ -61,7 +62,18 @@ def _sample_indices(episode_spans, count, seed):
 
 def _body_token_counts(encoder, body):
     """Count BPE tokens by overlap with the signed action-value byte spans."""
-    answer_ids = encoder.tokenizer.tokenize_segment(body, allow_special=False)
+    tokenizer = encoder.tokenizer
+    if tokenizer.is_fast:
+        offsets = tokenizer(body, add_special_tokens=False, return_offsets_mapping=True)["offset_mapping"]
+    else:
+        offset = 0
+        offsets = []
+        for token_id in encoder.tokenize_text(body):
+            end = offset + len(tokenizer.model.decode_single_token_bytes(token_id))
+            offsets.append((offset, end))
+            offset = end
+        if offset != len(body.encode("ascii")):
+            raise ValueError("action-token byte count differs from its canonical text")
     value_pattern = re.compile(r"^\d+@\d+ ([^\n]+)", re.MULTILINE)
     spans = (
         number.span()
@@ -69,17 +81,13 @@ def _body_token_counts(encoder, body):
         for number in _NUMBER.finditer(body, *row.span(1))
     )
     span = next(spans, None)
-    offset = values = 0
-    for token_id in answer_ids:
-        end = offset + len(encoder.tokenizer.model.decode_single_token_bytes(token_id))
+    values = 0
+    for offset, end in offsets:
         while span is not None and span[1] <= offset:
             span = next(spans, None)
         if span is not None and offset < span[1] and end > span[0]:
             values += 1
-        offset = end
-    if offset != len(body.encode("ascii")):
-        raise ValueError("action-token byte count differs from its canonical text")
-    return len(answer_ids) - values, values
+    return len(offsets) - values, values
 
 
 def _length_summary(hist, metric):
@@ -293,7 +301,7 @@ def _worker(sources, selected, args):
     import torch
 
     torch.set_num_threads(args.cpu_threads_per_worker)
-    encoder = Qwen4SFTEncoder.from_pretrained(
+    encoder = QwenSFTEncoder.from_pretrained(
         args.hf,
         vision_token_budget=args.vision_token_budget,
         reserved_answer_tokens=args.reserved_answer_tokens,
@@ -381,7 +389,7 @@ def main():
         "numeric_scale": 1000,
         "vision_token_budget": args.vision_token_budget,
         "real_images": args.real_images,
-        "chat_template": "native Qwen4 Python",
+        "chat_template": "Qwen3.8 Jinja" if model_revision(args.hf) == QWEN38_HF_REVISION else "native Qwen4 Python",
         "python": platform.python_version(),
         "transformers": version("transformers"),
         "torch": version("torch"),

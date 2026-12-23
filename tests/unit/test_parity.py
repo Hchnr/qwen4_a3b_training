@@ -4,7 +4,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from qwen4_train.evaluation.parity import compare_routers, compare_tensors
+from qwen_sft.evaluation.parity import compare_routers, compare_tensors
 
 
 def test_tensor_comparison_handles_strided_chunks_and_zero_reference():

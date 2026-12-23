@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from qwen4_train.config import load_run_settings
+from qwen_sft.config import load_run_settings
 
 
 RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
@@ -45,6 +45,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
     del legacy_params["data"]["tp_batch_broadcast"]
+    del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
@@ -134,7 +135,7 @@ def test_router_metrics_interval_requires_a_nonnegative_integer(interval):
 
 def test_last_block_freeze_preserves_native_frozen_parameters():
     torch = pytest.importorskip("torch")
-    from qwen4_train.megatron.recipe import keep_last_block
+    from qwen_sft.megatron.recipe import keep_last_block
 
     nn = torch.nn
     model = nn.Module()

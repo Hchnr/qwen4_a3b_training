@@ -21,7 +21,7 @@ def _run_distributed():
     import torch
     import torch.distributed as dist
 
-    from qwen4_train.megatron.ep_ngram import trainable_lookup
+    from qwen_sft.megatron.ep_ngram import trainable_lookup
 
     dist.init_process_group("gloo")
     try:

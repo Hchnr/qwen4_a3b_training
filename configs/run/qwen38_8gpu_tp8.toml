@@ -1,0 +1,10 @@
+include = ["qwen38_8gpu_tp4.toml"]
+
+[parallel]
+tp = 8
+
+[data]
+prefetch_limit = 96
+
+[sft]
+pack_token_budget = 32768

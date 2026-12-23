@@ -8,13 +8,13 @@ import pytest
 
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
-    reason="set QWEN4_MEGATRON_CPU_CONTRACT=1 with the pinned Megatron checkout on PYTHONPATH",
+    os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+    reason="set QWEN_MEGATRON_CPU_CONTRACT=1 with the pinned Megatron checkout on PYTHONPATH",
 )
 
 
 def test_tp_batch_checks_each_dp_stream_before_model_collectives(monkeypatch):
-    from qwen4_train.megatron import provider
+    from qwen_sft.megatron import provider
 
     trace = {"input_ids_hash": "tokens", "labels_hash": "labels", "mask_hash": "mask",
              "pixels_hash": "pixels", "grid": [[1, 2, 2]], "segment_lengths": [3, 5]}
@@ -42,9 +42,9 @@ def test_tp_peers_record_distinct_ep_owner_evidence(tmp_path, monkeypatch):
     from megatron.training.callbacks import CallbackContext
     from megatron.training.state import TrainState
 
-    from qwen4_train.data.loader import Fetched, TransactionalLoader
-    from qwen4_train.data.schedule import SourceSchedule
-    from qwen4_train.megatron.callbacks import ActionTrainCallback
+    from qwen_sft.data.loader import Fetched, TransactionalLoader
+    from qwen_sft.data.schedule import SourceSchedule
+    from qwen_sft.megatron.callbacks import ActionTrainCallback
 
     for tp_rank in (0, 1):
         model = torch.nn.Module()

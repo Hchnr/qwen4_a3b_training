@@ -1,0 +1,7 @@
+[model]
+hf_path = "/share-mixed/project/eai_pwm/models/Qwen3.8-27B"
+hf_revision = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+trainable = "all"
+
+[parallel]
+ep = 1

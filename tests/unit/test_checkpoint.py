@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from qwen4_train.checkpoint import load_completion, prepare_resume_checkpoint, publish_completion, truncate_trace
+from qwen_sft.checkpoint import load_completion, prepare_resume_checkpoint, publish_completion, truncate_trace
 
 
 def artifacts(run, iteration):

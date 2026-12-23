@@ -10,13 +10,13 @@ from pathlib import Path
 
 import pyarrow.compute as pc
 
-from qwen4_train.config import load_run_settings
-from qwen4_train.data.catalogs import build_registry, load_manifest
-from qwen4_train.data.windows import Drop, WindowReader
-from qwen4_train.evaluation.generate import HFGenerator
-from qwen4_train.evaluation.metrics import score_answer, summarize_answers, summarize_latencies
-from qwen4_train.sft.action_text import ActionChunk, encode_actions
-from qwen4_train.sft.conversation import Qwen4SFTEncoder
+from qwen_sft.config import load_run_settings
+from qwen_sft.data.catalogs import build_registry, load_manifest
+from qwen_sft.data.windows import Drop, WindowReader
+from qwen_sft.evaluation.generate import HFGenerator
+from qwen_sft.evaluation.metrics import score_answer, summarize_answers, summarize_latencies
+from qwen_sft.sft.action_text import ActionChunk, encode_actions
+from qwen_sft.sft.conversation import QwenSFTEncoder
 
 
 @dataclass(frozen=True)
@@ -84,8 +84,8 @@ def main() -> int:
         expected_toml_sha256=data.manifest_sha256, expected_manifest_sha256=data.ordered_pairs_sha256,
     )
     registry = build_registry(sources)
-    encoder = Qwen4SFTEncoder.from_pretrained(
-        model_assets, vision_token_budget=sft.vision_token_budget,
+    encoder = QwenSFTEncoder.from_pretrained(
+        model_assets, revision=settings.model.hf_revision, vision_token_budget=sft.vision_token_budget,
         reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
     )
     generator = None
@@ -153,6 +153,7 @@ def main() -> int:
         "manifest_toml_sha256": data.manifest_sha256,
         "ordered_pairs_sha256": sources[0].manifest_digest,
         "config_sha256": settings.fingerprint,
+        "hf_revision": settings.model.hf_revision,
         "requests": len(cases),
         "chunk_rows": sft.chunk_rows,
         "answer_token_budget": sft.reserved_answer_tokens,

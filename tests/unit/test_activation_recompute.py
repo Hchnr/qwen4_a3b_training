@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from qwen4_train.megatron.recompute import enable_activation_recompute
+from qwen_sft.megatron.recompute import enable_activation_recompute
 
 
 def test_activation_recompute_keeps_bridge_config_intact():

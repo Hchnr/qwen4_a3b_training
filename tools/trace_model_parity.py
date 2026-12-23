@@ -12,7 +12,7 @@ from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import patch
 
-from qwen4_train.assets import HF_REVISION, MEGATRON_REVISION, sha256_file, verify_model_assets
+from qwen_sft.assets import QWEN4_HF_REVISION, MEGATRON_REVISION, sha256_file, verify_model_assets
 
 
 _DEFAULT_LAYERS = (1, 2, 3, 4, 8, 16, 24, 32, 40)
@@ -95,7 +95,7 @@ def _reference(args, case, dtype, torch):
             "tokens": tokens, "expert_ids": torch.stack([experts[n] for n in range(1, len(layers) + 1)]),
             "weights": torch.stack([weights[n] for n in range(1, len(layers) + 1)]),
             "layers": captures, "answer_ce": ce, "case_hashes": hashes,
-            "dtype": args.dtype, "hf_revision": HF_REVISION, "transformers": version("transformers"),
+            "dtype": args.dtype, "hf_revision": QWEN4_HF_REVISION, "transformers": version("transformers"),
         }, stream)
 
 
@@ -127,8 +127,8 @@ def _probe(args, case, dtype, torch):
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.qwen.qwen4_moe.validation import image_text
 
-    from qwen4_train.evaluation.parity import compare_routers, compare_tensors
-    from qwen4_train.train import _verify_megatron
+    from qwen_sft.evaluation.parity import compare_routers, compare_tensors
+    from qwen_sft.train import _verify_megatron
 
     _verify_megatron()
     if int(os.environ.get("WORLD_SIZE", "1")) != 8:
@@ -137,7 +137,7 @@ def _probe(args, case, dtype, torch):
         image_text._require_fp32_arithmetic()
     tokens, labels, mask, visual, hashes = case
     reference = torch.load(args.reference, weights_only=True, map_location="cpu")
-    if (reference["hf_revision"] != HF_REVISION or reference["dtype"] != args.dtype
+    if (reference["hf_revision"] != QWEN4_HF_REVISION or reference["dtype"] != args.dtype
             or reference["case_hashes"] != hashes or not torch.equal(reference["tokens"], tokens)):
         raise ValueError("HF reference must come from the same inputs, weight revision and precision")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
@@ -186,7 +186,7 @@ def _probe(args, case, dtype, torch):
             dist.barrier()
         if rank == 0:
             with args.out.open("x") as stream:
-                json.dump({"dtype": args.dtype, "hf_revision": HF_REVISION, "megatron_revision": MEGATRON_REVISION,
+                json.dump({"dtype": args.dtype, "hf_revision": QWEN4_HF_REVISION, "megatron_revision": MEGATRON_REVISION,
                            "case_hashes": hashes, "sequence_length": tokens.shape[1],
                            "supervised_tokens": int(mask.sum()), "hf_ce": reference["answer_ce"],
                            "hf_transformers": reference["transformers"], "comparisons": reports},
@@ -216,7 +216,7 @@ def main():
     args.layers = args.layers or _DEFAULT_LAYERS
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    verify_model_assets(args.hf)
+    verify_model_assets(args.hf, QWEN4_HF_REVISION)
 
     import torch
 

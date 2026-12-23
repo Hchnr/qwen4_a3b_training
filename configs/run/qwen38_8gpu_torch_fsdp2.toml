@@ -1,0 +1,10 @@
+include = ["qwen38_8gpu.toml"]
+
+[parallel]
+torch_fsdp2 = true
+
+[sft]
+pack_token_budget = 8192
+
+[train]
+optimizer_cpu_offload = false

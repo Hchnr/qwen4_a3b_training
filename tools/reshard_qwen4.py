@@ -10,7 +10,7 @@ from datetime import timedelta
 from itertools import accumulate
 from pathlib import Path
 
-from qwen4_train.assets import HF_REVISION, inspect_weights, verify_model_assets
+from qwen_sft.assets import QWEN4_HF_REVISION, inspect_weights, verify_model_assets
 
 
 _TABLE_KEY = re.compile(r"(.+\.ple\.ple_embedding)\.ngram_embedding\.shard_(\d+)\.weight$")
@@ -115,7 +115,7 @@ def main():
             raise FileExistsError("The report and export paths must be new")
         hf = args.hf.resolve(strict=True)
         source = args.megatron_path.resolve(strict=True)
-        verify_model_assets(hf)
+        verify_model_assets(hf, QWEN4_HF_REVISION)
 
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         torch.distributed.init_process_group("nccl", timeout=timedelta(minutes=60))
@@ -143,7 +143,7 @@ def main():
 
         if rank == 0:
             report = {
-                "status": "PASS", "hf_revision": HF_REVISION,
+                "status": "PASS", "hf_revision": QWEN4_HF_REVISION,
                 "source": {"tp": source_tp, "ep": source_ep, "ple_sharding": source_ple_sharding},
                 "destination": {"tp": 1, "ep": 8, "ple_sharding": "ep", "ple_frozen": True},
                 "ranks": sorted(audits, key=lambda item: item["ep_rank"]),

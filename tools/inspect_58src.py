@@ -8,10 +8,10 @@ import json
 from pathlib import Path
 import socket
 
-from qwen4_train.data._cosmos.media_timeline import episode_views
-from qwen4_train.data.catalogs import ALIAS_ROOT, CANONICAL_ROOT, POLICIES, build_registry, load_manifest, resolve_path
-from qwen4_train.data.media import backend
-from qwen4_train.data.windows import Drop, WindowReader
+from qwen_sft.data._cosmos.media_timeline import episode_views
+from qwen_sft.data.catalogs import ALIAS_ROOT, CANONICAL_ROOT, POLICIES, build_registry, load_manifest, resolve_path
+from qwen_sft.data.media import backend
+from qwen_sft.data.windows import Drop, WindowReader
 
 
 def _json_line(stream, entry):

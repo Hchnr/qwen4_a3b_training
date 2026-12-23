@@ -4,9 +4,9 @@ import av
 import numpy as np
 from PIL import Image
 
-from qwen4_train.data._cosmos.jpeg_tar import IndexedJpegTarReader
-from qwen4_train.data._cosmos.media_decode import decode_video_at_timestamps
-from qwen4_train.data.media import _black_seams, view_layout
+from qwen_sft.data._cosmos.jpeg_tar import IndexedJpegTarReader
+from qwen_sft.data._cosmos.media_decode import decode_video_at_timestamps
+from qwen_sft.data.media import _black_seams, view_layout
 
 
 def test_pyav_decoder_replies_with_causal_actual_pts(tmp_path):

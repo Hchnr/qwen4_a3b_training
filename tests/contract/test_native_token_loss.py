@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1", reason="requires pinned Megatron")
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1", reason="requires pinned Megatron")
 def test_native_vl_loss_matches_global_target_token_mean():
     subprocess.run([
         sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
@@ -26,7 +26,7 @@ def _run_distributed():
     from megatron.core.transformer.transformer_config import TransformerConfig
     from megatron.training.global_vars import set_run_config
 
-    from qwen4_train.megatron.step import action_vl_forward_step
+    from qwen_sft.megatron.step import action_vl_forward_step
 
     class TinyVL(torch.nn.Module):
         def __init__(self):

@@ -1,0 +1,365 @@
+"""Tie native optimizer and durability events to the external loader."""
+
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+from torch.distributed.tensor import DTensor
+from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+from megatron.core.utils import unwrap_model
+from megatron.training.callbacks import Callback
+
+from qwen_sft.checkpoint import publish_completion, truncate_trace
+
+
+def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if isinstance(tensor, DTensor):
+        tensor = tensor.to_local()
+    flat = tensor.detach().reshape(-1)
+    return flat[::max(1, flat.numel() // 256)][:256].to(device="cpu", dtype=torch.float32, copy=True)
+
+
+class _EngramRowsProbe:
+    """Compare requested owner rows in the optimizer's authoritative weight."""
+
+    def __init__(self, name, parameter, optimizer):
+        self.name = name
+        self.parameter = parameter
+        self.weight = parameter.detach().to_local() if isinstance(parameter, DTensor) else parameter
+        self.weight_source = "model"
+        self.start = 0
+        for opt in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            local_master = getattr(opt, "local_master_weight", None)
+            if local_master is not None and (master := local_master(parameter)) is not None:
+                if master.dtype != torch.float32 or master.shape != self.weight.shape:
+                    raise RuntimeError("Engram CPU master does not match its native FSDP row shard")
+                self.weight = master
+                self.weight_source = "fp32_master"
+                break
+            owner = getattr(opt, "model_param_group_index_map", {}).get(parameter)
+            if owner is None:
+                continue
+            group, index = owner
+            shard = opt.optimizer.param_groups[group]["params"][index]
+            master = getattr(opt.optimizer, "param_to_inner_param", {}).get(shard)
+            if master is not None and master.dtype == torch.float32:
+                self.weight = master
+                self.weight_source = "fp32_master"
+                self.start, end = opt._local_param_range(parameter)
+                if self.weight.numel() != end - self.start:
+                    raise RuntimeError("Engram master weight does not match its local optimizer range")
+            break
+        self.reset()
+
+    def reset(self):
+        self.indices = self.before = None
+        self.sampled_rows = 0
+
+    @torch.no_grad()
+    def observe_rows(self, rows):
+        if self.indices is not None or not rows.numel() or is_activation_recomputing():
+            return
+        width = self.parameter.shape[1]
+        samples = rows[::max(1, rows.numel() // 64)][:64].to(self.weight.device).unique()
+        indices = (samples[:, None] * width + torch.arange(width, device=samples.device)).flatten()
+        in_shard = (indices >= self.start) & (indices < self.start + self.weight.numel())
+        indices = indices[in_shard]
+        if indices.numel():
+            self.indices = indices
+            self.sampled_rows = int((indices // width).unique().numel())
+            self.before = self.weight.flatten()[indices - self.start].to(device="cpu", dtype=torch.float32)
+
+    @torch.no_grad()
+    def result(self):
+        current = torch.empty(0, device="cpu", dtype=torch.float32)
+        changed = 0
+        changed_with_grad = None
+        grad_max = None
+        digest = hashlib.sha256()
+        if self.indices is not None:
+            current = self.weight.flatten()[self.indices - self.start].to(device="cpu", dtype=torch.float32)
+            updated = current != self.before
+            changed = int(torch.count_nonzero(updated))
+            digest.update(self.indices.cpu().numpy().tobytes())
+            grad = getattr(self.parameter, "main_grad", self.parameter.grad)
+            if grad is not None:
+                if isinstance(grad, DTensor):
+                    grad = grad.to_local()
+                sampled_grad = grad.flatten()[self.indices.to(grad.device)].to(device="cpu", dtype=torch.float32)
+                grad_max = float(sampled_grad.abs().max())
+                changed_with_grad = int(torch.count_nonzero(updated & sampled_grad.ne(0)))
+        digest.update(current.numpy().tobytes())
+        return {
+            "name": self.name,
+            "changed_values": changed,
+            "sampled_values": current.numel(),
+            "sampled_rows": self.sampled_rows,
+            "sample_sha256": digest.hexdigest(),
+            "grad_max_abs": grad_max,
+            "changed_values_with_grad": changed_with_grad,
+            "weight_source": self.weight_source,
+        }
+
+
+class ActionTrainCallback(Callback):
+    def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
+                 router_metrics_interval: int = 0):
+        self.runtime = runtime
+        self.out = out
+        self.resume_iteration = resume_iteration
+        self.learning_rate = None
+        self.trace = None
+        self.loss_reports = loss_reports
+        self.vision_forwards = 0
+        self.param_probes = {}
+        self.router_metrics_interval = router_metrics_interval
+        self.router_trace = None
+        self._router_hooks = []
+        self._router_topk = {}
+        self._router_counts = {}
+        self._observe_routers = False
+        self._engram = None
+        self._tp_rank = 0
+        self._tp_size = 1
+
+    def _trace_directory(self, name: str) -> Path:
+        directory = self.out / name
+        if self._tp_rank:
+            # TP0 owns the DP-level record. Other lanes still cover distinct EP owners.
+            directory /= f"tp_rank_{self._tp_rank:05d}"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def on_train_start(self, context):
+        loader = self.runtime.loader
+        expected = self.resume_iteration or 0
+        if context.train_state.iteration != expected or loader.save_state()["iteration"] != expected:
+            raise RuntimeError("Model and loader disagree on the starting iteration")
+        model = unwrap_model(context.model)[0]
+        tp_group = getattr(getattr(model, "pg_collection", None), "tp", None)
+        if tp_group is not None:
+            self._tp_rank = tp_group.rank()
+            self._tp_size = tp_group.size()
+        self.trace = self._trace_directory("trace") / f"dp_rank_{loader.dp_rank:05d}.jsonl"
+        if self.resume_iteration is not None:
+            truncate_trace(self.trace, expected, expected_slots=expected * loader.grad_accumulation)
+
+        if self.router_metrics_interval:
+            self._register_router_observers(model, loader.dp_rank, expected)
+        model_params = list(model.named_parameters())
+        selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
+        frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
+        name = f"parameters_dp_rank_{loader.dp_rank:05d}"
+        if self._tp_rank:
+            name += f"_tp_rank_{self._tp_rank:05d}"
+        audit = self.out / f"{name}.json"
+        parameter_counts = {
+            "trainable": selected, "trainable_elements": sum(selected.values()),
+            "frozen": frozen, "frozen_elements": sum(frozen.values()),
+        }
+        if sharded := [param for _, param in model_params if isinstance(param, DTensor)]:
+            parameter_counts["sharded_global_elements"] = sum(param.numel() for param in sharded)
+            parameter_counts["sharded_local_elements"] = sum(param.to_local().numel() for param in sharded)
+        audit.write_text(json.dumps(parameter_counts, indent=2) + "\n")
+        if hasattr(model, "vision_model"):
+            model.vision_model.register_forward_pre_hook(self._observe_vision)
+        for name, parameter in model_params:
+            if parameter.requires_grad and name.endswith(".ngram_embedding.weight"):
+                self._engram = _EngramRowsProbe(name, parameter, context.optimizer)
+                model.get_submodule(name.removesuffix(".weight"))._observe_training_rows = self._engram.observe_rows
+                break
+        probes = {
+            "attention": lambda name, p: p.requires_grad and name.startswith("language_model.") and ".self_attention." in name,
+            "expert": lambda name, p: p.requires_grad and ".mlp.experts." in name,
+            "final_norm": lambda name, p: p.requires_grad and ".decoder.final_norm." in name,
+            "gdn": lambda name, p: p.requires_grad and name.startswith("language_model.") and ".self_attention.in_proj." in name,
+            "dense_mlp": lambda name, p: p.requires_grad and name.startswith("language_model.") and ".mlp.linear_fc1." in name,
+            "input_embedding": lambda name, p: p.requires_grad and ".word_embeddings." in name,
+            "language_head": lambda name, p: p.requires_grad and ".output_layer." in name,
+            "vision": lambda name, p: p.requires_grad and name.startswith("vision_model."),
+            "vision_merger": lambda name, p: p.requires_grad and name.startswith("vision_model.merger."),
+            "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
+        }
+        probes["last_attention"] = probes["attention"]
+        for group, select in probes.items():
+            params = reversed(model_params) if group == "last_attention" else model_params
+            for name, parameter in params:
+                if parameter.ndim >= 2 and select(name, parameter):
+                    sample = _sample_tensor(parameter)
+                    if sample.numel():
+                        self.param_probes[group] = (name, parameter, sample)
+                        break
+
+    def _observe_vision(self, _module, _args):
+        self.vision_forwards += 1
+
+    def _register_router_observers(self, model, rank: int, expected: int) -> None:
+        from megatron.core.transformer.moe.router import TopKRouter
+
+        routers = {}
+        for module in model.modules():
+            if not isinstance(module, TopKRouter):
+                continue
+            layer = module.layer_number
+            if type(layer) is not int or layer < 1 or layer in routers:
+                raise RuntimeError("Router metrics require distinct positive decoder layer numbers")
+            if module.config.moe_pad_expert_input_to_capacity:
+                raise RuntimeError("Router metrics require unpadded expert assignments")
+            routers[layer] = module
+        if not routers:
+            raise RuntimeError("Router metrics enabled but no native TopKRouter modules were found")
+        self.router_trace = self._trace_directory("router_metrics") / f"dp_rank_{rank:05d}.jsonl"
+        if self.resume_iteration is not None:
+            truncate_trace(self.router_trace, expected, expected_slots=expected // self.router_metrics_interval)
+        self.router_trace.touch(exist_ok=True)
+        self._router_topk = {layer: module.topk for layer, module in sorted(routers.items())}
+        self._router_hooks = [module.register_forward_hook(self._count_routes, with_kwargs=True)
+                               for module in routers.values()]
+
+    def _count_routes(self, module, args, kwargs, output):
+        if not self._observe_routers or is_activation_recomputing():
+            return
+        padding_mask = args[1] if len(args) > 1 else kwargs.get("padding_mask")
+        _, routing_map = output
+        if (padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.dtype != torch.bool
+                or routing_map.ndim != 2 or routing_map.shape[1] != module.config.num_moe_experts):
+            raise RuntimeError("Router metrics require a Boolean dispatch map over all physical positions")
+        counts = routing_map.sum(dim=0, dtype=torch.int64)
+        self._router_counts[module.layer_number].append((routing_map.shape[0], counts))
+
+    def _router_record(self, loader, iteration: int) -> dict:
+        expected_lengths = [record.trace.get("physical_sequence_length", record.trace["sequence_length"])
+                            // self._tp_size for record in loader.pending]
+        ga = loader.grad_accumulation
+        if len(expected_lengths) != ga or any(
+            [length for length, _ in microbatches] != expected_lengths
+            for microbatches in self._router_counts.values()
+        ):
+            loader.abort()
+            raise RuntimeError("Router calls or token lengths disagree with delivered microbatches")
+
+        tokens = sum(expected_lengths)
+        counts = torch.stack([
+            counts for microbatches in self._router_counts.values() for _, counts in microbatches
+        ]).reshape(len(self._router_topk), ga, -1).sum(dim=1).cpu().tolist()
+        layers = []
+        for (layer, topk), expert_counts in zip(self._router_topk.items(), counts, strict=True):
+            expected, actual = tokens * topk, sum(expert_counts)
+            if actual > expected:
+                loader.abort()
+                raise RuntimeError(f"Router layer {layer} produced too many expert assignments")
+            layers.append({
+                "layer": layer, "tokens": tokens, "topk": topk, "expert_counts": expert_counts,
+                "expected_assignments": expected, "actual_assignments": actual,
+                "omitted_assignments": expected - actual,
+            })
+        return {
+            "iteration": iteration, "rank": loader.dp_rank,
+            # The truncator requires a contiguous index within this sampled trace.
+            "global_id": iteration // self.router_metrics_interval - 1,
+            "first_global_slot": (iteration - 1) * ga, "microbatches": ga, "layers": layers,
+        }
+
+    def on_train_step_start(self, context):
+        self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
+        self.vision_forwards = 0
+        if self._engram is not None:
+            self._engram.reset()
+        if self.loss_reports is not None:
+            self.loss_reports.clear()
+        if self.router_metrics_interval:
+            iteration = context.train_state.iteration + 1
+            self._observe_routers = iteration % self.router_metrics_interval == 0
+            self._router_counts = {layer: [] for layer in self._router_topk} if self._observe_routers else {}
+
+    def on_train_step_end(self, context):
+        loader = self.runtime.loader
+        if context.skipped_iter or not context.loss_dict or "lm loss" not in context.loss_dict:
+            loader.abort()
+            raise RuntimeError("Megatron failed to complete an optimizer update")
+        loss = float(context.loss_dict["lm loss"].item())
+        grad_norm = float(context.grad_norm) if context.grad_norm is not None else None
+        if not math.isfinite(loss) or (grad_norm is not None and not math.isfinite(grad_norm)):
+            loader.abort()
+            raise RuntimeError("Non-finite loss or gradient norm")
+        # The pinned callback runs before Megatron increments its iteration counter.
+        iteration = context.train_state.iteration + 1
+        observations = {}
+        for group, (name, parameter, previous) in self.param_probes.items():
+            current = _sample_tensor(parameter)
+            grad = getattr(parameter, "main_grad", parameter.grad) if parameter.requires_grad else None
+            grad_sample = _sample_tensor(grad) if grad is not None else None
+            observations[group] = {
+                "name": name,
+                "changed_values": int(torch.count_nonzero(current != previous)),
+                "sampled_values": current.numel(),
+                "sample_sha256": hashlib.sha256(current.numpy().tobytes()).hexdigest(),
+                "grad_max_abs": float(grad_sample.abs().max()) if grad_sample is not None and grad_sample.numel() else None,
+            }
+            self.param_probes[group] = (name, parameter, current)
+        if self._engram is not None:
+            observations["engram"] = self._engram.result()
+        if observations.get("frozen_vision", {}).get("changed_values", 0):
+            loader.abort()
+            raise RuntimeError("Frozen vision parameters changed during the optimizer update")
+        if self.param_probes and self.vision_forwards != loader.grad_accumulation:
+            loader.abort()
+            raise RuntimeError("Vision forward count differs from the delivered multimodal microbatches")
+        local_loss = [{} for _ in loader.pending]
+        if self.loss_reports is not None:
+            if len(self.loss_reports) != len(loader.pending):
+                loader.abort()
+                raise RuntimeError("Native loss reports differ from the delivered microbatch count")
+            values = torch.stack(self.loss_reports).cpu().tolist()
+            for report, record, (loss_sum, tokens) in zip(local_loss, loader.pending, values, strict=True):
+                if int(tokens) != record.trace["supervised_tokens"] or not math.isfinite(loss_sum):
+                    loader.abort()
+                    raise RuntimeError("Native microbatch loss disagrees with the supervised batch")
+                report.update(local_loss_sum=loss_sum, local_loss_tokens=int(tokens))
+        router_record = self._router_record(loader, iteration) if self._observe_routers else None
+        self._observe_routers = False
+        self._router_counts.clear()
+        records = loader.commit_update(iteration)
+        with self.trace.open("a") as stream:
+            for record, report in zip(records, local_loss, strict=True):
+                metadata = record.to_record()
+                metadata.update(report)
+                metadata.update(iteration=iteration, lr=self.learning_rate, loss=loss,
+                                optimizer_step=iteration, grad_norm=grad_norm,
+                                vision_forwards=self.vision_forwards, parameter_probes=observations,
+                                cuda_peak_allocated=torch.cuda.max_memory_allocated(),
+                                cuda_peak_reserved=torch.cuda.max_memory_reserved())
+                stream.write(json.dumps(metadata, allow_nan=False) + "\n")
+        if router_record is not None:
+            with self.router_trace.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(router_record, allow_nan=False) + "\n")
+
+    def on_checkpoint_saved(self, context):
+        loader = self.runtime.loader
+        iteration = context.durable_iteration
+        if loader.save_state()["iteration"] != iteration:
+            raise RuntimeError("Durable model and committed loader iteration disagree")
+        with self.trace.open("rb") as stream:
+            os.fsync(stream.fileno())
+        if self.router_trace is not None:
+            with self.router_trace.open("rb") as stream:
+                os.fsync(stream.fileno())
+        dist.barrier()
+        if dist.get_rank() == 0:
+            folder = f"iter_{iteration:07d}"
+            state_dir = self.out / "dataloader" / folder / "mp_rank_00"
+            model_dir = self.out / "checkpoints" / folder
+            rank_files = {rank: state_dir / f"train_dataloader_dprank{rank:03d}.pt"
+                          for rank in range(loader.dp_size)}
+            publish_completion(self.out, iteration, model_directory=model_dir,
+                               rank_states=rank_files, dp_size=loader.dp_size)
+        dist.barrier()
+
+    def on_train_end(self, context):
+        for hook in self._router_hooks:
+            hook.remove()
+        self._router_hooks.clear()

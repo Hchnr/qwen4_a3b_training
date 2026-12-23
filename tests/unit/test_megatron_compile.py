@@ -9,7 +9,7 @@ def test_compile_preserves_parameters_and_hooks_installed_after_wrapping():
     torch = pytest.importorskip("torch")
     from torch._dynamo.utils import counters
 
-    from qwen4_train.megatron.compile import compile_model
+    from qwen_sft.megatron.compile import compile_model
 
     class VisionLanguageStage(torch.nn.Module):
         def __init__(self):
@@ -52,13 +52,13 @@ def test_compile_preserves_parameters_and_hooks_installed_after_wrapping():
         torch.testing.assert_close(compiled_param.grad, eager_param.grad)
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_inductor_keeps_viewless_storage_rebinding_eager():
     import torch
     from megatron.core import utils
 
-    from qwen4_train.megatron.compile import compile_model, megatron_compiler_boundaries
+    from qwen_sft.megatron.compile import compile_model, megatron_compiler_boundaries
 
     class Stage(torch.nn.Module):
         def __init__(self):
@@ -83,7 +83,7 @@ def test_inductor_keeps_viewless_storage_rebinding_eager():
     torch.testing.assert_close(model.projection.weight.grad, reference.projection.weight.grad)
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     import torch
@@ -91,7 +91,7 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
     from torch._inductor import lowering
 
-    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
 
     def positions(offsets, tokens):
         return torch.searchsorted(offsets.to(torch.int64)[:-1], tokens, right=True) - 1
@@ -113,7 +113,7 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
     assert MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize is original_dtoh
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     import torch
@@ -122,7 +122,7 @@ def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     from megatron.core.packed_seq_params import PackedSeqParams
     from torch._dynamo.testing import CompileCounter
 
-    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
 
     offsets = torch.tensor([0, 4096, 8192], dtype=torch.int32)
     packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=offsets, cu_seqlens_kv=offsets)
@@ -156,13 +156,13 @@ def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     assert vl_model.get_rope_index is observe_positions
 
 
-@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
 def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
     import torch
     from megatron.core.tensor_parallel import random as tp_random
 
-    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
 
     compiling = []
 

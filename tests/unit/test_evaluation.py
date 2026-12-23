@@ -4,10 +4,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from qwen4_train.evaluation.generate import HFGenerator
-from qwen4_train.evaluation.metrics import score_answer, summarize_answers
-from qwen4_train.sft.action_text import ActionChunk, CHAT_END_ID
-from qwen4_train.sft.conversation import EncodedPrompt, IMAGE_TOKEN_ID
+from qwen_sft.evaluation.generate import HFGenerator
+from qwen_sft.evaluation.metrics import score_answer, summarize_answers
+from qwen_sft.sft.action_text import ActionChunk, CHAT_END_ID
+from qwen_sft.sft.conversation import EncodedPrompt, IMAGE_TOKEN_ID
 
 
 def test_metrics_keep_invalid_answers_and_missed_dimensions_in_the_denominator():
@@ -50,28 +50,31 @@ def test_unquantized_and_physical_error_report_only_matching_dimensions():
     assert score.normalized.report()["rmse"] == pytest.approx(math.sqrt((0.1**2 + 0.0004**2) / 2))
 
 
-def test_offline_hf_loading_disables_hub_kernels(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("model_type", "model_class", "mtp_layers"), [
+    ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "num_mtp_layers"),
+    ("qwen3_5", "Qwen3_5ForConditionalGeneration", "mtp_num_hidden_layers"),
+])
+def test_offline_hf_loading_disables_hub_kernels(monkeypatch, tmp_path, model_type, model_class, mtp_layers):
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
-    qwen4 = pytest.importorskip("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    module = pytest.importorskip(f"transformers.models.{model_type}.modeling_{model_type}")
     config = SimpleNamespace(
-        model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"],
-        vision_config=object(), text_config=SimpleNamespace(num_mtp_layers=1),
+        model_type=model_type, architectures=[model_class],
+        vision_config=object(), text_config=SimpleNamespace(**{mtp_layers: 1}),
     )
     model = SimpleNamespace(eval=lambda: model)
     weights = {"model.weight": SimpleNamespace(dtype="BF16", shape=(2, 2))}
-    monkeypatch.setattr("qwen4_train.evaluation.generate.inspect_weights", lambda path: weights)
+    monkeypatch.setattr("qwen_sft.evaluation.generate.inspect_weights", lambda path: weights)
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: config)
 
     def load_checkpoint(path, **kwargs):
         assert path == tmp_path
         assert kwargs["local_files_only"] and not kwargs["use_kernels"]
-        assert kwargs["config"].text_config.num_mtp_layers == 0
+        assert getattr(kwargs["config"].text_config, mtp_layers) == 0
         assert kwargs["dtype"] == torch.bfloat16
         return model, {}
 
-    monkeypatch.setattr(qwen4.Qwen4MoeForConditionalGeneration, "from_pretrained",
-                        staticmethod(load_checkpoint))
+    monkeypatch.setattr(getattr(module, model_class), "from_pretrained", staticmethod(load_checkpoint))
 
     generator = HFGenerator.from_pretrained(tmp_path, reference=tmp_path, processor=object())
 

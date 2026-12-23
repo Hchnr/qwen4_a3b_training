@@ -1,0 +1,230 @@
+"""Load Bridge weights and route optimizer ownership through native Megatron FSDP."""
+
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+
+import torch
+import torch.distributed.checkpoint as dcp
+from torch.distributed import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
+
+
+def _drop_absent_legacy_args(state_dict, reader):
+    path = getattr(reader, "path", None)
+    if ("args" in state_dict and state_dict["args"] is None and path is not None
+            and (Path(path) / "run_config.yaml").is_file()
+            and "args" not in reader.read_metadata().state_dict_metadata):
+        del state_dict["args"]
+
+
+def _load_fsdp_metadata(load, state_dict, *args, checkpoint_id=None, **kwargs):
+    # Native config runs save run_config.yaml instead of a CLI args namespace.
+    if (checkpoint_id is not None and state_dict.keys() in (
+            {"args", "iteration"}, {"args", "iteration", "checkpoint_version"},
+    ) and all(value is None for value in state_dict.values())):
+        _drop_absent_legacy_args(state_dict, dcp.FileSystemReader(checkpoint_id))
+    return load(state_dict, *args, checkpoint_id=checkpoint_id, **kwargs)
+
+
+def _load_torch_fsdp2_state(load, state_dict, storage_reader, *args, **kwargs):
+    # The torch_dcp full resume template also requests the legacy CLI args.
+    # Leave every model, optimizer and RNG entry subject to strict loading.
+    if {"model", "iteration", "checkpoint_version"} <= state_dict.keys():
+        _drop_absent_legacy_args(state_dict, storage_reader)
+    return load(state_dict, storage_reader, *args, **kwargs)
+
+
+def pretrain_fsdp(config, forward_step, *, callbacks):
+    """Launch native training with the Action58 provider and FSDP checkpoint format."""
+    from megatron.core.enums import ModelType
+    from megatron.training.datasets import providers
+    from megatron.training.datasets.base import get_dataset_provider
+    from megatron.training.global_vars import set_run_config
+    from megatron.training.training import pretrain
+
+    # The convenience API currently accepts torch_dist only. The native loop
+    # also supports fsdp_dtensor and torch_dcp with the external data provider.
+    config.validate()
+    set_run_config(config)
+    provider = partial(
+        providers.call_dataset_provider,
+        provider=get_dataset_provider(config.data.dataset),
+        data_config=config.data,
+        built_on_rank=providers.is_dataset_built_on_rank,
+    )
+    provider.is_distributed = True
+    settings = config.data.dataset.settings
+    cpu_owners = settings.train.optimizer_cpu_offload
+    if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
+        raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
+    cpu_optimizer = _fsdp_cpu_adamw(config.checkpoint, qwen38=settings.model.is_qwen38) if cpu_owners else nullcontext()
+    owned_engram = _trainable_engram_sharding() if cpu_owners and not settings.model.is_qwen38 else nullcontext()
+    token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
+    with ExitStack() as stack:
+        if config.checkpoint.load:
+            stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
+            if config.checkpoint.ckpt_format == "torch_dcp":
+                stack.enter_context(patch.object(dcp, "load_state_dict",
+                                                 partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
+        stack.enter_context(cpu_optimizer)
+        stack.enter_context(owned_engram)
+        stack.enter_context(token_normalization)
+        pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+
+
+def configure_torch_fsdp2_units(models):
+    """Shard each hybrid and vision layer independently of the root VL module."""
+    model, = models
+    language_layers = model.language_model.decoder.layers
+    vision_layers = model.vision_model.decoder.layers
+    model._fsdp_modules = {
+        *(type(layer) for layer in language_layers),
+        *(type(layer) for layer in vision_layers),
+        type(model.vision_model.merger),
+        type(model.language_model.output_layer),
+    }
+    return models
+
+
+def _torch_fsdp2_token_normalization():
+    from megatron.core.distributed import TorchFullyShardedDataParallel
+
+    @torch.no_grad()
+    def scale_gradients(wrapper, scaling_factor):
+        # PyTorch's FSDP2 reduces by the DP mean. Megatron computes a
+        # global answer-token denominator and expects summed gradients.
+        factor = scaling_factor * wrapper.process_group.size()
+        grads = [param.grad.to_local() for param in wrapper.parameters() if param.grad is not None]
+        if grads:
+            torch._foreach_mul_(grads, factor)
+
+    return patch.object(TorchFullyShardedDataParallel, "scale_gradients", scale_gradients)
+
+
+def _fsdp_cpu_adamw(checkpoint, *, qwen38):
+    from megatron.core import optimizer
+
+    from .fsdp_optimizer import (
+        CPU_ADAMW_OWNER_KEY,
+        QWEN4_CPU_ADAMW_OWNER_KEY,
+        make_cpu_fsdp_optimizer,
+    )
+
+    owner_key = CPU_ADAMW_OWNER_KEY if qwen38 else QWEN4_CPU_ADAMW_OWNER_KEY
+    load_owner_key = owner_key
+    if qwen38 and checkpoint.load:
+        from megatron.training.checkpointing import get_load_checkpoint_path
+
+        path = get_load_checkpoint_path(checkpoint.load, checkpoint)
+        state_keys = dcp.FileSystemReader(path).read_metadata().state_dict_metadata
+        current = f"optimizer.{owner_key}."
+        legacy = f"optimizer.{QWEN4_CPU_ADAMW_OWNER_KEY}."
+        if not any(key.startswith(current) for key in state_keys) and any(key.startswith(legacy) for key in state_keys):
+            load_owner_key = QWEN4_CPU_ADAMW_OWNER_KEY
+    adapter = make_cpu_fsdp_optimizer(
+        optimizer.FullyShardedOptimizer, owner_key=owner_key, load_owner_key=load_owner_key,
+    )
+    return patch.object(optimizer, "FullyShardedOptimizer", adapter)
+
+
+@contextmanager
+def _trainable_engram_sharding():
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core.distributed.fsdp import mcore_adapter_v2
+
+    collect = mcore_adapter_v2.FsdpUnitCollector.collect
+    fully_shard = mcore_adapter_v2.fully_shard
+
+    def collect_with_engram(collector, model):
+        units = collect(collector, model)
+        engram, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
+        if not engram.weight.requires_grad or engram in units or engram.expt_dp_group.size() != 1:
+            raise ValueError("Trainable FSDP Engram requires one independent EP owner per shard")
+        # Register the child before the native collector's containing transformer.
+        # Its parameters must never join that transformer's ordinary-DP FSDP unit.
+        return [engram, *units]
+
+    def shard_with_engram_placement(module, **kwargs):
+        if isinstance(module, FrozenEPNgramEmbedding):
+            mesh = DeviceMesh.from_group(module.expt_dp_group, "cuda", mesh_dim_names=("expert_dp",))
+            placement = mcore_adapter_v2._DATA_PARALLEL_PLACEMENTS["optim_grads_params"]
+            kwargs.update(
+                mesh=mesh,
+                placements=mcore_adapter_v2.Placements(
+                    dp_axes=[0], parameter=[placement.parameter], gradient=[placement.gradient],
+                    optimizer=[placement.optimizer],
+                ),
+                grad_scale=1.0,
+            )
+        return fully_shard(module, **kwargs)
+
+    with (
+        patch.object(mcore_adapter_v2.FsdpUnitCollector, "collect", collect_with_engram),
+        patch.object(mcore_adapter_v2, "fully_shard", shard_with_engram_placement),
+    ):
+        yield
+
+
+def _ple_checkpoint_view(module, state, prefix, _metadata):
+    # Each EP rank owns different rows. DCP needs the global layout to save them all.
+    key = prefix + "weight"
+    value = state[key]
+    local = value.to_local() if isinstance(value, DTensor) else value
+    if local.shape != (module.local_num_embeddings, module.embedding_dim):
+        raise ValueError("Engram checkpoint must expose the complete rows of its EP owner")
+    state[key] = DTensor.from_local(local, module.ple_checkpoint_mesh, (Shard(0),), run_check=False)
+
+
+def _ple_restore_local_rows(module, state, prefix, *_):
+    key = prefix + "weight"
+    if key in state and isinstance(state[key], DTensor):
+        local_rows = state[key].to_local()
+        if isinstance(module.weight, DTensor):
+            # Native FSDP registered its optimizer view on the owner-local mesh.
+            # Convert the checkpoint's full EP mesh view back to that exact storage.
+            current = module.weight.detach()
+            with torch.no_grad():
+                current.to_local().copy_(local_rows)
+            state[key] = current
+        else:
+            state[key] = local_rows
+
+
+@torch.no_grad()
+def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False):
+    """Load torch_dist weights before wrapping and register any EP-owned rows."""
+    from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
+    from megatron.core import dist_checkpointing, parallel_state
+
+    model, = models
+    if init is not None:
+        checkpoint = str(resolve_checkpoint_path(init))
+        common = dist_checkpointing.load_common_state_dict(checkpoint)
+        metadata = dict(dist_checkpointing.load_content_metadata(preloaded_state_dict=common) or {})
+        metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(with_context_parallel=True)
+        template = {"model": model.sharded_state_dict(metadata=metadata)}
+        loaded = dist_checkpointing.load(template, checkpoint)
+        model.load_state_dict(loaded["model"], strict=True)
+        if torch.distributed.get_rank() == 0:
+            print(f"Loaded Bridge weights into the unwrapped model from {checkpoint}", flush=True)
+
+    if not has_engram:
+        return models
+
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+
+    embedding, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
+    local_shape = (embedding.local_num_embeddings, embedding.embedding_dim)
+    if embedding.weight.requires_grad != trainable_engram or embedding.weight.shape != local_shape:
+        raise ValueError("Qwen4 EP row shard layout differs from its Megatron-FSDP training mode")
+    if not trainable_engram:
+        # Keep the historical frozen rows outside native FSDP parameter ownership.
+        local_weight = embedding.weight.detach()
+        del embedding.weight
+        embedding.register_buffer("weight", local_weight)
+    embedding.ple_checkpoint_mesh = DeviceMesh.from_group(embedding.ep_group, "cuda", mesh_dim_names=("ep",))
+    embedding.register_state_dict_post_hook(_ple_checkpoint_view)
+    embedding.register_load_state_dict_pre_hook(_ple_restore_local_rows)
+    return models
