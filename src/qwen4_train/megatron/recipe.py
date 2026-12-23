@@ -121,6 +121,7 @@ def build_recipe(
         if not settings.parallel.megatron_fsdp:
             cfg.optimizer.optimizer_cpu_offload = True
             cfg.optimizer.optimizer_offload_fraction = 1.0
+            cfg.optimizer.overlap_cpu_optimizer_d2h_h2d = train.overlap_cpu_optimizer_d2h_h2d
         # Return unused activation-cache blocks before the CPU update, so
         # NCCL can allocate its device buffers outside PyTorch's allocator.
         cfg.train.empty_unused_memory_level = 1

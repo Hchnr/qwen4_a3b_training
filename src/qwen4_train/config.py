@@ -24,6 +24,7 @@ class DataSettings:
     physical_workers: int = 0
     prefetch_limit: int = 0
     max_candidate_skips: int = 0
+    tp_batch_broadcast: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,7 @@ class TrainingSettings:
     compile: bool = False
     optimizer_cpu_offload: bool = False
     te_fused_cross_entropy: bool = False
+    overlap_cpu_optimizer_d2h_h2d: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,11 +107,15 @@ class RunSettings:
     @property
     def fingerprint(self) -> str:
         settings = asdict(self)
+        # Transport does not change the samples, cursor, or loss seen by the model.
+        del settings["data"]["tp_batch_broadcast"]
         if self.sft.pack_token_budget is None:
             # Preserve the fingerprint of existing fixed-count and unpacked runs.
             del settings["sft"]["pack_token_budget"]
         if not self.train.te_fused_cross_entropy:
             del settings["train"]["te_fused_cross_entropy"]
+        if not self.train.overlap_cpu_optimizer_d2h_h2d:
+            del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -145,6 +151,8 @@ class RunSettings:
             raise ValueError("Worker, prefetch and skip limits must be nonnegative")
         if bool(data.physical_workers) != bool(data.prefetch_limit):
             raise ValueError("Threaded prefetch requires both physical_workers and prefetch_limit")
+        if type(data.tp_batch_broadcast) is not bool:
+            raise ValueError("tp_batch_broadcast must be a boolean")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
                 or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):
@@ -179,6 +187,10 @@ class RunSettings:
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
+        if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
+            raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
+        if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
+            raise ValueError("Overlapping CPU optimizer transfers requires the native hybrid optimizer")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         if parallel.megatron_fsdp:

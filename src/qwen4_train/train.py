@@ -163,7 +163,7 @@ def main() -> None:
         try:
             loss_reports = []
             batch_check = None
-            if parallel.tp > 1:
+            if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
                 from qwen4_train.megatron.provider import check_tensor_parallel_batch
 
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)

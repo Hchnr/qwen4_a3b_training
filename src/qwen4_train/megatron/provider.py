@@ -34,6 +34,10 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
     if group is None:
         raise RuntimeError("Ordinary model data parallel group is required")
     loader = build_action58_loader(dataset.settings, dataset._runtime, dp_group=group)
+    if dataset.settings.data.tp_batch_broadcast and dataset.settings.parallel.tp > 1:
+        from .batch_broadcast import TensorParallelBatchIterator
+
+        loader = TensorParallelBatchIterator(loader, native_context.pg_collection.tp)
     return loader, None, None
 
 

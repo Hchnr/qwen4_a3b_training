@@ -385,6 +385,16 @@ class TransactionalLoader:
         self._pending.append(delivered)
         return batch
 
+    def stage_replica(self, record: Delivered) -> None:
+        """Stage a batch already produced by the tensor-parallel loader owner."""
+        if self._closed or len(self._pending) == self.grad_accumulation:
+            raise RuntimeError("Replica loader cannot deliver another batch before commit")
+        expected_slot = self._committed_global_id + 1 + len(self._pending)
+        if record.rank != self.dp_rank or record.global_id != expected_slot:
+            raise ValueError("Replica batch does not match the loader's DP rank and next slot")
+        self._started = True
+        self._pending.append(record)
+
     def commit_update(self, iteration: int) -> tuple[Delivered, ...]:
         """Called by the trainer after a successful optimizer update."""
         if self._closed or type(iteration) is not int or iteration != self._iteration + 1:

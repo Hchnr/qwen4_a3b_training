@@ -44,8 +44,10 @@ def test_full_sft_preset_and_historical_sharded_benchmarks():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["te_fused_cross_entropy"]
+    del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
     settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
@@ -54,6 +56,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     assert settings.sft.samples_per_microbatch is None
     assert settings.ordinary_dp_size(8) == 4 and settings.gradient_accumulation(4) == 2
     assert settings.fingerprint != full.fingerprint
+    assert replace(settings, data=replace(settings.data, tp_batch_broadcast=True)).fingerprint == settings.fingerprint
     with pytest.raises(ValueError, match="multiple of both"):
         settings.ordinary_dp_size(4)
     with pytest.raises(ValueError, match="divisible by TP"):
@@ -70,6 +73,9 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
     assert tensor.parallel.ep == sharded.parallel.ep == 8
     assert tensor.train.optimizer_cpu_offload and sharded.train.optimizer_cpu_offload
     assert not tensor.train.compile and not sharded.train.compile
+    replace(tensor, train=replace(tensor.train, overlap_cpu_optimizer_d2h_h2d=True)).validate()
+    with pytest.raises(ValueError, match="native hybrid optimizer"):
+        replace(sharded, train=replace(sharded.train, overlap_cpu_optimizer_d2h_h2d=True)).validate()
     fused = replace(sharded, train=replace(sharded.train, te_fused_cross_entropy=True))
     fused.validate()
     assert fused.fingerprint != sharded.fingerprint
