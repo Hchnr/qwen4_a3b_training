@@ -64,7 +64,10 @@ QSA 的 QK 和加权求和单独只占 **1.1%**。Packing 保留样本边界，�
 | 策略、包长 | 原生步时 | NCCL 无计算重叠 | 计算 kernel 活跃 | 无 GPU 活动 | 优化器阶段 |
 |---|---:|---:|---:|---:|---:|
 | TP2 + EP8，28,672 | 23.08 s | 5.94 s | 4.48 s | 11.34 s | 7.51 s |
+| TP8 + EP8，81,920 | 131.65 s | 73.00 s | 16.12 s | 40.54 s | 9.17 s |
 
-Nsight 采集第 3 步，表中的值取八卡中位数。TP2 的 NCCL 无计算重叠时间占步时约 **26%**，`SendRecv` 是累计耗时最大的 NCCL kernel，优化器阶段约占 **33%**。优化器内的 CPU 更新、GPU 拷贝和集合通信已计入同一步的时间线。 [TP2 GPU 轨迹统计](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/nsys-tp2-28672/gpu-timeline.json) · [Nsight 指标口径](https://docs.nvidia.com/nsight-systems/AnalysisGuide/)
+Nsight 各采集第 3 步，表中的值取八卡中位数。TP2 的 NCCL 无计算重叠时间占步时约 **26%**，`SendRecv` 是累计耗时最大的 NCCL kernel，优化器阶段约占 **33%**。 [TP2 GPU 轨迹统计](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/nsys-tp2-28672/gpu-timeline.json) · [Nsight 指标口径](https://docs.nvidia.com/nsight-systems/AnalysisGuide/)
+
+TP8 的 **55.1 秒** NCCL 无计算重叠时间与其他 rank 的取数重叠。rank 2 用 75.4 秒取数、1.8 秒校验，rank 4 用 13.5 秒取数、63.7 秒校验，两者合计均约 **77.2 秒**。TP rank 独立准备同一批次后做全局一致性校验，慢 rank 的取数使其他 rank 等在校验中。 [TP8 GPU 轨迹统计](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12/nsys-tp8-81920/gpu-timeline.json)
 
 [历史 4K 数据](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [8K 基准与原始日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR) · [长度复测原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y) · [TP4/TP8 原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/tp-length.qnVL12) · [上一版完整报告](https://github.com/Hchnr/qwen4_a3b_training/blob/14998d4836413ddc9f7e222a0508bacea0b0e669/plans/v0.0.1_kickoff/report_v3_1223.md)
