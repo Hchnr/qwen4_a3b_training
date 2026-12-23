@@ -7,6 +7,7 @@ from unittest.mock import patch
 @contextmanager
 def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
     import torch
+    from megatron.bridge.models.qwen.qwen4_exp.modeling import vl_model
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
     from megatron.core.tensor_parallel import random as tp_random
@@ -38,6 +39,9 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
         # event synchronization together outside AOT functionalization.
         patch.object(MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize",
                      torch.compiler.disable(MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize)),
+        # Packed multimodal position construction walks token IDs in Python.
+        # Tracing that walk specializes the graph on individual token values.
+        patch.object(vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index)),
         rng_boundary,
     ):
         yield

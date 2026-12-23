@@ -100,6 +100,49 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
 
 @pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
+def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
+    import torch
+    from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
+    from megatron.bridge.models.qwen.qwen4_exp.modeling import vl_model
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from torch._dynamo.testing import CompileCounter
+
+    from qwen4_train.megatron.compile import megatron_compiler_boundaries
+
+    offsets = torch.tensor([0, 4096, 8192], dtype=torch.int32)
+    packed = PackedSeqParams(qkv_format="thd", cu_seqlens_q=offsets, cu_seqlens_kv=offsets)
+    tokens = torch.ones((1, 8192), dtype=torch.long)
+    tokens[0, [12, 4108]] = 42
+    tokens[0, [13, 4109]] = 43
+    grid = torch.tensor([[1, 2, 2], [1, 2, 2]])
+    kwargs = {"image_grid_thw": grid, "packed_seq_params": packed}
+    positions, deltas = get_rope_index(2, 43, 44, 42, tokens, **kwargs)
+    compiling = []
+
+    def observe_positions(*args, **kwargs):
+        compiling.append(torch.compiler.is_compiling())
+        return get_rope_index(*args, **kwargs)
+
+    def forward(inputs, weight):
+        ids, delta = vl_model.get_rope_index(2, 43, 44, 42, inputs, **kwargs)
+        return weight * ids, delta
+
+    assert vl_model.get_rope_index is get_rope_index
+    monkeypatch.setattr(vl_model, "get_rope_index", observe_positions)
+    counter = CompileCounter()
+    weight = torch.tensor(0.25, requires_grad=True)
+    with megatron_compiler_boundaries():
+        actual, actual_deltas = torch.compile(forward, backend=counter, dynamic=True)(tokens, weight)
+        actual.sum().backward()
+    torch.testing.assert_close(actual, weight * positions)
+    torch.testing.assert_close(actual_deltas, deltas)
+    torch.testing.assert_close(weight.grad, positions.sum().to(weight.dtype))
+    assert compiling == [False] and counter.frame_count > 0
+    assert vl_model.get_rope_index is observe_positions
+
+
+@pytest.mark.skipif(os.environ.get("QWEN4_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
 def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
     import torch
     from megatron.core.tensor_parallel import random as tp_random
