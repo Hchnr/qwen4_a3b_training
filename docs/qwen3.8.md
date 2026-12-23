@@ -2,7 +2,7 @@
 
 [English Quickstart](../README.md) · [中文快速开始](../README.zh-CN.md)
 
-Action58 全参数 SFT 更新视觉塔、视觉合并层和语言模型。官方图文模板关闭思考，只监督动作文本与结束符。固定长度 packing 保留各问答的独立因果边界，语言注意力和 GDN 共用分段。 [模型与数据设计](../plans/v0.0.2_qwen38/plan.md)
+Action58 全参数 SFT 更新视觉塔、视觉合并层和语言模型。官方图文模板关闭思考，只监督动作文本与结束符。固定长度 packing 保留各问答的独立因果边界，语言注意力和 GDN 共用分段。
 
 ## 训练环境
 
@@ -47,7 +47,7 @@ python -m qwen_sft.train --config configs/run/qwen38_8gpu_tp4.toml \
 
 ## 八卡训练配方
 
-以下为仓库预设的每包 token 预算。长包性能和显存边界使用单独的测试配置。 [八卡测试报告](../plans/v0.0.2_qwen38/report_v1_1223.md)
+以下为仓库预设的每包 token 预算。长包性能和显存边界使用单独的测试配置。
 
 | 配方 | 并行布局 | AdamW | 每包 token |
 |---|---|---|---:|
@@ -80,4 +80,4 @@ python tools/compare_performance.py --warmup-steps 1 --peak-bf16-tflops 989.4 \
   --run zero3-tp4 "$RUN_DIR" "${RUN_DIR}.log" --out "$RUN_ROOT/zero3-tp4-performance.json"
 ```
 
-按相同输入、训练设置和稳态窗口对照数据预取或编译开关。性能报告记录有效 token/s、MFU、显存上界和跨策略数值验收的状态。 [Qwen3.8 阶段报告](../plans/v0.0.2_qwen38/report_v1_1223.md)
+按相同输入、训练设置和稳态窗口对照数据预取或编译开关。性能脚本汇总有效 token/s、MFU 和峰值显存。
