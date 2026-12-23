@@ -68,6 +68,7 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
     assert tensor.ordinary_dp_size(8) == 4 and sharded.ordinary_dp_size(8) == 8
     assert tensor.parallel.ep == sharded.parallel.ep == 8
     assert tensor.train.optimizer_cpu_offload and sharded.train.optimizer_cpu_offload
+    assert not tensor.train.compile and not sharded.train.compile
     with pytest.raises(ValueError, match="CPU AdamW shard adapter"):
         replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
     with pytest.raises(ValueError, match="singleton expert data parallel"):

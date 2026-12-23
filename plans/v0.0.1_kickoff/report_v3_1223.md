@@ -70,7 +70,7 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 
 ## 按 token 预算打包
 
-上面的 DDP+EP8 指标使用固定两条问答的 4,096 位置配置。新增 `pack_token_budget`，独立配置每个本地微批的总长度。编码完成后按原采样顺序放入尽可能多的完整样本，下一个放不下的样本保留到下一包。每条问答保留独立的 THD 边界与 2,048 token 上限，剩余位置补齐且无监督。断点记录已提交的样本游标。数据预取上限按候选问答计数。 [8,192 位置预算配置](../../configs/run/full_sft8_budget.toml)
+原始 DDP+EP8 基线固定每包两条问答，4,096 位置来自 2 × 2,048。新增 `pack_token_budget`，独立配置每个本地微批的总长度。编码完成后按原采样顺序放入尽可能多的完整样本，下一个放不下的样本保留到下一包。每条问答保留独立的 THD 边界与 2,048 token 上限，剩余位置补齐且无监督。断点记录已提交的样本游标。数据预取上限按候选问答计数。 [8,192 位置预算配置](../../configs/run/full_sft8_budget.toml)
 
 真实数据 CPU 对照中，4,096 位置的八个包共装入 31 条问答，填充率 **88.54%**。另一组对照用 8,192 位置跑了两包，各装 9 条问答，填充率 **96.64%**。两组都验证了装箱边界与恢复后一致的批次轨迹。 [4,096 位置对照](../../../../tmp/qwen4-kickoff-v0.0.1/provider_cpu_greedy_4096.json) · [两档预算对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-pack-cpu.UuLtal/result.json)
 
@@ -83,6 +83,7 @@ TP 会切分算子与部分张量，并在层内引入通信。保持 TP=1 可�
 | Megatron ZeRO-3 + EP8 | 关 | 15.13 / 15.35 s | 4,259 | 1,363 | 2.27% | **1.287%** | 61.53 GiB |
 | Megatron ZeRO-3 + EP8 | 开 | 15.64 / 16.11 s | 4,094 | 1,310 | 2.27% | **1.237%** | 60.40 GiB |
 | TP2 + EP8 | 关 | 16.61 / 17.13 s | 3,812 | 1,325 | 2.95% | **1.140%** | 59.32 GiB |
+| TP2 + EP8 | 开 | 16.74 / 16.91 s | 3,802 | 1,321 | 2.95% | **1.137%** | 60.72 GiB |
 
 - **Megatron ZeRO-3 + EP8** 用 TP1、普通 DP8、专家 DP1，每个 rank 每步处理一包。普通 BF16 权重和 FP32 梯度由 Megatron FSDP 按 DP8 分片，前反向按需聚合。路由专家和 Engram 按 EP8 分别持有完整本地专家和本地表行。主权重和 Adam 矩驻留 CPU。首步前 PyTorch 已分配 39.16 GiB/卡。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager/train.log)
 - **TP2 + EP8** 用普通 DP4、语言序列并行 SP2、专家 DP1，每个 TP 组处理相同的一包，每步累积两包。普通线性层按 TP2 切分，未作 TP 切分的普通参数在组内复制。普通 DP4 用分布式 AdamW 保有优化器分片。独立 EP8 网格把路由专家和 Engram 分给八卡，ETP1 保持本地专家完整。首步前 PyTorch 已分配 47.06 GiB/卡。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/train.log)
@@ -93,9 +94,13 @@ ZeRO-3 计时窗每包 **9–14 条问答**，共完成 628 条。`MFU = 12,252.
 
 ZeRO-3 的编译版同样跑满 12 步，0 跳步、0 NaN。输入与 eager 对齐，计时窗无 Dynamo 重编译日志。相同的 12,252.07 TFLOP 实测用时 125.1367 秒，MFU **1.237%**，比 eager 低 0.050 个百分点，峰值低 1.13 GiB。编译版采样到了输入嵌入的权重更新。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/train.log) · [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-compile-clean/trace-audit.json)
 
-TP2 计时窗每包 **9 条问答**，共完成 576 条。`MFU = 12,043.44 TFLOP ÷ (133.4815 s × 8 × 989.4 TFLOP/s) = 1.140%`。12 步全程 0 跳步、0 NaN，逐包验证两条 TP lane 的输入一致。每个逻辑包只计一次，显存峰值涵盖八个 rank。监督 token 加权重算的每步 CE 最大绝对误差为 **9.54e-8**。早晚层注意力、专家、视觉塔、最终 mixer、LM head 和 Engram 都有采样权重更新。两种拓扑首步可配对的四个包，答案平均 CE 最大绝对差为 **0.01055**。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/trace-audit.json) · [首步 CE 对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp-fsdp-eager-initial-loss-parity.json)
+TP2 计时窗每包 **9 条问答**，共完成 576 条。`MFU = 12,043.44 TFLOP ÷ (133.4815 s × 8 × 989.4 TFLOP/s) = 1.140%`。12 步全程 0 跳步、0 NaN，逐包验证两条 TP lane 的输入一致。每个逻辑包只计一次，显存峰值涵盖八个 rank。监督 token 加权重算的每步 CE 最大绝对误差为 **9.54e-8**。早晚层注意力、专家、视觉塔、最终 mixer、LM head 和 Engram 都有采样权重更新。两种拓扑首步可配对的四个包，答案平均 CE 最大绝对差为 **0.01055**。 [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager-clean/trace-audit.json) · [首步 CE 对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp-fsdp-eager-clean-initial-loss-parity.json)
 
-历史诊断跑次保留在共享目录。TP eager 在 8,192 位置完成 7 步，验证了两条 TP lane 的输入与局部损失一致，以及早晚层、视觉塔、路由专家和 Engram 参数更新，随后收到段错误。该跑次及早前的两种策略编译试验都在周期全线程栈输出附近中断。后续性能复测用标准训练入口，移除了周期抓栈。 [TP eager 原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager/train.log) · [CPython 相关记录](https://github.com/python/cpython/issues/158200)
+TP2 的编译版也完成 12 步，0 跳步、0 NaN。计时窗无 Dynamo 重编译日志。相同的 12,043.44 TFLOP 实测用时 133.8323 秒，MFU **1.137%**。 [原生日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-compile-clean/train.log) · [计时](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-compile-clean/step-metrics.json) · [MFU](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-compile-clean/mfu.json) · [CE 与装箱审计](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-compile-clean/trace-audit.json)
+
+每种策略的 eager 与编译版各有 96 个按哈希对齐的逻辑包。首步使用相同的初始权重和输入，ZeRO-3 的全局 CE 为 1.273497 / 1.272640，裁剪前梯度范数为 7.609 / 7.079。TP2 的全局 CE 为 1.231395 / 1.234198，梯度范数为 8.017 / 5.906。两种训练预设默认采用 eager，需复现编译版时在覆盖配置中设置 `[train]` 下的 `compile = true`。 [ZeRO-3 数值对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/fsdp2-ep8-8192-eager-vs-compile-paired.json) · [TP2 数值对照](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp-eager-vs-compile-clean-numerics.json)
+
+历史测试的日志均保留。三次段错误都出现在周期全线程栈输出附近，包括已完成 7 步的 TP eager。标准训练入口复测禁用周期抓栈，四组均完成 12 步。 [早期 TP 日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR/tp2-ep8-8192-eager/train.log) · [CPython 相关记录](https://github.com/python/cpython/issues/158200)
 
 复现原始 DDP+EP8 断点验收时，使用已验收的 Bridge 导入权重 `$INIT`，从 [full_sft8.toml](../../configs/run/full_sft8.toml) 启动。按张量大小估算，每份全参模型与 AdamW 状态约 730 GiB。
 
