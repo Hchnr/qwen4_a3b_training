@@ -8,7 +8,7 @@
 | 分布式 | Megatron ZeRO-3 + EP8 按 DP8 分片普通权重和梯度。TP2/4/8 + EP8 分别用语言 SP2/4/8 和普通 DP4/2/1。两者都按 EP8 分配路由专家与 Engram 行，使用 CPU FP32 AdamW。 |
 | Packing、padding | 按 token 预算装入完整样本，通过 THD `cu_seqlens` 做逐样本因果注意力。模型接收 `attention_mask=None`，尾部补齐位置不计入监督，数据游标支持断点续跑。 |
 | 重计算、编译 | 语言与视觉逐 block 激活重计算。模型入口支持 `torch.compile`，预设默认 eager。CUDA Graph 待接入。 |
-| 长包优化 | 按实际 THD 分段长度复用稠密 QSA。TE 融合交叉熵避免全词表 FP32 工作区。 |
+| 长包优化 | 包内最长单条样本在 2,051 token 以内时，跳过 QSA 选块，用变长稠密因果注意力按样本计算。TE 融合交叉熵省去整块 logits 的 FP32 临时副本。 |
 | 取数 | 每 rank 4 个 worker，基线预取 8 条候选问答，ZeRO-3 / TP2 / TP4–8 长包分别预取 32 / 64 / 128 条。 |
 
 ## 测试条件
