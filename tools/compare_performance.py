@@ -142,7 +142,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
             raise ValueError(f"invalid or duplicate trace filename {path}")
         rank_paths[int(match[1])] = path
     if rank_paths.keys() != set(range(dp)):
-        raise ValueError(f"expected ordinary DP ranks 0 through {dp - 1}, found {sorted(rank_paths)}")
+        raise ValueError(f"expected ordinary DP ranks 0 through {dp - 1} in {directory}, found {sorted(rank_paths)}")
 
     rows = {}
     for rank, path in sorted(rank_paths.items()):
@@ -283,14 +283,13 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
     rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget)
     device_rows = list(rows.values())
     tp = settings["parallel"]["tp"]
-    if any((run / "trace").glob("tp_rank_*")):
-        for tp_rank in range(1, tp):
-            peer_rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions,
-                                    pack_token_budget=pack_budget, tp_rank=tp_rank)
-            for slot, row in rows.items():
-                if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
-                    raise ValueError(f"TP rank {tp_rank} has a different microbatch at DP rank and slot {slot}")
-            device_rows.extend(peer_rows.values())
+    for tp_rank in range(1, tp):
+        peer_rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions,
+                                pack_token_budget=pack_budget, tp_rank=tp_rank)
+        for slot, row in rows.items():
+            if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
+                raise ValueError(f"TP rank {tp_rank} has a different microbatch at DP rank and slot {slot}")
+        device_rows.extend(peer_rows.values())
     steady = [row for row in rows.values() if row["iteration"] > warmup]
     durations = [seconds for step, seconds in steps.items() if step > warmup]
     timings = _throughput(steady, math.fsum(durations))

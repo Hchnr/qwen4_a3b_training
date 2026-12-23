@@ -105,6 +105,8 @@ def test_benchmark_counts_tp_batches_once_and_memory_on_every_lane(tmp_path):
     snapshot["world_size"] = 4
     snapshot["settings"]["parallel"]["tp"] = 2
     config.write_text(json.dumps(snapshot))
+    with pytest.raises(ValueError, match="expected ordinary DP ranks .*tp_rank_00001"):
+        _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
     peer_dir = run / "trace" / "tp_rank_00001"
     peer_dir.mkdir()
     for primary in (run / "trace").glob("*.jsonl"):
