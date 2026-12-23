@@ -1,4 +1,4 @@
-"""Pass the shifted multimodal batch directly to the native Qwen4 LM head."""
+"""Pass the shifted multimodal batch directly to the native Qwen LM head."""
 
 from functools import partial
 
@@ -17,7 +17,7 @@ def action_vl_forward_step(data_iterator, model, *, loss_reports=None, batch_che
     loss_mask = batch.loss_mask.to(device)
     packed_kwargs = {}
     if batch.segment_lengths:
-        from .qsa import action58_packed_seq_params
+        from .packing import action58_packed_seq_params
 
         packed_kwargs["packed_seq_params"] = action58_packed_seq_params(input_ids, batch.segment_lengths)
     output = model(

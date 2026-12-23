@@ -19,7 +19,8 @@ T=/share-mixed/project/eai_pwm/home/hcr/repos/cosmos-framework-pwm/examples/toml
 M=/share-mixed/project/eai_pwm/models/Qwen4-35B-A3B
 OUT=$(mktemp -d /tmp/qwen4-kickoff.XXXXXX)
 
-QWEN4_HF_PATH="$M" python -m pytest -q tests/unit tests/contract
+QWEN4_HF_PATH="$M" QWEN38_HF_PATH=/share-mixed/project/eai_pwm/models/Qwen3.8-27B \
+  python -m pytest -q tests/unit tests/contract
 python tools/inspect_58src.py --toml "$T" --check-all-roots --out "$OUT/preflight"
 python tools/check_windows.py --toml "$T" --all-sources \
   --media-policy causal_first --out "$OUT/windows"

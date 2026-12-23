@@ -1,4 +1,4 @@
-"""Assemble the Qwen4-MoE VL configuration before native distributed wrapping."""
+"""Assemble the pinned Qwen VL configuration before native distributed wrapping."""
 
 from functools import partial
 from pathlib import Path
@@ -29,6 +29,56 @@ def keep_last_block(models):
     return models
 
 
+def _configure_architecture(model, settings: RunSettings) -> None:
+    transformer = model.transformer
+    builder = model.get_builder_cls().__name__
+    if not model.vision_config or model.vocab_size != 248_320 or not transformer.mrope_section:
+        raise ValueError("Bridge did not select the pinned multimodal architecture")
+    if settings.model.is_qwen38:
+        if (builder != "Qwen35VLModelBuilder" or transformer.num_moe_experts is not None
+                or transformer.num_layers != 128 or transformer.hidden_size != 5120
+                or (transformer.num_attention_heads, transformer.num_query_groups) != (24, 4)):
+            raise ValueError("Bridge did not select the pinned Qwen3.8-27B architecture")
+        # Bridge counts each HF block as a mixer followed by a feed-forward
+        # position. Drop the auxiliary prediction stack for Action58 SFT.
+        model.hybrid_layer_pattern = model.hybrid_layer_pattern.partition("/")[0]
+        transformer.mtp_num_layers = None
+        model.freeze_language_model = False
+        model.freeze_vision_model = False
+        model.freeze_vision_projection = False
+        if settings.train.activation_recompute:
+            transformer.recompute_granularity = model.vision_recompute_granularity = "full"
+            transformer.recompute_method = model.vision_recompute_method = "uniform"
+            transformer.recompute_num_layers = model.vision_recompute_num_layers = 1
+        return
+
+    if (builder != "Qwen4ExpVLModelBuilder" or transformer.num_layers != 40
+            or transformer.num_moe_experts != 256 or transformer.moe_router_topk != 8
+            or tuple(transformer.ple_layer_ids) != (2,)):
+        raise ValueError("Bridge did not select the pinned Qwen4-35B-A3B architecture")
+    if settings.model.trainable == "all":
+        from .ep_ngram import enable_full_sft
+
+        model.pre_wrap_hooks.append(enable_full_sft)
+    else:
+        model.pre_wrap_hooks.append(keep_last_block)
+    # The pinned Qwen4 builder constructs EP row shards in the frozen layout.
+    # enable_full_sft attaches the differentiable lookup before DDP.
+    transformer.ple_freeze_ngram_embeddings = True
+    transformer.ple_embedding_sharding = "ep"
+    transformer.moe_router_load_balancing_type = "none"
+    transformer.moe_aux_loss_coeff = 0.0
+    transformer.moe_expert_capacity_factor = None
+    if settings.train.activation_recompute:
+        from .recompute import enable_activation_recompute
+
+        model.pre_wrap_hooks.append(enable_activation_recompute)
+    if settings.sft.packing:
+        from .qsa import enable_action58_packed_qsa
+
+        model.pre_wrap_hooks.append(enable_action58_packed_qsa)
+
+
 def build_recipe(
     settings: RunSettings, out: Path, *, init: Path | None = None,
     resume_checkpoint: Path | None = None, resume_iteration: int | None = None,
@@ -44,25 +94,16 @@ def build_recipe(
     if (resume_checkpoint is None) != (resume_iteration is None) or (init is not None and resume_checkpoint is not None):
         raise ValueError("Resume requires a validated checkpoint path and iteration, and excludes fresh initialization")
     model_path = Path(settings.model.hf_path).resolve(strict=True)
-    verify_model_assets(model_path)
+    verify_model_assets(model_path, settings.model.hf_revision)
     cfg = _pretrain_common()
-    model = AutoBridge.from_hf_pretrained(model_path, text_only=False, local_files_only=True).get_model_config()
+    qwen38 = settings.model.is_qwen38
+    model = AutoBridge.from_hf_pretrained(
+        model_path, text_only=False, local_files_only=True, trust_remote_code=not qwen38,
+    ).get_model_config()
+    _configure_architecture(model, settings)
     transformer = model.transformer
-    if (
-        model.get_builder_cls().__name__ != "Qwen4ExpVLModelBuilder" or not model.vision_config
-        or model.vocab_size != 248_320 or transformer.num_layers != 40
-        or transformer.num_moe_experts != 256 or transformer.moe_router_topk != 8
-        or not transformer.mrope_section or tuple(transformer.ple_layer_ids) != (2,)
-    ):
-        raise ValueError("Bridge did not select the pinned full Qwen4-35B-A3B architecture")
     cfg.model = model
     cfg.model.seq_length = settings.sft.sequence_length
-    if settings.model.trainable == "all":
-        from .ep_ngram import enable_full_sft
-
-        cfg.model.pre_wrap_hooks.append(enable_full_sft)
-    else:
-        cfg.model.pre_wrap_hooks.append(keep_last_block)
     transformer.bf16 = True
     transformer.params_dtype = torch.bfloat16
     transformer.pipeline_dtype = torch.bfloat16
@@ -73,14 +114,7 @@ def build_recipe(
     transformer.expert_tensor_parallel_size = settings.parallel.etp
     transformer.sequence_parallel = settings.parallel.tp > 1
     transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
-    # The pinned builder constructs EP row shards only in its frozen layout.
-    # enable_full_sft attaches the differentiable lookup before DDP.
-    transformer.ple_freeze_ngram_embeddings = True
-    transformer.ple_embedding_sharding = "ep"
     transformer.calculate_per_token_loss = True
-    transformer.moe_router_load_balancing_type = "none"
-    transformer.moe_aux_loss_coeff = 0.0
-    transformer.moe_expert_capacity_factor = None
 
     cfg.data.dataset = Action58DatasetConfig(settings=settings)
     cfg.data.dataloader = DataloaderConfig(
@@ -90,20 +124,12 @@ def build_recipe(
     )
     cfg.tokenizer = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer", tokenizer_model=str(model_path),
-        trust_remote_code=True, tokenizer_hf_no_use_fast=True, vocab_size=model.vocab_size,
+        trust_remote_code=not qwen38, tokenizer_hf_no_use_fast=not qwen38, vocab_size=model.vocab_size,
     )
     train = settings.train
     if train.te_fused_cross_entropy:
         transformer.cross_entropy_loss_fusion = True
         transformer.cross_entropy_fusion_impl = "te"
-    if train.activation_recompute:
-        from .recompute import enable_activation_recompute
-
-        cfg.model.pre_wrap_hooks.append(enable_activation_recompute)
-    if settings.sft.packing:
-        from .qsa import enable_action58_packed_qsa
-
-        cfg.model.pre_wrap_hooks.append(enable_action58_packed_qsa)
     cfg.train.train_iters = train.train_iters
     cfg.train.micro_batch_size = train.micro_batch_size
     cfg.train.global_batch_size = train.global_batch_size
@@ -146,7 +172,9 @@ def build_recipe(
         from .fsdp import prepare_fsdp_model
 
         full = settings.model.trainable == "all"
-        cfg.model.pre_wrap_hooks.append(partial(prepare_fsdp_model, init=init, trainable_engram=full))
+        cfg.model.pre_wrap_hooks.append(partial(
+            prepare_fsdp_model, init=init, has_engram=not qwen38, trainable_engram=full and not qwen38,
+        ))
         transformer.perform_initialization = False
         cfg.ddp.use_megatron_fsdp = True
         cfg.ddp.megatron_fsdp_version = 2

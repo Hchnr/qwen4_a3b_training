@@ -1,0 +1,7 @@
+include = ["qwen38_8gpu.toml"]
+
+[parallel]
+tp = 4
+
+[data]
+tp_batch_broadcast = true

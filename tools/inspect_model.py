@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
-"""Audit the local Qwen4 snapshot and optionally verify a Bridge HF export."""
+"""Audit a pinned local Qwen snapshot and optionally verify a Bridge HF export."""
 
 import argparse
 import json
 from dataclasses import asdict
 from pathlib import Path
 
-from qwen_sft.assets import HF_REVISION, compare_export, inspect_weights, sha256_file, verify_model_assets
+from qwen_sft.assets import (
+    QWEN4_HF_REVISION,
+    QWEN38_HF_REVISION,
+    compare_export,
+    inspect_weights,
+    model_revision,
+    sha256_file,
+    verify_model_assets,
+)
+
+
+_INVENTORY_COUNTS = {QWEN4_HF_REVISION: (1466, 33, 31), QWEN38_HF_REVISION: (1199, 18, 15)}
 
 
 def main() -> int:
@@ -16,16 +27,17 @@ def main() -> int:
     parser.add_argument("--hash-shards", action="store_true", help="Read and hash all weight bytes")
     parser.add_argument("--compare-export", type=Path)
     args = parser.parse_args()
-    hashes = verify_model_assets(args.hf)
+    revision = model_revision(args.hf)
+    hashes = verify_model_assets(args.hf, revision)
     records = inspect_weights(args.hf)
     shards = sorted({record.shard for record in records.values()})
     skipped = sorted(name for name in records if name.startswith("mtp."))
-    if (len(records), len(shards), len(skipped)) != (1466, 33, 31):
-        raise ValueError("Unexpected Qwen4 snapshot tensor or shard counts")
+    if (len(records), len(shards), len(skipped)) != _INVENTORY_COUNTS[revision]:
+        raise ValueError("Unexpected snapshot tensor or shard counts")
     args.out.mkdir(parents=True, exist_ok=False)
     with (args.out / "weight_map.json").open("w") as stream:
         json.dump({
-            "revision": HF_REVISION, "tensor_count": len(records), "shard_count": len(shards),
+            "revision": revision, "tensor_count": len(records), "shard_count": len(shards),
             "tensor_bytes": sum(record.size for record in records.values()),
             "expected_mapped": len(records) - len(skipped), "skipped_mtp": skipped,
             "shard_hashes_requested": args.hash_shards,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare distributed training speed on the same committed Qwen4 microbatches."""
+"""Compare distributed training speed on committed Action58 microbatches."""
 
 import argparse
 import csv

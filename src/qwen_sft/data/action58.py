@@ -90,7 +90,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
 
     def make_encoder():
         return QwenSFTEncoder.from_pretrained(
-            settings.model.hf_path, vision_token_budget=sft.vision_token_budget,
+            settings.model.hf_path, revision=settings.model.hf_revision, vision_token_budget=sft.vision_token_budget,
             reserved_answer_tokens=sft.reserved_answer_tokens, max_sequence_length=sft.max_sequence_length,
         )
 

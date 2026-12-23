@@ -1,0 +1,4 @@
+include = ["qwen38_8gpu.toml"]
+
+[parallel]
+megatron_fsdp = true

@@ -1,4 +1,4 @@
-"""Launch the native Megatron Qwen4 vision-language Action128 training loop."""
+"""Launch the native Megatron Qwen vision-language Action58 training loop."""
 
 import argparse
 import fcntl

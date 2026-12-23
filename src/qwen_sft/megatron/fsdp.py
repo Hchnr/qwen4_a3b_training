@@ -1,4 +1,4 @@
-"""Adapt Qwen4's EP embedding and Bridge weights to native Megatron-FSDP."""
+"""Load Bridge weights and route optimizer ownership through native Megatron FSDP."""
 
 from contextlib import contextmanager, nullcontext
 from functools import partial
@@ -42,21 +42,28 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     )
     provider.is_distributed = True
     metadata_reader = patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)) if config.checkpoint.load else nullcontext()
-    cpu_owners = config.data.dataset.settings.train.optimizer_cpu_offload
+    settings = config.data.dataset.settings
+    cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
         raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
-    owned_parameters = _trainable_engram_and_cpu_adamw() if cpu_owners else nullcontext()
-    with metadata_reader, owned_parameters:
+    cpu_optimizer = _fsdp_cpu_adamw() if cpu_owners else nullcontext()
+    owned_engram = _trainable_engram_sharding() if cpu_owners and not settings.model.is_qwen38 else nullcontext()
+    with metadata_reader, cpu_optimizer, owned_engram:
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
 
 
-@contextmanager
-def _trainable_engram_and_cpu_adamw():
-    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+def _fsdp_cpu_adamw():
     from megatron.core import optimizer
-    from megatron.core.distributed.fsdp import mcore_adapter_v2
 
     from .fsdp_optimizer import make_cpu_fsdp_optimizer
+
+    return patch.object(optimizer, "FullyShardedOptimizer", make_cpu_fsdp_optimizer(optimizer.FullyShardedOptimizer))
+
+
+@contextmanager
+def _trainable_engram_sharding():
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core.distributed.fsdp import mcore_adapter_v2
 
     collect = mcore_adapter_v2.FsdpUnitCollector.collect
     fully_shard = mcore_adapter_v2.fully_shard
@@ -87,7 +94,6 @@ def _trainable_engram_and_cpu_adamw():
     with (
         patch.object(mcore_adapter_v2.FsdpUnitCollector, "collect", collect_with_engram),
         patch.object(mcore_adapter_v2, "fully_shard", shard_with_engram_placement),
-        patch.object(optimizer, "FullyShardedOptimizer", make_cpu_fsdp_optimizer(optimizer.FullyShardedOptimizer)),
     ):
         yield
 
@@ -118,10 +124,9 @@ def _ple_restore_local_rows(module, state, prefix, *_):
 
 
 @torch.no_grad()
-def prepare_fsdp_model(models, *, init, trainable_engram=False):
-    """Load torch_dist weights before wrapping and keep PLE rows on their owners."""
+def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False):
+    """Load torch_dist weights before wrapping and register any EP-owned rows."""
     from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
-    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import dist_checkpointing, parallel_state
 
     model, = models
@@ -135,6 +140,11 @@ def prepare_fsdp_model(models, *, init, trainable_engram=False):
         model.load_state_dict(loaded["model"], strict=True)
         if torch.distributed.get_rank() == 0:
             print(f"Loaded Bridge weights into the unwrapped model from {checkpoint}", flush=True)
+
+    if not has_engram:
+        return models
+
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
 
     embedding, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
     local_shape = (embedding.local_num_embeddings, embedding.embedding_dim)

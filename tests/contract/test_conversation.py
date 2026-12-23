@@ -1,4 +1,4 @@
-"""Run with QWEN4_HF_PATH pointing to the pinned official local assets."""
+"""Exercise the native templates with local pinned model snapshots."""
 
 from dataclasses import replace
 import hashlib
@@ -62,6 +62,25 @@ def test_user_fields_golden():
         'state_d=0-1,7\n'
         'state=125,-50,0'
     )
+
+
+def test_qwen38_native_vision_and_label_alignment():
+    model = os.environ.get("QWEN38_HF_PATH")
+    if not model:
+        pytest.skip("set QWEN38_HF_PATH to exercise the official Qwen3.8 processor")
+    encoder = QwenSFTEncoder.from_pretrained(model)
+    window = _window(3)
+    chunk = ActionChunk(ANSWER, 0, 1)
+    prompt = encoder.encode_prompt(window, chunk)
+    pair = encoder.encode(window, chunk)
+    answer = encoder.tokenizer.encode(ANSWER, add_special_tokens=False) + [CHAT_END_ID]
+    assert pair.input_ids[:pair.lengths.prompt] == prompt.input_ids
+    assert prompt.input_ids.count(IMAGE_TOKEN_ID) == prompt.image_tokens
+    assert prompt.input_ids.count(CHAT_END_ID) == 1
+    assert [label for label in pair.targets if label != IGNORE_INDEX] == answer
+    batch = collate_one(pair)
+    assert batch.labels[batch.loss_mask.bool()].tolist() == answer
+    assert pair.lengths.physical == batch.input_ids.shape[-1]
 
 
 @pytest.mark.parametrize("views", [1, 2, 3])

@@ -49,7 +49,7 @@ def check_tensor_parallel_batch(runtime: LoaderRuntime, tp_size: int) -> None:
     identity = (record.global_id, tuple(sample.key for sample in record.samples or (record,)),
                 tuple(record.trace.get(field) for field in fields))
     gathered = [None] * dist.get_world_size()
-    # Every rank sees any mismatch before entering the shared expert mesh.
+    # Every rank sees any mismatch before entering the model collectives.
     dist.all_gather_object(gathered, (loader.dp_rank, identity))
     batches: dict[int, list] = {}
     for dp_rank, fingerprint in gathered:

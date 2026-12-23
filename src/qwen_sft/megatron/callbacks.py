@@ -173,17 +173,20 @@ class ActionTrainCallback(Callback):
                 model.get_submodule(name.removesuffix(".weight"))._observe_training_rows = self._engram.observe_rows
                 break
         probes = {
-            "attention": lambda name, p: p.requires_grad and ".self_attention." in name,
+            "attention": lambda name, p: p.requires_grad and name.startswith("language_model.") and ".self_attention." in name,
             "expert": lambda name, p: p.requires_grad and ".mlp.experts." in name,
             "final_norm": lambda name, p: p.requires_grad and ".decoder.final_norm." in name,
-            "last_attention": lambda name, p: p.requires_grad and ".layers.39.self_attention." in name,
+            "gdn": lambda name, p: p.requires_grad and name.startswith("language_model.") and ".mixer.in_proj." in name,
             "input_embedding": lambda name, p: p.requires_grad and ".word_embeddings." in name,
             "language_head": lambda name, p: p.requires_grad and ".output_layer." in name,
             "vision": lambda name, p: p.requires_grad and name.startswith("vision_model."),
+            "vision_merger": lambda name, p: p.requires_grad and name.startswith("vision_model.merger."),
             "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
         }
+        probes["last_attention"] = probes["attention"]
         for group, select in probes.items():
-            for name, parameter in model_params:
+            params = reversed(model_params) if group == "last_attention" else model_params
+            for name, parameter in params:
                 if parameter.ndim >= 2 and select(name, parameter):
                     sample = _sample_tensor(parameter)
                     if sample.numel():

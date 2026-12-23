@@ -7,10 +7,11 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+QWEN4_HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+QWEN38_HF_REVISION = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
 MEGATRON_REVISION = "5c5da125f91bad5503894347972bfd876f38e60d"
 MEGATRON_TREE = "6cf503fb073ec55dc85d2c85de68d776628cb6ed"
-MODEL_HASHES = {
+QWEN4_MODEL_HASHES = {
     "config.json": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
     "model.safetensors.index.json": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
@@ -23,6 +24,16 @@ MODEL_HASHES = {
     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
     "qwen4_detector.py": "c2d6667ed07497bda43030ad7e5b971d5248dd36a1e95f85fa2d80c8f42c3e05",
 }
+QWEN38_MODEL_HASHES = {
+    "config.json": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+    "model.safetensors.index.json": "77042094076611b69791a610065f28b7013b8c621795fa86ddccc8bac7d1b9df",
+    "tokenizer_config.json": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
+    "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "chat_template.jinja": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+    "preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+    "video_preprocessor_config.json": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
+}
+PINNED_MODEL_HASHES = {QWEN4_HF_REVISION: QWEN4_MODEL_HASHES, QWEN38_HF_REVISION: QWEN38_MODEL_HASHES}
 
 
 def sha256_file(path: Path) -> str:
@@ -30,16 +41,22 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def verify_model_assets(path: Path | str) -> dict[str, str]:
-    root = Path(path).resolve(strict=True)
-    for name, expected in MODEL_HASHES.items():
-        if sha256_file(root / name) != expected:
-            raise ValueError(f"Pinned Qwen4 asset differs: {name}")
-    revision_file = root / ".cache/huggingface/download/config.json.metadata"
+def model_revision(path: Path) -> str:
+    revision_file = path / ".cache/huggingface/download/config.json.metadata"
     with revision_file.open() as stream:
-        if stream.readline().strip() != HF_REVISION:
-            raise ValueError("Unexpected Qwen4 snapshot revision")
-    return dict(MODEL_HASHES)
+        return stream.readline().strip()
+
+
+def verify_model_assets(path: Path | str, revision: str | None = None) -> dict[str, str]:
+    root = Path(path).resolve(strict=True)
+    local_revision = model_revision(root)
+    if local_revision not in PINNED_MODEL_HASHES or (revision is not None and local_revision != revision):
+        raise ValueError("Unexpected model snapshot revision")
+    hashes = PINNED_MODEL_HASHES[local_revision]
+    for name, expected in hashes.items():
+        if sha256_file(root / name) != expected:
+            raise ValueError(f"Pinned model asset differs: {name}")
+    return dict(hashes)
 
 
 @dataclass(frozen=True)

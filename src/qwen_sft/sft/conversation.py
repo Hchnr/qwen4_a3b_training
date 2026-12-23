@@ -1,4 +1,4 @@
-"""Native Qwen4 chat rendering, image features, and aligned supervision."""
+"""Native Qwen chat rendering, image features, and aligned supervision."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 from PIL import Image
+
+from qwen_sft.assets import QWEN38_HF_REVISION, model_revision, verify_model_assets
 
 from .action_text import ActionChunk, CHAT_END_ID, FORMAT, encode_state
 
@@ -116,17 +118,19 @@ def _chat_messages(prompt: str, image: Image.Image | None) -> list[dict]:
 
 def _image_offset(ids: list[int]) -> int:
     if ids.count(IMAGE_TOKEN_ID) != 1 or ids.count(VISION_START_ID) != 1 or ids.count(VISION_END_ID) != 1:
-        raise ValueError("expected one native Qwen4 image placeholder and balanced delimiters")
+        raise ValueError("expected one native image placeholder and balanced delimiters")
     offset = ids.index(IMAGE_TOKEN_ID)
     if not 0 < offset < len(ids) - 1 or (ids[offset - 1], ids[offset + 1]) != (VISION_START_ID, VISION_END_ID):
-        raise ValueError("unexpected native Qwen4 image placeholder boundaries")
+        raise ValueError("unexpected native image placeholder boundaries")
     if VIDEO_TOKEN_ID in ids:
         raise ValueError("unexpected video token in single-image input")
     return offset
 
 
 class QwenSFTEncoder:
-    """Use the pinned Python chat tokenizer and multimodal processor."""
+    """Encode Action58 prompts and answers through the pinned multimodal processor."""
+
+    template_kwargs = _TEMPLATE_KW
 
     def __init__(
         self,
@@ -153,10 +157,10 @@ class QwenSFTEncoder:
             or self.processor.vision_start_token_id != VISION_START_ID
             or self.processor.vision_end_token_id != VISION_END_ID
         ):
-            raise ValueError("native Qwen4 token IDs differ from the pinned protocol")
+            raise ValueError("native token IDs differ from the pinned Action58 protocol")
         image_processor = self.processor.image_processor
         if (image_processor.patch_size, image_processor.merge_size, image_processor.temporal_patch_size) != (16, 2, 2):
-            raise ValueError("native Qwen4 image geometry differs from the pinned protocol")
+            raise ValueError("native image geometry differs from the pinned Action58 protocol")
         pixel_budget = vision_token_budget * _IMAGE_FACTOR**2
         self.processor_kwargs = {
             "padding": False,
@@ -170,16 +174,33 @@ class QwenSFTEncoder:
         }
 
     @classmethod
-    def from_pretrained(cls, hf_path: str | Path, **kwargs) -> QwenSFTEncoder:
-        """Verify the local Python and preprocessing assets before loading custom code."""
-        from qwen_sft.assets import verify_model_assets
+    def from_pretrained(cls, hf_path: str | Path, *, revision: str | None = None, **kwargs) -> QwenSFTEncoder:
+        """Select the chat protocol of a validated local model snapshot."""
         from transformers import AutoProcessor
 
         directory = Path(hf_path).resolve(strict=True)
-        verify_model_assets(directory)
+        revision = model_revision(directory) if revision is None else revision
+        verify_model_assets(directory, revision)
+        if revision == QWEN38_HF_REVISION:
+            processor = AutoProcessor.from_pretrained(directory, trust_remote_code=False, local_files_only=True)
+            return _Qwen38SFTEncoder(processor, None, **kwargs)
         processor = AutoProcessor.from_pretrained(directory, trust_remote_code=True, local_files_only=True)
         native_module = import_module(type(processor.tokenizer).__module__)
         return cls(processor, native_module.Qwen4ChatEncoder(processor.tokenizer), **kwargs)
+
+    def _messages(self, window, chunk, image):
+        return _chat_messages(format_prompt(window, chunk), image)
+
+    def tokenize_text(self, text):
+        return self.tokenizer.tokenize_segment(text, allow_special=False)
+
+    def _render(self, messages, *, generation):
+        return self.chat_encoder.render_tokens(messages, add_generation_prompt=generation, **self.template_kwargs)
+
+    def _render_training(self, messages):
+        return self.chat_encoder.render_tokens_and_labels(
+            messages, add_generation_prompt=False, **self.template_kwargs
+        )
 
     def _processed_visual(self, messages, ids: list[int], *, generation: bool) -> EncodedPrompt:
         offset = _image_offset(ids)
@@ -190,7 +211,7 @@ class QwenSFTEncoder:
             return_dict=True,
             return_tensors="pt",
             processor_kwargs=self.processor_kwargs,
-            **_TEMPLATE_KW,
+            **self.template_kwargs,
         )
         grid = native["image_grid_thw"]
         if tuple(grid.shape) != (1, 3):
@@ -211,12 +232,11 @@ class QwenSFTEncoder:
 
     def unexpanded_lengths(self, window: WindowInput, chunk: ActionChunk) -> tuple[int, int, int]:
         """Exact native text lengths before image expansion, plus state in isolation."""
-        prompt = format_prompt(window, chunk)
-        messages = _chat_messages(prompt, None)
-        prompt_ids = self.chat_encoder.render_tokens(messages, add_generation_prompt=True, **_TEMPLATE_KW)
-        answer_ids = self.tokenizer.tokenize_segment(chunk.body, allow_special=False)
+        messages = self._messages(window, chunk, None)
+        prompt_ids = self._render(messages, generation=True)
+        answer_ids = self.tokenize_text(chunk.body)
         state = encode_state(window.state, window.state_mask, numeric_scale=chunk.numeric_scale)
-        state_ids = self.tokenizer.tokenize_segment(state, allow_special=False)
+        state_ids = self.tokenize_text(state)
         return len(prompt_ids), len(answer_ids) + 1, len(state_ids)
 
     def _check_budget(self, lengths: SequenceLengths) -> None:
@@ -228,8 +248,8 @@ class QwenSFTEncoder:
             raise SequenceBudgetError("SEQUENCE_BUDGET", lengths)
 
     def encode_prompt(self, window: WindowInput, chunk: ActionChunk, *, enforce_budget: bool = True) -> EncodedPrompt:
-        messages = _chat_messages(format_prompt(window, chunk), _pil_rgb(window.image))
-        ids = self.chat_encoder.render_tokens(messages, add_generation_prompt=True, **_TEMPLATE_KW)
+        messages = self._messages(window, chunk, _pil_rgb(window.image))
+        ids = self._render(messages, generation=True)
         result = self._processed_visual(messages, ids, generation=True)
         if enforce_budget:
             self._check_budget(SequenceLengths(len(result.input_ids), 0, result.image_tokens, len(result.input_ids)))
@@ -238,20 +258,19 @@ class QwenSFTEncoder:
     def encode(self, window: WindowInput, chunk: ActionChunk, *, enforce_budget: bool = True) -> EncodedSFT:
         if not chunk.body:
             raise ValueError("SFT requires a nonempty action answer")
-        messages = _chat_messages(format_prompt(window, chunk), _pil_rgb(window.image))
-        prefix = self.chat_encoder.render_tokens(messages, add_generation_prompt=True, **_TEMPLATE_KW)
+        messages = self._messages(window, chunk, _pil_rgb(window.image))
+        prefix = self._render(messages, generation=True)
         if enforce_budget:
             # A single placeholder is the smallest possible valid expansion.
             self._check_budget(SequenceLengths(len(prefix), 0, 1, len(prefix)))
         messages.append({"role": "assistant", "content": chunk.body})
-        ids, targets = self.chat_encoder.render_tokens_and_labels(
-            messages, add_generation_prompt=False, **_TEMPLATE_KW
-        )
+        ids, native_targets = self._render_training(messages)
         offset = _image_offset(ids)
-        answer = self.tokenizer.tokenize_segment(chunk.body, allow_special=False) + [CHAT_END_ID]
-        expected = [IGNORE_INDEX] * len(prefix) + answer
-        expected.extend([IGNORE_INDEX] * (len(ids) - len(expected)))
-        if ids[:len(prefix)] != prefix or targets != expected or ids[len(prefix):len(prefix) + len(answer)] != answer:
+        answer = self.tokenize_text(chunk.body) + [CHAT_END_ID]
+        targets = [IGNORE_INDEX] * len(prefix) + answer
+        targets.extend([IGNORE_INDEX] * (len(ids) - len(targets)))
+        if (ids[:len(prefix)] != prefix or ids[len(prefix):len(prefix) + len(answer)] != answer
+                or (native_targets is not None and native_targets != targets)):
             raise ValueError("native training labels disagree with prompt prefix and canonical answer")
         if enforce_budget:
             self._check_budget(SequenceLengths(len(prefix), len(answer), 1, len(ids) - 1))
@@ -263,3 +282,24 @@ class QwenSFTEncoder:
         if enforce_budget:
             self._check_budget(lengths)
         return EncodedSFT(visual.input_ids, expanded_targets, visual.pixel_values, visual.image_grid_thw, visual.resized_hw, lengths)
+
+
+class _Qwen38SFTEncoder(QwenSFTEncoder):
+    template_kwargs = {"tools": [], "enable_thinking": False}
+
+    def _messages(self, window, chunk, image):
+        # The stock tokenizer recognizes control tokens even inside user content.
+        # Escape their opening character before giving the text to the template.
+        return _chat_messages(format_prompt(window, chunk).replace("<", "\\u003c"), image)
+
+    def tokenize_text(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    def _render(self, messages, *, generation):
+        prompt = self.processor.apply_chat_template(
+            messages, add_generation_prompt=generation, tokenize=False, **self.template_kwargs
+        )
+        return self.tokenize_text(prompt)
+
+    def _render_training(self, messages):
+        return self._render(messages, generation=False), None

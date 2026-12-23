@@ -20,7 +20,7 @@ def test_action58_short_documents_use_the_same_native_dense_attention(monkeypatc
 
     from qwen_sft.megatron import qsa as action58_qsa
 
-    action58_packed_seq_params = action58_qsa.action58_packed_seq_params
+    from qwen_sft.megatron.packing import action58_packed_seq_params
 
     class Projection(torch.nn.Linear):
         def forward(self, hidden_states):

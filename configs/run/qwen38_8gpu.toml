@@ -1,0 +1,22 @@
+include = ["../data/58src.toml", "../model/qwen3_8_27b_vl.toml"]
+
+[data]
+mode = "fixed"
+fixed_sources = [27, 30, 52]
+max_candidate_skips = 100
+physical_workers = 4
+prefetch_limit = 48
+
+[sft]
+packing = true
+fixed_length_padding = true
+pack_token_budget = 16384
+
+[train]
+global_batch_size = 8
+train_iters = 8
+warmup_iters = 1
+save_interval = 8
+activation_recompute = true
+optimizer_cpu_offload = true
+te_fused_cross_entropy = true

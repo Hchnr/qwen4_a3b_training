@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from qwen_sft.assets import HF_REVISION
+from qwen_sft.assets import PINNED_MODEL_HASHES, QWEN38_HF_REVISION
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,10 @@ class ModelSettings:
     freeze_ngram_embeddings: bool = False
     ple_embedding_sharding: str = "ep"
     mtp: bool = False
+
+    @property
+    def is_qwen38(self) -> bool:
+        return self.hf_revision == QWEN38_HF_REVISION
 
 
 @dataclass(frozen=True)
@@ -135,7 +139,8 @@ class RunSettings:
         expert_grid = parallel.etp * parallel.ep * parallel.pp
         if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
-        if parallel.megatron_fsdp and self.train.optimizer_cpu_offload and world_size != expert_grid:
+        if (not self.model.is_qwen38 and parallel.megatron_fsdp
+                and self.train.optimizer_cpu_offload and world_size != expert_grid):
             raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
         return world_size // regular_grid
 
@@ -171,14 +176,16 @@ class RunSettings:
                 or type(model.freeze_ngram_embeddings) is not bool
                 or model.freeze_ngram_embeddings != (model.trainable == "last_block")
                 or model.ple_embedding_sharding != "ep"
-                or model.hf_revision != HF_REVISION):
+                or model.hf_revision not in PINNED_MODEL_HASHES):
             raise ValueError("Unsupported model variant or revision")
         if (
             type(parallel.tp) is not int or parallel.tp not in (1, 2, 4, 8)
             or (parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1)
             or type(parallel.ep) is not int or parallel.ep < 1
         ):
-            raise ValueError("This Qwen4 VL recipe requires TP in {1, 2, 4, 8}, PP=CP=ETP=1 and positive EP")
+            raise ValueError("The VL recipe requires TP in {1, 2, 4, 8}, PP=CP=ETP=1 and positive EP")
+        if model.is_qwen38 and (parallel.ep != 1 or model.trainable != "all" or train.router_metrics_interval):
+            raise ValueError("Qwen3.8 training requires dense full SFT with EP=1 and no router metrics")
         if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
             raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
         if type(parallel.megatron_fsdp) is not bool:
