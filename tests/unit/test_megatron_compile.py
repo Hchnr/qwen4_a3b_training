@@ -115,6 +115,54 @@ def test_inductor_uses_native_searchsorted_for_packed_boundaries():
 
 @pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
+def test_compiled_qwen38_keeps_gated_norm_bound_outside_dynamo(monkeypatch):
+    import torch
+    from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+    from torch._dynamo.testing import CompileCounter
+
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
+
+    # Exercise the real norm dispatcher and jit_fuser method without creating
+    # the CUDA convolution or recurrent kernels of the GDN constructor.
+    mixer = GatedDeltaNet.__new__(GatedDeltaNet)
+    torch.nn.Module.__init__(mixer)
+    mixer.config = SimpleNamespace(gdn_gated_output_norm_fusion=False)
+    mixer.out_norm = torch.nn.LayerNorm(4)
+    mixer.act_fn = torch.nn.functional.silu
+    original_norm = GatedDeltaNet._apply_gated_norm
+    observed = []
+
+    def observe_norm(module, value, gate):
+        observed.append(torch.compiler.is_compiling())
+        return original_norm(module, value, gate)
+
+    def forward(value, gate):
+        return mixer._apply_gated_norm(value.sin(), gate[..., :4]).square()
+
+    monkeypatch.setattr(GatedDeltaNet, "_apply_gated_norm", observe_norm)
+    counter = CompileCounter()
+    compiled = torch.compile(forward, backend=counter, dynamic=True)
+    for length in (3, 7):
+        value = torch.randn(2, length, 2, 4, requires_grad=True)
+        gate = torch.randn(2, length, 2, 8, requires_grad=True)
+        gradient_inputs = (value, gate, mixer.out_norm.weight)
+        expected = forward(value, gate)
+        expected_gradients = torch.autograd.grad(expected.sum(), gradient_inputs)
+        observed.clear()
+        with megatron_compiler_boundaries(tensor_parallel=True, qwen4=False):
+            actual = compiled(value, gate)
+            actual_gradients = torch.autograd.grad(actual.sum(), gradient_inputs)
+        torch.testing.assert_close(actual, expected)
+        assert observed == [False]
+        for actual_grad, expected_grad in zip(actual_gradients, expected_gradients, strict=True):
+            torch.testing.assert_close(actual_grad, expected_grad)
+            assert actual_grad.abs().max() > 0
+    assert counter.frame_count >= 2
+    assert GatedDeltaNet._apply_gated_norm is observe_norm
+
+
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
 def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     import torch
     from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index

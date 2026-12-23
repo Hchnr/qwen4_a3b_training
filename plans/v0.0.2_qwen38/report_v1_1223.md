@@ -45,6 +45,8 @@ PyTorch FSDP2 稳态测到 126,317 有效位置。GPU fused AdamW 耗时 0.15 s�
 
 TP4 + ZeRO-3 v1 每步处理 2 包，采样设备峰值 76.10 GiB。第 2 步 GPU fused AdamW 阶段约 0.06 s，继续上探 20,480。
 
+TP4 的 16,384 档开启 dynamic compile 后，首次前向在 GDN 的 gated norm 参数绑定处出错。修复将 norm 调度留在 eager，语言其余可编译操作保留 dynamic Inductor。锁定版 CPU compile 测试 6 项通过，八卡复测已排队。表中的性能均来自 eager 基线。
+
 ## 正确性
 
 CPU 回归 151 通过、13 跳过，另启用 Megatron CPU 契约的定向检查 11 项通过。两个模型的官方 processor 均通过视觉 token 数、prompt 前缀和标签移位验证。八卡 TP4 每 rank 约 68.43 亿可训练参数，冻结参数为零。训练 trace 审计通过，重建 CE 最大绝对误差为 4.1 × 10⁻⁸。GDN、稠密 MLP、最后注意力层、视觉入口、视觉合并层和 LM head 采样到非零梯度与实际更新。跨策略数值对照和 GPU 断点恢复待测。

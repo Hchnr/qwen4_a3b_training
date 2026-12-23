@@ -48,6 +48,14 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool =
             model_boundaries.enter_context(patch.object(
                 vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index),
             ))
+        else:
+            # Dynamo can resume GDN after the FLA recurrence with an unbound
+            # receiver for the nested jit_fuser norm. Enter through the eager
+            # dispatcher so the existing fused or unfused kernel stays intact.
+            apply_gated_norm = GatedDeltaNet._apply_gated_norm
+            model_boundaries.enter_context(patch.object(
+                GatedDeltaNet, "_apply_gated_norm", torch.compiler.disable(apply_gated_norm),
+            ))
         yield
 
 
