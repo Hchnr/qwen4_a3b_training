@@ -13,7 +13,7 @@
 ## 测试条件
 
 - 8 张 H100 SXM 80 GB，BF16，CPU AdamW，开启重计算，关闭检查点写入。每步全局 8 个 packed row。ZeRO-3 每 rank 1 个微批，TP2 每组累积 2 个微批。
-- 8K 对照使用同一 Bridge 初始权重和 3 个固定 Action58 数据源（27、30、52），单样本上限 2,048 token。每组跑 12 步，统计第 5–12 步，零跳步、零 NaN。历史 4K 基线采用 58 源加权抽样，统计第 9–24 步。
+- 8K 对照使用同一 Bridge 初始权重和 3 个固定 Action58 数据源（27、30、52），单样本上限 2,048 token。8K 每组跑 12 步，统计第 5–12 步。长度复测跑 8 步，统计第 5–8 步。各次完整测试均零跳步、零 NaN。历史 4K 基线采用 58 源加权抽样，统计第 9–24 步。
 - 有效 MFU = 主算子有效前反向 FLOP ÷（实测步时 × 8 × 989.4 TFLOP/s），分子按真实文本与视觉网格计算，排除 padding 和重计算。 [H100 规格](https://www.nvidia.com/en-us/data-center/h100/)
 
 ## 性能数据
@@ -25,7 +25,8 @@
 | ZeRO-3 + EP8 | 开 | 8,192 | 8,006 | 1,470 | 15.64 s | 4,094 | 1,310 | 1.237% | 60.40 GiB |
 | TP2 + EP8 | 关 | 8,192 | 7,950 | 1,431 | 16.61 s | 3,812 | 1,325 | **1.140%** | 59.32 GiB |
 | TP2 + EP8 | 开 | 8,192 | 7,950 | 1,431 | 16.74 s | 3,802 | 1,321 | 1.137% | 60.72 GiB |
+| ZeRO-3 + EP8 | 关 | 12,288 | 11,769 | 1,470 | 18.39 s | 5,120 | 1,638 | **1.547%** | 69.05 GiB |
 
-8K 包的填充率已达 **97.05%–97.73%**。ZeRO-3 的 QSA 注意力打分仅占 **0.99%** 的有效 FLOP，因此增大包长的预期收益主要来自每次更新处理更多独立样本，摊薄 CPU AdamW 与固定同步。4K 和 8K 的历史结果使用了不同策略及采样方式，长度收益以同策略对照为准。
+ZeRO-3 从 8K 到 12K 的 MFU 相对提高 **20.2%**。两档最长样本均为 1,470 token，增加的是每包独立样本数。12K 的 rank 0 主机计时中，优化器阶段中位数 **7.27 秒**，其中 CPU AdamW 计算 **5.35 秒**，取数 **1.49 秒**。更大的包能摊薄每步更新成本。 [12K 阶段计时](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y/fsdp-12288/phase-summary.json)
 
-[历史 4K 数据](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [8K 基准与原始日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR) · [上一版完整报告](https://github.com/Hchnr/qwen4_a3b_training/blob/14998d4836413ddc9f7e222a0508bacea0b0e669/plans/v0.0.1_kickoff/report_v3_1223.md)
+[历史 4K 数据](../../../../tmp/qwen4-kickoff-v0.0.1/full-sft8-mfu.yQXWvJ/weighted-mfu-steps-09-24.json) · [8K 基准与原始日志](../../../../tmp/qwen4-kickoff-v0.0.1/budget-strategies.7L1jBR) · [长度复测原始数据](../../../../tmp/qwen4-kickoff-v0.0.1/sequence-length.0Epj8Y) · [上一版完整报告](https://github.com/Hchnr/qwen4_a3b_training/blob/14998d4836413ddc9f7e222a0508bacea0b0e669/plans/v0.0.1_kickoff/report_v3_1223.md)
