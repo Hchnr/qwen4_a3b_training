@@ -1,4 +1,4 @@
-"""Compile the native vision-language model without changing its parameter layout."""
+"""Compile the native language model inside the eager vision-language stage."""
 
 from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
@@ -48,16 +48,16 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False):
 
 
 def compile_model(models):
-    """Install Dynamo at the complete Qwen4 VL stage's call boundary."""
+    """Keep the vision encoder and indexed embedding splice outside Dynamo."""
     model, = models
     # The in-place API keeps Megatron's module type, parameter objects and
     # checkpoint keys. It also enters through Module.__call__ so native hooks
     # registered by the distributed wrapper still run on the first invocation.
-    # Vision metadata, expert exchanges and pinned kernels may break the graph.
-    model.compile(
+    # Compiling the enclosing VL stage loses gradients at the visual stem.
+    model.language_model.compile(
         backend="inductor",
         fullgraph=False,
         dynamic=True,
-        options={"triton.cudagraphs": False},
+        options={"triton.cudagraphs": False, "emulate_precision_casts": True},
     )
     return models

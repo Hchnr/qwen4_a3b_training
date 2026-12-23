@@ -1,5 +1,6 @@
 import os
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,18 @@ def test_compile_preserves_parameters_and_hooks_installed_after_wrapping():
 
     from qwen4_train.megatron.compile import compile_model
 
-    model = torch.nn.Sequential(torch.nn.Linear(5, 7), torch.nn.SiLU(), torch.nn.Linear(7, 3))
+    class VisionLanguageStage(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision = torch.nn.Linear(5, 5)
+            self.language_model = torch.nn.Sequential(torch.nn.Linear(5, 7), torch.nn.SiLU(), torch.nn.Linear(7, 3))
+
+        def forward(self, inputs):
+            embeds = inputs.clone()
+            embeds[::2] = self.vision(inputs[::2])
+            return self.language_model(embeds)
+
+    model = VisionLanguageStage()
     eager = deepcopy(model)
     params = dict(model.named_parameters())
     graphs_before = counters["stats"]["unique_graphs"]
@@ -19,10 +31,12 @@ def test_compile_preserves_parameters_and_hooks_installed_after_wrapping():
     assert compile_model(stages) is stages
     assert list(model.state_dict()) == list(eager.state_dict())
     assert all(param is params[name] for name, param in model.named_parameters())
+    assert model._compiled_call_impl is None
+    assert model.language_model._compiled_call_impl is not None
 
     for stage in (model, eager):
-        stage.register_forward_pre_hook(lambda _module, args: (args[0] + 0.25,))
-        stage.register_forward_hook(lambda _module, _args, output: output.square())
+        stage.language_model.register_forward_pre_hook(lambda _module, args: (args[0] + 0.25,))
+        stage.language_model.register_forward_hook(lambda _module, _args, output: output.square())
 
     for length in (4, 9):
         inputs = torch.randn(length, 5)
@@ -33,6 +47,7 @@ def test_compile_preserves_parameters_and_hooks_installed_after_wrapping():
         actual.sum().backward()
 
     assert counters["stats"]["unique_graphs"] > graphs_before
+    assert model.vision.weight.grad.abs().max() > 0
     for compiled_param, eager_param in zip(model.parameters(), eager.parameters(), strict=True):
         torch.testing.assert_close(compiled_param.grad, eager_param.grad)
 
@@ -57,7 +72,7 @@ def test_inductor_keeps_viewless_storage_rebinding_eager():
     model = Stage()
     reference = deepcopy(model)
     original_boundary = utils._kernel_make_viewless_tensor
-    compile_model([model])
+    compile_model([SimpleNamespace(language_model=model)])
     with megatron_compiler_boundaries():
         inputs = torch.randn(5, 4)
         output, expected = model(inputs), reference(inputs)
