@@ -83,7 +83,10 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         stack.enter_context(cpu_optimizer)
         stack.enter_context(owned_engram)
         if torch_fsdp2_qwen4:
-            stack.enter_context(_torch_fsdp2_expert_meshes(hybrid_shard=settings.train.torch_fsdp2_hybrid_shard))
+            stack.enter_context(_torch_fsdp2_expert_meshes(
+                hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
+                retain_expert_layers=settings.train.torch_fsdp2_retain_expert_layers,
+            ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -157,7 +160,7 @@ def _torch_fsdp2_delay_global_reduce(module):
 
 
 @contextmanager
-def _torch_fsdp2_expert_meshes(*, hybrid_shard):
+def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -175,11 +178,13 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard):
     def init_with_expert_meshes(wrapper, config, ddp_config, module, *args, **kwargs):
         expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
         engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
+        layers = module.language_model.decoder.layers
+        retained = {layer.mlp.experts for layer in layers[len(layers) - retain_expert_layers:]}
         # Wrap these children before dense parent layers so FSDP does not
         # gather the weights of different EP or Engram owners together.
         for child in tuple(module.modules()):
             if isinstance(child, TEGroupedMLP):
-                shard_owner(child, expert_mesh, reshard=True)
+                shard_owner(child, expert_mesh, reshard=child not in retained)
             elif isinstance(child, FrozenEPNgramEmbedding):
                 shard_owner(child, engram_mesh, reshard=False)
         if not hybrid_shard:
