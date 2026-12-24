@@ -59,7 +59,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     if settings.model.trainable == "all":
         from .ep_ngram import enable_full_sft
 
-        model.pre_wrap_hooks.append(enable_full_sft)
+        model.pre_wrap_hooks.append(partial(enable_full_sft, fused_wgrad=settings.train.fused_wgrad))
     else:
         model.pre_wrap_hooks.append(keep_last_block)
     # The pinned Qwen4 builder constructs EP row shards in the frozen layout.
@@ -125,6 +125,8 @@ def build_recipe(
     transformer.sequence_parallel = settings.parallel.tp > 1
     transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
     transformer.calculate_per_token_loss = True
+    if settings.train.fused_wgrad:
+        transformer.gradient_accumulation_fusion = True
     transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
     if settings.train.moe_ncclep:
         from megatron.core.transformer.moe.fused_a2a import HAVE_TE_EP

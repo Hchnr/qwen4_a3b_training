@@ -55,6 +55,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["optimizer_release_cache"]
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["supervised_output"]
+    del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_ncclep"]
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
@@ -194,6 +195,16 @@ def test_qwen4_ncclep_requires_expert_parallelism_without_dense_router_metrics()
         replace(flex, parallel=replace(flex.parallel, ep=1)).validate()
     with pytest.raises(ValueError, match="dense router metrics disabled"):
         replace(flex, train=replace(flex.train, router_metrics_interval=1)).validate()
+
+
+def test_qwen4_fused_wgrad_requires_native_ddp_gradient_buffers():
+    tensor = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    sharded = load_run_settings(RUN_CONFIGS / "full_sft8_megatron_fsdp_ep_long.toml")
+    fused = replace(tensor, train=replace(tensor.train, fused_wgrad=True))
+    fused.validate()
+    assert fused.fingerprint != tensor.fingerprint
+    with pytest.raises(ValueError, match="native DDP gradient buffers"):
+        replace(sharded, train=replace(sharded.train, fused_wgrad=True)).validate()
 
 
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])

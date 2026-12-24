@@ -46,7 +46,7 @@ _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
 _PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "compile", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
-    "supervised_output", "moe_ncclep", "overlap_expert_wgrad", "packed_gdn_metadata",
+    "supervised_output", "fused_wgrad", "moe_ncclep", "overlap_expert_wgrad", "packed_gdn_metadata",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
 })
 _BACKEND_SPECIFIC_FIELDS = {

@@ -104,6 +104,7 @@ class TrainingSettings:
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
+    fused_wgrad: bool = False
     moe_ncclep: bool = False
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
@@ -140,6 +141,8 @@ class RunSettings:
             del settings["train"]["optimizer_release_cache"]
         if not self.train.supervised_output:
             del settings["train"]["supervised_output"]
+        if not self.train.fused_wgrad:
+            del settings["train"]["fused_wgrad"]
         if not self.train.moe_ncclep:
             del settings["train"]["moe_ncclep"]
         if not self.train.overlap_expert_wgrad:
@@ -251,6 +254,10 @@ class RunSettings:
             raise ValueError("supervised_output must be a boolean")
         if train.supervised_output and (model.is_qwen38 or not sft.packing):
             raise ValueError("supervised_output requires packed Qwen4 training")
+        if type(train.fused_wgrad) is not bool:
+            raise ValueError("fused_wgrad must be a boolean")
+        if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp):
+            raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
         if type(train.moe_ncclep) is not bool:
             raise ValueError("moe_ncclep must be a boolean")
         if train.moe_ncclep and (model.is_qwen38 or parallel.ep < 2 or train.router_metrics_interval):
