@@ -196,3 +196,5 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
 `[train].host_engram` 可在原生 DDP、CPU AdamW 且每个 EP 分片只有一个优化器 owner 时试验。Engram 的 FP32 主权重、梯度和 AdamW 状态留在 CPU，GPU 按微批加载查表所需的 BF16 行。Engram 仍参与全局梯度裁剪和训练步更新，主权重与动量按 EP 行分片保存。
 
 [49,152 token 长包配方](../configs/run/qwen4_8gpu_hybridep_49k.toml) 在 TP2 + EP8 上组合 HybridEP、Host Engram、每 rank 8 次梯度累积，以及每个 TP owner 12 个 worker 和 256 个候选预取。八卡性能对照使用前述三个固定数据源。配方默认沿用加权采样，Host Engram 的长程数值一致性仍在验证。
+
+[24,576 token TP1 配方](../configs/run/qwen4_8gpu_hybridep_tp1_24k.toml) 使用 DP8 + EP8、每 rank 8 次梯度累积和双层语言检查点。固定来源的八卡对照在第 5–8 步达到 24,015 有效 token/s 和 7.26% MFU，采样设备显存最高 78.85 GiB。
