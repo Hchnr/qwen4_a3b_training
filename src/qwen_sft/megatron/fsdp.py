@@ -81,6 +81,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 stack.enter_context(patch.object(dcp, "load_state_dict",
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
         stack.enter_context(cpu_optimizer)
+        if settings.train.torch_fsdp2_bf16_adam_moments:
+            stack.enter_context(_torch_fsdp2_bf16_adam_moments())
         stack.enter_context(owned_engram)
         if torch_fsdp2_qwen4:
             stack.enter_context(_torch_fsdp2_expert_meshes(
@@ -95,6 +97,20 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+
+
+def _torch_fsdp2_bf16_adam_moments():
+    from megatron.core import optimizer
+    from transformer_engine.pytorch.optimizers import FusedAdam
+
+    if optimizer.Adam is not FusedAdam:
+        raise RuntimeError("BF16 Adam moments require Transformer Engine FusedAdam")
+
+    class FusedAdamWithBF16Moments(FusedAdam):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, exp_avg_dtype=torch.bfloat16, exp_avg_sq_dtype=torch.bfloat16, **kwargs)
+
+    return patch.object(optimizer, "Adam", FusedAdamWithBF16Moments)
 
 
 def configure_torch_fsdp2_units(models):

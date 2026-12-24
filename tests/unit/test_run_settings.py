@@ -55,6 +55,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
+    del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
     del legacy_params["train"]["optimizer_offload_fraction"]
     del legacy_params["train"]["optimizer_release_cache"]
     del legacy_params["train"]["compile_hyper_connections"]
