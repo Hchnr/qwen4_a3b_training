@@ -9,12 +9,14 @@ from types import SimpleNamespace
 import pytest
 
 
-def test_trainable_ep_lookup_matches_unsharded_embedding():
+@pytest.mark.parametrize("deduplicate", (False, True))
+def test_trainable_ep_lookup_matches_unsharded_embedding(deduplicate):
     pytest.importorskip("torch")
     subprocess.run([
         sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
         str(Path(__file__).resolve()),
-    ], env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}, check=True, timeout=90)
+    ], env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
+            "DEDUPLICATE_ENGRAM_REQUESTS": str(int(deduplicate))}, check=True, timeout=90)
 
 
 @pytest.mark.parametrize("ineligible", ("missing_ddp", "zero_out_wgrad", "__fsdp_param__"))
@@ -95,12 +97,14 @@ def _run_distributed():
     dist.init_process_group("gloo")
     try:
         rank = dist.get_rank()
+        deduplicate = os.environ.get("DEDUPLICATE_ENGRAM_REQUESTS") == "1"
         weights = torch.arange(24, dtype=torch.float32).view(8, 3) / 10
         observed_rows = []
         embedding = SimpleNamespace(
             ep_group=dist.group.WORLD, ep_size=2, local_num_embeddings=4, embedding_dim=3,
             weight=torch.nn.Parameter(weights[4 * rank:4 * (rank + 1)].clone()),
             _observe_training_rows=lambda rows: observed_rows.append(rows.tolist()),
+            _qwen_sft_deduplicate_requests=deduplicate,
         )
         # Rank 0 receives no requests in the first microbatch. The second includes repeats and both owners.
         batches = [
@@ -114,7 +118,9 @@ def _run_distributed():
             (actual.square().sum() * (rank + 1)).backward()
             sum(reference[ids].square().sum() * (owner + 1)
                 for owner, ids in enumerate(request_by_rank)).backward()
-            expected = [row % 4 for ids in request_by_rank for row in ids.flatten().tolist()
+            requested = [ids.unique().tolist() if deduplicate else ids.flatten().tolist()
+                         for ids in request_by_rank]
+            expected = [row % 4 for ids in requested for row in ids
                         if row // 4 == rank]
             assert observed_rows[-1] == expected
         torch.testing.assert_close(embedding.weight.grad, reference.grad[4 * rank:4 * (rank + 1)])

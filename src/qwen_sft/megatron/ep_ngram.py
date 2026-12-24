@@ -66,6 +66,10 @@ def trainable_lookup(self, row_ids):
             observe_rows(rows)
         return _embed_owner_rows(self, row_ids)
 
+    inverse = None
+    if getattr(self, "_qwen_sft_deduplicate_requests", False):
+        rows, inverse = rows.unique(sorted=True, return_inverse=True)
+
     # Hashing upstream produces valid global row IDs on the lookup device.
     owners = torch.div(rows, self.local_num_embeddings, rounding_mode="floor")
     order = owners.argsort(stable=True)
@@ -84,7 +88,10 @@ def trainable_lookup(self, row_ids):
         local_values.new_empty((rows.numel(), self.embedding_dim)),
         local_values, send_splits, receive_splits, group=self.ep_group,
     )
-    return torch.empty_like(returned).index_copy(0, order, returned).view(*row_ids.shape, self.embedding_dim)
+    returned = torch.empty_like(returned).index_copy(0, order, returned)
+    if inverse is not None:
+        returned = returned.index_select(0, inverse)
+    return returned.view(*row_ids.shape, self.embedding_dim)
 
 
 @contextmanager
@@ -103,6 +110,7 @@ def world_engram_rows():
         # own rows and existing FSDP/checkpoint hooks use these same groups.
         construct(embedding, config, num_embeddings, embedding_dim, init_method=init_method,
                   ep_group=dist.group.WORLD, expt_dp_group=owner_group)
+        embedding._qwen_sft_deduplicate_requests = True
 
     with patch.object(FrozenEPNgramEmbedding, "__init__", construct_world):
         yield
