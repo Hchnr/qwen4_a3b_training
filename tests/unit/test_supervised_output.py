@@ -3,7 +3,7 @@ import torch
 from torch.nn import functional as F
 
 from qwen_sft.megatron.supervised_output import (
-    _postprocess_with_supervised_output,
+    _forward_with_supervised_output,
     _project_supervised_rows,
     prepare_supervised_output,
 )
@@ -54,11 +54,14 @@ def test_supervised_projection_preserves_loss_and_gradients(tp_size, mask, expec
             torch.testing.assert_close(result, reference)
 
 
-def test_postprocess_preserves_native_path_without_row_map():
+def test_forward_preserves_native_path_without_row_map():
     calls = []
 
-    def native(**kwargs):
+    def native(*args, **kwargs):
+        assert args == ("input_ids", "position_ids", "attention_mask")
         calls.append(kwargs)
 
-    _postprocess_with_supervised_output(native, 0, labels=None, output_processor=None)
+    _forward_with_supervised_output(
+        native, 0, "input_ids", "position_ids", "attention_mask", labels=None, output_processor=None,
+    )
     assert calls == [{"labels": None, "output_processor": None, "packed_seq_params": None}]

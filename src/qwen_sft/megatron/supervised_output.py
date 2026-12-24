@@ -61,25 +61,30 @@ def _project_supervised_rows(
     return compact_loss.new_zeros(labels.shape).index_copy(1, selection.supervised_positions, supervised_loss)
 
 
-def _postprocess_with_supervised_output(native, tp_rank, *, packed_seq_params=None, **kwargs):
+def _forward_with_supervised_output(native, tp_rank, *args, packed_seq_params=None, **kwargs):
     selection = getattr(packed_seq_params, "supervised_output", None)
-    if selection is not None and kwargs.get("labels") is not None:
+    if (
+        selection is not None
+        and kwargs.get("labels") is not None
+        and kwargs.get("inference_context") is None
+        and kwargs.get("inference_params") is None
+    ):
         if kwargs.get("output_processor") is not None:
             raise ValueError("Supervised output cannot replace an existing model output processor")
         kwargs["output_processor"] = _project_supervised_rows
         kwargs["output_processor_context"] = (selection, tp_rank)
-    return native(packed_seq_params=packed_seq_params, **kwargs)
+    return native(*args, packed_seq_params=packed_seq_params, **kwargs)
 
 
 def enable_supervised_output(models):
-    """Use the native GPT output processor for compact packed training rows."""
+    """Use the native Qwen4 HybridModel output processor for compact packed rows."""
     from megatron.core.utils import get_pg_rank
 
     model, = models
     language = model.language_model
     if language.config.mtp_num_layers or language.config.context_parallel_size != 1:
         raise ValueError("Supervised output requires CP=1 and no multi-token prediction")
-    language._postprocess = partial(
-        _postprocess_with_supervised_output, language._postprocess, get_pg_rank(language.pg_collection.tp),
+    language.forward = partial(
+        _forward_with_supervised_output, language.forward, get_pg_rank(language.pg_collection.tp),
     )
     return models
