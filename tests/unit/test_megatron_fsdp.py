@@ -149,3 +149,51 @@ def test_world_engram_uses_independent_row_owners(tmp_path):
     if not torch.distributed.is_gloo_available():
         pytest.skip("Gloo is required for the CPU rank topology check")
     torch.multiprocessing.spawn(_check_world_engram_constructor, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize("accumulation", [8, 16])
+def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumulation):
+    torch = pytest.importorskip("torch")
+    calculator = pytest.importorskip("megatron.core.num_microbatches_calculator")
+
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_delay_global_reduce
+
+    monkeypatch.setattr(calculator, "get_num_microbatches", lambda: accumulation)
+
+    class Expert(torch.nn.Identity):
+        def __init__(self):
+            super().__init__()
+            self.gradient_sync = []
+            self.reshard = []
+
+        def set_requires_gradient_sync(self, enabled, *, recurse):
+            assert not recurse
+            self.gradient_sync.append(enabled)
+
+        def set_reshard_after_backward(self, enabled, *, recurse):
+            assert not recurse
+            self.reshard.append(enabled)
+
+    class Model(torch.nn.Identity):
+        def __init__(self):
+            super().__init__()
+            self.expert = Expert()
+            self.all_reduce = []
+
+        def set_requires_all_reduce(self, enabled):
+            self.all_reduce.append(enabled)
+
+    model = Model()
+    value = torch.ones(())
+    _torch_fsdp2_delay_global_reduce(model, resident_experts=(model.expert,))
+    for _ in range(2):
+        for _ in range(accumulation - 1):
+            model(value)
+        with torch.no_grad():
+            model(value)
+        model(value)
+
+    expected = ([False] * (accumulation - 1) + [True]) * 2
+    assert model.all_reduce == expected
+    assert model.expert.gradient_sync == expected
+    assert model.expert.reshard == expected
