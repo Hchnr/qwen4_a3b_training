@@ -1,0 +1,7 @@
+# Two 8-GPU nodes, fixed Action58 benchmark. Set TORCHINDUCTOR_COMPILE_THREADS=1
+# on both hosts to reproduce the measured PyTorch 2.16 launch.
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k.toml"]
+
+[train]
+global_batch_size = 256
+torch_fsdp2_adam_master_remainders = true

@@ -41,6 +41,18 @@ def test_full_sft_preset_and_historical_sharded_benchmarks():
         assert not historical.train.optimizer_cpu_offload
 
 
+def test_qwen4_16gpu_ga16_benchmark():
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
+    assert settings.gradient_accumulation(16) == 16
+    assert settings.sft.pack_token_budget == 12288 and settings.sft.fixed_length_padding
+    assert settings.model.trainable == "all" and settings.train.compile
+    assert settings.parallel.ep == 8 and settings.train.torch_fsdp2_hybrid_shard
+    assert settings.train.torch_fsdp2_retain_expert_layers == 40
+    assert settings.train.torch_fsdp2_accumulate_expert_gradients
+    assert settings.train.torch_fsdp2_adam_master_remainders
+    assert not settings.train.optimizer_cpu_offload and not settings.train.host_engram
+
+
 def test_fsdp2_master_remainders_require_bf16_adam_moments():
     settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k.toml")
     enabled = replace(settings, train=replace(settings.train, torch_fsdp2_adam_master_remainders=True))
