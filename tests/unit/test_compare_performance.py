@@ -154,6 +154,21 @@ def test_prefetch_tuning_keeps_identical_microbatches_comparable(tmp_path):
     assert result["prefetch_setting_differences"] == ["settings.data.physical_workers", "settings.data.prefetch_limit"]
 
 
+def test_qwen4_optimizations_compare_identical_microbatches(tmp_path):
+    baseline = _benchmark(tmp_path / "one", ep=2, step_ms=(10000, 2000, 4000))
+    alternative = _benchmark(tmp_path / "two", ep=2, step_ms=(10000, 1000, 2000))
+    alternative[1]["settings"]["data"]["tp_batch_broadcast"] = True
+    alternative[1]["settings"]["train"].update(
+        moe_ncclep=True, supervised_output=True, optimizer_offload_fraction=0.90,
+    )
+    result = _compare_inputs(baseline, alternative)
+    assert result["same_workload"] and result["steady_supervised_speedup"] == 2
+    assert result["prefetch_setting_differences"] == ["settings.data.tp_batch_broadcast"]
+    assert result["performance_setting_differences"] == [
+        "settings.train.moe_ncclep", "settings.train.optimizer_offload_fraction", "settings.train.supervised_output",
+    ]
+
+
 @pytest.mark.parametrize("suffix", ["", " MiB"])
 def test_device_memory_accepts_both_nvidia_smi_csv_formats(tmp_path, suffix):
     path = tmp_path / "gpu.csv"

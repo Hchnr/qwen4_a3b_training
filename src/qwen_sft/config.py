@@ -100,6 +100,11 @@ class TrainingSettings:
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
     te_fused_cross_entropy: bool = False
+    supervised_output: bool = False
+    moe_ncclep: bool = False
+    overlap_expert_wgrad: bool = False
+    packed_gdn_metadata: bool = False
+    decoder_recompute_layers: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
 
 
@@ -125,6 +130,16 @@ class RunSettings:
             del settings["sft"]["pack_token_budget"]
         if not self.train.te_fused_cross_entropy:
             del settings["train"]["te_fused_cross_entropy"]
+        if not self.train.supervised_output:
+            del settings["train"]["supervised_output"]
+        if not self.train.moe_ncclep:
+            del settings["train"]["moe_ncclep"]
+        if not self.train.overlap_expert_wgrad:
+            del settings["train"]["overlap_expert_wgrad"]
+        if not self.train.packed_gdn_metadata:
+            del settings["train"]["packed_gdn_metadata"]
+        if self.train.decoder_recompute_layers is None:
+            del settings["train"]["decoder_recompute_layers"]
         if not self.train.overlap_cpu_optimizer_d2h_h2d:
             del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
         if self.train.optimizer_offload_fraction == 1.0:
@@ -214,6 +229,22 @@ class RunSettings:
             raise ValueError("A partial optimizer_offload_fraction requires the native hybrid optimizer")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
+        if type(train.supervised_output) is not bool:
+            raise ValueError("supervised_output must be a boolean")
+        if train.supervised_output and (model.is_qwen38 or not sft.packing):
+            raise ValueError("supervised_output requires packed Qwen4 training")
+        if type(train.moe_ncclep) is not bool:
+            raise ValueError("moe_ncclep must be a boolean")
+        if train.moe_ncclep and (model.is_qwen38 or parallel.ep < 2 or train.router_metrics_interval):
+            raise ValueError("moe_ncclep requires Qwen4 expert parallelism with dense router metrics disabled")
+        if type(train.overlap_expert_wgrad) is not bool:
+            raise ValueError("overlap_expert_wgrad must be a boolean")
+        if train.overlap_expert_wgrad and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
+            raise ValueError("overlap_expert_wgrad requires Qwen4 expert parallelism with native DDP")
+        if type(train.packed_gdn_metadata) is not bool:
+            raise ValueError("packed_gdn_metadata must be a boolean")
+        if train.packed_gdn_metadata and (model.is_qwen38 or not sft.packing):
+            raise ValueError("packed_gdn_metadata requires packed Qwen4 training")
         if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
             raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
         if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
@@ -222,6 +253,11 @@ class RunSettings:
             raise ValueError("Torch FSDP2 uses its native optimizer shards")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
+        layers = train.decoder_recompute_layers
+        if layers is not None and (
+            type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_qwen38
+        ):
+            raise ValueError("decoder_recompute_layers requires Qwen4 activation recomputation and 0 to 40 layers")
         if parallel.megatron_fsdp:
             if parallel.megatron_fsdp_version == 1:
                 if not model.is_qwen38 or parallel.tp not in (2, 4):

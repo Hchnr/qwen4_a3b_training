@@ -72,6 +72,7 @@ def parse_args():
     stop = parser.add_mutually_exclusive_group()
     stop.add_argument("--stop-after-save", type=int)
     stop.add_argument("--stop-after-step", type=int)
+    parser.add_argument("--no-checkpoint", action="store_true", help="Measure a fresh run without writing checkpoints")
     return parser.parse_args()
 
 
@@ -87,6 +88,8 @@ def main() -> None:
         raise ValueError("--stop-after-save must select a scheduled save iteration")
     if args.resume and args.resume.resolve(strict=True) != out:
         raise ValueError("Strict resume requires the original path for --out and --resume")
+    if args.no_checkpoint and (args.resume or args.stop_after_save is not None):
+        raise ValueError("--no-checkpoint cannot be used with --resume or --stop-after-save")
     if args.init and not args.init.is_dir():
         raise FileNotFoundError(args.init)
 
@@ -109,6 +112,8 @@ def main() -> None:
 
     if args.validate_config:
         cfg = build_recipe(settings, out)
+        if args.no_checkpoint:
+            cfg.checkpoint.save = None
         cfg.validate()
         print(json.dumps({
             **snapshot, "megatron_checkout": str(checkout),
@@ -147,6 +152,8 @@ def main() -> None:
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
                            resume_iteration=iteration, stop_iteration=stop)
+        if args.no_checkpoint:
+            cfg.checkpoint.save = None
         runtime = cfg.data.dataset._runtime
         if rank == 0:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")
@@ -170,7 +177,11 @@ def main() -> None:
                 from qwen_sft.megatron.provider import check_tensor_parallel_batch
 
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
-            forward_step = partial(action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check)
+            forward_step = partial(
+                action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
+                packed_gdn_metadata=settings.train.packed_gdn_metadata,
+            )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval,

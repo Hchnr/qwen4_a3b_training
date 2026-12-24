@@ -3,8 +3,8 @@
 from copy import copy
 
 
-def enable_activation_recompute(models):
-    """Replay each decoder and vision transformer block during backward."""
+def enable_activation_recompute(models, *, decoder_layers=None):
+    """Replay vision blocks and the selected number of decoder blocks during backward."""
     model, = models
     language = model.language_model.decoder
     vision = model.vision_model.decoder
@@ -22,4 +22,11 @@ def enable_activation_recompute(models):
         config.recompute_method = "uniform"
         config.recompute_num_layers = 1
         stack.config = config
+    if decoder_layers == 0:
+        language.config.recompute_granularity = None
+        language.config.recompute_method = None
+        language.config.recompute_num_layers = None
+    elif decoder_layers is not None:
+        language.config.recompute_method = "block"
+        language.config.recompute_num_layers = decoder_layers
     return models

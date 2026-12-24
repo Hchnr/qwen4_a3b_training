@@ -72,11 +72,21 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     if settings.train.activation_recompute:
         from .recompute import enable_activation_recompute
 
-        model.pre_wrap_hooks.append(enable_activation_recompute)
+        model.pre_wrap_hooks.append(partial(
+            enable_activation_recompute, decoder_layers=settings.train.decoder_recompute_layers,
+        ))
     if settings.sft.packing:
         from .qsa import enable_action58_packed_qsa
 
         model.pre_wrap_hooks.append(enable_action58_packed_qsa)
+    if settings.train.supervised_output:
+        from .supervised_output import enable_supervised_output
+
+        model.pre_wrap_hooks.append(enable_supervised_output)
+    if settings.train.packed_gdn_metadata:
+        from .packed_gdn import enable_packed_gdn_metadata
+
+        model.pre_wrap_hooks.append(enable_packed_gdn_metadata)
 
 
 def build_recipe(
@@ -115,6 +125,15 @@ def build_recipe(
     transformer.sequence_parallel = settings.parallel.tp > 1
     transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
     transformer.calculate_per_token_loss = True
+    transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
+    if settings.train.moe_ncclep:
+        from megatron.core.transformer.moe.fused_a2a import HAVE_TE_EP
+
+        if not HAVE_TE_EP:
+            raise RuntimeError("NCCL expert dispatch requires Transformer Engine built with NCCL EP")
+        transformer.moe_token_dispatcher_type = "flex"
+        transformer.moe_flex_dispatcher_backend = "ncclep"
+        transformer.max_seq_length_per_sample = settings.sft.sequence_length
 
     cfg.data.dataset = Action58DatasetConfig(settings=settings)
     cfg.data.dataloader = DataloaderConfig(

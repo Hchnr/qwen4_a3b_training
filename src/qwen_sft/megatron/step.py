@@ -5,7 +5,10 @@ from functools import partial
 import torch
 
 
-def action_vl_forward_step(data_iterator, model, *, loss_reports=None, batch_check=None):
+def action_vl_forward_step(
+    data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
+    packed_gdn_metadata=False,
+):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
     batch = next(data_iterator)
@@ -19,7 +22,17 @@ def action_vl_forward_step(data_iterator, model, *, loss_reports=None, batch_che
     if batch.segment_lengths:
         from .packing import action58_packed_seq_params
 
-        packed_kwargs["packed_seq_params"] = action58_packed_seq_params(input_ids, batch.segment_lengths)
+        packed_kwargs["packed_seq_params"] = action58_packed_seq_params(
+            input_ids, batch.segment_lengths, retain_host_offsets=packed_gdn_metadata,
+        )
+    if supervised_output_tp is not None:
+        from .supervised_output import prepare_supervised_output
+
+        if not batch.segment_lengths:
+            raise ValueError("Supervised output requires a packed Action58 batch")
+        packed_kwargs["packed_seq_params"].supervised_output = prepare_supervised_output(
+            batch.loss_mask, tp_size=supervised_output_tp, device=device,
+        )
     output = model(
         input_ids=input_ids,
         labels=labels,

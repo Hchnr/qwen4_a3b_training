@@ -51,6 +51,11 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
     del legacy_params["train"]["optimizer_offload_fraction"]
+    del legacy_params["train"]["supervised_output"]
+    del legacy_params["train"]["moe_ncclep"]
+    del legacy_params["train"]["overlap_expert_wgrad"]
+    del legacy_params["train"]["packed_gdn_metadata"]
+    del legacy_params["train"]["decoder_recompute_layers"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
     settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
@@ -159,6 +164,33 @@ def test_long_pack_presets_use_validated_lengths_and_fused_cross_entropy(name, b
     assert settings.ordinary_dp_size(8) == dp
     assert settings.data.physical_workers == 4 and settings.data.prefetch_limit == prefetch
     assert settings.train.te_fused_cross_entropy
+
+
+def test_qwen4_perf_preset_only_changes_tensor_parallel_batch_transport():
+    baseline = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    perf = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    assert perf == replace(baseline, data=replace(baseline.data, tp_batch_broadcast=True))
+    assert perf.fingerprint == baseline.fingerprint
+
+
+def test_qwen4_supervised_output_requires_packing():
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    compact = replace(preset, train=replace(preset.train, supervised_output=True))
+    compact.validate()
+    assert compact.fingerprint != preset.fingerprint
+    with pytest.raises(ValueError, match="packed Qwen4 training"):
+        replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
+
+
+def test_qwen4_ncclep_requires_expert_parallelism_without_dense_router_metrics():
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    flex = replace(preset, train=replace(preset.train, moe_ncclep=True))
+    flex.validate()
+    assert flex.fingerprint != preset.fingerprint
+    with pytest.raises(ValueError, match="expert parallelism"):
+        replace(flex, parallel=replace(flex.parallel, ep=1)).validate()
+    with pytest.raises(ValueError, match="dense router metrics disabled"):
+        replace(flex, train=replace(flex.train, router_metrics_interval=1)).validate()
 
 
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])

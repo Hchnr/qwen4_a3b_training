@@ -132,3 +132,44 @@ python tools/compare_performance.py --warmup-steps 4 --out "$OUT/performance.jso
 ```
 
 性能汇总逐 rank 核对样本、像素和监督分母。稳态步时包含数据读取和训练同步，保存耗时单列。Megatron 与 FSDP2 的吞吐差异包含后端实现的影响。
+
+## Qwen4 MFU 对照
+
+用同一初始权重、数据顺序和包长逐项做对照。以下配置复用 TP2 + EP8 的 28,672 token 长包，在三个固定 Action58 数据源上做全参图文 SFT。每次运行 8 步，MFU 取第 5–8 步的总有效 FLOP 除以总步时与八卡 BF16 峰值。按真实样本边界和视觉网格计数，排除 padding 与重计算。
+
+```bash
+cat > "$OUT/base.toml" <<EOF
+include = ["$PWD/configs/run/full_sft8_tp_ep_long.toml"]
+
+[data]
+mode = "fixed"
+fixed_sources = [27, 30, 52]
+
+[train]
+train_iters = 8
+warmup_iters = 2
+save_interval = 8
+EOF
+
+cat > "$OUT/broadcast.toml" <<EOF
+include = ["$OUT/base.toml"]
+
+[data]
+tp_batch_broadcast = true
+EOF
+
+for trial in base broadcast; do
+  PYTORCH_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
+    torchrun --standalone --nproc-per-node=8 tools/train_megatron_cpu_merge.py \
+    --config "$OUT/$trial.toml" --init "$INIT" --out "$OUT/$trial" --no-checkpoint \
+    > "$OUT/$trial.log" 2>&1
+done
+
+python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
+  --run base "$OUT/base" "$OUT/base.log" \
+  --run broadcast "$OUT/broadcast" "$OUT/broadcast.log" --out "$OUT/mfu.json"
+```
+
+在 `[train]` 中逐项开启 `supervised_output`、`packed_gdn_metadata` 或 `moe_ncclep`。它们分别裁掉无监督位置的词表投影、复用 GDN 分段的 CPU 偏移、启用原生 NCCL EP 分发。NCCL EP 需要对应的 Transformer Engine 构建。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。
+
+`overlap_expert_wgrad = true` 在普通 TP + EP 上让专家权重梯度计算与反向分发重叠。确认显存余量后，可以用 `decoder_recompute_layers` 逐步减少重计算层数。该配置重计算前 N 个语言层，视觉塔继续逐层重计算。

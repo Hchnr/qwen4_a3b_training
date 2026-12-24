@@ -43,7 +43,11 @@ _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker
                   "sequence_length", "supervised_tokens", "vision_tokens")
 _PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
-_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast"})
+_PERFORMANCE_TRAIN_FIELDS = frozenset({
+    "compile", "activation_recompute", "decoder_recompute_layers", "supervised_output", "moe_ncclep",
+    "overlap_expert_wgrad", "packed_gdn_metadata", "optimizer_offload_fraction", "overlap_cpu_optimizer_d2h_h2d",
+})
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
     "train": frozenset({"save_interval", "async_save", "strict_dataloader_state_load"}),
@@ -385,6 +389,7 @@ def _compare_inputs(left, right):
                            if left_info[name] != right_info[name]]
     backend_differences = []
     prefetch_differences = []
+    performance_differences = []
     left_cfg, right_cfg = left_snapshot["settings"], right_snapshot["settings"]
     for group in sorted(left_cfg.keys() | right_cfg.keys()):
         first, second = left_cfg.get(group, {}), right_cfg.get(group, {})
@@ -395,6 +400,8 @@ def _compare_inputs(left, right):
                 field = f"settings.{group}.{key}"
                 if group == "data" and key in _PREFETCH_FIELDS:
                     prefetch_differences.append(field)
+                elif group == "train" and key in _PERFORMANCE_TRAIN_FIELDS:
+                    performance_differences.append(field)
                 elif not same_backend and key in _BACKEND_SPECIFIC_FIELDS.get(group, ()):
                     backend_differences.append(field)
                 else:
@@ -417,6 +424,7 @@ def _compare_inputs(left, right):
         "same_workload": matched, "setting_differences": differences, "compared_microbatches": len(common),
         "same_backend": same_backend, "backend_setting_differences": backend_differences,
         "prefetch_setting_differences": prefetch_differences,
+        "performance_setting_differences": performance_differences,
         "runtime_differences": runtime_differences,
         "unpaired_microbatches": len(left_rows.keys() ^ right_rows.keys()), "sample_mismatches_by_field": dict(mismatches),
         "first_sample_mismatch": first_mismatch,
@@ -432,7 +440,7 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--wall-seconds", nargs=2, action="append", default=[], metavar=("LABEL", "SECONDS"))
     parser.add_argument("--gpu-csv", nargs=2, action="append", default=[], metavar=("LABEL", "NVIDIA_SMI_CSV"))
-    parser.add_argument("--peak-bf16-tflops", type=float, help="Dense BF16 peak per GPU for the Qwen3.8 MFU estimate")
+    parser.add_argument("--peak-bf16-tflops", type=float, help="Dense BF16 peak per GPU for the Qwen MFU estimate")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     labels = [run[0] for run in args.run]
@@ -451,8 +459,15 @@ def main():
             csv_path = Path(gpu_csv[label]) if label in gpu_csv else None
             result = _run_result(Path(run), Path(log), args.warmup_steps, wall, csv_path)
             if args.peak_bf16_tflops is not None:
+                from qwen_sft.assets import QWEN4_HF_REVISION
+
                 peak = _positive(args.peak_bf16_tflops, "peak BF16 TFLOPS")
-                result[0]["mfu"] = _qwen38_mfu(*result, peak)
+                if result[1]["settings"]["model"]["hf_revision"] == QWEN4_HF_REVISION:
+                    from qwen_sft.megatron.mfu import qwen4_mfu
+
+                    result[0]["mfu"] = qwen4_mfu(*result, peak)
+                else:
+                    result[0]["mfu"] = _qwen38_mfu(*result, peak)
             successful[label] = result
             report["runs"][label] = result[0]
         except (OSError, TypeError, KeyError, ValueError) as exc:
