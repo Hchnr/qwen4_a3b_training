@@ -7,9 +7,9 @@ from unittest.mock import patch
 import torch
 
 
-def _scale_gradients(native, host_gradient, scaling):
+def _scale_gradients(native, host_owner, scaling):
     native(scaling)
-    host_gradient.mul_(float(scaling))
+    host_owner.scale_gradients(scaling)
 
 
 def _include_host_optimizer(native, config, model_chunks, *args, **kwargs):
@@ -25,7 +25,7 @@ def _include_host_optimizer(native, config, model_chunks, *args, **kwargs):
     )
     owner = embedding._host_engram_owner
     optimizer = native(config, model_chunks, *args, **kwargs)
-    wrapper.scale_gradients = partial(_scale_gradients, wrapper.scale_gradients, owner.gradient)
+    wrapper.scale_gradients = partial(_scale_gradients, wrapper.scale_gradients, owner)
     host_optimizer = HostEngramOptimizer(
         owner, config, ep_group=embedding.ep_group,
         reduction_device=torch.device("cuda", torch.cuda.current_device()),
