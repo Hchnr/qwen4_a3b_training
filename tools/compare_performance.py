@@ -53,6 +53,16 @@ _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
     "train": frozenset({"save_interval", "async_save", "strict_dataloader_state_load"}),
 }
+_LEGACY_DEFAULTS = {
+    "parallel": {"megatron_fsdp_version": 2, "torch_fsdp2": False},
+    "data": {"tp_batch_broadcast": False, "precompute_mrope": False},
+    "train": {
+        "compile_hyper_connections": False, "decoder_recompute_layers": None,
+        "supervised_output": False, "fused_wgrad": False, "moe_ncclep": False,
+        "overlap_expert_wgrad": False, "packed_gdn_metadata": False,
+        "optimizer_offload_fraction": 1.0, "optimizer_release_cache": True,
+    },
+}
 
 
 def _integer(value, field, minimum=0):
@@ -395,8 +405,10 @@ def _compare_inputs(left, right):
     for group in sorted(left_cfg.keys() | right_cfg.keys()):
         first, second = left_cfg.get(group, {}), right_cfg.get(group, {})
         if isinstance(first, dict) and isinstance(second, dict):
+            defaults = _LEGACY_DEFAULTS.get(group, {})
             for key in sorted(first.keys() | second.keys()):
-                if first.get(key) == second.get(key) or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS):
+                if (first.get(key, defaults.get(key)) == second.get(key, defaults.get(key))
+                        or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS)):
                     continue
                 field = f"settings.{group}.{key}"
                 if group == "data" and key in _PREFETCH_FIELDS:

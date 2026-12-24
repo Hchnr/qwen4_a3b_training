@@ -158,8 +158,10 @@ def test_qwen4_optimizations_compare_identical_microbatches(tmp_path):
     baseline = _benchmark(tmp_path / "one", ep=2, step_ms=(10000, 2000, 4000))
     alternative = _benchmark(tmp_path / "two", ep=2, step_ms=(10000, 1000, 2000))
     alternative[1]["settings"]["data"]["tp_batch_broadcast"] = True
+    alternative[1]["settings"]["parallel"].update(megatron_fsdp_version=2, torch_fsdp2=False)
     alternative[1]["settings"]["train"].update(
         moe_ncclep=True, supervised_output=True, optimizer_offload_fraction=0.90,
+        optimizer_release_cache=True,
     )
     result = _compare_inputs(baseline, alternative)
     assert result["same_workload"] and result["steady_supervised_speedup"] == 2
