@@ -181,7 +181,9 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
   --run compact "$OUT/compact" "$OUT/compact.log" --out "$OUT/mfu.json"
 ```
 
-在 `[train]` 中逐项开启 `supervised_output` 和 `packed_gdn_metadata`，分别裁掉无监督位置的词表投影和复用 GDN 分段的 CPU 偏移。用 `moe_flex_dispatcher = "deepep"` 测试 DeepEP v1 分发，或用 `"ncclep"` 测试原生 NCCL EP 分发。NCCL EP 需要带 NCCL EP 扩展的 Transformer Engine 及 NCCL 2.30.4 或更新的运行库。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。
+在 `[train]` 中逐项开启 `supervised_output` 和 `packed_gdn_metadata`，分别裁掉无监督位置的词表投影和复用 GDN 分段的 CPU 偏移。用 `moe_flex_dispatcher = "deepep"` 测试 DeepEP v1 分发，或用 `"ncclep"` 测试原生 NCCL EP 分发。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。
+
+NCCL EP 需要带 `ep_initialize` 的 Transformer Engine 扩展，以及兼容该扩展构建版本的 NCCL 运行库。Transformer Engine 的 NCCL 2.30.4 最低版本检查通过后，EP 初始化仍会检查 ABI。实测 Transformer Engine 2.22.0 搭配按 NCCL 2.32.7 构建的 EP 插件与 NCCL 2.32.7 运行库，在八卡上通过 BF16 分发、回收和两类梯度校验。正式训练前可用目标运行环境验证这四项。
 
 `moe_flex_dispatcher = "hybridep"` 将专家重排并入 HybridEP 分发与回收，需要原生 HybridEP 扩展和对齐的固定包长。
 
