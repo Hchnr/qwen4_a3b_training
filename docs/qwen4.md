@@ -198,3 +198,5 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
 [49,152 token 长包配方](../configs/run/qwen4_8gpu_hybridep_49k.toml) 在 TP2 + EP8 上组合 HybridEP、Host Engram、每 rank 8 次梯度累积，以及每个 TP owner 12 个 worker 和 256 个候选预取。八卡性能对照使用前述三个固定数据源。配方默认沿用加权采样，Host Engram 的长程数值一致性仍在验证。
 
 [24,576 token TP1 配方](../configs/run/qwen4_8gpu_hybridep_tp1_24k.toml) 使用 DP8 + EP8、每 rank 8 次梯度累积和双层语言检查点。固定来源的八卡对照在第 5–8 步达到 24,015 有效 token/s 和 7.26% MFU，采样设备显存最高 78.85 GiB。
+
+[24,576 token Megatron ZeRO-3 配方](../configs/run/qwen4_8gpu_zero3_hybridep_24k.toml) 保留 Host Engram，使用 DP8 ZeRO-3、EP8 和逐层检查点。相同 512 个微批的八卡实验达到 23,628 有效 token/s 和 7.14% MFU，PyTorch 峰值分配为 56.24 GiB。CPU 断点恢复对照通过，CUDA 保存与恢复待测。
