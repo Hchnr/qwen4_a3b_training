@@ -17,6 +17,75 @@ def test_trainable_ep_lookup_matches_unsharded_embedding():
     ], env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1"}, check=True, timeout=90)
 
 
+@pytest.mark.parametrize("ineligible", ("missing_ddp", "zero_out_wgrad", "__fsdp_param__"))
+def test_compact_wgrad_uses_ordinary_autograd_for_ineligible_weights(ineligible):
+    torch = pytest.importorskip("torch")
+    from qwen_sft.megatron.ep_ngram import trainable_lookup
+
+    weight = torch.nn.Parameter(torch.arange(24).reshape(8, 3).bfloat16())
+    if ineligible != "missing_ddp":
+        weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+        weight.grad_added_to_main_grad = False
+        setattr(weight, ineligible, True)
+    embedding = SimpleNamespace(ep_size=1, weight=weight, _qwen_sft_fused_wgrad=True)
+    requests = torch.tensor([[1, 7, 1]])
+    output = trainable_lookup(embedding, requests)
+    output.sum().backward()
+    reference = weight.detach().clone().requires_grad_()
+    torch.nn.functional.embedding(requests, reference).sum().backward()
+    assert torch.equal(weight.grad, reference.grad)
+    assert not getattr(weight, "grad_added_to_main_grad", False)
+    if ineligible != "missing_ddp":
+        assert not torch.count_nonzero(weight.main_grad)
+
+
+def _check_compact_ddp_grad(rank):
+    import torch
+    import torch.distributed as dist
+
+    from qwen_sft.megatron.ep_ngram import trainable_lookup
+
+    def embedding(fused_wgrad):
+        weight = torch.nn.Parameter(torch.arange(-12, 12).reshape(8, 3).bfloat16() / 10)
+        weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+        weight.grad_added_to_main_grad = False
+        result = SimpleNamespace(
+            ep_group=dist.group.WORLD, ep_size=2, local_num_embeddings=8, embedding_dim=3,
+            weight=weight, _qwen_sft_fused_wgrad=fused_wgrad, ddp_hook_calls=0,
+        )
+
+        def accumulate(*_):
+            result.ddp_hook_calls += 1
+            if weight.grad is not None and not weight.grad_added_to_main_grad:
+                weight.main_grad.add_(weight.grad)
+            weight.grad = None
+
+        # Megatron DDP registers its post-hook on this AccumulateGrad node.
+        result.accumulator = weight.expand_as(weight).grad_fn.next_functions[0][0]
+        result.accumulator.register_hook(accumulate)
+        return result
+
+    dense, compact = embedding(False), embedding(True)
+    # Both ranks send only to owner 1 in the first microbatch. The next sends
+    # more than 8K requests and repeats several rows across both ranks.
+    first = torch.tensor([[8, 9, 8]] if rank == 0 else [[11, 15, 11]])
+    second = torch.tensor([[2, 7, 8, 1, 8], [6, 1, 4, 8, 10]]).repeat(1000, 1)
+    third = torch.tensor([[1, 2, 2, 7], [9, 1, 6, 2]]).t()
+    random = torch.Generator().manual_seed(58 + rank)
+    for step, ids in enumerate((first, second, third), start=1):
+        baseline = trainable_lookup(dense, ids)
+        result = trainable_lookup(compact, ids)
+        assert torch.equal(result, baseline)
+        grad = torch.randn(result.shape, generator=random).bfloat16()
+        baseline.backward(grad)
+        result.backward(grad)
+        assert dense.ddp_hook_calls == compact.ddp_hook_calls == step
+        assert compact.weight.grad_added_to_main_grad
+        assert not dense.weight.grad_added_to_main_grad
+        assert compact.weight.grad is None and dense.weight.grad is None
+        assert torch.equal(compact.weight.main_grad, dense.weight.main_grad)
+
+
 def _run_distributed():
     import torch
     import torch.distributed as dist
@@ -52,6 +121,7 @@ def _run_distributed():
         torch.optim.AdamW([embedding.weight], lr=0.1).step()
         torch.optim.AdamW([reference], lr=0.1).step()
         torch.testing.assert_close(embedding.weight, reference[4 * rank:4 * (rank + 1)])
+        _check_compact_ddp_grad(rank)
     finally:
         dist.destroy_process_group()
 

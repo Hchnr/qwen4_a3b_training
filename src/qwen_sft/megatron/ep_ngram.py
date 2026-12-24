@@ -9,6 +9,48 @@ from torch.distributed.nn.functional import all_to_all_single
 from torch.nn import functional as F
 
 
+class _EmbeddingIntoMainGrad(torch.autograd.Function):
+    """Accumulate the owner rows without a table-sized BF16 gradient."""
+
+    @staticmethod
+    def forward(ctx, row_ids, weight):
+        ctx.save_for_backward(row_ids)
+        ctx.weight = weight
+        return F.embedding(row_ids, weight)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (row_ids,) = ctx.saved_tensors
+        weight = ctx.weight
+        if row_ids.numel():
+            owner_rows, lookup_rows = row_ids.reshape(-1).unique(sorted=True, return_inverse=True)
+            # Use the native reduction and BF16 rounding for repeated IDs before
+            # adding to the optimizer's FP32 buffer, once per microbatch as in DDP.
+            grad_rows = torch.ops.aten.embedding_dense_backward(
+                grad_output, lookup_rows.reshape_as(row_ids), owner_rows.numel(), -1, False,
+            )
+            main_grad = weight.main_grad
+            main_grad.index_add_(0, owner_rows, grad_rows.to(main_grad.dtype))
+        weight.grad_added_to_main_grad = True
+        return None, None
+
+
+def _embed_owner_rows(embedding, row_ids):
+    weight = embedding.weight
+    # Match the pinned VocabParallelEmbedding contract for native DDP buffers.
+    if (
+        getattr(embedding, "_qwen_sft_fused_wgrad", False)
+        and weight.requires_grad
+        and torch.is_grad_enabled()
+        and hasattr(weight, "main_grad")
+        and hasattr(weight, "grad_added_to_main_grad")
+        and not getattr(weight, "zero_out_wgrad", False)
+        and not hasattr(weight, "__fsdp_param__")
+    ):
+        return _EmbeddingIntoMainGrad.apply(row_ids, weight)
+    return F.embedding(row_ids, weight)
+
+
 @torch.compiler.disable
 def trainable_lookup(self, row_ids):
     """Fetch owner-local rows and return their gradients to those same owners."""
@@ -17,7 +59,7 @@ def trainable_lookup(self, row_ids):
     if self.ep_size == 1:
         if observe_rows is not None:
             observe_rows(rows)
-        return F.embedding(row_ids, self.weight)
+        return _embed_owner_rows(self, row_ids)
 
     # Hashing upstream produces valid global row IDs on the lookup device.
     owners = torch.div(rows, self.local_num_embeddings, rounding_mode="floor")
@@ -32,7 +74,7 @@ def trainable_lookup(self, row_ids):
     dist.all_to_all_single(local_rows, requests, receive_splits, send_splits, group=self.ep_group)
     if observe_rows is not None:
         observe_rows(local_rows)
-    local_values = F.embedding(local_rows, self.weight)
+    local_values = _embed_owner_rows(self, local_rows)
     returned = all_to_all_single(
         local_values.new_empty((rows.numel(), self.embedding_dim)),
         local_values, send_splits, receive_splits, group=self.ep_group,
@@ -40,7 +82,7 @@ def trainable_lookup(self, row_ids):
     return torch.empty_like(returned).index_copy(0, order, returned).view(*row_ids.shape, self.embedding_dim)
 
 
-def enable_full_sft(models):
+def enable_full_sft(models, *, fused_wgrad=False):
     """Enable table gradients before DDP registers its parameter and gradient buffers."""
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.bridge.models.qwen.qwen4_exp.modeling.per_layer_embedding import PerLayerEmbedding
@@ -50,6 +92,7 @@ def enable_full_sft(models):
     embedding, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
     embedding.weight.requires_grad_(True)
     embedding.forward = MethodType(trainable_lookup, embedding)
+    embedding._qwen_sft_fused_wgrad = fused_wgrad
     ple, = (module for module in model.modules() if isinstance(module, PerLayerEmbedding))
     ple.config = copy(ple.config)
     ple.config.ple_freeze_ngram_embeddings = False
