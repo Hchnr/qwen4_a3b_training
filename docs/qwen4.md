@@ -184,3 +184,5 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
 `[data].precompute_mrope` 在批次上卡前生成分段的视觉和文本位置。`[train].fused_wgrad` 在普通 TP + EP 上用 Apex 将权重梯度直接累加到 FP32 主梯度缓冲。`[train].compile_hyper_connections` 在固定包长下单独编译 Qwen4 残差流读取。三项都可单独测试，性能结果以训练步和数值对照为准。
 
 `[train].fused_gdn_input` 使用 Megatron 的 GDN 输入融合，需要与训练 Torch 和 CUDA 匹配的 `causal-conv1d` 1.6 系列构建。
+
+`[train].host_engram` 可在原生 DDP、CPU AdamW 且每个 EP 分片只有一个优化器 owner 时试验。Engram 的 FP32 主权重、梯度和 AdamW 状态留在 CPU，GPU 按微批加载查表所需的 BF16 行。Engram 仍参与全局梯度裁剪和训练步更新，主权重与动量按 EP 行分片保存。

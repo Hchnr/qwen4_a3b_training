@@ -1,5 +1,6 @@
 """Check host ownership against the native distributed Engram row protocol."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,27 @@ import torch
 
 from qwen_sft.megatron.ep_ngram import trainable_lookup
 from qwen_sft.megatron.host_engram import HostEngramOwner, enable_host_engram
+
+
+def test_host_master_is_in_trainable_parameter_audit(tmp_path):
+    callbacks = pytest.importorskip("qwen_sft.megatron.callbacks")
+    model = torch.nn.Module()
+    model.decoder = torch.nn.Module()
+    embedding = model.decoder.ngram_embedding = torch.nn.Module()
+    owner = HostEngramOwner(torch.zeros(8, 3, dtype=torch.bfloat16))
+    embedding.register_buffer("weight", owner.checkpoint_weight)
+    embedding._host_engram_owner = owner
+    loader = SimpleNamespace(dp_rank=0, save_state=lambda: {"iteration": 0})
+    callback = callbacks.ActionTrainCallback(SimpleNamespace(loader=loader), tmp_path, None)
+    callback.on_train_start(SimpleNamespace(
+        model=[model], optimizer=SimpleNamespace(), train_state=SimpleNamespace(iteration=0),
+    ))
+
+    audit = json.loads((tmp_path / "parameters_dp_rank_00000.json").read_text())
+    assert audit["trainable"] == {"decoder.ngram_embedding.weight": 24}
+    assert audit["trainable_elements"] == 24
+    assert callback._engram.weight_source == "fp32_master"
+    assert callback._engram.weight is owner.master
 
 
 def test_host_gradients_preserve_native_bf16_rounding():

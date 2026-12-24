@@ -157,6 +157,12 @@ class ActionTrainCallback(Callback):
         if self.router_metrics_interval:
             self._register_router_observers(model, loader.dp_rank, expected)
         model_params = list(model.named_parameters())
+        host_master = None
+        for name, module in model.named_modules():
+            if (owner := getattr(module, "_host_engram_owner", None)) is not None:
+                host_master = owner.master
+                model_params.append((f"{name}.weight", host_master))
+                break
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
         name = f"parameters_dp_rank_{loader.dp_rank:05d}"
@@ -173,22 +179,13 @@ class ActionTrainCallback(Callback):
         audit.write_text(json.dumps(parameter_counts, indent=2) + "\n")
         if hasattr(model, "vision_model"):
             model.vision_model.register_forward_pre_hook(self._observe_vision)
-        host_engram = next(
-            ((name, module) for name, module in model.named_modules()
-             if getattr(module, "_host_engram_owner", None) is not None),
-            None,
-        )
-        if host_engram is not None:
-            name, module = host_engram
-            self._engram = _EngramRowsProbe(f"{name}.weight", module._host_engram_owner.master, context.optimizer)
-            self._engram.weight_source = "fp32_master"
-            module._observe_training_rows = self._engram.observe_rows
-        else:
-            for name, parameter in model_params:
-                if parameter.requires_grad and name.endswith(".ngram_embedding.weight"):
-                    self._engram = _EngramRowsProbe(name, parameter, context.optimizer)
-                    model.get_submodule(name.removesuffix(".weight"))._observe_training_rows = self._engram.observe_rows
-                    break
+        for name, parameter in model_params:
+            if parameter.requires_grad and name.endswith(".ngram_embedding.weight"):
+                self._engram = _EngramRowsProbe(name, parameter, context.optimizer)
+                if parameter is host_master:
+                    self._engram.weight_source = "fp32_master"
+                model.get_submodule(name.removesuffix(".weight"))._observe_training_rows = self._engram.observe_rows
+                break
         probes = {
             "attention": lambda name, p: p.requires_grad and name.startswith("language_model.") and ".self_attention." in name,
             "expert": lambda name, p: p.requires_grad and ".mlp.experts." in name,
