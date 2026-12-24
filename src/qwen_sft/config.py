@@ -105,6 +105,7 @@ class TrainingSettings:
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
+    host_engram: bool = False
     moe_flex_dispatcher: str | None = None
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
@@ -144,6 +145,8 @@ class RunSettings:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
+        if not self.train.host_engram:
+            del settings["train"]["host_engram"]
         if self.train.moe_flex_dispatcher is None:
             del settings["train"]["moe_flex_dispatcher"]
         if not self.train.overlap_expert_wgrad:
@@ -180,6 +183,8 @@ class RunSettings:
         if (not self.model.is_qwen38 and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and world_size != expert_grid):
             raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
+        if self.train.host_engram and world_size != expert_grid:
+            raise ValueError("Host Engram requires singleton expert data parallel groups")
         return world_size // regular_grid
 
     def validate(self) -> None:
@@ -261,6 +266,12 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
+        if type(train.host_engram) is not bool:
+            raise ValueError("host_engram must be a boolean")
+        if train.host_engram and (
+            model.is_qwen38 or model.trainable != "all" or parallel.megatron_fsdp or not train.optimizer_cpu_offload
+        ):
+            raise ValueError("host_engram requires full Qwen4 native DDP with CPU AdamW")
         if train.moe_flex_dispatcher not in (None, "ncclep", "deepep", "hybridep"):
             raise ValueError("moe_flex_dispatcher must be ncclep, deepep or hybridep")
         if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2):

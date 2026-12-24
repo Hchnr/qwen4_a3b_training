@@ -175,6 +175,11 @@ def main() -> None:
             from qwen_sft.megatron.optimizer import cpu_offload_copy_bounds
 
             optimizer_boundaries = cpu_offload_copy_bounds()
+        host_engram = nullcontext()
+        if settings.train.host_engram:
+            from qwen_sft.megatron.host_engram_training import host_engram_training
+
+            host_engram = host_engram_training()
         try:
             loss_reports = []
             batch_check = None
@@ -191,7 +196,7 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval,
             )
-            with compiler_boundaries, hyper_connections, optimizer_boundaries:
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()

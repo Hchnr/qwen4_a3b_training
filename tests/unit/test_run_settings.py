@@ -56,6 +56,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
+    del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
@@ -207,6 +208,17 @@ def test_qwen4_fused_wgrad_requires_native_ddp_gradient_buffers():
     assert fused.fingerprint != tensor.fingerprint
     with pytest.raises(ValueError, match="native DDP gradient buffers"):
         replace(sharded, train=replace(sharded.train, fused_wgrad=True)).validate()
+
+
+def test_qwen4_host_engram_keeps_one_optimizer_owner_per_expert_shard():
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    host = replace(preset, train=replace(preset.train, host_engram=True))
+    host.validate()
+    assert host.ordinary_dp_size(8) == 4
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        host.ordinary_dp_size(16)
+    with pytest.raises(ValueError, match="CPU AdamW"):
+        replace(host, train=replace(host.train, optimizer_cpu_offload=False)).validate()
 
 
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])

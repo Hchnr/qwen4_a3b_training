@@ -60,6 +60,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         from .ep_ngram import enable_full_sft
 
         model.pre_wrap_hooks.append(partial(enable_full_sft, fused_wgrad=settings.train.fused_wgrad))
+        if settings.train.host_engram:
+            from .host_engram import enable_host_engram
+
+            model.pre_wrap_hooks.append(enable_host_engram)
     else:
         model.pre_wrap_hooks.append(keep_last_block)
     # The pinned Qwen4 builder constructs EP row shards in the frozen layout.
