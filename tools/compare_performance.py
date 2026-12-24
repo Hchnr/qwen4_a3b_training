@@ -43,10 +43,11 @@ _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker
                   "sequence_length", "supervised_tokens", "vision_tokens")
 _PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
-_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
-    "compile", "activation_recompute", "decoder_recompute_layers", "supervised_output", "moe_ncclep",
-    "overlap_expert_wgrad", "packed_gdn_metadata", "optimizer_offload_fraction", "overlap_cpu_optimizer_d2h_h2d",
+    "compile", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
+    "supervised_output", "moe_ncclep", "overlap_expert_wgrad", "packed_gdn_metadata",
+    "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
 })
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),

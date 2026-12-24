@@ -165,6 +165,11 @@ def main() -> None:
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_qwen38,
             )
+        hyper_connections = nullcontext()
+        if settings.train.compile_hyper_connections:
+            from qwen_sft.megatron.hyper_connections import compiled_hyper_connections
+
+            hyper_connections = compiled_hyper_connections()
         optimizer_boundaries = nullcontext()
         if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:
             from qwen_sft.megatron.optimizer import cpu_offload_copy_bounds
@@ -186,7 +191,7 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval,
             )
-            with compiler_boundaries, optimizer_boundaries:
+            with compiler_boundaries, hyper_connections, optimizer_boundaries:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()

@@ -18,11 +18,13 @@ def action_vl_forward_step(
     input_ids = batch.input_ids.to(device)
     labels = batch.labels.to(device)
     loss_mask = batch.loss_mask.to(device)
-    packed_kwargs = {}
+    model_kwargs = {}
+    if batch.position_ids is not None:
+        model_kwargs["position_ids"] = batch.position_ids.to(device, non_blocking=True)
     if batch.segment_lengths:
         from .packing import action58_packed_seq_params
 
-        packed_kwargs["packed_seq_params"] = action58_packed_seq_params(
+        model_kwargs["packed_seq_params"] = action58_packed_seq_params(
             input_ids, batch.segment_lengths, retain_host_offsets=packed_gdn_metadata,
         )
     if supervised_output_tp is not None:
@@ -30,7 +32,7 @@ def action_vl_forward_step(
 
         if not batch.segment_lengths:
             raise ValueError("Supervised output requires a packed Action58 batch")
-        packed_kwargs["packed_seq_params"].supervised_output = prepare_supervised_output(
+        model_kwargs["packed_seq_params"].supervised_output = prepare_supervised_output(
             batch.loss_mask, tp_size=supervised_output_tp, device=device,
         )
     output = model(
@@ -38,7 +40,7 @@ def action_vl_forward_step(
         labels=labels,
         pixel_values=batch.pixel_values.to(device=device, dtype=torch.bfloat16),
         image_grid_thw=batch.image_grid_thw.to(device),
-        **packed_kwargs,
+        **model_kwargs,
     )
     if output.shape != labels.shape:
         raise RuntimeError("Expected one native cross-entropy value per shifted token")

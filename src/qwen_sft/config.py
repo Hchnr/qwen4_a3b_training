@@ -25,6 +25,7 @@ class DataSettings:
     prefetch_limit: int = 0
     max_candidate_skips: int = 0
     tp_batch_broadcast: bool = False
+    precompute_mrope: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,8 +98,10 @@ class TrainingSettings:
     router_metrics_interval: int = 0
     activation_recompute: bool = False
     compile: bool = False
+    compile_hyper_connections: bool = False
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
+    optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
     moe_ncclep: bool = False
@@ -121,6 +124,7 @@ class RunSettings:
         settings = asdict(self)
         # Transport does not change the samples, cursor, or loss seen by the model.
         del settings["data"]["tp_batch_broadcast"]
+        del settings["data"]["precompute_mrope"]
         if self.parallel.megatron_fsdp_version == 2:
             del settings["parallel"]["megatron_fsdp_version"]
         if not self.parallel.torch_fsdp2:
@@ -130,6 +134,10 @@ class RunSettings:
             del settings["sft"]["pack_token_budget"]
         if not self.train.te_fused_cross_entropy:
             del settings["train"]["te_fused_cross_entropy"]
+        if not self.train.compile_hyper_connections:
+            del settings["train"]["compile_hyper_connections"]
+        if self.train.optimizer_release_cache:
+            del settings["train"]["optimizer_release_cache"]
         if not self.train.supervised_output:
             del settings["train"]["supervised_output"]
         if not self.train.moe_ncclep:
@@ -182,6 +190,10 @@ class RunSettings:
             raise ValueError("Threaded prefetch requires both physical_workers and prefetch_limit")
         if type(data.tp_batch_broadcast) is not bool:
             raise ValueError("tp_batch_broadcast must be a boolean")
+        if type(data.precompute_mrope) is not bool:
+            raise ValueError("precompute_mrope must be a boolean")
+        if data.precompute_mrope and (model.is_qwen38 or not sft.packing):
+            raise ValueError("precompute_mrope requires packed Qwen4 training")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
                 or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):
@@ -222,6 +234,12 @@ class RunSettings:
             raise ValueError("Native Torch FSDP2 requires Qwen3.8, TP=1 and Megatron FSDP disabled")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if type(train.compile_hyper_connections) is not bool:
+            raise ValueError("compile_hyper_connections must be a boolean")
+        if train.compile_hyper_connections and (model.is_qwen38 or not sft.fixed_length_padding):
+            raise ValueError("compile_hyper_connections requires fixed-length Qwen4 training")
+        if type(train.optimizer_release_cache) is not bool:
+            raise ValueError("optimizer_release_cache must be a boolean")
         fraction = train.optimizer_offload_fraction
         if type(fraction) not in (float, int) or not 0 < fraction <= 1:
             raise ValueError("optimizer_offload_fraction must be greater than zero and at most one")
