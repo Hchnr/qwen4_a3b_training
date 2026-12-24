@@ -181,6 +181,15 @@ def test_qwen4_perf_preset_keeps_the_long_pack_workload_and_optimizer():
     )
 
 
+def test_qwen4_hybridep_49k_preset_scales_input_prefetch_with_gradient_accumulation():
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_hybridep_49k.toml")
+    assert (preset.parallel.tp, preset.parallel.ep) == (2, 8)
+    assert preset.gradient_accumulation(preset.ordinary_dp_size(8)) == 8
+    assert preset.sft.fixed_length_padding and preset.sft.sequence_length == 49152
+    assert (preset.data.physical_workers, preset.data.prefetch_limit) == (12, 256)
+    assert preset.train.moe_flex_dispatcher == "hybridep" and preset.train.host_engram
+
+
 def test_qwen4_supervised_output_requires_packing():
     preset = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
     compact = replace(preset, train=replace(preset.train, supervised_output=True))
