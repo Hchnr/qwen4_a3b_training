@@ -161,13 +161,14 @@ def test_qwen4_optimizations_compare_identical_microbatches(tmp_path):
     alternative[1]["settings"]["parallel"].update(megatron_fsdp_version=2, torch_fsdp2=False)
     alternative[1]["settings"]["train"].update(
         moe_ncclep=True, supervised_output=True, optimizer_offload_fraction=0.90,
-        optimizer_release_cache=True,
+        optimizer_release_cache=True, host_engram=True,
     )
     result = _compare_inputs(baseline, alternative)
     assert result["same_workload"] and result["steady_supervised_speedup"] == 2
     assert result["prefetch_setting_differences"] == ["settings.data.tp_batch_broadcast"]
     assert result["performance_setting_differences"] == [
-        "settings.train.moe_ncclep", "settings.train.optimizer_offload_fraction", "settings.train.supervised_output",
+        "settings.train.host_engram", "settings.train.moe_ncclep",
+        "settings.train.optimizer_offload_fraction", "settings.train.supervised_output",
     ]
 
 

@@ -46,7 +46,7 @@ _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
 _PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "compile", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
-    "supervised_output", "fused_wgrad", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
+    "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
     "packed_gdn_metadata", "fused_gdn_input",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
 })
@@ -59,7 +59,8 @@ _LEGACY_DEFAULTS = {
     "data": {"tp_batch_broadcast": False, "precompute_mrope": False},
     "train": {
         "compile_hyper_connections": False, "decoder_recompute_layers": None,
-        "supervised_output": False, "fused_wgrad": False, "moe_ncclep": False, "moe_flex_dispatcher": None,
+        "supervised_output": False, "fused_wgrad": False, "host_engram": False,
+        "moe_ncclep": False, "moe_flex_dispatcher": None,
         "overlap_expert_wgrad": False, "packed_gdn_metadata": False, "fused_gdn_input": False,
         "optimizer_offload_fraction": 1.0, "optimizer_release_cache": True,
     },
