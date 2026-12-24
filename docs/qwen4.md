@@ -97,6 +97,8 @@ PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-no
 
 [16 卡对照配置](../configs/run/qwen4_16gpu_zero3_ep8_world_engram.toml) 使用两节点各八卡、节点内 EP8、专家 EDP2 和普通 DP16 ZeRO-3，固定包长 24,576，每次更新处理 128 个包。每个节点用 `torchrun --nnodes=2 --nproc-per-node=8 -m qwen_sft.train` 启动，设置相同的 rendezvous 地址和各自的节点编号，并使用共享的 Bridge 初始权重和输出目录。断点恢复沿用原配置和 rank 布局。
 
+[16 卡 PyTorch HSDP 性能配置](../configs/run/qwen4_16gpu_torch_fsdp2_hsdp_12k.toml) 使用固定 12,288 token packing、节点内 EP8、普通权重节点内分片、40 层专家权重跨微批驻留、静态编译和 GPU fused AdamW BF16 动量。对应测试环境为 PyTorch 2.16 和针对该版本重建的 Transformer Engine、HybridEP 扩展。使用相同的双节点启动参数。
+
 ## 历史八卡对照
 
 `configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持末层解冻范围。
