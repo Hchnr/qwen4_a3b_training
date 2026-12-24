@@ -269,6 +269,7 @@ def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():
     )
     compiled.validate()
     assert compiled.ordinary_dp_size(16) == 16
+    replace(compiled, train=replace(compiled.train, overlap_shared_expert=True)).validate()
     with pytest.raises(ValueError, match="fixed-length compile"):
         replace(compiled, train=replace(compiled.train, compile=False)).validate()
     with pytest.raises(ValueError, match="native optimizer shards"):

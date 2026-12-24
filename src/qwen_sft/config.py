@@ -311,10 +311,8 @@ class RunSettings:
             raise ValueError("HybridEP requires fixed-length Action58 batches")
         if type(train.overlap_shared_expert) is not bool:
             raise ValueError("overlap_shared_expert must be a boolean")
-        if train.overlap_shared_expert and (
-            model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp or parallel.torch_fsdp2
-        ):
-            raise ValueError("Shared-expert overlap requires Qwen4 expert parallelism with native DDP")
+        if train.overlap_shared_expert and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
+            raise ValueError("Shared-expert overlap requires Qwen4 expert parallelism with DDP or Torch FSDP2")
         if type(train.overlap_expert_wgrad) is not bool:
             raise ValueError("overlap_expert_wgrad must be a boolean")
         if train.overlap_expert_wgrad and (
