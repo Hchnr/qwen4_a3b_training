@@ -111,6 +111,7 @@ class TrainingSettings:
     packed_gdn_metadata: bool = False
     fused_gdn_input: bool = False
     decoder_recompute_layers: int | None = None
+    decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
 
 
@@ -157,6 +158,8 @@ class RunSettings:
             del settings["train"]["fused_gdn_input"]
         if self.train.decoder_recompute_layers is None:
             del settings["train"]["decoder_recompute_layers"]
+        if self.train.decoder_recompute_group_size is None:
+            del settings["train"]["decoder_recompute_group_size"]
         if not self.train.overlap_cpu_optimizer_d2h_h2d:
             del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
         if self.train.optimizer_offload_fraction == 1.0:
@@ -303,6 +306,14 @@ class RunSettings:
             type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_qwen38
         ):
             raise ValueError("decoder_recompute_layers requires Qwen4 activation recomputation and 0 to 40 layers")
+        group_size = train.decoder_recompute_group_size
+        if group_size is not None and (
+            type(group_size) is not int or not 1 <= group_size <= 40 or not train.activation_recompute
+            or model.is_qwen38 or layers is not None
+        ):
+            raise ValueError(
+                "decoder_recompute_group_size requires full Qwen4 decoder recomputation and 1 to 40 layers per group"
+            )
         if parallel.megatron_fsdp:
             if parallel.megatron_fsdp_version == 1:
                 if not model.is_qwen38 or parallel.tp not in (2, 4):

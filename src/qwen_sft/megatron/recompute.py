@@ -3,7 +3,7 @@
 from copy import copy
 
 
-def enable_activation_recompute(models, *, decoder_layers=None):
+def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_size=None):
     """Replay vision blocks and the selected number of decoder blocks during backward."""
     model, = models
     language = model.language_model.decoder
@@ -29,4 +29,6 @@ def enable_activation_recompute(models, *, decoder_layers=None):
     elif decoder_layers is not None:
         language.config.recompute_method = "block"
         language.config.recompute_num_layers = decoder_layers
+    elif decoder_group_size is not None:
+        language.config.recompute_num_layers = decoder_group_size
     return models

@@ -78,6 +78,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
 
         model.pre_wrap_hooks.append(partial(
             enable_activation_recompute, decoder_layers=settings.train.decoder_recompute_layers,
+            decoder_group_size=settings.train.decoder_recompute_group_size,
         ))
     if settings.sft.packing:
         from .qsa import enable_action58_packed_qsa

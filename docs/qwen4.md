@@ -181,6 +181,8 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
 
 `overlap_expert_wgrad = true` 在普通 TP + EP 上让专家权重梯度计算与反向分发重叠。确认显存余量后，可以用 `decoder_recompute_layers` 逐步减少重计算层数。该配置重计算前 N 个语言层，视觉塔继续逐层重计算。
 
+全语言层重计算时，可以用 `decoder_recompute_group_size = 2` 每两个语言层保存一个检查点。这样能减少跨前向保留的激活，同时增加单组反向重计算期间的临时显存。视觉塔继续逐层重计算。该设置与 `decoder_recompute_layers` 互斥。
+
 `[data].precompute_mrope` 在批次上卡前生成分段的视觉和文本位置。`[train].fused_wgrad` 在普通 TP + EP 上用 Apex 将权重梯度直接累加到 FP32 主梯度缓冲。`[train].compile_hyper_connections` 在固定包长下单独编译 Qwen4 残差流读取。三项都可单独测试，性能结果以训练步和数值对照为准。
 
 `[train].fused_gdn_input` 使用 Megatron 的 GDN 输入融合，需要与训练 Torch 和 CUDA 匹配的 `causal-conv1d` 1.6 系列构建。
