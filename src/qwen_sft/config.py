@@ -261,10 +261,12 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
-        if train.moe_flex_dispatcher not in (None, "ncclep", "deepep"):
-            raise ValueError("moe_flex_dispatcher must be ncclep or deepep")
+        if train.moe_flex_dispatcher not in (None, "ncclep", "deepep", "hybridep"):
+            raise ValueError("moe_flex_dispatcher must be ncclep, deepep or hybridep")
         if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2):
             raise ValueError("moe_flex_dispatcher requires Qwen4 expert parallelism")
+        if train.moe_flex_dispatcher == "hybridep" and not sft.fixed_length_padding:
+            raise ValueError("HybridEP requires fixed-length Action58 batches")
         if type(train.overlap_expert_wgrad) is not bool:
             raise ValueError("overlap_expert_wgrad must be a boolean")
         if train.overlap_expert_wgrad and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):

@@ -136,7 +136,7 @@ def build_recipe(
     transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
     backend = settings.train.moe_flex_dispatcher
     if backend is not None:
-        from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_TE_EP
+        from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP, HAVE_TE_EP
 
         if backend == "ncclep":
             import transformer_engine_torch
@@ -146,6 +146,16 @@ def build_recipe(
             from transformer_engine.pytorch.ep import _check_nccl_runtime_version
 
             _check_nccl_runtime_version()
+        elif backend == "hybridep":
+            from megatron.core.transformer.moe.token_dispatcher import HYBRIDEP_TOKEN_ALIGNMENT
+
+            if not HAVE_HYBRIDEP:
+                raise RuntimeError("HybridEP expert dispatch requires the native HybridEP extension")
+            if settings.sft.sequence_length // settings.parallel.tp % HYBRIDEP_TOKEN_ALIGNMENT:
+                raise ValueError("The local packed sequence length is not aligned for HybridEP")
+            transformer.moe_hybridep_routing_map_mode = "bool"
+            transformer.moe_permute_fusion_into_hybridep = True
+            transformer.moe_permute_fusion = False
         elif not HAVE_DEEP_EP:
             raise RuntimeError("DeepEP expert dispatch requires the native DeepEP v1 extension")
         transformer.moe_token_dispatcher_type = "flex"

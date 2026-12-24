@@ -187,7 +187,7 @@ def test_qwen4_supervised_output_requires_packing():
         replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
 
 
-@pytest.mark.parametrize("backend", ["ncclep", "deepep"])
+@pytest.mark.parametrize("backend", ["ncclep", "deepep", "hybridep"])
 def test_qwen4_flex_requires_expert_parallelism(backend):
     preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
     flex = replace(preset, train=replace(preset.train, moe_flex_dispatcher=backend))
