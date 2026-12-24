@@ -67,6 +67,13 @@ def test_grouped_tensor_is_opt_in_for_qwen4_moe():
             replace(settings, train=replace(settings.train, moe_use_grouped_tensor=flag)).validate()
 
 
+def test_qwen4_grouped_ga32_only_changes_global_batch_size():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml")
+    larger = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga32_hc_grouped.toml")
+    assert larger.gradient_accumulation(16) == 32
+    assert larger.fingerprint == replace(base, train=replace(base.train, global_batch_size=512)).fingerprint
+
+
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
     local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
