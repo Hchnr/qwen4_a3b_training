@@ -1,5 +1,7 @@
 """Keep the EP-owned Engram parameters on CPU while using native optimizer scheduling."""
 
+from weakref import ref
+
 import torch
 import torch.distributed as dist
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
@@ -9,12 +11,10 @@ from megatron.core.optimizer.optimizer import MegatronOptimizer
 def clip_host_engram_gradients(native_clip, parameters, max_norm, total_norm, use_decoupled_grad=False):
     """Apply native clipping's coefficient to the isolated host child."""
     params = [parameters] if isinstance(parameters, torch.Tensor) else parameters
-    if len(params) != 1 or not getattr(params[0], "_qwen_sft_host_engram", False):
+    owner_ref = getattr(params[0], "_qwen_sft_host_engram", None) if len(params) == 1 else None
+    if owner_ref is None:
         return native_clip(parameters, max_norm, total_norm, use_decoupled_grad)
 
-    gradient = params[0].grad
-    if gradient is None:
-        return
     if isinstance(total_norm, torch.Tensor):
         # Use the same division and single FP32 rounding as Megatron clips GPU shards with.
         numerator = torch.full_like(total_norm, max_norm) if total_norm.dtype == torch.float64 else max_norm
@@ -22,7 +22,7 @@ def clip_host_engram_gradients(native_clip, parameters, max_norm, total_norm, us
     else:
         coefficient = min(max_norm / (total_norm + 1.0e-6), 1.0)
     if coefficient != 1.0:
-        gradient.mul_(coefficient)
+        owner_ref().scale_gradients(coefficient)
 
 
 class HostEngramOptimizer(MegatronOptimizer):
@@ -68,7 +68,7 @@ class HostEngramOptimizer(MegatronOptimizer):
         self._reduction_device = torch.device(reduction_device)
         self._loss_scale = torch.ones(1, device=self._reduction_device, dtype=torch.float32)
         self._global_norm = None
-        master._qwen_sft_host_engram = True
+        master._qwen_sft_host_engram = ref(owner)
 
     def get_loss_scale(self):
         return self._loss_scale
@@ -76,14 +76,13 @@ class HostEngramOptimizer(MegatronOptimizer):
     @torch.no_grad()
     def zero_grad(self, set_to_none=True):
         # Even an owner that received no routes must advance dense AdamW history.
-        self.owner.gradient.zero_()
+        self.owner.clear_gradients()
         self.owner.master.grad = self.owner.gradient
         self._global_norm = None
 
     @torch.no_grad()
     def prepare_grads(self):
-        gradient = self.owner.gradient
-        norm_squared = torch.linalg.vector_norm(gradient).square().to(self._reduction_device)
+        norm_squared = torch.linalg.vector_norm(self.owner.touched_gradient()).square().to(self._reduction_device)
         if self.grad_stats_parallel_group is not None:
             dist.all_reduce(norm_squared, group=self.grad_stats_parallel_group)
         self._global_norm = norm_squared.sqrt_()
@@ -100,8 +99,9 @@ class HostEngramOptimizer(MegatronOptimizer):
 
     @torch.no_grad()
     def count_zeros(self):
-        gradient = self.owner.gradient
-        count = (gradient.numel() - torch.count_nonzero(gradient)).to(self._reduction_device)
+        count = (self.owner.gradient.numel() - torch.count_nonzero(self.owner.touched_gradient())).to(
+            self._reduction_device
+        )
         if self.grad_stats_parallel_group is not None:
             dist.all_reduce(count, group=self.grad_stats_parallel_group)
         return count.item()

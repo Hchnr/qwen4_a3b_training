@@ -15,9 +15,40 @@ class HostEngramOwner:
         self.checkpoint_weight = weight.detach().cpu()
         self.master = torch.nn.Parameter(self.checkpoint_weight.float())
         self.gradient = torch.zeros_like(self.master)
+        self._gradient_rows = []
 
     def lookup(self, row_ids):
         return _LookupHostRows.apply(row_ids, self.master, self)
+
+    @torch.no_grad()
+    def accumulate_row_gradients(self, rows, gradient):
+        """Add the compact BF16 reduction of one microbatch to its FP32 owner rows."""
+        if rows.numel():
+            self.gradient.index_add_(0, rows, gradient.float())
+            self._gradient_rows.append(rows)
+
+    def _touched_rows(self):
+        if not self._gradient_rows:
+            return torch.empty(0, dtype=torch.int64, device="cpu")
+        if len(self._gradient_rows) > 1:
+            self._gradient_rows = [torch.cat(self._gradient_rows).unique(sorted=True)]
+        return self._gradient_rows[0]
+
+    def touched_gradient(self):
+        return self.gradient.index_select(0, self._touched_rows())
+
+    @torch.no_grad()
+    def scale_gradients(self, scaling):
+        if self._gradient_rows:
+            rows = self._touched_rows()
+            scaled = self.gradient.index_select(0, rows).mul_(float(scaling))
+            self.gradient.index_copy_(0, rows, scaled)
+
+    @torch.no_grad()
+    def clear_gradients(self):
+        if self._gradient_rows:
+            self.gradient.index_fill_(0, self._touched_rows(), 0.0)
+            self._gradient_rows.clear()
 
     @torch.no_grad()
     def refresh_checkpoint_weight(self):
@@ -50,7 +81,7 @@ class _LookupHostRows(torch.autograd.Function):
             compact_grad = torch.ops.aten.embedding_dense_backward(
                 grad_output, compact_ids, owner_rows.numel(), -1, False,
             )
-            ctx.owner.gradient.index_add_(0, owner_rows, compact_grad.cpu().float())
+            ctx.owner.accumulate_row_gradients(owner_rows, compact_grad.cpu())
         return None, None, None
 
 
