@@ -67,11 +67,12 @@ def test_grouped_tensor_is_opt_in_for_qwen4_moe():
             replace(settings, train=replace(settings.train, moe_use_grouped_tensor=flag)).validate()
 
 
-def test_qwen4_grouped_ga32_only_changes_global_batch_size():
+@pytest.mark.parametrize("ga", [32, 64])
+def test_qwen4_grouped_accumulation_only_changes_global_batch_size(ga):
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml")
-    larger = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga32_hc_grouped.toml")
-    assert larger.gradient_accumulation(16) == 32
-    assert larger.fingerprint == replace(base, train=replace(base.train, global_batch_size=512)).fingerprint
+    larger = load_run_settings(RUN_CONFIGS / f"qwen4_16gpu_torch_fsdp2_hsdp_12k_ga{ga}_hc_grouped.toml")
+    assert larger.gradient_accumulation(16) == ga
+    assert larger.fingerprint == replace(base, train=replace(base.train, global_batch_size=16 * ga)).fingerprint
 
 
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
