@@ -89,6 +89,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
                 retain_expert_layers=settings.train.torch_fsdp2_retain_expert_layers,
                 accumulate_expert_gradients=settings.train.torch_fsdp2_accumulate_expert_gradients,
+                forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
             ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         if settings.model.ple_embedding_sharding == "world":
@@ -181,8 +182,15 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_expe
     module.register_forward_pre_hook(set_sync)
 
 
+def _torch_fsdp2_prefetch_decoder(layers):
+    for layer, next_layer in zip(layers[:-1], layers[1:], strict=True):
+        layer.set_modules_to_forward_prefetch([next_layer])
+
+
 @contextmanager
-def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers, accumulate_expert_gradients=False):
+def _torch_fsdp2_expert_meshes(
+    *, hybrid_shard, retain_expert_layers, accumulate_expert_gradients=False, forward_prefetch=False,
+):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -202,8 +210,9 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers, accumulate
         expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
         engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
         retained = set()
-        if retain_expert_layers:
+        if retain_expert_layers or forward_prefetch:
             layers = unwrap_model(module).language_model.decoder.layers
+        if retain_expert_layers:
             retained = {layer.mlp.experts for layer in layers[-retain_expert_layers:]}
         # Wrap these children before dense parent layers so FSDP does not
         # gather the weights of different EP or Engram owners together.
@@ -212,21 +221,23 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers, accumulate
                 shard_owner(child, expert_mesh, reshard=child not in retained)
             elif isinstance(child, FrozenEPNgramEmbedding):
                 shard_owner(child, engram_mesh, reshard=False)
-        if not hybrid_shard:
+        if hybrid_shard:
+            dense_mesh = _torch_fsdp2_node_mesh(parallel_state)
+            fully_shard = native.fully_shard
+
+            def shard_dense(child, **shard_kwargs):
+                return fully_shard(child, **{**shard_kwargs, "mesh": dense_mesh})
+
+            with patch.object(native, "fully_shard", shard_dense):
+                init(wrapper, config, ddp_config, module, *args, **kwargs)
+        else:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
-            if accumulate_expert_gradients:
-                _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_experts=retained)
-            return
-
-        dense_mesh = _torch_fsdp2_node_mesh(parallel_state)
-        fully_shard = native.fully_shard
-
-        def shard_dense(child, **shard_kwargs):
-            return fully_shard(child, **{**shard_kwargs, "mesh": dense_mesh})
-
-        with patch.object(native, "fully_shard", shard_dense):
-            init(wrapper, config, ddp_config, module, *args, **kwargs)
-        _torch_fsdp2_delay_global_reduce(module, resident_experts=retained if accumulate_expert_gradients else ())
+        if forward_prefetch:
+            _torch_fsdp2_prefetch_decoder(layers)
+        if hybrid_shard or accumulate_expert_gradients:
+            _torch_fsdp2_delay_global_reduce(
+                module, hybrid_shard=hybrid_shard, resident_experts=retained if accumulate_expert_gradients else (),
+            )
 
     with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_expert_meshes):
         yield

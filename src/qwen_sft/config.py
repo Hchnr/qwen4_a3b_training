@@ -120,6 +120,7 @@ class TrainingSettings:
     torch_fsdp2_retain_expert_layers: int = 0
     torch_fsdp2_accumulate_expert_gradients: bool = False
     torch_fsdp2_bf16_adam_moments: bool = False
+    torch_fsdp2_forward_prefetch: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_accumulate_expert_gradients"]
         if not self.train.torch_fsdp2_bf16_adam_moments:
             del settings["train"]["torch_fsdp2_bf16_adam_moments"]
+        if not self.train.torch_fsdp2_forward_prefetch:
+            del settings["train"]["torch_fsdp2_forward_prefetch"]
         if self.train.optimizer_offload_fraction == 1.0:
             del settings["train"]["optimizer_offload_fraction"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
@@ -363,6 +366,9 @@ class RunSettings:
         bf16_moments = train.torch_fsdp2_bf16_adam_moments
         if type(bf16_moments) is not bool or (bf16_moments and (not parallel.torch_fsdp2 or model.is_qwen38)):
             raise ValueError("BF16 Adam moments require Qwen4 Torch FSDP2 with GPU optimizer shards")
+        forward_prefetch = train.torch_fsdp2_forward_prefetch
+        if type(forward_prefetch) is not bool or (forward_prefetch and (not parallel.torch_fsdp2 or model.is_qwen38)):
+            raise ValueError("Decoder forward prefetch requires Qwen4 Torch FSDP2")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers
