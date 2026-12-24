@@ -36,6 +36,9 @@ class _EmbeddingIntoMainGrad(torch.autograd.Function):
 
 
 def _embed_owner_rows(embedding, row_ids):
+    owner = getattr(embedding, "_host_engram_owner", None)
+    if owner is not None:
+        return owner.lookup(row_ids)
     weight = embedding.weight
     # Match the pinned VocabParallelEmbedding contract for native DDP buffers.
     if (
