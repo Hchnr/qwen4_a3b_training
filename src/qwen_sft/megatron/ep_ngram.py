@@ -66,18 +66,14 @@ def trainable_lookup(self, row_ids):
             observe_rows(rows)
         return _embed_owner_rows(self, row_ids)
 
-    inverse = None
-    if getattr(self, "_qwen_sft_deduplicate_requests", False):
-        rows, inverse = rows.unique(sorted=True, return_inverse=True)
-
-    # Hashing upstream produces valid global row IDs on the lookup device.
-    owners = torch.div(rows, self.local_num_embeddings, rounding_mode="floor")
-    order = owners.argsort(stable=True)
-    requests = rows[order] - owners[order] * self.local_num_embeddings
-    send_counts = torch.bincount(owners, minlength=self.ep_size)
-    receive_counts = torch.empty_like(send_counts)
-    dist.all_to_all_single(receive_counts, send_counts, group=self.ep_group)
-    send_splits, receive_splits = torch.stack((send_counts, receive_counts)).tolist()
+    prefetched = getattr(self, "_qwen_sft_prefetched_lookup", None)
+    if prefetched is None:
+        plan = _prepare_lookup(self, rows, asynchronous=False)
+    else:
+        expected_ids, plan = prefetched
+        if expected_ids is not row_ids:
+            raise RuntimeError("Engram lookup IDs changed after count prefetch")
+    requests, order, inverse, send_splits, receive_splits = plan.finish()
 
     local_rows = requests.new_empty(sum(receive_splits))
     dist.all_to_all_single(local_rows, requests, receive_splits, send_splits, group=self.ep_group)
@@ -85,13 +81,87 @@ def trainable_lookup(self, row_ids):
         observe_rows(local_rows)
     local_values = _embed_owner_rows(self, local_rows)
     returned = all_to_all_single(
-        local_values.new_empty((rows.numel(), self.embedding_dim)),
+        local_values.new_empty((requests.numel(), self.embedding_dim)),
         local_values, send_splits, receive_splits, group=self.ep_group,
     )
     returned = torch.empty_like(returned).index_copy(0, order, returned)
     if inverse is not None:
         returned = returned.index_select(0, inverse)
     return returned.view(*row_ids.shape, self.embedding_dim)
+
+
+class _LookupPlan:
+    def __init__(self, requests, order, inverse, send_counts, receive_counts, work):
+        self.requests = requests
+        self.order = order
+        self.inverse = inverse
+        self.counts = (send_counts, receive_counts)
+        self.work = work
+        self.splits = None
+
+    def finish(self):
+        if self.splits is None:
+            if self.work is not None:
+                self.work.wait()
+                self.work = None
+            self.splits = torch.stack(self.counts).tolist()
+        return self.requests, self.order, self.inverse, *self.splits
+
+
+def _prepare_lookup(embedding, rows, *, asynchronous):
+    inverse = None
+    if getattr(embedding, "_qwen_sft_deduplicate_requests", False):
+        rows, inverse = rows.unique(sorted=True, return_inverse=True)
+    # Hashing upstream produces valid global row IDs on the lookup device.
+    owners = torch.div(rows, embedding.local_num_embeddings, rounding_mode="floor")
+    order = owners.argsort(stable=True)
+    requests = rows[order] - owners[order] * embedding.local_num_embeddings
+    send_counts = torch.bincount(owners, minlength=embedding.ep_size)
+    receive_counts = torch.empty_like(send_counts)
+    work = dist.all_to_all_single(
+        receive_counts, send_counts, group=embedding.ep_group, async_op=asynchronous,
+    )
+    return _LookupPlan(requests, order, inverse, send_counts, receive_counts, work)
+
+
+def prefetch_engram_counts(models):
+    """Start WORLD Engram counts before the vision encoder on fixed TP1/CP1 packs."""
+    model, = models
+    ple, = (
+        layer.per_layer_embedding for layer in model.language_model.decoder.layers
+        if layer.per_layer_embedding is not None
+    )
+    embedding = ple.ple_embedding.ngram_embedding
+    prepare = ple.prepare
+    pending_inputs = None
+
+    def prepare_once(token_ids, cu_seqlens=None, cp_group=None):
+        if pending_inputs is None:
+            raise RuntimeError("VL forward did not start the Engram count prefetch")
+        expected_ids, expected_boundaries = pending_inputs
+        if token_ids is not expected_ids or cu_seqlens is not expected_boundaries:
+            raise RuntimeError("Language input changed after Engram count prefetch")
+
+    @torch.no_grad()
+    def prefetch(_module, args, kwargs):
+        nonlocal pending_inputs
+        packed = kwargs["packed_seq_params"]
+        if packed.qkv_format != "thd":
+            raise ValueError("Engram count prefetch requires packed THD inputs")
+        boundaries = packed.cu_seqlens_q_padded
+        if boundaries is None:
+            boundaries = packed.cu_seqlens_q
+        token_ids = args[0] if args else kwargs["input_ids"]
+        prepare(token_ids, boundaries)
+        pending_inputs = (token_ids, boundaries)
+        row_ids = ple._ngram_ids
+        embedding._qwen_sft_prefetched_lookup = (
+            row_ids, _prepare_lookup(embedding, row_ids.reshape(-1), asynchronous=True),
+        )
+
+    ple.prepare = torch.compiler.disable(prepare_once)
+    model.register_forward_pre_hook(prefetch, with_kwargs=True)
+    return models
 
 
 @contextmanager

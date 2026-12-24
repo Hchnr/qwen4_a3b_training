@@ -121,6 +121,7 @@ class TrainingSettings:
     torch_fsdp2_accumulate_expert_gradients: bool = False
     torch_fsdp2_bf16_adam_moments: bool = False
     torch_fsdp2_forward_prefetch: bool = False
+    torch_fsdp2_engram_count_prefetch: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_bf16_adam_moments"]
         if not self.train.torch_fsdp2_forward_prefetch:
             del settings["train"]["torch_fsdp2_forward_prefetch"]
+        if not self.train.torch_fsdp2_engram_count_prefetch:
+            del settings["train"]["torch_fsdp2_engram_count_prefetch"]
         if self.train.optimizer_offload_fraction == 1.0:
             del settings["train"]["optimizer_offload_fraction"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
@@ -370,6 +373,11 @@ class RunSettings:
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and (not parallel.torch_fsdp2 or model.is_qwen38)):
             raise ValueError("Decoder forward prefetch requires Qwen4 Torch FSDP2")
+        engram_prefetch = train.torch_fsdp2_engram_count_prefetch
+        if type(engram_prefetch) is not bool or (engram_prefetch and (
+            not parallel.torch_fsdp2 or model.is_qwen38 or parallel.pp != 1 or parallel.cp != 1 or not sft.packing
+        )):
+            raise ValueError("Engram count prefetch requires packed Qwen4 Torch FSDP2 with PP=CP=1")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers

@@ -50,6 +50,7 @@ _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
     "packed_gdn_metadata", "fused_gdn_input",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
+    "torch_fsdp2_engram_count_prefetch",
 })
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
@@ -64,6 +65,7 @@ _LEGACY_DEFAULTS = {
         "moe_ncclep": False, "moe_flex_dispatcher": None,
         "overlap_expert_wgrad": False, "packed_gdn_metadata": False, "fused_gdn_input": False,
         "optimizer_offload_fraction": 1.0, "optimizer_release_cache": True,
+        "torch_fsdp2_engram_count_prefetch": False,
     },
 }
 

@@ -10,13 +10,15 @@ import pytest
 
 
 @pytest.mark.parametrize("deduplicate", (False, True))
-def test_trainable_ep_lookup_matches_unsharded_embedding(deduplicate):
+@pytest.mark.parametrize("prefetch", (False, True))
+def test_trainable_ep_lookup_matches_unsharded_embedding(deduplicate, prefetch):
     pytest.importorskip("torch")
     subprocess.run([
         sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
         str(Path(__file__).resolve()),
     ], env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
-            "DEDUPLICATE_ENGRAM_REQUESTS": str(int(deduplicate))}, check=True, timeout=90)
+            "DEDUPLICATE_ENGRAM_REQUESTS": str(int(deduplicate)),
+            "PREFETCH_ENGRAM_COUNTS": str(int(prefetch))}, check=True, timeout=90)
 
 
 @pytest.mark.parametrize("ineligible", ("missing_ddp", "zero_out_wgrad", "__fsdp_param__"))
@@ -92,12 +94,13 @@ def _run_distributed():
     import torch
     import torch.distributed as dist
 
-    from qwen_sft.megatron.ep_ngram import trainable_lookup
+    from qwen_sft.megatron.ep_ngram import _prepare_lookup, trainable_lookup
 
     dist.init_process_group("gloo")
     try:
         rank = dist.get_rank()
         deduplicate = os.environ.get("DEDUPLICATE_ENGRAM_REQUESTS") == "1"
+        prefetch = os.environ.get("PREFETCH_ENGRAM_COUNTS") == "1"
         weights = torch.arange(24, dtype=torch.float32).view(8, 3) / 10
         observed_rows = []
         embedding = SimpleNamespace(
@@ -113,8 +116,14 @@ def _run_distributed():
         ]
         reference = weights.clone().requires_grad_()
         for request_by_rank in batches:
-            actual = trainable_lookup(embedding, request_by_rank[rank])
-            torch.testing.assert_close(actual, reference[request_by_rank[rank]])
+            ids = request_by_rank[rank]
+            if prefetch:
+                plan = _prepare_lookup(embedding, ids.reshape(-1), asynchronous=True)
+                embedding._qwen_sft_prefetched_lookup = (ids, plan)
+                with torch.no_grad():
+                    torch.testing.assert_close(trainable_lookup(embedding, ids), reference[ids])
+            actual = trainable_lookup(embedding, ids)
+            torch.testing.assert_close(actual, reference[ids])
             (actual.square().sum() * (rank + 1)).backward()
             sum(reference[ids].square().sum() * (owner + 1)
                 for owner, ids in enumerate(request_by_rank)).backward()

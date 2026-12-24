@@ -60,6 +60,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         from .ep_ngram import enable_full_sft
 
         model.pre_wrap_hooks.append(partial(enable_full_sft, fused_wgrad=settings.train.fused_wgrad))
+        if settings.train.torch_fsdp2_engram_count_prefetch:
+            from .ep_ngram import prefetch_engram_counts
+
+            model.pre_wrap_hooks.append(prefetch_engram_counts)
         if settings.train.host_engram and not settings.parallel.megatron_fsdp:
             from .host_engram import enable_host_engram
 

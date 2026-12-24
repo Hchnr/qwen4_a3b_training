@@ -57,6 +57,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
     del legacy_params["train"]["torch_fsdp2_forward_prefetch"]
+    del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
     del legacy_params["train"]["optimizer_offload_fraction"]
     del legacy_params["train"]["optimizer_release_cache"]
     del legacy_params["train"]["compile_hyper_connections"]
@@ -281,6 +282,9 @@ def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():
     assert not local_compile.train.compile
     assert local_compile.train.compile_hyper_connections
     assert local_compile.ordinary_dp_size(16) == 16
+    prefetch = replace(compiled, train=replace(compiled.train, torch_fsdp2_engram_count_prefetch=True))
+    prefetch.validate()
+    assert prefetch.fingerprint != compiled.fingerprint
     with pytest.raises(ValueError, match="native optimizer shards"):
         replace(compiled, train=replace(compiled.train, optimizer_cpu_offload=True)).validate()
     local_reshard = replace(compiled, train=replace(compiled.train, torch_fsdp2_forward_reshard_size=8))
