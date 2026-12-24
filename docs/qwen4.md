@@ -83,6 +83,8 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 全参长包配方见 [TP2 + EP8](../configs/run/full_sft8_tp_ep_long.toml)、[TP4 + EP8](../configs/run/full_sft8_tp4_ep_long.toml)、[TP8 + EP8](../configs/run/full_sft8_tp8_ep_long.toml) 和 [ZeRO-3 + EP8](../configs/run/full_sft8_megatron_fsdp_ep_long.toml)。
 
+[TP2 性能配方](../configs/run/qwen4_8gpu_perf.toml) 由每个 TP 组的首个 rank 解码、编码和打包，再向组内其他 rank 广播同一个微批。每个 DP rank 的采样顺序和监督 token 保持一致。用历史长包配方作性能对照。
+
 ```bash
 PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
   tools/train_megatron_cpu_merge.py --config configs/run/full_sft8.toml \
