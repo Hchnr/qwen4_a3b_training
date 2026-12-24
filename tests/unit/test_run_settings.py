@@ -277,6 +277,10 @@ def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():
     replace(compiled, train=replace(compiled.train, overlap_shared_expert=True)).validate()
     with pytest.raises(ValueError, match="fixed-length compile"):
         replace(compiled, train=replace(compiled.train, compile=False)).validate()
+    local_compile = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_hc.toml")
+    assert not local_compile.train.compile
+    assert local_compile.train.compile_hyper_connections
+    assert local_compile.ordinary_dp_size(16) == 16
     with pytest.raises(ValueError, match="native optimizer shards"):
         replace(compiled, train=replace(compiled.train, optimizer_cpu_offload=True)).validate()
     local_reshard = replace(compiled, train=replace(compiled.train, torch_fsdp2_forward_reshard_size=8))

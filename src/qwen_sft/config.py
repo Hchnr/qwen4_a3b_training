@@ -277,7 +277,8 @@ class RunSettings:
             raise ValueError("Native Torch FSDP2 requires TP=1 and Megatron FSDP disabled")
         if parallel.torch_fsdp2 and not model.is_qwen38 and (
             model.trainable != "all" or model.ple_embedding_sharding != "world"
-            or parallel.ep < 2 or not sft.fixed_length_padding or not train.compile
+            or parallel.ep < 2 or not sft.fixed_length_padding
+            or not (train.compile or train.compile_hyper_connections)
         ):
             raise ValueError("Qwen4 Torch FSDP2 requires full SFT, WORLD Engram, EP and fixed-length compile")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
