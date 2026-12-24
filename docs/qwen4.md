@@ -91,6 +91,12 @@ PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-no
   --init "$INIT" --out "$OUT/full-sft8"
 ```
 
+## Engram 独立行分片
+
+在全参 BF16、TP1、Megatron FSDP v2 和 CPU AdamW 配置中，设置 `[model].ple_embedding_sharding = "world"` 可将 Engram 连续行均匀分到全局 rank，要求填充后的表行数可被全局 rank 数整除。MoE 的 EP 组只负责专家 token 路由。每个 Engram owner 保有自己的权重和优化器状态，跨 rank 交换请求的行及其梯度。
+
+[16 卡对照配置](../configs/run/qwen4_16gpu_zero3_ep8_world_engram.toml) 使用两节点各八卡、节点内 EP8、专家 EDP2 和普通 DP16 ZeRO-3，固定包长 24,576，每次更新处理 128 个包。每个节点用 `torchrun --nnodes=2 --nproc-per-node=8 -m qwen_sft.train` 启动，设置相同的 rendezvous 地址和各自的节点编号，并使用共享的 Bridge 初始权重和输出目录。断点恢复沿用原配置和 rank 布局。
+
 ## 历史八卡对照
 
 `configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持末层解冻范围。

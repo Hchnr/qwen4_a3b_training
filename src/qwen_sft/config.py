@@ -184,7 +184,8 @@ class RunSettings:
         if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
         if (not self.model.is_qwen38 and parallel.megatron_fsdp
-                and self.train.optimizer_cpu_offload and world_size != expert_grid):
+                and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
+                and world_size != expert_grid):
             raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
         if self.train.host_engram and world_size != expert_grid:
             raise ValueError("Host Engram requires singleton expert data parallel groups")
@@ -225,7 +226,7 @@ class RunSettings:
         if (model.text_only or model.mtp or model.trainable not in {"all", "last_block"}
                 or type(model.freeze_ngram_embeddings) is not bool
                 or model.freeze_ngram_embeddings != (model.trainable == "last_block")
-                or model.ple_embedding_sharding != "ep"
+                or model.ple_embedding_sharding not in ("ep", "world")
                 or model.hf_revision not in PINNED_MODEL_HASHES):
             raise ValueError("Unsupported model variant or revision")
         if (
@@ -271,6 +272,11 @@ class RunSettings:
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
         if type(train.host_engram) is not bool:
             raise ValueError("host_engram must be a boolean")
+        if model.ple_embedding_sharding == "world" and (
+            model.is_qwen38 or model.trainable != "all" or not parallel.megatron_fsdp
+            or parallel.megatron_fsdp_version != 2 or not train.optimizer_cpu_offload or train.host_engram
+        ):
+            raise ValueError("WORLD Engram requires full Qwen4 Megatron FSDP v2 with CPU AdamW and host_engram disabled")
         if train.host_engram and (
             model.is_qwen38 or model.trainable != "all" or parallel.megatron_fsdp or not train.optimizer_cpu_offload
         ):

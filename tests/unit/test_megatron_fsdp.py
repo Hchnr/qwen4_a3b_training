@@ -93,3 +93,59 @@ def test_cpu_adamw_owner_key_is_preserved_on_load_and_selected_on_save(monkeypat
     saved = after.sharded_state_dict({})
     assert {key for key in saved if key.endswith("_owners")} == {save_key}
     assert torch.equal(saved[save_key]["0"]["weight"]["master_param"], initial.float())
+
+
+def _check_world_engram_constructor(rank, address):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+    import torch.distributed as dist
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core import parallel_state
+
+    from qwen_sft.megatron.ep_ngram import world_engram_rows
+
+    dist.init_process_group("gloo", init_method=address, world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        singleton = [dist.new_group([peer]) for peer in range(2)][rank]
+        cfg = SimpleNamespace(expert_tensor_parallel_size=1, use_cpu_initialization=True,
+                              params_dtype=torch.bfloat16, perform_initialization=False)
+
+        def embedding(rows):
+            return FrozenEPNgramEmbedding(cfg, rows, 3, init_method=None,
+                                         ep_group=singleton, expt_dp_group=dist.group.WORLD)
+
+        with patch.object(parallel_state, "get_tensor_model_parallel_group", return_value=singleton):
+            with world_engram_rows():
+                placed = embedding(8)
+                with pytest.raises(ValueError, match="divisible by EP size"):
+                    embedding(7)
+        assert placed.ep_group is dist.group.WORLD and placed.expt_dp_group is singleton
+        assert placed.weight.shape == (4, 3)
+        shard = placed.sharded_state_dict()["weight"]
+        assert shard.global_shape == (8, 3)
+        assert shard.global_offset == (rank * 4, 0)
+        assert shard.replica_id == (0, 0, 0)
+
+        with (
+            patch.object(parallel_state, "get_tensor_model_parallel_group", return_value=dist.group.WORLD),
+            world_engram_rows(),
+            pytest.raises(ValueError, match="singleton tensor-parallel group"),
+        ):
+            embedding(8)
+
+        default = embedding(8)
+        assert default.ep_group is singleton and default.expt_dp_group is dist.group.WORLD
+        assert default.weight.shape == (8, 3)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_world_engram_uses_independent_row_owners(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Gloo is required for the CPU rank topology check")
+    torch.multiprocessing.spawn(_check_world_engram_constructor, args=((tmp_path / "gloo").as_uri(),), nprocs=2)

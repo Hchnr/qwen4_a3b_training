@@ -1,0 +1,23 @@
+include = ["full_sft8_megatron_fsdp_ep_long.toml"]
+
+[model]
+ple_embedding_sharding = "world"
+
+[data]
+mode = "fixed"
+fixed_sources = [27, 30, 52]
+physical_workers = 6
+prefetch_limit = 128
+precompute_mrope = true
+
+[sft]
+pack_token_budget = 24576
+
+[train]
+global_batch_size = 128
+train_iters = 8
+warmup_iters = 2
+save_interval = 8
+moe_flex_dispatcher = "hybridep"
+supervised_output = true
+packed_gdn_metadata = true

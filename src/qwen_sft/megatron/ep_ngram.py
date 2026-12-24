@@ -1,7 +1,9 @@
 """Train Engram's existing expert-parallel row shards with the SFT loss."""
 
+from contextlib import contextmanager
 from copy import copy
 from types import MethodType
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -83,6 +85,27 @@ def trainable_lookup(self, row_ids):
         local_values, send_splits, receive_splits, group=self.ep_group,
     )
     return torch.empty_like(returned).index_copy(0, order, returned).view(*row_ids.shape, self.embedding_dim)
+
+
+@contextmanager
+def world_engram_rows():
+    """Place Engram rows independently of the MoE groups before allocating weights."""
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core import parallel_state
+
+    construct = FrozenEPNgramEmbedding.__init__
+
+    def construct_world(embedding, config, num_embeddings, embedding_dim, *, init_method, ep_group, expt_dp_group):
+        owner_group = parallel_state.get_tensor_model_parallel_group()
+        if dist.get_process_group_ranks(owner_group) != [dist.get_rank()]:
+            raise ValueError("WORLD Engram requires a singleton tensor-parallel group for each optimizer owner")
+        # Lookups and their gradients cross WORLD. Each owner needs only its
+        # own rows and existing FSDP/checkpoint hooks use these same groups.
+        construct(embedding, config, num_embeddings, embedding_dim, init_method=init_method,
+                  ep_group=dist.group.WORLD, expt_dp_group=owner_group)
+
+    with patch.object(FrozenEPNgramEmbedding, "__init__", construct_world):
+        yield
 
 
 def enable_full_sft(models, *, fused_wgrad=False):

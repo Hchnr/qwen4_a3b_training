@@ -66,8 +66,8 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             model.pre_wrap_hooks.append(enable_host_engram)
     else:
         model.pre_wrap_hooks.append(keep_last_block)
-    # The pinned Qwen4 builder constructs EP row shards in the frozen layout.
-    # enable_full_sft attaches the differentiable lookup before DDP.
+    # The pinned builder uses its EP row class. The training wrapper can
+    # supply WORLD to that constructor before enable_full_sft attaches gradients.
     transformer.ple_freeze_ngram_embeddings = True
     transformer.ple_embedding_sharding = "ep"
     transformer.moe_router_load_balancing_type = "none"

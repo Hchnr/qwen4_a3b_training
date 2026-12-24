@@ -102,6 +102,35 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
         sharded.ordinary_dp_size(16)
 
 
+def test_world_engram_can_share_moe_experts_across_node_local_groups():
+    world = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    ep = replace(world, model=replace(world.model, ple_embedding_sharding="ep"))
+    assert world.parallel.ep == 8
+    assert world.ordinary_dp_size(8) == 8
+    assert world.ordinary_dp_size(16) == 16
+    assert world.ordinary_dp_size(32) == 32
+    assert world.gradient_accumulation(world.ordinary_dp_size(16)) == 8
+    assert world.fingerprint != ep.fingerprint
+    with pytest.raises(ValueError, match="multiple of both"):
+        world.ordinary_dp_size(12)
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        ep.ordinary_dp_size(16)
+
+
+@pytest.mark.parametrize(("section", "changes"), [
+    ("parallel", {"megatron_fsdp": False}),
+    ("parallel", {"megatron_fsdp_version": 1}),
+    ("train", {"optimizer_cpu_offload": False}),
+    ("train", {"host_engram": True}),
+    ("model", {"trainable": "last_block", "freeze_ngram_embeddings": True}),
+])
+def test_world_engram_requires_native_fsdp_cpu_owners(section, changes):
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    invalid = replace(settings, **{section: replace(getattr(settings, section), **changes)})
+    with pytest.raises(ValueError, match="WORLD Engram"):
+        invalid.validate()
+
+
 def test_native_hybrid_optimizer_can_keep_a_fraction_of_its_shards_on_gpu(tmp_path):
     path = tmp_path / "hybrid.toml"
     baseline_path = RUN_CONFIGS / "full_sft8_tp_ep_long.toml"

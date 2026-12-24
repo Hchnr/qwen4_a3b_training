@@ -70,6 +70,10 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
         stack.enter_context(cpu_optimizer)
         stack.enter_context(owned_engram)
+        if settings.model.ple_embedding_sharding == "world":
+            from .ep_ngram import world_engram_rows
+
+            stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
 
