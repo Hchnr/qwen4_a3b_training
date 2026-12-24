@@ -116,6 +116,7 @@ class TrainingSettings:
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
     torch_fsdp2_forward_reshard_size: int | None = None
+    torch_fsdp2_hybrid_shard: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,8 @@ class RunSettings:
             del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
         if self.train.torch_fsdp2_forward_reshard_size is None:
             del settings["train"]["torch_fsdp2_forward_reshard_size"]
+        if not self.train.torch_fsdp2_hybrid_shard:
+            del settings["train"]["torch_fsdp2_hybrid_shard"]
         if self.train.optimizer_offload_fraction == 1.0:
             del settings["train"]["optimizer_offload_fraction"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
@@ -336,6 +339,10 @@ class RunSettings:
         reshard_size = train.torch_fsdp2_forward_reshard_size
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
+        if type(train.torch_fsdp2_hybrid_shard) is not bool:
+            raise ValueError("torch_fsdp2_hybrid_shard must be a boolean")
+        if train.torch_fsdp2_hybrid_shard and (not parallel.torch_fsdp2 or model.is_qwen38 or reshard_size is not None):
+            raise ValueError("Hybrid sharding requires Qwen4 Torch FSDP2 with the default forward reshard policy")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers

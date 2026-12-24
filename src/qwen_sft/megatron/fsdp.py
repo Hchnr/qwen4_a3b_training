@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import fields, replace
 from functools import partial
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -82,7 +83,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         stack.enter_context(cpu_optimizer)
         stack.enter_context(owned_engram)
         if torch_fsdp2_qwen4:
-            stack.enter_context(_torch_fsdp2_expert_meshes())
+            stack.enter_context(_torch_fsdp2_expert_meshes(hybrid_shard=settings.train.torch_fsdp2_hybrid_shard))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -123,8 +124,40 @@ def configure_qwen4_torch_fsdp2_config(config):
     })
 
 
+def _torch_fsdp2_node_mesh(parallel_state):
+    dist = torch.distributed
+    ranks = dist.get_process_group_ranks(parallel_state.get_data_parallel_group(with_context_parallel=True))
+    local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+    if local_size < 2 or len(ranks) <= local_size or len(ranks) % local_size:
+        raise ValueError("Hybrid FSDP2 requires multiple complete nodes in ordinary DP")
+    grid = [ranks[offset:offset + local_size] for offset in range(0, len(ranks), local_size)]
+    node, slot = divmod(ranks.index(dist.get_rank()), local_size)
+    inner = parallel_state.get_expert_model_parallel_group()
+    outer = parallel_state.get_expert_data_parallel_group()
+    if dist.get_process_group_ranks(inner) != grid[node] or dist.get_process_group_ranks(outer) != [
+        row[slot] for row in grid
+    ]:
+        raise ValueError("Hybrid FSDP2 requires node-local EP and matching cross-node expert DP groups")
+    return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
+
+
+def _torch_fsdp2_delay_global_reduce(module):
+    from megatron.core.num_microbatches_calculator import get_num_microbatches
+
+    microbatch = 0
+
+    @torch.compiler.disable
+    def set_sync(model, _args):
+        nonlocal microbatch
+        if model.training and torch.is_grad_enabled():
+            microbatch = (microbatch + 1) % get_num_microbatches()
+            model.set_requires_all_reduce(microbatch == 0)
+
+    module.register_forward_pre_hook(set_sync)
+
+
 @contextmanager
-def _torch_fsdp2_expert_meshes():
+def _torch_fsdp2_expert_meshes(*, hybrid_shard):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -149,7 +182,19 @@ def _torch_fsdp2_expert_meshes():
                 shard_owner(child, expert_mesh, reshard=True)
             elif isinstance(child, FrozenEPNgramEmbedding):
                 shard_owner(child, engram_mesh, reshard=False)
-        init(wrapper, config, ddp_config, module, *args, **kwargs)
+        if not hybrid_shard:
+            init(wrapper, config, ddp_config, module, *args, **kwargs)
+            return
+
+        dense_mesh = _torch_fsdp2_node_mesh(parallel_state)
+        fully_shard = native.fully_shard
+
+        def shard_dense(child, **shard_kwargs):
+            return fully_shard(child, **{**shard_kwargs, "mesh": dense_mesh})
+
+        with patch.object(native, "fully_shard", shard_dense):
+            init(wrapper, config, ddp_config, module, *args, **kwargs)
+        _torch_fsdp2_delay_global_reduce(module)
 
     with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_expert_meshes):
         yield
@@ -183,7 +228,16 @@ def _torch_fsdp2_global_shard_norm():
         # the model. Each gradient element contributes once across WORLD.
         if isinstance(grads_for_norm, torch.Tensor):
             grads_for_norm = [grads_for_norm]
-        local_grads = [grad.to_local() if isinstance(grad, DTensor) else grad for grad in grads_for_norm]
+        local_grads = []
+        for grad in grads_for_norm:
+            if isinstance(grad, DTensor):
+                coordinates = grad.device_mesh.get_coordinate()
+                if any(placement.is_replicate() and coordinate != 0 for placement, coordinate in zip(
+                    grad.placements, coordinates, strict=True
+                )):
+                    continue
+                grad = grad.to_local()
+            local_grads.append(grad)
         return native_norm(local_grads, norm_type, grad_stats_parallel_group=torch.distributed.group.WORLD)
 
     return patch.object(optimizer, "get_grad_norm_fp32", norm)
