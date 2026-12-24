@@ -56,9 +56,10 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
-    del legacy_params["train"]["moe_ncclep"]
+    del legacy_params["train"]["moe_flex_dispatcher"]
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
+    del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["decoder_recompute_layers"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
@@ -186,9 +187,10 @@ def test_qwen4_supervised_output_requires_packing():
         replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
 
 
-def test_qwen4_ncclep_requires_expert_parallelism_without_dense_router_metrics():
+@pytest.mark.parametrize("backend", ["ncclep", "deepep"])
+def test_qwen4_flex_requires_expert_parallelism_without_dense_router_metrics(backend):
     preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
-    flex = replace(preset, train=replace(preset.train, moe_ncclep=True))
+    flex = replace(preset, train=replace(preset.train, moe_flex_dispatcher=backend))
     flex.validate()
     assert flex.fingerprint != preset.fingerprint
     with pytest.raises(ValueError, match="expert parallelism"):

@@ -170,8 +170,10 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
   --run broadcast "$OUT/broadcast" "$OUT/broadcast.log" --out "$OUT/mfu.json"
 ```
 
-在 `[train]` 中逐项开启 `supervised_output`、`packed_gdn_metadata` 或 `moe_ncclep`。它们分别裁掉无监督位置的词表投影、复用 GDN 分段的 CPU 偏移、启用原生 NCCL EP 分发。NCCL EP 需要对应的 Transformer Engine 构建。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。
+在 `[train]` 中逐项开启 `supervised_output` 和 `packed_gdn_metadata`，分别裁掉无监督位置的词表投影和复用 GDN 分段的 CPU 偏移。用 `moe_flex_dispatcher = "deepep"` 测试 DeepEP v1 分发，或用 `"ncclep"` 测试原生 NCCL EP 分发。NCCL EP 需要带 NCCL EP 扩展的 Transformer Engine 及 NCCL 2.30.4 或更新的运行库。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。
 
 `overlap_expert_wgrad = true` 在普通 TP + EP 上让专家权重梯度计算与反向分发重叠。确认显存余量后，可以用 `decoder_recompute_layers` 逐步减少重计算层数。该配置重计算前 N 个语言层，视觉塔继续逐层重计算。
 
 `[data].precompute_mrope` 在批次上卡前生成分段的视觉和文本位置。`[train].fused_wgrad` 在普通 TP + EP 上用 Apex 将权重梯度直接累加到 FP32 主梯度缓冲。`[train].compile_hyper_connections` 在固定包长下单独编译 Qwen4 残差流读取。三项都可单独测试，性能结果以训练步和数值对照为准。
+
+`[train].fused_gdn_input` 使用 Megatron 的 GDN 输入融合，需要与训练 Torch 和 CUDA 匹配的 `causal-conv1d` 1.6 系列构建。

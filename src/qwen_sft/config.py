@@ -105,9 +105,10 @@ class TrainingSettings:
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
-    moe_ncclep: bool = False
+    moe_flex_dispatcher: str | None = None
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
+    fused_gdn_input: bool = False
     decoder_recompute_layers: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
 
@@ -143,12 +144,14 @@ class RunSettings:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
-        if not self.train.moe_ncclep:
-            del settings["train"]["moe_ncclep"]
+        if self.train.moe_flex_dispatcher is None:
+            del settings["train"]["moe_flex_dispatcher"]
         if not self.train.overlap_expert_wgrad:
             del settings["train"]["overlap_expert_wgrad"]
         if not self.train.packed_gdn_metadata:
             del settings["train"]["packed_gdn_metadata"]
+        if not self.train.fused_gdn_input:
+            del settings["train"]["fused_gdn_input"]
         if self.train.decoder_recompute_layers is None:
             del settings["train"]["decoder_recompute_layers"]
         if not self.train.overlap_cpu_optimizer_d2h_h2d:
@@ -258,10 +261,10 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
-        if type(train.moe_ncclep) is not bool:
-            raise ValueError("moe_ncclep must be a boolean")
-        if train.moe_ncclep and (model.is_qwen38 or parallel.ep < 2 or train.router_metrics_interval):
-            raise ValueError("moe_ncclep requires Qwen4 expert parallelism with dense router metrics disabled")
+        if train.moe_flex_dispatcher not in (None, "ncclep", "deepep"):
+            raise ValueError("moe_flex_dispatcher must be ncclep or deepep")
+        if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2 or train.router_metrics_interval):
+            raise ValueError("moe_flex_dispatcher requires Qwen4 expert parallelism with dense router metrics disabled")
         if type(train.overlap_expert_wgrad) is not bool:
             raise ValueError("overlap_expert_wgrad must be a boolean")
         if train.overlap_expert_wgrad and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
@@ -270,6 +273,10 @@ class RunSettings:
             raise ValueError("packed_gdn_metadata must be a boolean")
         if train.packed_gdn_metadata and (model.is_qwen38 or not sft.packing):
             raise ValueError("packed_gdn_metadata requires packed Qwen4 training")
+        if type(train.fused_gdn_input) is not bool:
+            raise ValueError("fused_gdn_input must be a boolean")
+        if train.fused_gdn_input and model.is_qwen38:
+            raise ValueError("fused_gdn_input requires Qwen4")
         if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
             raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
         if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):

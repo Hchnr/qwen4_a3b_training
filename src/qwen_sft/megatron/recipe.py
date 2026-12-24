@@ -127,14 +127,29 @@ def build_recipe(
     transformer.calculate_per_token_loss = True
     if settings.train.fused_wgrad:
         transformer.gradient_accumulation_fusion = True
-    transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
-    if settings.train.moe_ncclep:
-        from megatron.core.transformer.moe.fused_a2a import HAVE_TE_EP
+    if settings.train.fused_gdn_input:
+        from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
 
-        if not HAVE_TE_EP:
-            raise RuntimeError("NCCL expert dispatch requires Transformer Engine built with NCCL EP")
+        if causal_conv1d_bwd_function is None:
+            raise RuntimeError("fused_gdn_input requires causal-conv1d built for the training Torch and CUDA")
+        transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
+    backend = settings.train.moe_flex_dispatcher
+    if backend is not None:
+        from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_TE_EP
+
+        if backend == "ncclep":
+            import transformer_engine_torch
+
+            if not HAVE_TE_EP or not hasattr(transformer_engine_torch, "ep_initialize"):
+                raise RuntimeError("NCCL expert dispatch requires Transformer Engine built with NCCL EP")
+            from transformer_engine.pytorch.ep import _check_nccl_runtime_version
+
+            _check_nccl_runtime_version()
+        elif not HAVE_DEEP_EP:
+            raise RuntimeError("DeepEP expert dispatch requires the native DeepEP v1 extension")
         transformer.moe_token_dispatcher_type = "flex"
-        transformer.moe_flex_dispatcher_backend = "ncclep"
+        transformer.moe_flex_dispatcher_backend = backend
         transformer.max_seq_length_per_sample = settings.sft.sequence_length
 
     cfg.data.dataset = Action58DatasetConfig(settings=settings)
