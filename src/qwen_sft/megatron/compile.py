@@ -5,7 +5,10 @@ from unittest.mock import patch
 
 
 @contextmanager
-def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False):
+def megatron_compiler_boundaries(
+    *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
+    overlap_shared_expert: bool = False, flex_dispatcher: bool = False,
+):
     import torch
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
@@ -45,6 +48,16 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool =
             model_boundaries.enter_context(patch.object(
                 MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize", torch.compiler.disable(synchronize),
             ))
+            if overlap_shared_expert:
+                from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
+
+                dispatcher = MoEFlexTokenDispatcher if flex_dispatcher else MoEAlltoAllTokenDispatcher
+                # The shared-expert stream wait and following in-place add
+                # leave a mutation on a control_deps output in AOTAutograd.
+                model_boundaries.enter_context(patch.object(
+                    dispatcher, "combine_postprocess",
+                    torch.compiler.disable(dispatcher.combine_postprocess),
+                ))
             model_boundaries.enter_context(patch.object(
                 vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index),
             ))
