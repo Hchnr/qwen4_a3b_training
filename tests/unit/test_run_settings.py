@@ -51,6 +51,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
+    del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
     del legacy_params["train"]["optimizer_offload_fraction"]
     del legacy_params["train"]["optimizer_release_cache"]
     del legacy_params["train"]["compile_hyper_connections"]
@@ -271,6 +272,12 @@ def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():
         replace(compiled, train=replace(compiled.train, compile=False)).validate()
     with pytest.raises(ValueError, match="native optimizer shards"):
         replace(compiled, train=replace(compiled.train, optimizer_cpu_offload=True)).validate()
+    local_reshard = replace(compiled, train=replace(compiled.train, torch_fsdp2_forward_reshard_size=8))
+    local_reshard.validate()
+    assert local_reshard.ordinary_dp_size(16) == 16
+    assert local_reshard.fingerprint != compiled.fingerprint
+    with pytest.raises(ValueError, match="must divide ordinary DP size"):
+        replace(local_reshard, train=replace(local_reshard.train, torch_fsdp2_forward_reshard_size=6)).ordinary_dp_size(16)
 
 
 def test_qwen4_host_engram_keeps_one_optimizer_owner_per_expert_shard():

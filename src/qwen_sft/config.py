@@ -114,6 +114,7 @@ class TrainingSettings:
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
+    torch_fsdp2_forward_reshard_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,8 @@ class RunSettings:
             del settings["train"]["decoder_recompute_group_size"]
         if not self.train.overlap_cpu_optimizer_d2h_h2d:
             del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
+        if self.train.torch_fsdp2_forward_reshard_size is None:
+            del settings["train"]["torch_fsdp2_forward_reshard_size"]
         if self.train.optimizer_offload_fraction == 1.0:
             del settings["train"]["optimizer_offload_fraction"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
@@ -192,7 +195,11 @@ class RunSettings:
             raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
         if self.train.host_engram and self.model.ple_embedding_sharding == "ep" and world_size != expert_grid:
             raise ValueError("Host Engram requires singleton expert data parallel groups")
-        return world_size // regular_grid
+        dp_size = world_size // regular_grid
+        reshard_size = self.train.torch_fsdp2_forward_reshard_size
+        if reshard_size is not None and dp_size % reshard_size:
+            raise ValueError("Torch FSDP2 forward reshard size must divide ordinary DP size")
+        return dp_size
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
@@ -323,6 +330,9 @@ class RunSettings:
             raise ValueError("Overlapping CPU optimizer transfers requires the native hybrid optimizer")
         if parallel.torch_fsdp2 and train.optimizer_cpu_offload:
             raise ValueError("Torch FSDP2 uses its native optimizer shards")
+        reshard_size = train.torch_fsdp2_forward_reshard_size
+        if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
+            raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers

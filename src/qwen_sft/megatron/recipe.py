@@ -253,7 +253,10 @@ def build_recipe(
 
         cfg.model.pre_wrap_hooks.append(configure_torch_fsdp2_units)
         transformer.gradient_accumulation_fusion = False
-        cfg.ddp = TorchFullyShardedDataParallelConfig(reshard_after_forward=True, check_for_nan_in_grad=True)
+        cfg.ddp = TorchFullyShardedDataParallelConfig(
+            reshard_after_forward=train.torch_fsdp2_forward_reshard_size or True,
+            check_for_nan_in_grad=True,
+        )
         cfg.checkpoint.ckpt_format = "torch_dcp"
         if not qwen38:
             cfg = configure_qwen4_torch_fsdp2_config(cfg)
