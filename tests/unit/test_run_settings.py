@@ -59,6 +59,8 @@ def test_grouped_tensor_is_opt_in_for_qwen4_moe():
     assert not base.train.moe_use_grouped_tensor
     assert grouped.train.moe_use_grouped_tensor
     assert grouped.fingerprint != base.fingerprint
+    local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml")
+    assert local.train == replace(grouped.train, compile=False, compile_hyper_connections=True)
     dense = load_run_settings(RUN_CONFIGS / "qwen38_8gpu_zero3_tp2.toml")
     for settings, flag in ((dense, True), (base, "true")):
         with pytest.raises(ValueError, match="moe_use_grouped_tensor"):

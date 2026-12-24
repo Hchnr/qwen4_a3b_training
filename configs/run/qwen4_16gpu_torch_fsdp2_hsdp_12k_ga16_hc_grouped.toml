@@ -1,0 +1,6 @@
+# Two 8-H100 nodes. Set TORCHINDUCTOR_COMPILE_THREADS=1 on both.
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_grouped.toml"]
+
+[train]
+compile = false
+compile_hyper_connections = true
