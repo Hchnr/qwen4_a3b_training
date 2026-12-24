@@ -107,6 +107,7 @@ class TrainingSettings:
     fused_wgrad: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
+    overlap_shared_expert: bool = False
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
     fused_gdn_input: bool = False
@@ -150,6 +151,8 @@ class RunSettings:
             del settings["train"]["host_engram"]
         if self.train.moe_flex_dispatcher is None:
             del settings["train"]["moe_flex_dispatcher"]
+        if not self.train.overlap_shared_expert:
+            del settings["train"]["overlap_shared_expert"]
         if not self.train.overlap_expert_wgrad:
             del settings["train"]["overlap_expert_wgrad"]
         if not self.train.packed_gdn_metadata:
@@ -288,6 +291,10 @@ class RunSettings:
             raise ValueError("moe_flex_dispatcher requires Qwen4 expert parallelism")
         if train.moe_flex_dispatcher == "hybridep" and not sft.fixed_length_padding:
             raise ValueError("HybridEP requires fixed-length Action58 batches")
+        if type(train.overlap_shared_expert) is not bool:
+            raise ValueError("overlap_shared_expert must be a boolean")
+        if train.overlap_shared_expert and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
+            raise ValueError("Shared-expert overlap requires Qwen4 expert parallelism with native DDP")
         if type(train.overlap_expert_wgrad) is not bool:
             raise ValueError("overlap_expert_wgrad must be a boolean")
         if train.overlap_expert_wgrad and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):

@@ -139,6 +139,8 @@ def build_recipe(
             raise RuntimeError("fused_gdn_input requires causal-conv1d built for the training Torch and CUDA")
         transformer.gdn_pre_gated_delta_rule_fusion = True
     transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
+    if settings.train.overlap_shared_expert:
+        transformer.moe_shared_expert_overlap = True
     backend = settings.train.moe_flex_dispatcher
     if backend is not None:
         from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP, HAVE_TE_EP

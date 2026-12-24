@@ -58,6 +58,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
+    del legacy_params["train"]["overlap_shared_expert"]
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
@@ -246,6 +247,15 @@ def test_qwen4_fused_wgrad_requires_native_ddp_gradient_buffers():
     assert fused.fingerprint != tensor.fingerprint
     with pytest.raises(ValueError, match="native DDP gradient buffers"):
         replace(sharded, train=replace(sharded.train, fused_wgrad=True)).validate()
+
+
+def test_qwen4_shared_expert_overlap_preserves_baseline_identity():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    overlap = replace(baseline, train=replace(baseline.train, overlap_shared_expert=True))
+    overlap.validate()
+    assert overlap.fingerprint != baseline.fingerprint
+    with pytest.raises(ValueError, match="Shared-expert overlap requires Qwen4 expert parallelism"):
+        replace(overlap, parallel=replace(overlap.parallel, ep=1)).validate()
 
 
 def test_qwen4_host_engram_keeps_one_optimizer_owner_per_expert_shard():
