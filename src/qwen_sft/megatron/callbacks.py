@@ -231,10 +231,18 @@ class ActionTrainCallback(Callback):
             return
         padding_mask = args[1] if len(args) > 1 else kwargs.get("padding_mask")
         _, routing_map = output
-        if (padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.dtype != torch.bool
-                or routing_map.ndim != 2 or routing_map.shape[1] != module.config.num_moe_experts):
-            raise RuntimeError("Router metrics require a Boolean dispatch map over all physical positions")
-        counts = routing_map.sum(dim=0, dtype=torch.int64)
+        experts = module.config.num_moe_experts
+        if padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.ndim != 2:
+            raise RuntimeError("Router metrics require dispatch assignments for all physical positions")
+        if routing_map.dtype == torch.bool and routing_map.shape[1] == experts:
+            counts = routing_map.sum(dim=0, dtype=torch.int64)
+        elif routing_map.dtype in (torch.int32, torch.int64) and routing_map.shape[1] == module.topk:
+            # Flex dispatch returns top-k expert IDs, with -1 for an omitted assignment.
+            indices = routing_map.flatten().long()
+            counts = torch.zeros(experts, dtype=torch.int64, device=indices.device)
+            counts.scatter_add_(0, indices.clamp_min(0), indices.ge(0).long())
+        else:
+            raise RuntimeError("Router metrics require a Boolean dispatch map or compact top-k expert IDs")
         self._router_counts[module.layer_number].append((routing_map.shape[0], counts))
 
     def _router_record(self, loader, iteration: int) -> dict:

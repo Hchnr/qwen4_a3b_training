@@ -188,15 +188,13 @@ def test_qwen4_supervised_output_requires_packing():
 
 
 @pytest.mark.parametrize("backend", ["ncclep", "deepep"])
-def test_qwen4_flex_requires_expert_parallelism_without_dense_router_metrics(backend):
+def test_qwen4_flex_requires_expert_parallelism(backend):
     preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
     flex = replace(preset, train=replace(preset.train, moe_flex_dispatcher=backend))
     flex.validate()
     assert flex.fingerprint != preset.fingerprint
     with pytest.raises(ValueError, match="expert parallelism"):
         replace(flex, parallel=replace(flex.parallel, ep=1)).validate()
-    with pytest.raises(ValueError, match="dense router metrics disabled"):
-        replace(flex, train=replace(flex.train, router_metrics_interval=1)).validate()
 
 
 def test_qwen4_fused_wgrad_requires_native_ddp_gradient_buffers():
