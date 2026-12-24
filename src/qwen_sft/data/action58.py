@@ -39,7 +39,7 @@ def _source_fingerprint(sources, spec_hash: str) -> str:
 
 def _sha_tensor(tensor) -> str:
     sha = hashlib.sha256(f"{tensor.dtype}/{tuple(tensor.shape)}\0".encode())
-    sha.update(tensor.contiguous().numpy().tobytes())
+    sha.update(tensor.contiguous().numpy())
     return sha.hexdigest()
 
 
