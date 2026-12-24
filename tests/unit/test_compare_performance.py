@@ -162,7 +162,8 @@ def test_qwen4_optimizations_compare_identical_microbatches(tmp_path):
     alternative[1]["settings"]["train"].update(
         moe_ncclep=True, supervised_output=True, optimizer_offload_fraction=0.90,
         optimizer_release_cache=True, host_engram=True,
-        torch_fsdp2_bf16_adam_moments=True, torch_fsdp2_forward_prefetch=False,
+        torch_fsdp2_bf16_adam_moments=True, torch_fsdp2_adam_master_remainders=True,
+        torch_fsdp2_forward_prefetch=False,
     )
     result = _compare_inputs(baseline, alternative)
     assert result["same_workload"] and result["steady_supervised_speedup"] == 2
@@ -170,7 +171,7 @@ def test_qwen4_optimizations_compare_identical_microbatches(tmp_path):
     assert result["performance_setting_differences"] == [
         "settings.train.host_engram", "settings.train.moe_ncclep",
         "settings.train.optimizer_offload_fraction", "settings.train.supervised_output",
-        "settings.train.torch_fsdp2_bf16_adam_moments",
+        "settings.train.torch_fsdp2_adam_master_remainders", "settings.train.torch_fsdp2_bf16_adam_moments",
     ]
 
 

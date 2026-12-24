@@ -41,6 +41,17 @@ def test_full_sft_preset_and_historical_sharded_benchmarks():
         assert not historical.train.optimizer_cpu_offload
 
 
+def test_fsdp2_master_remainders_require_bf16_adam_moments():
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k.toml")
+    enabled = replace(settings, train=replace(settings.train, torch_fsdp2_adam_master_remainders=True))
+    enabled.validate()
+    assert enabled.fingerprint != settings.fingerprint
+
+    unsupported = replace(enabled, train=replace(enabled.train, torch_fsdp2_bf16_adam_moments=False))
+    with pytest.raises(ValueError, match="master remainders require"):
+        unsupported.validate()
+
+
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
@@ -56,6 +67,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
+    del legacy_params["train"]["torch_fsdp2_adam_master_remainders"]
     del legacy_params["train"]["torch_fsdp2_forward_prefetch"]
     del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
     del legacy_params["train"]["optimizer_offload_fraction"]

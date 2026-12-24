@@ -82,7 +82,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
         stack.enter_context(cpu_optimizer)
         if settings.train.torch_fsdp2_bf16_adam_moments:
-            stack.enter_context(_torch_fsdp2_bf16_adam_moments())
+            stack.enter_context(_torch_fsdp2_bf16_adam_moments(
+                master_remainders=settings.train.torch_fsdp2_adam_master_remainders,
+            ))
         stack.enter_context(owned_engram)
         if torch_fsdp2_qwen4:
             stack.enter_context(_torch_fsdp2_expert_meshes(
@@ -100,7 +102,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
 
 
-def _torch_fsdp2_bf16_adam_moments():
+@contextmanager
+def _torch_fsdp2_bf16_adam_moments(*, master_remainders=False):
     from megatron.core import optimizer
     from transformer_engine.pytorch.optimizers import FusedAdam
 
@@ -109,9 +112,44 @@ def _torch_fsdp2_bf16_adam_moments():
 
     class FusedAdamWithBF16Moments(FusedAdam):
         def __init__(self, *args, **kwargs):
+            if master_remainders:
+                kwargs.update(master_weights=True, store_param_remainders=True, master_weight_dtype=torch.float32,
+                              use_decoupled_grad=True)
             super().__init__(*args, exp_avg_dtype=torch.bfloat16, exp_avg_sq_dtype=torch.bfloat16, **kwargs)
 
-    return patch.object(optimizer, "Adam", FusedAdamWithBF16Moments)
+    class FP32ShardGradOptimizer(optimizer.FP32Optimizer):
+        """Pass FP32 gradient shards to clipping and the fused update."""
+
+        @torch.no_grad()
+        def prepare_grads(self):
+            for param in self.get_parameters():
+                grad = getattr(param, "main_grad", param.grad)
+                param.decoupled_grad = None if grad is None else grad.float()
+                param.grad = None
+            return False
+
+        @torch.no_grad()
+        def step_with_ready_grads(self):
+            try:
+                return super().step_with_ready_grads()
+            finally:
+                for param in self.get_parameters():
+                    param.decoupled_grad = None
+
+    def wrap_shards(adam, config, grad_scaler, init_state_fn):
+        if grad_scaler is not None or not config.bf16 or config.use_distributed_optimizer:
+            raise ValueError("Adam master remainders require ordinary BF16 FSDP2 optimizer shards")
+        # Native clipping reads decoupled_grad in this mode. FSDP2 still
+        # owns the sharding, and Megatron's optimizer factory is unchanged.
+        local_config = copy(config)
+        local_config.use_precision_aware_optimizer = True
+        return FP32ShardGradOptimizer(adam, local_config, init_state_fn)
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(optimizer, "Adam", FusedAdamWithBF16Moments))
+        if master_remainders:
+            stack.enter_context(patch.object(optimizer, "Float16OptimizerWithFloat16Params", wrap_shards))
+        yield
 
 
 def configure_torch_fsdp2_units(models):

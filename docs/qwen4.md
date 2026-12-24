@@ -99,6 +99,8 @@ PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-no
 
 [16 卡 PyTorch HSDP 性能配置](../configs/run/qwen4_16gpu_torch_fsdp2_hsdp_12k.toml) 使用固定 12,288 token packing、节点内 EP8、普通权重节点内分片、40 层专家权重跨微批驻留、静态编译和 GPU fused AdamW BF16 动量。对应测试环境为 PyTorch 2.16 和针对该版本重建的 Transformer Engine、HybridEP 扩展。使用相同的双节点启动参数。
 
+性能复测可在启用 BF16 Adam 动量的配置上设置 `[train].torch_fsdp2_adam_master_remainders = true`，用 GPU BF16 参数和 int16 余数重建 FP32 主权重。梯度裁剪仍用临时 FP32 梯度，更新后释放。该配方沿用 Qwen4 FSDP2 的 `--no-checkpoint` 基准入口。
+
 ## 历史八卡对照
 
 `configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持末层解冻范围。

@@ -197,3 +197,52 @@ def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumula
     assert model.all_reduce == expected
     assert model.expert.gradient_sync == expected
     assert model.expert.reshard == expected
+
+
+def test_fsdp2_master_remainders_keep_fp32_gradients_through_update(monkeypatch):
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    native = pytest.importorskip("megatron.core.optimizer")
+    te = pytest.importorskip("transformer_engine.pytorch.optimizers")
+
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_bf16_adam_moments
+
+    parameter = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+
+    class Adam:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+
+    class ShardWrapper:
+        def __init__(self, adam, config, init_state_fn):
+            self.config = config
+
+        def get_parameters(self):
+            return [parameter]
+
+        def step_with_ready_grads(self):
+            assert parameter.decoupled_grad.dtype == torch.float32
+            torch.testing.assert_close(parameter.decoupled_grad, torch.tensor([2.0, 3.0]))
+            return True
+
+    original_wrapper = native.Float16OptimizerWithFloat16Params
+    monkeypatch.setattr(native, "FP32Optimizer", ShardWrapper)
+    monkeypatch.setattr(native, "Adam", Adam)
+    monkeypatch.setattr(te, "FusedAdam", Adam)
+    config = SimpleNamespace(bf16=True, use_distributed_optimizer=False, use_precision_aware_optimizer=False)
+    with _torch_fsdp2_bf16_adam_moments(master_remainders=True):
+        fused = native.Adam()
+        assert fused.options == {
+            "master_weights": True, "store_param_remainders": True, "master_weight_dtype": torch.float32,
+            "use_decoupled_grad": True, "exp_avg_dtype": torch.bfloat16, "exp_avg_sq_dtype": torch.bfloat16,
+        }
+        wrapped = native.Float16OptimizerWithFloat16Params(fused, config, None, None)
+        assert wrapped.config.use_precision_aware_optimizer and not config.use_precision_aware_optimizer
+        parameter.grad = torch.tensor([2.0, 3.0], dtype=torch.bfloat16)
+        assert not wrapped.prepare_grads()
+        assert parameter.grad is None
+        assert wrapped.step_with_ready_grads()
+        assert parameter.decoupled_grad is None
+    assert native.Adam is Adam
+    assert native.Float16OptimizerWithFloat16Params is original_wrapper

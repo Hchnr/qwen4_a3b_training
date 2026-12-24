@@ -120,6 +120,7 @@ class TrainingSettings:
     torch_fsdp2_retain_expert_layers: int = 0
     torch_fsdp2_accumulate_expert_gradients: bool = False
     torch_fsdp2_bf16_adam_moments: bool = False
+    torch_fsdp2_adam_master_remainders: bool = False
     torch_fsdp2_forward_prefetch: bool = False
     torch_fsdp2_engram_count_prefetch: bool = False
 
@@ -185,6 +186,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_accumulate_expert_gradients"]
         if not self.train.torch_fsdp2_bf16_adam_moments:
             del settings["train"]["torch_fsdp2_bf16_adam_moments"]
+        if not self.train.torch_fsdp2_adam_master_remainders:
+            del settings["train"]["torch_fsdp2_adam_master_remainders"]
         if not self.train.torch_fsdp2_forward_prefetch:
             del settings["train"]["torch_fsdp2_forward_prefetch"]
         if not self.train.torch_fsdp2_engram_count_prefetch:
@@ -370,6 +373,9 @@ class RunSettings:
         bf16_moments = train.torch_fsdp2_bf16_adam_moments
         if type(bf16_moments) is not bool or (bf16_moments and (not parallel.torch_fsdp2 or model.is_qwen38)):
             raise ValueError("BF16 Adam moments require Qwen4 Torch FSDP2 with GPU optimizer shards")
+        remainders = train.torch_fsdp2_adam_master_remainders
+        if type(remainders) is not bool or (remainders and not bf16_moments):
+            raise ValueError("Adam master remainders require Qwen4 Torch FSDP2 with BF16 Adam moments")
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and (not parallel.torch_fsdp2 or model.is_qwen38)):
             raise ValueError("Decoder forward prefetch requires Qwen4 Torch FSDP2")
