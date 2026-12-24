@@ -165,6 +165,7 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers):
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.transformer.moe.experts import TEGroupedMLP
+    from megatron.core.utils import unwrap_model
 
     init = native.TorchFullyShardedDataParallel.__init__
 
@@ -178,8 +179,10 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers):
     def init_with_expert_meshes(wrapper, config, ddp_config, module, *args, **kwargs):
         expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
         engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
-        layers = module.language_model.decoder.layers
-        retained = {layer.mlp.experts for layer in layers[len(layers) - retain_expert_layers:]}
+        retained = set()
+        if retain_expert_layers:
+            layers = unwrap_model(module).language_model.decoder.layers
+            retained = {layer.mlp.experts for layer in layers[-retain_expert_layers:]}
         # Wrap these children before dense parent layers so FSDP does not
         # gather the weights of different EP or Engram owners together.
         for child in tuple(module.modules()):
