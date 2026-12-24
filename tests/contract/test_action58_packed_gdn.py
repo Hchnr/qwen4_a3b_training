@@ -66,3 +66,23 @@ def test_fla_keeps_existing_chunk_layout_or_cpu_offsets(alternative):
     assert result[alternative] is overrides[alternative]
     if alternative != "cu_seqlens_cpu":
         assert "cu_seqlens_cpu" not in result
+
+
+def test_compiled_gdn_rechecks_host_offsets_after_mutation():
+    calls = []
+
+    def native(padded, actual, total, name, cp_size):
+        calls.append(name)
+        return actual
+
+    @torch.compile(backend="eager", dynamic=False)
+    def resolve(offsets):
+        result = _resolve_packed_offsets(native, None, offsets, 13, "cu_seqlens_q")
+        return result + 1
+
+    offsets = _packed_offsets()
+    torch.testing.assert_close(resolve(offsets), offsets + 1)
+    assert calls == []
+    offsets[1] += 1
+    torch.testing.assert_close(resolve(offsets), offsets + 1)
+    assert calls == ["cu_seqlens_q"]

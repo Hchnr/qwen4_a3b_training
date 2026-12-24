@@ -2,9 +2,14 @@
 
 from functools import partial
 
+import torch
+
 from .packing import action58_cpu_offsets
 
 
+# The tensor version must be checked on each call. Tracing the resolver
+# drops host metadata and makes native GDN read a CUDA scalar per Q/KV.
+@torch.compiler.disable
 def _resolve_packed_offsets(native, cu_seqlens_padded, cu_seqlens_actual, total_seq_len, name, cp_size=1):
     if cu_seqlens_padded is None and cp_size == 1:
         metadata = action58_cpu_offsets(cu_seqlens_actual)
