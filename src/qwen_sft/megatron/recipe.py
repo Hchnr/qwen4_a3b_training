@@ -60,7 +60,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         from .ep_ngram import enable_full_sft
 
         model.pre_wrap_hooks.append(partial(enable_full_sft, fused_wgrad=settings.train.fused_wgrad))
-        if settings.train.host_engram:
+        if settings.train.host_engram and not settings.parallel.megatron_fsdp:
             from .host_engram import enable_host_engram
 
             model.pre_wrap_hooks.append(enable_host_engram)
@@ -225,6 +225,7 @@ def build_recipe(
         cfg.model.pre_wrap_hooks.append(partial(
             prepare_fsdp_model, init=init, has_engram=not qwen38,
             trainable_engram=settings.model.trainable == "all" and not qwen38,
+            host_engram=train.host_engram,
         ))
         transformer.perform_initialization = False
         cfg.optimizer.use_distributed_optimizer = False

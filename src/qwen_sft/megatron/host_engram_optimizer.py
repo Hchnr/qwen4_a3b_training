@@ -5,7 +5,7 @@ from weakref import ref
 import torch
 import torch.distributed as dist
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
-from megatron.core.optimizer.optimizer import MegatronOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer, MegatronOptimizer
 
 
 def clip_host_engram_gradients(native_clip, parameters, max_norm, total_norm, use_decoupled_grad=False):
@@ -178,3 +178,21 @@ class HostEngramOptimizer(MegatronOptimizer):
             self.param_groups[0]["step"] = step
         else:
             self.param_groups[0].pop("step", None)
+
+
+class FSDPHostEngramOptimizerChain(ChainedOptimizer):
+    """Keep native FSDP optimizer state at the root of the DCP dictionary."""
+
+    def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, **kwargs):
+        ordinary, host = self.chained_optimizers
+        state = ordinary.sharded_state_dict(model_sharded_state_dict, is_loading, **kwargs)
+        state["host_engram_owners"] = {str(dist.get_rank()): host.state_dict()}
+        return state
+
+    def load_state_dict(self, state_dict):
+        ordinary, host = self.chained_optimizers
+        state = state_dict.copy()
+        host_state = state.pop("host_engram_owners")[str(dist.get_rank())]
+        ordinary.load_state_dict(state)
+        host.load_state_dict(host_state)
+        self._synchronize_steps()

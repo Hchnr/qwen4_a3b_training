@@ -1,4 +1,4 @@
-"""Attach the host Engram owner to native DDP normalization and optimizer scheduling."""
+"""Attach the host Engram owner to native gradient normalization and optimizer scheduling."""
 
 from contextlib import contextmanager
 from functools import partial
@@ -12,11 +12,11 @@ def _scale_gradients(native, host_owner, scaling):
     host_owner.scale_gradients(scaling)
 
 
-def _include_host_optimizer(native, config, model_chunks, *args, **kwargs):
+def _include_host_optimizer(native, config, model_chunks, *args, native_fsdp=False, **kwargs):
     from megatron.core.optimizer.optimizer import ChainedOptimizer
     from megatron.core.utils import unwrap_model
 
-    from .host_engram_optimizer import HostEngramOptimizer
+    from .host_engram_optimizer import FSDPHostEngramOptimizerChain, HostEngramOptimizer
 
     wrapper, = model_chunks
     model = unwrap_model(wrapper)
@@ -30,12 +30,14 @@ def _include_host_optimizer(native, config, model_chunks, *args, **kwargs):
         owner, config, ep_group=embedding.ep_group,
         reduction_device=torch.device("cuda", torch.cuda.current_device()),
     )
+    if native_fsdp:
+        return FSDPHostEngramOptimizerChain([optimizer, host_optimizer])
     children = optimizer.chained_optimizers if isinstance(optimizer, ChainedOptimizer) else [optimizer]
     return ChainedOptimizer([*children, host_optimizer])
 
 
 @contextmanager
-def host_engram_training():
+def host_engram_training(*, native_fsdp=False):
     from megatron.core.optimizer import optimizer as optimizer_module
     from megatron.training import training
 
@@ -43,7 +45,7 @@ def host_engram_training():
 
     with (
         patch.object(training, "get_megatron_optimizer",
-                     partial(_include_host_optimizer, training.get_megatron_optimizer)),
+                     partial(_include_host_optimizer, training.get_megatron_optimizer, native_fsdp=native_fsdp)),
         patch.object(optimizer_module, "clip_grad_by_total_norm_fp32",
                      partial(clip_host_engram_gradients, optimizer_module.clip_grad_by_total_norm_fp32)),
     ):

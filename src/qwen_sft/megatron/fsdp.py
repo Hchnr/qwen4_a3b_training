@@ -59,8 +59,14 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
         raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
+    host_engram = settings.train.host_engram
+    if host_engram and ((config.checkpoint.save and not config.checkpoint.save_optim)
+                        or (config.checkpoint.load and not config.checkpoint.load_optim)):
+        raise ValueError("FSDP Host Engram checkpoints require the FP32 CPU optimizer state")
     cpu_optimizer = _fsdp_cpu_adamw(config.checkpoint, qwen38=settings.model.is_qwen38) if cpu_owners else nullcontext()
-    owned_engram = _trainable_engram_sharding() if cpu_owners and not settings.model.is_qwen38 else nullcontext()
+    owned_engram = (
+        _trainable_engram_sharding() if cpu_owners and not (settings.model.is_qwen38 or host_engram) else nullcontext()
+    )
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
     with ExitStack() as stack:
         if config.checkpoint.load:
@@ -197,7 +203,7 @@ def _ple_restore_local_rows(module, state, prefix, *_):
 
 
 @torch.no_grad()
-def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False):
+def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False, host_engram=False):
     """Load torch_dist weights before wrapping and register any EP-owned rows."""
     from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
     from megatron.core import dist_checkpointing, parallel_state
@@ -223,12 +229,18 @@ def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False)
     local_shape = (embedding.local_num_embeddings, embedding.embedding_dim)
     if embedding.weight.requires_grad != trainable_engram or embedding.weight.shape != local_shape:
         raise ValueError("Qwen4 EP row shard layout differs from its Megatron-FSDP training mode")
-    if not trainable_engram:
+    if host_engram:
+        from .host_engram import enable_host_engram
+
+        # DCP restores the FP32 optimizer storage in place before model load.
+        enable_host_engram(models, restore_master_from_model=False)
+    elif not trainable_engram:
         # Keep the historical frozen rows outside native FSDP parameter ownership.
         local_weight = embedding.weight.detach()
         del embedding.weight
         embedding.register_buffer("weight", local_weight)
-    embedding.ple_checkpoint_mesh = DeviceMesh.from_group(embedding.ep_group, "cuda", mesh_dim_names=("ep",))
+    device_type = "cpu" if host_engram else "cuda"
+    embedding.ple_checkpoint_mesh = DeviceMesh.from_group(embedding.ep_group, device_type, mesh_dim_names=("ep",))
     embedding.register_state_dict_post_hook(_ple_checkpoint_view)
     embedding.register_load_state_dict_pre_hook(_ple_restore_local_rows)
     return models

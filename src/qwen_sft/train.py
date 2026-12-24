@@ -179,7 +179,7 @@ def main() -> None:
         if settings.train.host_engram:
             from qwen_sft.megatron.host_engram_training import host_engram_training
 
-            host_engram = host_engram_training()
+            host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp)
         try:
             loss_reports = []
             batch_check = None

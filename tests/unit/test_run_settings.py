@@ -121,7 +121,6 @@ def test_world_engram_can_share_moe_experts_across_node_local_groups():
     ("parallel", {"megatron_fsdp": False}),
     ("parallel", {"megatron_fsdp_version": 1}),
     ("train", {"optimizer_cpu_offload": False}),
-    ("train", {"host_engram": True}),
     ("model", {"trainable": "last_block", "freeze_ngram_embeddings": True}),
 ])
 def test_world_engram_requires_native_fsdp_cpu_owners(section, changes):
@@ -258,6 +257,23 @@ def test_qwen4_host_engram_keeps_one_optimizer_owner_per_expert_shard():
         host.ordinary_dp_size(16)
     with pytest.raises(ValueError, match="CPU AdamW"):
         replace(host, train=replace(host.train, optimizer_cpu_offload=False)).validate()
+
+
+def test_qwen4_fsdp_host_engram_supports_ep_and_world_owners():
+    world = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    host_world = replace(world, train=replace(world.train, host_engram=True))
+    host_world.validate()
+    assert host_world.ordinary_dp_size(16) == 16
+    assert host_world.fingerprint != world.fingerprint
+
+    host_ep = replace(host_world, model=replace(host_world.model, ple_embedding_sharding="ep"))
+    host_ep.validate()
+    assert host_ep.ordinary_dp_size(8) == 8
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        host_ep.ordinary_dp_size(16)
+    legacy = replace(host_ep, parallel=replace(host_ep.parallel, megatron_fsdp_version=1))
+    with pytest.raises(ValueError, match="host_engram.*FSDP v2"):
+        legacy.validate()
 
 
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])

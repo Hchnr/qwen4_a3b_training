@@ -107,8 +107,8 @@ def _restore_model_weight(module, _incompatible_keys):
     module.weight = owner.checkpoint_weight
 
 
-def enable_host_engram(models):
-    """Move the trainable owner rows out of DDP while keeping the checkpoint key."""
+def enable_host_engram(models, *, restore_master_from_model=True):
+    """Move trainable owner rows out of distributed wrapping while keeping the checkpoint key."""
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
 
     model, = models
@@ -124,5 +124,6 @@ def enable_host_engram(models):
     embedding._apply = partial(_apply_with_host_weight, embedding, embedding._apply)
     embedding.sharded_state_dict = partial(_refresh_for_sharded_state_dict, owner, embedding.sharded_state_dict)
     embedding.register_state_dict_pre_hook(_refresh_model_weight)
-    embedding.register_load_state_dict_post_hook(_restore_model_weight)
+    if restore_master_from_model:
+        embedding.register_load_state_dict_post_hook(_restore_model_weight)
     return models

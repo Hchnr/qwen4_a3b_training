@@ -193,7 +193,7 @@ python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
 
 `[train].fused_gdn_input` 使用 Megatron 的 GDN 输入融合，需要与训练 Torch 和 CUDA 匹配的 `causal-conv1d` 1.6 系列构建。
 
-`[train].host_engram` 可在原生 DDP、CPU AdamW 且每个 EP 分片只有一个优化器 owner 时试验。Engram 的 FP32 主权重、梯度和 AdamW 状态留在 CPU，GPU 按微批加载查表所需的 BF16 行。Engram 仍参与全局梯度裁剪和训练步更新，主权重与动量按 EP 行分片保存。
+`[train].host_engram` 适用于原生 DDP 或 Megatron FSDP v2，要求 CPU AdamW 和每个 Engram 行分片只有一个优化器 owner。Engram 的 FP32 主权重、梯度和 AdamW 状态留在 CPU，GPU 按微批加载查表所需的 BF16 行。Engram 仍参与全局梯度裁剪和训练步更新。FSDP v2 通过 `fsdp_dtensor` 保存每个 owner 的 FP32 主权重和动量，断点恢复需要原配方和 rank 布局，并加载优化器状态。
 
 [49,152 token 长包配方](../configs/run/qwen4_8gpu_hybridep_49k.toml) 在 TP2 + EP8 上组合 HybridEP、Host Engram、每 rank 8 次梯度累积，以及每个 TP owner 12 个 worker 和 256 个候选预取。八卡性能对照使用前述三个固定数据源。配方默认沿用加权采样，Host Engram 的长程数值一致性仍在验证。
 

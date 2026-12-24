@@ -187,7 +187,7 @@ class RunSettings:
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
             raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
-        if self.train.host_engram and world_size != expert_grid:
+        if self.train.host_engram and self.model.ple_embedding_sharding == "ep" and world_size != expert_grid:
             raise ValueError("Host Engram requires singleton expert data parallel groups")
         return world_size // regular_grid
 
@@ -274,13 +274,14 @@ class RunSettings:
             raise ValueError("host_engram must be a boolean")
         if model.ple_embedding_sharding == "world" and (
             model.is_qwen38 or model.trainable != "all" or not parallel.megatron_fsdp
-            or parallel.megatron_fsdp_version != 2 or not train.optimizer_cpu_offload or train.host_engram
+            or parallel.megatron_fsdp_version != 2 or not train.optimizer_cpu_offload
         ):
-            raise ValueError("WORLD Engram requires full Qwen4 Megatron FSDP v2 with CPU AdamW and host_engram disabled")
+            raise ValueError("WORLD Engram requires full Qwen4 Megatron FSDP v2 with CPU AdamW")
         if train.host_engram and (
-            model.is_qwen38 or model.trainable != "all" or parallel.megatron_fsdp or not train.optimizer_cpu_offload
+            model.is_qwen38 or model.trainable != "all" or not train.optimizer_cpu_offload
+            or (parallel.megatron_fsdp and parallel.megatron_fsdp_version != 2)
         ):
-            raise ValueError("host_engram requires full Qwen4 native DDP with CPU AdamW")
+            raise ValueError("host_engram requires full Qwen4 native DDP or Megatron FSDP v2 with CPU AdamW")
         if train.moe_flex_dispatcher not in (None, "ncclep", "deepep", "hybridep"):
             raise ValueError("moe_flex_dispatcher must be ncclep, deepep or hybridep")
         if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2):
