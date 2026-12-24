@@ -53,6 +53,13 @@ def test_qwen4_16gpu_ga16_benchmark():
     assert not settings.train.optimizer_cpu_offload and not settings.train.host_engram
 
 
+def test_qwen4_ga16_local_compile_only_changes_compile_scope():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
+    local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
+    expected = replace(base, train=replace(base.train, compile=False, compile_hyper_connections=True))
+    assert local.fingerprint == expected.fingerprint
+
+
 def test_fsdp2_master_remainders_require_bf16_adam_moments():
     settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k.toml")
     enabled = replace(settings, train=replace(settings.train, torch_fsdp2_adam_master_remainders=True))
