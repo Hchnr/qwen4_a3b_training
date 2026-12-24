@@ -50,6 +50,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
+    del legacy_params["train"]["optimizer_offload_fraction"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
     settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
@@ -87,6 +88,30 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
         replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
     with pytest.raises(ValueError, match="singleton expert data parallel"):
         sharded.ordinary_dp_size(16)
+
+
+def test_native_hybrid_optimizer_can_keep_a_fraction_of_its_shards_on_gpu(tmp_path):
+    path = tmp_path / "hybrid.toml"
+    baseline_path = RUN_CONFIGS / "full_sft8_tp_ep_long.toml"
+    baseline = load_run_settings(baseline_path)
+    path.write_text(f'include = ["{baseline_path}"]\n\n[train]\noptimizer_offload_fraction = 0.9\n')
+    settings = load_run_settings(path)
+    assert baseline.train.optimizer_offload_fraction == 1.0
+    assert settings.train.optimizer_offload_fraction == 0.9
+    assert settings.fingerprint != baseline.fingerprint
+
+    sharded = load_run_settings(RUN_CONFIGS / "full_sft8_megatron_fsdp_ep_long.toml")
+    with pytest.raises(ValueError, match="native hybrid optimizer"):
+        replace(sharded, train=replace(sharded.train, optimizer_offload_fraction=0.9)).validate()
+    with pytest.raises(ValueError, match="native hybrid optimizer"):
+        replace(settings, train=replace(settings.train, optimizer_cpu_offload=False)).validate()
+
+
+@pytest.mark.parametrize("fraction", [0, -0.1, 1.1, True, float("nan"), "0.9"])
+def test_optimizer_offload_fraction_has_a_finite_positive_numeric_budget(fraction):
+    settings = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    with pytest.raises(ValueError, match="optimizer_offload_fraction"):
+        replace(settings, train=replace(settings.train, optimizer_offload_fraction=fraction)).validate()
 
 
 @pytest.mark.parametrize(

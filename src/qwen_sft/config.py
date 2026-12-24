@@ -98,6 +98,7 @@ class TrainingSettings:
     activation_recompute: bool = False
     compile: bool = False
     optimizer_cpu_offload: bool = False
+    optimizer_offload_fraction: float = 1.0
     te_fused_cross_entropy: bool = False
     overlap_cpu_optimizer_d2h_h2d: bool = False
 
@@ -126,6 +127,8 @@ class RunSettings:
             del settings["train"]["te_fused_cross_entropy"]
         if not self.train.overlap_cpu_optimizer_d2h_h2d:
             del settings["train"]["overlap_cpu_optimizer_d2h_h2d"]
+        if self.train.optimizer_offload_fraction == 1.0:
+            del settings["train"]["optimizer_offload_fraction"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -204,6 +207,11 @@ class RunSettings:
             raise ValueError("Native Torch FSDP2 requires Qwen3.8, TP=1 and Megatron FSDP disabled")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        fraction = train.optimizer_offload_fraction
+        if type(fraction) not in (float, int) or not 0 < fraction <= 1:
+            raise ValueError("optimizer_offload_fraction must be greater than zero and at most one")
+        if fraction != 1.0 and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
+            raise ValueError("A partial optimizer_offload_fraction requires the native hybrid optimizer")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
         if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
