@@ -132,6 +132,8 @@ def build_recipe(
     transformer.calculate_per_token_loss = True
     if settings.train.fused_wgrad:
         transformer.gradient_accumulation_fusion = True
+    if settings.train.fused_expert_activation:
+        transformer.bias_activation_fusion = True
     if settings.train.fused_gdn_input:
         from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
 

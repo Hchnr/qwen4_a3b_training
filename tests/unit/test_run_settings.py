@@ -57,6 +57,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
+    del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
     del legacy_params["train"]["overlap_shared_expert"]
