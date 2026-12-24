@@ -106,6 +106,7 @@ class TrainingSettings:
     supervised_output: bool = False
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
+    moe_use_grouped_tensor: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
     overlap_shared_expert: bool = False
@@ -156,6 +157,8 @@ class RunSettings:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
+        if not self.train.moe_use_grouped_tensor:
+            del settings["train"]["moe_use_grouped_tensor"]
         if not self.train.fused_expert_activation:
             del settings["train"]["fused_expert_activation"]
         if not self.train.host_engram:
@@ -310,6 +313,8 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
+        if type(train.moe_use_grouped_tensor) is not bool or train.moe_use_grouped_tensor and model.is_qwen38:
+            raise ValueError("moe_use_grouped_tensor requires a boolean and the Qwen4 MoE recipe")
         if type(train.fused_expert_activation) is not bool or train.fused_expert_activation and model.is_qwen38:
             raise ValueError("fused_expert_activation requires a boolean and the Qwen4 MoE recipe")
         if type(train.host_engram) is not bool:

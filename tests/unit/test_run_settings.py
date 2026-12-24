@@ -53,6 +53,18 @@ def test_qwen4_16gpu_ga16_benchmark():
     assert not settings.train.optimizer_cpu_offload and not settings.train.host_engram
 
 
+def test_grouped_tensor_is_opt_in_for_qwen4_moe():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
+    grouped = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_grouped.toml")
+    assert not base.train.moe_use_grouped_tensor
+    assert grouped.train.moe_use_grouped_tensor
+    assert grouped.fingerprint != base.fingerprint
+    dense = load_run_settings(RUN_CONFIGS / "qwen38_8gpu_zero3_tp2.toml")
+    for settings, flag in ((dense, True), (base, "true")):
+        with pytest.raises(ValueError, match="moe_use_grouped_tensor"):
+            replace(settings, train=replace(settings.train, moe_use_grouped_tensor=flag)).validate()
+
+
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
     local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
@@ -94,6 +106,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
+    del legacy_params["train"]["moe_use_grouped_tensor"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
