@@ -94,7 +94,7 @@ def _run_distributed():
     import torch
     import torch.distributed as dist
 
-    from qwen_sft.megatron.ep_ngram import _prepare_lookup, trainable_lookup
+    from qwen_sft.megatron.ep_ngram import prefetch_engram_counts, trainable_lookup
 
     dist.init_process_group("gloo")
     try:
@@ -109,6 +109,39 @@ def _run_distributed():
             _observe_training_rows=lambda rows: observed_rows.append(rows.tolist()),
             _qwen_sft_deduplicate_requests=deduplicate,
         )
+        boundaries = torch.tensor([0, 1])
+        packed = SimpleNamespace(qkv_format="thd", cu_seqlens_q_padded=None, cu_seqlens_q=boundaries)
+        ple = SimpleNamespace(ple_embedding=SimpleNamespace(ngram_embedding=embedding))
+
+        def prepare(ids, cu_seqlens):
+            assert cu_seqlens is boundaries
+            ple._ngram_ids = ids.clone()
+
+        ple.prepare = prepare
+
+        class PackedVisionLanguageModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.language_model = SimpleNamespace(
+                    decoder=SimpleNamespace(layers=[SimpleNamespace(per_layer_embedding=ple)]),
+                )
+
+            def forward(self, input_ids, *, packed_seq_params):
+                prepared = ple._ngram_ids
+                plan = embedding._qwen_sft_prefetched_lookup[1]
+                assert plan.work is not None
+                ple.prepare(input_ids, packed_seq_params.cu_seqlens_q)
+                assert ple._ngram_ids is prepared
+                with torch.no_grad():
+                    first = trainable_lookup(embedding, prepared)
+                actual = trainable_lookup(embedding, prepared)
+                assert embedding._qwen_sft_prefetched_lookup[1] is plan
+                torch.testing.assert_close(first, actual)
+                return actual
+
+        model = PackedVisionLanguageModel()
+        if prefetch:
+            prefetch_engram_counts([model])
         # Rank 0 receives no requests in the first microbatch. The second includes repeats and both owners.
         batches = [
             [torch.tensor([[4, 7, 7]]), torch.tensor([[6, 4]])],
@@ -118,11 +151,9 @@ def _run_distributed():
         for request_by_rank in batches:
             ids = request_by_rank[rank]
             if prefetch:
-                plan = _prepare_lookup(embedding, ids.reshape(-1), asynchronous=True)
-                embedding._qwen_sft_prefetched_lookup = (ids, plan)
-                with torch.no_grad():
-                    torch.testing.assert_close(trainable_lookup(embedding, ids), reference[ids])
-            actual = trainable_lookup(embedding, ids)
+                actual = model(input_ids=ids, packed_seq_params=packed)
+            else:
+                actual = trainable_lookup(embedding, ids)
             torch.testing.assert_close(actual, reference[ids])
             (actual.square().sum() * (rank + 1)).backward()
             sum(reference[ids].square().sum() * (owner + 1)
