@@ -1,6 +1,8 @@
 """Load Bridge weights and route optimizer ownership through native Megatron FSDP."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from copy import copy
+from dataclasses import fields, replace
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -56,6 +58,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     )
     provider.is_distributed = True
     settings = config.data.dataset.settings
+    torch_fsdp2_qwen4 = settings.parallel.torch_fsdp2 and not settings.model.is_qwen38
+    if torch_fsdp2_qwen4 and (config.checkpoint.save or config.checkpoint.load):
+        raise ValueError("Qwen4 Torch FSDP2 benchmarking requires fresh initialization and --no-checkpoint")
     cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
         raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
@@ -76,6 +81,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
         stack.enter_context(cpu_optimizer)
         stack.enter_context(owned_engram)
+        if torch_fsdp2_qwen4:
+            stack.enter_context(_torch_fsdp2_expert_meshes())
+            stack.enter_context(_torch_fsdp2_global_shard_norm())
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
 
@@ -98,6 +106,55 @@ def configure_torch_fsdp2_units(models):
     return models
 
 
+def configure_qwen4_torch_fsdp2_config(config):
+    from megatron.training.config import PretrainConfigContainer
+
+    class Qwen4TorchFSDP2Config(PretrainConfigContainer):
+        def _validate_ddp_config(self):
+            # Check the pinned native requirements on a copy. Qwen4 supplies
+            # the expert meshes absent from the native single-mesh wrapper.
+            transformer = copy(self.model.transformer)
+            transformer.expert_model_parallel_size = 1
+            dense_view = replace(self, model=replace(self.model, transformer=transformer))
+            PretrainConfigContainer._validate_ddp_config(dense_view)
+
+    return Qwen4TorchFSDP2Config(**{
+        field.name: getattr(config, field.name) for field in fields(config) if field.init
+    })
+
+
+@contextmanager
+def _torch_fsdp2_expert_meshes():
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core import parallel_state
+    from megatron.core.distributed import torch_fully_sharded_data_parallel as native
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
+
+    init = native.TorchFullyShardedDataParallel.__init__
+
+    def shard_owner(module, mesh, *, reshard):
+        attributes = {name: dict(vars(param)) for name, param in module.named_parameters()}
+        native.fully_shard(module, mesh=mesh, reshard_after_forward=reshard)
+        for name, param in module.named_parameters():
+            for attribute, value in attributes[name].items():
+                setattr(param, attribute, value)
+
+    def init_with_expert_meshes(wrapper, config, ddp_config, module, *args, **kwargs):
+        expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
+        engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
+        # Wrap these children before dense parent layers so FSDP does not
+        # gather the weights of different EP or Engram owners together.
+        for child in tuple(module.modules()):
+            if isinstance(child, TEGroupedMLP):
+                shard_owner(child, expert_mesh, reshard=True)
+            elif isinstance(child, FrozenEPNgramEmbedding):
+                shard_owner(child, engram_mesh, reshard=False)
+        init(wrapper, config, ddp_config, module, *args, **kwargs)
+
+    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_expert_meshes):
+        yield
+
+
 def _torch_fsdp2_token_normalization():
     from megatron.core.distributed import TorchFullyShardedDataParallel
 
@@ -105,12 +162,31 @@ def _torch_fsdp2_token_normalization():
     def scale_gradients(wrapper, scaling_factor):
         # PyTorch's FSDP2 reduces by the DP mean. Megatron computes a
         # global answer-token denominator and expects summed gradients.
-        factor = scaling_factor * wrapper.process_group.size()
-        grads = [param.grad.to_local() for param in wrapper.parameters() if param.grad is not None]
-        if grads:
-            torch._foreach_mul_(grads, factor)
+        gradients_by_size = {}
+        for param in wrapper.parameters():
+            grad = param.grad
+            if grad is not None:
+                gradients_by_size.setdefault(grad.device_mesh.size(), []).append(grad.to_local())
+        for mesh_size, local_gradients in gradients_by_size.items():
+            torch._foreach_mul_(local_gradients, scaling_factor * mesh_size)
 
     return patch.object(TorchFullyShardedDataParallel, "scale_gradients", scale_gradients)
+
+
+def _torch_fsdp2_global_shard_norm():
+    from megatron.core.optimizer import optimizer
+
+    native_norm = optimizer.get_grad_norm_fp32
+
+    def norm(grads_for_norm, norm_type=2, grad_stats_parallel_group=None):
+        # Dense DP, expert DP and singleton Engram meshes together partition
+        # the model. Each gradient element contributes once across WORLD.
+        if isinstance(grads_for_norm, torch.Tensor):
+            grads_for_norm = [grads_for_norm]
+        local_grads = [grad.to_local() if isinstance(grad, DTensor) else grad for grad in grads_for_norm]
+        return native_norm(local_grads, norm_type, grad_stats_parallel_group=torch.distributed.group.WORLD)
+
+    return patch.object(optimizer, "get_grad_norm_fp32", norm)
 
 
 def _fsdp_cpu_adamw(checkpoint, *, qwen38):

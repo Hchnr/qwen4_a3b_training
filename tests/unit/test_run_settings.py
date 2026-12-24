@@ -258,6 +258,21 @@ def test_qwen4_shared_expert_overlap_preserves_baseline_identity():
         replace(overlap, parallel=replace(overlap.parallel, ep=1)).validate()
 
 
+def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    compiled = replace(
+        baseline,
+        parallel=replace(baseline.parallel, megatron_fsdp=False, torch_fsdp2=True),
+        train=replace(baseline.train, optimizer_cpu_offload=False, compile=True),
+    )
+    compiled.validate()
+    assert compiled.ordinary_dp_size(16) == 16
+    with pytest.raises(ValueError, match="fixed-length compile"):
+        replace(compiled, train=replace(compiled.train, compile=False)).validate()
+    with pytest.raises(ValueError, match="native optimizer shards"):
+        replace(compiled, train=replace(compiled.train, optimizer_cpu_offload=True)).validate()
+
+
 def test_qwen4_host_engram_keeps_one_optimizer_owner_per_expert_shard():
     preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
     host = replace(preset, train=replace(preset.train, host_engram=True))

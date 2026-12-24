@@ -249,14 +249,17 @@ def build_recipe(
     if settings.parallel.torch_fsdp2:
         from megatron.core.distributed import TorchFullyShardedDataParallelConfig
 
-        from .fsdp import configure_torch_fsdp2_units
+        from .fsdp import configure_qwen4_torch_fsdp2_config, configure_torch_fsdp2_units
 
         cfg.model.pre_wrap_hooks.append(configure_torch_fsdp2_units)
         transformer.gradient_accumulation_fusion = False
         cfg.ddp = TorchFullyShardedDataParallelConfig(reshard_after_forward=True, check_for_nan_in_grad=True)
         cfg.checkpoint.ckpt_format = "torch_dcp"
+        if not qwen38:
+            cfg = configure_qwen4_torch_fsdp2_config(cfg)
     if train.compile:
         from .compile import compile_model
 
-        cfg.model.pre_wrap_hooks.append(compile_model)
+        compiler = partial(compile_model, dynamic=False) if settings.parallel.torch_fsdp2 and not qwen38 else compile_model
+        cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

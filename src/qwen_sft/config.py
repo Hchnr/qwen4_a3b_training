@@ -248,8 +248,13 @@ class RunSettings:
             raise ValueError("megatron_fsdp_version must be 1 or 2")
         if parallel.megatron_fsdp_version == 1 and not parallel.megatron_fsdp:
             raise ValueError("Megatron FSDP v1 requires megatron_fsdp")
-        if parallel.torch_fsdp2 and (not model.is_qwen38 or parallel.megatron_fsdp or parallel.tp != 1):
-            raise ValueError("Native Torch FSDP2 requires Qwen3.8, TP=1 and Megatron FSDP disabled")
+        if parallel.torch_fsdp2 and (parallel.megatron_fsdp or parallel.tp != 1):
+            raise ValueError("Native Torch FSDP2 requires TP=1 and Megatron FSDP disabled")
+        if parallel.torch_fsdp2 and not model.is_qwen38 and (
+            model.trainable != "all" or model.ple_embedding_sharding != "world"
+            or parallel.ep < 2 or not sft.fixed_length_padding or not train.compile
+        ):
+            raise ValueError("Qwen4 Torch FSDP2 requires full SFT, WORLD Engram, EP and fixed-length compile")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
         if type(train.compile_hyper_connections) is not bool:
@@ -271,15 +276,16 @@ class RunSettings:
             raise ValueError("supervised_output requires packed Qwen4 training")
         if type(train.fused_wgrad) is not bool:
             raise ValueError("fused_wgrad must be a boolean")
-        if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp):
+        if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
         if type(train.host_engram) is not bool:
             raise ValueError("host_engram must be a boolean")
-        if model.ple_embedding_sharding == "world" and (
-            model.is_qwen38 or model.trainable != "all" or not parallel.megatron_fsdp
-            or parallel.megatron_fsdp_version != 2 or not train.optimizer_cpu_offload
-        ):
-            raise ValueError("WORLD Engram requires full Qwen4 Megatron FSDP v2 with CPU AdamW")
+        if model.ple_embedding_sharding == "world":
+            megatron_world = (
+                parallel.megatron_fsdp and parallel.megatron_fsdp_version == 2 and train.optimizer_cpu_offload
+            )
+            if model.is_qwen38 or model.trainable != "all" or not (megatron_world or parallel.torch_fsdp2):
+                raise ValueError("WORLD Engram requires full Qwen4 Megatron FSDP v2 with CPU AdamW or Torch FSDP2")
         if train.host_engram and (
             model.is_qwen38 or model.trainable != "all" or not train.optimizer_cpu_offload
             or (parallel.megatron_fsdp and parallel.megatron_fsdp_version != 2)
@@ -293,11 +299,15 @@ class RunSettings:
             raise ValueError("HybridEP requires fixed-length Action58 batches")
         if type(train.overlap_shared_expert) is not bool:
             raise ValueError("overlap_shared_expert must be a boolean")
-        if train.overlap_shared_expert and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
+        if train.overlap_shared_expert and (
+            model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp or parallel.torch_fsdp2
+        ):
             raise ValueError("Shared-expert overlap requires Qwen4 expert parallelism with native DDP")
         if type(train.overlap_expert_wgrad) is not bool:
             raise ValueError("overlap_expert_wgrad must be a boolean")
-        if train.overlap_expert_wgrad and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
+        if train.overlap_expert_wgrad and (
+            model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp or parallel.torch_fsdp2
+        ):
             raise ValueError("overlap_expert_wgrad requires Qwen4 expert parallelism with native DDP")
         if type(train.packed_gdn_metadata) is not bool:
             raise ValueError("packed_gdn_metadata must be a boolean")
