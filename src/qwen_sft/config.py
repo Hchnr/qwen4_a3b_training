@@ -118,6 +118,7 @@ class TrainingSettings:
     torch_fsdp2_forward_reshard_size: int | None = None
     torch_fsdp2_hybrid_shard: bool = False
     torch_fsdp2_retain_expert_layers: int = 0
+    torch_fsdp2_accumulate_expert_gradients: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +178,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_hybrid_shard"]
         if self.train.torch_fsdp2_retain_expert_layers == 0:
             del settings["train"]["torch_fsdp2_retain_expert_layers"]
+        if not self.train.torch_fsdp2_accumulate_expert_gradients:
+            del settings["train"]["torch_fsdp2_accumulate_expert_gradients"]
         if self.train.optimizer_offload_fraction == 1.0:
             del settings["train"]["optimizer_offload_fraction"]
         encoded = json.dumps(settings, sort_keys=True, separators=(",", ":"))
@@ -351,6 +354,9 @@ class RunSettings:
             retain_experts and (not parallel.torch_fsdp2 or model.is_qwen38)
         ):
             raise ValueError("Retaining expert weights requires Qwen4 Torch FSDP2 and zero to 40 layers")
+        accumulate_experts = train.torch_fsdp2_accumulate_expert_gradients
+        if type(accumulate_experts) is not bool or (accumulate_experts and not retain_experts):
+            raise ValueError("Deferred expert gradient synchronization requires retained Torch FSDP2 expert layers")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers

@@ -86,6 +86,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             stack.enter_context(_torch_fsdp2_expert_meshes(
                 hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
                 retain_expert_layers=settings.train.torch_fsdp2_retain_expert_layers,
+                accumulate_expert_gradients=settings.train.torch_fsdp2_accumulate_expert_gradients,
             ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         if settings.model.ple_embedding_sharding == "world":
@@ -144,7 +145,7 @@ def _torch_fsdp2_node_mesh(parallel_state):
     return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
 
 
-def _torch_fsdp2_delay_global_reduce(module):
+def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_experts=()):
     from megatron.core.num_microbatches_calculator import get_num_microbatches
 
     microbatch = 0
@@ -154,13 +155,18 @@ def _torch_fsdp2_delay_global_reduce(module):
         nonlocal microbatch
         if model.training and torch.is_grad_enabled():
             microbatch = (microbatch + 1) % get_num_microbatches()
-            model.set_requires_all_reduce(microbatch == 0)
+            final = microbatch == 0
+            if hybrid_shard:
+                model.set_requires_all_reduce(final)
+            for expert in resident_experts:
+                expert.set_requires_gradient_sync(final, recurse=False)
+                expert.set_reshard_after_backward(final, recurse=False)
 
     module.register_forward_pre_hook(set_sync)
 
 
 @contextmanager
-def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers):
+def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers, accumulate_expert_gradients=False):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -192,6 +198,8 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers):
                 shard_owner(child, engram_mesh, reshard=False)
         if not hybrid_shard:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
+            if accumulate_expert_gradients:
+                _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_experts=retained)
             return
 
         dense_mesh = _torch_fsdp2_node_mesh(parallel_state)
@@ -202,7 +210,7 @@ def _torch_fsdp2_expert_meshes(*, hybrid_shard, retain_expert_layers):
 
         with patch.object(native, "fully_shard", shard_dense):
             init(wrapper, config, ddp_config, module, *args, **kwargs)
-        _torch_fsdp2_delay_global_reduce(module)
+        _torch_fsdp2_delay_global_reduce(module, resident_experts=retained if accumulate_expert_gradients else ())
 
     with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_expert_meshes):
         yield
