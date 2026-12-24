@@ -164,6 +164,7 @@ def main() -> None:
 
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_qwen38,
+                torch_fsdp2=parallel.torch_fsdp2,
             )
         hyper_connections = nullcontext()
         if settings.train.compile_hyper_connections:
