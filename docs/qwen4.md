@@ -83,7 +83,7 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 全参长包配方见 [TP2 + EP8](../configs/run/full_sft8_tp_ep_long.toml)、[TP4 + EP8](../configs/run/full_sft8_tp4_ep_long.toml)、[TP8 + EP8](../configs/run/full_sft8_tp8_ep_long.toml) 和 [ZeRO-3 + EP8](../configs/run/full_sft8_megatron_fsdp_ep_long.toml)。
 
-[TP2 性能配方](../configs/run/qwen4_8gpu_perf.toml) 由每个 TP 组的首个 rank 解码、编码和打包，再向组内其他 rank 广播同一个微批。每个 DP rank 的采样顺序和监督 token 保持一致。用历史长包配方作性能对照。
+[TP2 性能配方](../configs/run/qwen4_8gpu_perf.toml) 由每个 TP 组的首个 rank 准备微批、计算 mRoPE，再向组内广播。该配方还复用 GDN 分段偏移，并只投影监督行。用历史长包配方作性能对照。
 
 ```bash
 PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
@@ -151,14 +151,19 @@ warmup_iters = 2
 save_interval = 8
 EOF
 
-cat > "$OUT/broadcast.toml" <<EOF
+cat > "$OUT/compact.toml" <<EOF
 include = ["$OUT/base.toml"]
 
 [data]
 tp_batch_broadcast = true
+precompute_mrope = true
+
+[train]
+supervised_output = true
+packed_gdn_metadata = true
 EOF
 
-for trial in base broadcast; do
+for trial in base compact; do
   PYTORCH_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
     torchrun --standalone --nproc-per-node=8 tools/train_megatron_cpu_merge.py \
     --config "$OUT/$trial.toml" --init "$INIT" --out "$OUT/$trial" --no-checkpoint \
@@ -167,7 +172,7 @@ done
 
 python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
   --run base "$OUT/base" "$OUT/base.log" \
-  --run broadcast "$OUT/broadcast" "$OUT/broadcast.log" --out "$OUT/mfu.json"
+  --run compact "$OUT/compact" "$OUT/compact.log" --out "$OUT/mfu.json"
 ```
 
 在 `[train]` 中逐项开启 `supervised_output` 和 `packed_gdn_metadata`，分别裁掉无监督位置的词表投影和复用 GDN 分段的 CPU 偏移。用 `moe_flex_dispatcher = "deepep"` 测试 DeepEP v1 分发，或用 `"ncclep"` 测试原生 NCCL EP 分发。NCCL EP 需要带 NCCL EP 扩展的 Transformer Engine 及 NCCL 2.30.4 或更新的运行库。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。

@@ -171,15 +171,17 @@ def test_long_pack_presets_use_validated_lengths_and_fused_cross_entropy(name, b
     assert settings.train.te_fused_cross_entropy
 
 
-def test_qwen4_perf_preset_only_changes_tensor_parallel_batch_transport():
+def test_qwen4_perf_preset_keeps_the_long_pack_workload_and_optimizer():
     baseline = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
     perf = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
-    assert perf == replace(baseline, data=replace(baseline.data, tp_batch_broadcast=True))
-    assert perf.fingerprint == baseline.fingerprint
+    assert perf == replace(
+        baseline, data=replace(baseline.data, tp_batch_broadcast=True, precompute_mrope=True),
+        train=replace(baseline.train, supervised_output=True, packed_gdn_metadata=True),
+    )
 
 
 def test_qwen4_supervised_output_requires_packing():
-    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    preset = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
     compact = replace(preset, train=replace(preset.train, supervised_output=True))
     compact.validate()
     assert compact.fingerprint != preset.fingerprint
