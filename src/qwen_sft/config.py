@@ -114,6 +114,7 @@ class TrainingSettings:
     moe_use_grouped_tensor: bool = False
     replay_moe_tail: bool = False
     reuse_dispatch_size: bool = False
+    expert_placement: list[list[int]] | None = None
     reuse_dispatch_handle: bool = False
     moe_router_fusion: bool = False
     hybridep_indices: bool = False
@@ -193,6 +194,8 @@ class RunSettings:
             del settings["train"]["hybridep_indices"]
         if not self.train.moe_router_fusion:
             del settings["train"]["moe_router_fusion"]
+        if self.train.expert_placement is None:
+            del settings["train"]["expert_placement"]
         if not self.train.reuse_dispatch_handle:
             del settings["train"]["reuse_dispatch_handle"]
         if not self.train.reuse_dispatch_size:
@@ -394,6 +397,17 @@ class RunSettings:
             train.moe_router_fusion and (model.is_qwen38 or train.moe_flex_dispatcher != "hybridep")
         ):
             raise ValueError("Fused router requires Qwen4 HybridEP")
+        if train.expert_placement is not None:
+            if (model.is_qwen38 or not parallel.torch_fsdp2 or parallel.ep != 8
+                    or parallel.tp != 1 or parallel.pp != 1 or parallel.cp != 1
+                    or not train.hybridep_indices):
+                raise ValueError("Expert placement requires Qwen4 FSDP2 EP8 compact routing with TP=PP=CP=1")
+            plan = train.expert_placement
+            if (not isinstance(plan, list) or len(plan) != 40
+                    or any(not isinstance(p, list) or len(p) != 256
+                           or any(type(x) is not int for x in p)
+                           or sorted(p) != list(range(256)) for p in plan)):
+                raise ValueError("Expert placement must contain 40 permutations of 256 expert IDs")
         if type(train.reuse_dispatch_handle) is not bool or (train.reuse_dispatch_handle and (
             not train.replay_moe_tail or not train.hybridep_indices or train.reuse_dispatch_size
         )):
