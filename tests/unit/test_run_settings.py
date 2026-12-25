@@ -125,6 +125,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]
     del legacy_params["train"]["triton_gdn_output"]
+    del legacy_params["train"]["reuse_gdn_state"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
@@ -490,3 +491,12 @@ def test_gdn_indices_combination():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
     combo = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn_indices.toml")
     assert combo == replace(base, train=replace(base.train, hybridep_indices=True))
+
+
+def test_gdn_state_reuse():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state.toml")
+    assert candidate == replace(base, train=replace(base.train, reuse_gdn_state=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="GDN state reuse"):
+        replace(candidate, train=replace(candidate.train, triton_gdn_output=False)).validate()

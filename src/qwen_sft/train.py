@@ -211,7 +211,12 @@ def main() -> None:
                 from qwen_sft.megatron.gdn_output import fused_gdn_output
 
                 gdn = fused_gdn_output()
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn:
+            state = nullcontext()
+            if settings.train.reuse_gdn_state:
+                from qwen_sft.megatron.gdn_state import reuse_gdn_state
+
+                state = reuse_gdn_state()
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()

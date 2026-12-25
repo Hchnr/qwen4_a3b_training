@@ -115,6 +115,7 @@ class TrainingSettings:
     moe_router_fusion: bool = False
     hybridep_indices: bool = False
     triton_gdn_output: bool = False
+    reuse_gdn_state: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
     hybridep_separate_permute: bool = False
@@ -173,6 +174,8 @@ class RunSettings:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
+        if not self.train.reuse_gdn_state:
+            del settings["train"]["reuse_gdn_state"]
         if not self.train.triton_gdn_output:
             del settings["train"]["triton_gdn_output"]
         if not self.train.hybridep_indices:
@@ -354,6 +357,10 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
+        if type(train.reuse_gdn_state) is not bool or (train.reuse_gdn_state and (
+            not train.triton_gdn_output or not train.activation_recompute or train.compile or parallel.pp != 1
+        )):
+            raise ValueError("GDN state reuse requires checkpointed Triton GDN output with PP=1")
         if type(train.triton_gdn_output) is not bool or (train.triton_gdn_output and (
             model.is_qwen38 or not sft.packing or parallel.tp != 1 or parallel.cp != 1
         )):
