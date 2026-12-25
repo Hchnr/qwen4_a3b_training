@@ -145,6 +145,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
+    del legacy_params["train"]["gdn_input_single_stream"]
     del legacy_params["train"]["decoder_recompute_layers"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -588,3 +589,13 @@ def test_expert_storage_sharing_requires_retained_gpu_experts():
                     {"optimizer_cpu_offload": True}):
         with pytest.raises(ValueError):
             replace(shared, train=replace(shared.train, **changes)).validate()
+
+
+def test_gdn_single_stream_requires_fusion_and_changes_fingerprint():
+    fused = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_shared_fusion.toml")
+    native = replace(fused, train=replace(fused.train, gdn_input_single_stream=False))
+    native.validate()
+    assert native.fingerprint != fused.fingerprint
+    for changes in ({"fused_gdn_input": False}, {"gdn_input_single_stream": 1}):
+        with pytest.raises(ValueError, match="Single-stream GDN input"):
+            replace(fused, train=replace(fused.train, **changes)).validate()

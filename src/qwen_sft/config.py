@@ -134,6 +134,7 @@ class TrainingSettings:
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
     fused_gdn_input: bool = False
+    gdn_input_single_stream: bool = False
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
@@ -233,6 +234,8 @@ class RunSettings:
             del settings["train"]["overlap_expert_wgrad"]
         if not self.train.packed_gdn_metadata:
             del settings["train"]["packed_gdn_metadata"]
+        if not self.train.gdn_input_single_stream:
+            del settings["train"]["gdn_input_single_stream"]
         if not self.train.fused_gdn_input:
             del settings["train"]["fused_gdn_input"]
         if self.train.decoder_recompute_layers is None:
@@ -497,6 +500,8 @@ class RunSettings:
             raise ValueError("packed_gdn_metadata must be a boolean")
         if train.packed_gdn_metadata and (model.is_qwen38 or not sft.packing):
             raise ValueError("packed_gdn_metadata requires packed Qwen4 training")
+        if type(train.gdn_input_single_stream) is not bool or (train.gdn_input_single_stream and not train.fused_gdn_input):
+            raise ValueError("Single-stream GDN input requires fused_gdn_input")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
         if train.fused_gdn_input and model.is_qwen38:

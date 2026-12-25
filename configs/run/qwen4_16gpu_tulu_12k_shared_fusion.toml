@@ -1,0 +1,8 @@
+include = ["qwen4_16gpu_tulu_12k_shared_storage.toml"]
+
+[train]
+fused_gdn_input = true
+gdn_input_single_stream = true
+strided_gdn_gate = false
+fused_gdn_layout = false
+reuse_conv_preactivation = false

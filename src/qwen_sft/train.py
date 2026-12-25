@@ -230,7 +230,12 @@ def main() -> None:
                 from qwen_sft.megatron.dispatch_handle import reuse_dispatch_handle
 
                 handle = reuse_dispatch_handle()
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, convolution, handle:
+            input_stream = nullcontext()
+            if settings.train.gdn_input_single_stream:
+                from qwen_sft.megatron.gdn_input import single_stream_gdn_input
+
+                input_stream = single_stream_gdn_input()
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, convolution, handle, input_stream:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()
