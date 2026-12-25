@@ -1,0 +1,9 @@
+include = ["full_sft8_tp_ep_long.toml"]
+
+[data]
+tp_batch_broadcast = true
+precompute_mrope = true
+
+[train]
+supervised_output = true
+packed_gdn_metadata = true

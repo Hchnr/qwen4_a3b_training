@@ -33,6 +33,10 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
     group = native_context.pg_collection.dp
     if group is None:
         raise RuntimeError("Ordinary model data parallel group is required")
+    if dataset.settings.model.text_only:
+        from qwen_sft.data.tulu import build_text_loader
+
+        return build_text_loader(dataset.settings, dataset._runtime, group), None, None
     loader = build_action58_loader(dataset.settings, dataset._runtime, dp_group=group)
     if dataset.settings.data.tp_batch_broadcast and dataset.settings.parallel.tp > 1:
         from .batch_broadcast import TensorParallelBatchIterator

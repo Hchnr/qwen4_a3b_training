@@ -1,0 +1,16 @@
+include = ["qwen4_8gpu_hybridep_49k.toml"]
+
+[data]
+physical_workers = 6
+prefetch_limit = 128
+tp_batch_broadcast = false
+
+[parallel]
+tp = 1
+
+[sft]
+pack_token_budget = 24576
+
+[train]
+global_batch_size = 64
+decoder_recompute_group_size = 2

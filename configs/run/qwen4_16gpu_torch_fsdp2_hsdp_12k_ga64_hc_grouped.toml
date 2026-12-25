@@ -1,0 +1,5 @@
+# Throughput benchmark with 1,024 packs per update across 16 GPUs.
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml"]
+
+[train]
+global_batch_size = 1024

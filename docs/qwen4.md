@@ -83,11 +83,29 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 全参长包配方见 [TP2 + EP8](../configs/run/full_sft8_tp_ep_long.toml)、[TP4 + EP8](../configs/run/full_sft8_tp4_ep_long.toml)、[TP8 + EP8](../configs/run/full_sft8_tp8_ep_long.toml) 和 [ZeRO-3 + EP8](../configs/run/full_sft8_megatron_fsdp_ep_long.toml)。
 
+[TP2 性能配方](../configs/run/qwen4_8gpu_perf.toml) 由每个 TP 组的首个 rank 准备微批、计算 mRoPE，再向组内广播。该配方还复用 GDN 分段偏移，并只投影监督行。用历史长包配方作性能对照。
+
 ```bash
 PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
   tools/train_megatron_cpu_merge.py --config configs/run/full_sft8.toml \
   --init "$INIT" --out "$OUT/full-sft8"
 ```
+
+## Engram 独立行分片
+
+在全参 BF16、TP1、Megatron FSDP v2 和 CPU AdamW 配置中，设置 `[model].ple_embedding_sharding = "world"` 可将 Engram 连续行均匀分到全局 rank，要求填充后的表行数可被全局 rank 数整除。MoE 的 EP 组只负责专家 token 路由。每个 Engram owner 保有自己的权重和优化器状态，跨 rank 交换请求的行及其梯度。
+
+[16 卡对照配置](../configs/run/qwen4_16gpu_zero3_ep8_world_engram.toml) 使用两节点各八卡、节点内 EP8、专家 EDP2 和普通 DP16 ZeRO-3，固定包长 24,576，每次更新处理 128 个包。每个节点用 `torchrun --nnodes=2 --nproc-per-node=8 -m qwen_sft.train` 启动，设置相同的 rendezvous 地址和各自的节点编号，并使用共享的 Bridge 初始权重和输出目录。断点恢复沿用原配置和 rank 布局。
+
+[16 卡 PyTorch HSDP 性能配置](../configs/run/qwen4_16gpu_torch_fsdp2_hsdp_12k.toml) 使用固定 12,288 token packing、节点内 EP8、普通权重节点内分片、40 层专家权重跨微批驻留、静态编译和 GPU fused AdamW BF16 动量。对应测试环境为 PyTorch 2.16 和针对该版本重建的 Transformer Engine、HybridEP 扩展。使用相同的双节点启动参数。
+
+性能复测可在启用 BF16 Adam 动量的配置上设置 `[train].torch_fsdp2_adam_master_remainders = true`，用 GPU BF16 参数和 int16 余数重建 FP32 主权重。梯度裁剪仍用临时 FP32 梯度，更新后释放。该配方沿用 Qwen4 FSDP2 的 `--no-checkpoint` 基准入口。
+
+### 16 卡 Tulu 3 纯文本全参 SFT
+
+[12K 配方](../configs/run/qwen4_16gpu_tulu_12k_stride.toml) 使用两节点各 8 张 H100、PyTorch FSDP2、节点内 EP8 和 GPU Adam。固定长度 12,288，保留 packing 和 padding。使用时通过本地配置覆盖 `[data].text_path`，指向 `tools/prepare_tulu.py` 生成的文本分片。
+
+该配方采用真实 Top-8 路由、HC 局部编译、融合的 HC 和 GDN 内核及检查点重算缓存。HybridEP 复用通信句柄前会校验路由索引。回退时可使用[仅复用派发长度的配方](../configs/run/qwen4_16gpu_tulu_12k_hcgrad.toml)。这些选项依赖项目固定的 Megatron、FLA 和 HybridEP 版本。短程吞吐测试未验证长期收敛。
 
 ## 历史八卡对照
 
@@ -130,3 +148,67 @@ python tools/compare_performance.py --warmup-steps 4 --out "$OUT/performance.jso
 ```
 
 性能汇总逐 rank 核对样本、像素和监督分母。稳态步时包含数据读取和训练同步，保存耗时单列。Megatron 与 FSDP2 的吞吐差异包含后端实现的影响。
+
+## Qwen4 MFU 对照
+
+用同一初始权重、数据顺序和包长逐项做对照。以下配置复用 TP2 + EP8 的 28,672 token 长包，在三个固定 Action58 数据源上做全参图文 SFT。每次运行 8 步，MFU 取第 5–8 步的总有效 FLOP 除以总步时与八卡 BF16 峰值。按真实样本边界和视觉网格计数，排除 padding 与重计算。
+
+```bash
+cat > "$OUT/base.toml" <<EOF
+include = ["$PWD/configs/run/full_sft8_tp_ep_long.toml"]
+
+[data]
+mode = "fixed"
+fixed_sources = [27, 30, 52]
+
+[train]
+train_iters = 8
+warmup_iters = 2
+save_interval = 8
+EOF
+
+cat > "$OUT/compact.toml" <<EOF
+include = ["$OUT/base.toml"]
+
+[data]
+tp_batch_broadcast = true
+precompute_mrope = true
+
+[train]
+supervised_output = true
+packed_gdn_metadata = true
+EOF
+
+for trial in base compact; do
+  PYTORCH_ALLOC_CONF=expandable_segments:True OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
+    torchrun --standalone --nproc-per-node=8 tools/train_megatron_cpu_merge.py \
+    --config "$OUT/$trial.toml" --init "$INIT" --out "$OUT/$trial" --no-checkpoint \
+    > "$OUT/$trial.log" 2>&1
+done
+
+python tools/compare_performance.py --warmup-steps 4 --peak-bf16-tflops 989.4 \
+  --run base "$OUT/base" "$OUT/base.log" \
+  --run compact "$OUT/compact" "$OUT/compact.log" --out "$OUT/mfu.json"
+```
+
+在 `[train]` 中逐项开启 `supervised_output` 和 `packed_gdn_metadata`，分别裁掉无监督位置的词表投影和复用 GDN 分段的 CPU 偏移。用 `moe_flex_dispatcher = "deepep"` 测试 DeepEP v1 分发，或用 `"ncclep"` 测试原生 NCCL EP 分发。普通 TP + EP 的混合 AdamW 可用 `optimizer_offload_fraction = 0.90` 测试部分 FP32 优化器状态常驻 GPU。对照时同时核查监督 token、训练损失、梯度范数和峰值显存。
+
+NCCL EP 需要带 `ep_initialize` 的 Transformer Engine 扩展，以及兼容该扩展构建版本的 NCCL 运行库。Transformer Engine 的 NCCL 2.30.4 最低版本检查通过后，EP 初始化仍会检查 ABI。实测 Transformer Engine 2.22.0 搭配按 NCCL 2.32.7 构建的 EP 插件与 NCCL 2.32.7 运行库，在八卡上通过 BF16 分发、回收和两类梯度校验。正式训练前可用目标运行环境验证这四项。
+
+`moe_flex_dispatcher = "hybridep"` 将专家重排并入 HybridEP 分发与回收，需要原生 HybridEP 扩展和对齐的固定包长。
+
+`overlap_expert_wgrad = true` 在普通 TP + EP 上让专家权重梯度计算与反向分发重叠。确认显存余量后，可以用 `decoder_recompute_layers` 逐步减少重计算层数。该配置重计算前 N 个语言层，视觉塔继续逐层重计算。
+
+全语言层重计算时，可以用 `decoder_recompute_group_size = 2` 每两个语言层保存一个检查点。这样能减少跨前向保留的激活，同时增加单组反向重计算期间的临时显存。视觉塔继续逐层重计算。该设置与 `decoder_recompute_layers` 互斥。
+
+`[data].precompute_mrope` 在批次上卡前生成分段的视觉和文本位置。`[train].fused_wgrad` 在普通 TP + EP 上用 Apex 将权重梯度直接累加到 FP32 主梯度缓冲。`[train].compile_hyper_connections` 在固定包长下单独编译 Qwen4 残差流读取。三项都可单独测试，性能结果以训练步和数值对照为准。
+
+`[train].fused_gdn_input` 使用 Megatron 的 GDN 输入融合，需要与训练 Torch 和 CUDA 匹配的 `causal-conv1d` 1.6 系列构建。
+
+`[train].host_engram` 适用于原生 DDP 或 Megatron FSDP v2，要求 CPU AdamW 和每个 Engram 行分片只有一个优化器 owner。Engram 的 FP32 主权重、梯度和 AdamW 状态留在 CPU，GPU 按微批加载查表所需的 BF16 行。Engram 仍参与全局梯度裁剪和训练步更新。FSDP v2 通过 `fsdp_dtensor` 保存每个 owner 的 FP32 主权重和动量，断点恢复需要原配方和 rank 布局，并加载优化器状态。
+
+[49,152 token 长包配方](../configs/run/qwen4_8gpu_hybridep_49k.toml) 在 TP2 + EP8 上组合 HybridEP、Host Engram、每 rank 8 次梯度累积，以及每个 TP owner 12 个 worker 和 256 个候选预取。八卡性能对照使用前述三个固定数据源。配方默认沿用加权采样，Host Engram 的长程数值一致性仍在验证。
+
+[24,576 token TP1 配方](../configs/run/qwen4_8gpu_hybridep_tp1_24k.toml) 使用 DP8 + EP8、每 rank 8 次梯度累积和双层语言检查点。固定来源的八卡原生路由复测在第 5–8 步达到 27,180 有效 token/s 和 8.21% MFU，采样设备显存最高 79.06 GiB。512 个微批与此前的 7.26% 实验匹配。
+
+[24,576 token Megatron ZeRO-3 配方](../configs/run/qwen4_8gpu_zero3_hybridep_24k.toml) 保留 Host Engram，使用 DP8 ZeRO-3、EP8 和逐层检查点。相同 512 个微批的八卡实验达到 23,628 有效 token/s 和 7.14% MFU，PyTorch 峰值分配为 56.24 GiB。CPU 断点恢复对照通过，CUDA 保存与恢复待测。

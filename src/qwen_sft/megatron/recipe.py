@@ -9,6 +9,12 @@ from qwen_sft.assets import verify_model_assets
 from qwen_sft.config import RunSettings
 
 
+def freeze_unused_vision(models):
+    for model in models:
+        model.vision_model.requires_grad_(False)
+    return models
+
+
 def keep_last_block(models):
     if len(models) != 1:
         raise ValueError("Expected one complete Qwen4 VL stage")
@@ -59,11 +65,21 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     if settings.model.trainable == "all":
         from .ep_ngram import enable_full_sft
 
-        model.pre_wrap_hooks.append(enable_full_sft)
+        model.pre_wrap_hooks.append(partial(enable_full_sft, fused_wgrad=settings.train.fused_wgrad))
+        if settings.model.text_only:
+            model.pre_wrap_hooks.append(freeze_unused_vision)
+        if settings.train.torch_fsdp2_engram_count_prefetch:
+            from .ep_ngram import prefetch_engram_counts
+
+            model.pre_wrap_hooks.append(prefetch_engram_counts)
+        if settings.train.host_engram and not settings.parallel.megatron_fsdp:
+            from .host_engram import enable_host_engram
+
+            model.pre_wrap_hooks.append(enable_host_engram)
     else:
         model.pre_wrap_hooks.append(keep_last_block)
-    # The pinned Qwen4 builder constructs EP row shards in the frozen layout.
-    # enable_full_sft attaches the differentiable lookup before DDP.
+    # The pinned builder uses its EP row class. The training wrapper can
+    # supply WORLD to that constructor before enable_full_sft attaches gradients.
     transformer.ple_freeze_ngram_embeddings = True
     transformer.ple_embedding_sharding = "ep"
     transformer.moe_router_load_balancing_type = "none"
@@ -72,11 +88,22 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     if settings.train.activation_recompute:
         from .recompute import enable_activation_recompute
 
-        model.pre_wrap_hooks.append(enable_activation_recompute)
+        model.pre_wrap_hooks.append(partial(
+            enable_activation_recompute, decoder_layers=settings.train.decoder_recompute_layers,
+            decoder_group_size=settings.train.decoder_recompute_group_size,
+        ))
     if settings.sft.packing:
         from .qsa import enable_action58_packed_qsa
 
         model.pre_wrap_hooks.append(enable_action58_packed_qsa)
+    if settings.train.supervised_output:
+        from .supervised_output import enable_supervised_output
+
+        model.pre_wrap_hooks.append(enable_supervised_output)
+    if settings.train.packed_gdn_metadata:
+        from .packed_gdn import enable_packed_gdn_metadata
+
+        model.pre_wrap_hooks.append(enable_packed_gdn_metadata)
 
 
 def build_recipe(
@@ -115,6 +142,50 @@ def build_recipe(
     transformer.sequence_parallel = settings.parallel.tp > 1
     transformer.variable_seq_lengths = not settings.sft.fixed_length_padding
     transformer.calculate_per_token_loss = True
+    if settings.train.fused_wgrad:
+        transformer.gradient_accumulation_fusion = True
+    if settings.train.moe_use_grouped_tensor:
+        transformer.moe_use_grouped_tensor = True
+    if settings.train.fused_expert_activation:
+        transformer.bias_activation_fusion = True
+    if settings.train.fused_gdn_input:
+        from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
+
+        if causal_conv1d_bwd_function is None:
+            raise RuntimeError("fused_gdn_input requires causal-conv1d built for the training Torch and CUDA")
+        transformer.gdn_pre_gated_delta_rule_fusion = True
+    transformer.overlap_dispatch_backward_with_experts_wgrad = settings.train.overlap_expert_wgrad
+    if settings.train.overlap_shared_expert:
+        transformer.moe_shared_expert_overlap = True
+    backend = settings.train.moe_flex_dispatcher
+    if backend is not None:
+        from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP, HAVE_TE_EP
+
+        if backend == "ncclep":
+            import transformer_engine_torch
+
+            if not HAVE_TE_EP or not hasattr(transformer_engine_torch, "ep_initialize"):
+                raise RuntimeError("NCCL expert dispatch requires Transformer Engine built with NCCL EP")
+            from transformer_engine.pytorch.ep import _check_nccl_runtime_version
+
+            _check_nccl_runtime_version()
+        elif backend == "hybridep":
+            from megatron.core.transformer.moe.token_dispatcher import HYBRIDEP_TOKEN_ALIGNMENT
+
+            if not HAVE_HYBRIDEP:
+                raise RuntimeError("HybridEP expert dispatch requires the native HybridEP extension")
+            if settings.sft.sequence_length // settings.parallel.tp % HYBRIDEP_TOKEN_ALIGNMENT:
+                raise ValueError("The local packed sequence length is not aligned for HybridEP")
+            transformer.moe_hybridep_routing_map_mode = "indices" if settings.train.hybridep_indices else "bool"
+            if settings.train.moe_router_fusion:
+                transformer.moe_router_fusion = True
+            transformer.moe_permute_fusion_into_hybridep = not settings.train.hybridep_separate_permute
+            transformer.moe_permute_fusion = False
+        elif not HAVE_DEEP_EP:
+            raise RuntimeError("DeepEP expert dispatch requires the native DeepEP v1 extension")
+        transformer.moe_token_dispatcher_type = "flex"
+        transformer.moe_flex_dispatcher_backend = backend
+        transformer.max_seq_length_per_sample = settings.sft.sequence_length
 
     cfg.data.dataset = Action58DatasetConfig(settings=settings)
     cfg.data.dataloader = DataloaderConfig(
@@ -146,11 +217,11 @@ def build_recipe(
         cfg.optimizer.use_precision_aware_optimizer = True
         if not settings.parallel.megatron_fsdp:
             cfg.optimizer.optimizer_cpu_offload = True
-            cfg.optimizer.optimizer_offload_fraction = 1.0
+            cfg.optimizer.optimizer_offload_fraction = train.optimizer_offload_fraction
             cfg.optimizer.overlap_cpu_optimizer_d2h_h2d = train.overlap_cpu_optimizer_d2h_h2d
         # Return unused activation-cache blocks before the CPU update, so
         # NCCL can allocate its device buffers outside PyTorch's allocator.
-        cfg.train.empty_unused_memory_level = 1
+        cfg.train.empty_unused_memory_level = int(train.optimizer_release_cache)
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
@@ -174,6 +245,7 @@ def build_recipe(
         cfg.model.pre_wrap_hooks.append(partial(
             prepare_fsdp_model, init=init, has_engram=not qwen38,
             trainable_engram=settings.model.trainable == "all" and not qwen38,
+            host_engram=train.host_engram,
         ))
         transformer.perform_initialization = False
         cfg.optimizer.use_distributed_optimizer = False
@@ -195,14 +267,20 @@ def build_recipe(
     if settings.parallel.torch_fsdp2:
         from megatron.core.distributed import TorchFullyShardedDataParallelConfig
 
-        from .fsdp import configure_torch_fsdp2_units
+        from .fsdp import configure_qwen4_torch_fsdp2_config, configure_torch_fsdp2_units
 
         cfg.model.pre_wrap_hooks.append(configure_torch_fsdp2_units)
         transformer.gradient_accumulation_fusion = False
-        cfg.ddp = TorchFullyShardedDataParallelConfig(reshard_after_forward=True, check_for_nan_in_grad=True)
+        cfg.ddp = TorchFullyShardedDataParallelConfig(
+            reshard_after_forward=train.torch_fsdp2_forward_reshard_size or True,
+            check_for_nan_in_grad=True,
+        )
         cfg.checkpoint.ckpt_format = "torch_dcp"
+        if not qwen38:
+            cfg = configure_qwen4_torch_fsdp2_config(cfg)
     if train.compile:
         from .compile import compile_model
 
-        cfg.model.pre_wrap_hooks.append(compile_model)
+        compiler = partial(compile_model, dynamic=False) if settings.parallel.torch_fsdp2 and not qwen38 else compile_model
+        cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

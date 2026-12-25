@@ -7,7 +7,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .action_text import CHAT_END_ID
-from .conversation import EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, PAD_ID, SequenceLengths
+from .conversation import (
+    EncodedSFT,
+    IGNORE_INDEX,
+    IMAGE_TOKEN_ID,
+    PAD_ID,
+    SequenceLengths,
+    VIDEO_TOKEN_ID,
+    VISION_START_ID,
+)
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -23,19 +31,37 @@ class TokenBatch:
     lengths: SequenceLengths
     # Empty in the single-sequence path. In THD, padding has separate short segments.
     segment_lengths: tuple[int, ...] = ()
+    position_ids: Tensor | None = None
 
     @property
     def padding_tokens(self) -> int:
         return self.input_ids.shape[1] - self.lengths.physical
 
     def as_dict(self) -> dict[str, Tensor]:
-        return {
+        tensors = {
             "input_ids": self.input_ids,
             "labels": self.labels,
             "loss_mask": self.loss_mask,
             "pixel_values": self.pixel_values,
             "image_grid_thw": self.image_grid_thw,
         }
+        if self.position_ids is not None:
+            tensors["position_ids"] = self.position_ids
+        return tensors
+
+
+def _qwen4_packed_positions(input_ids, image_grid_thw, segments):
+    from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
+
+    from qwen_sft.megatron.packing import action58_packed_seq_params
+
+    # Match Qwen4ExpVLModel.forward and the processor's validated spatial merge size.
+    params = action58_packed_seq_params(input_ids, segments)
+    position_ids, _ = get_rope_index(
+        2, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_ID, input_ids,
+        image_grid_thw=image_grid_thw, packed_seq_params=params,
+    )
+    return position_ids
 
 
 def collate_one(encoded: EncodedSFT) -> TokenBatch:
@@ -76,6 +102,7 @@ def collate_microbatch(
     batches: Sequence[TokenBatch], *,
     padding_length: int | None = None,
     max_segment_length: int | None = None,
+    precompute_mrope: bool = False,
 ) -> TokenBatch:
     """Concatenate independently shifted samples and append only trailing padding."""
     import torch
@@ -99,7 +126,7 @@ def collate_microbatch(
         or any(batch.lengths.physical > max_segment_length for batch in batches)
     ):
         raise ValueError("A sample exceeds the packed segment length limit")
-    if len(batches) == 1 and not pad and max_segment_length is None:
+    if len(batches) == 1 and not pad and max_segment_length is None and not precompute_mrope:
         return batches[0]
 
     input_ids = torch.cat([batch.input_ids for batch in batches], dim=1)
@@ -120,9 +147,10 @@ def collate_microbatch(
             count = max(count, (pad + max_segment_length - 1) // max_segment_length)
         width, extra = divmod(pad, count)
         segments += (width + 1,) * extra + (width,) * (count - extra)
+    image_grid_thw = torch.cat([batch.image_grid_thw for batch in batches])
+    position_ids = _qwen4_packed_positions(input_ids, image_grid_thw, segments) if precompute_mrope else None
     return TokenBatch(
         input_ids, labels, loss_mask,
         torch.cat([batch.pixel_values for batch in batches]),
-        torch.cat([batch.image_grid_thw for batch in batches]),
-        lengths, segments,
+        image_grid_thw, lengths, segments, position_ids,
     )

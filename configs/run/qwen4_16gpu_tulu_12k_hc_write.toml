@@ -1,0 +1,5 @@
+# H100, BF16, four residual streams. Keep the same Tulu packs and native gate.
+include = ["qwen4_16gpu_tulu_12k_hc.toml"]
+
+[train]
+triton_hc_write = true

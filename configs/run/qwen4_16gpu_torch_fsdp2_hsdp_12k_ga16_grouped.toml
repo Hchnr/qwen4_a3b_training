@@ -1,0 +1,5 @@
+# Tested on H100 with cuBLASLt 13.4 and TE GroupedTensor support.
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml"]
+
+[train]
+moe_use_grouped_tensor = true

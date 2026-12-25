@@ -45,7 +45,7 @@ def _source_schedule(data, manifest):
     return SourceSchedule(ratios, seed=data["seed"], mode=data["mode"], fixed_sources=data.get("fixed_sources", ()))
 
 
-def _validate_sample(record, rank, slot, source):
+def _validate_sample(record, rank, slot, source, text_only=False):
     if not isinstance(record, dict):
         raise ValueError("sample record must be an object")
     for field, expected in (("rank", rank), ("global_id", slot), ("source", source)):
@@ -53,32 +53,40 @@ def _validate_sample(record, rank, slot, source):
             raise ValueError(f"{field} must be {expected}, found {record[field]}")
     if not isinstance(record["key"], str) or _KEY.fullmatch(record["key"]) is None:
         raise ValueError("missing SHA-256 window key")
-    cameras = record["camera_valid"]
-    if not isinstance(cameras, list) or not all(type(valid) is bool for valid in cameras) or not any(cameras):
-        raise ValueError("microbatch has no verified camera observation")
-    grid = record["grid"]
-    if not isinstance(grid, list) or not grid or any(
-        not isinstance(thw, list) or len(thw) != 3 or any(type(dim) is not int or dim <= 0 for dim in thw)
-        for thw in grid
-    ):
-        raise ValueError("expected a nonempty positive vision grid")
-    _int(record["state_dims"], "state_dims")
-    rows = _int(record["action_rows"], "action_rows", 1)
-    scalars = _int(record["action_scalars"], "action_scalars", 1)
-    answer = _int(record["supervised_tokens"], "supervised_tokens", 1)
-    vision = _int(record["vision_tokens"], "vision_tokens", 1)
-    if scalars < rows or _int(record["sequence_length"], "sequence_length", 1) < answer + vision:
-        raise ValueError("inconsistent action or token counts")
+    if text_only:
+        if record["camera_valid"] != [] or record["grid"] != [] or any(
+            _int(record[k], k) for k in ("vision_tokens", "action_rows", "action_scalars", "state_dims")
+        ):
+            raise ValueError("Text SFT must not contain images or action metadata")
+        if _int(record["supervised_tokens"], "supervised_tokens", 1) > _int(record["sequence_length"], "sequence_length", 1):
+            raise ValueError("Invalid text supervision")
+    else:
+        cameras = record["camera_valid"]
+        if not isinstance(cameras, list) or not all(type(valid) is bool for valid in cameras) or not any(cameras):
+            raise ValueError("microbatch has no verified camera observation")
+        grid = record["grid"]
+        if not isinstance(grid, list) or not grid or any(
+            not isinstance(thw, list) or len(thw) != 3 or any(type(dim) is not int or dim <= 0 for dim in thw)
+            for thw in grid
+        ):
+            raise ValueError("expected a nonempty positive vision grid")
+        _int(record["state_dims"], "state_dims")
+        rows = _int(record["action_rows"], "action_rows", 1)
+        scalars = _int(record["action_scalars"], "action_scalars", 1)
+        answer = _int(record["supervised_tokens"], "supervised_tokens", 1)
+        vision = _int(record["vision_tokens"], "vision_tokens", 1)
+        if scalars < rows or _int(record["sequence_length"], "sequence_length", 1) < answer + vision:
+            raise ValueError("inconsistent action or token counts")
     skips = record["skips"]
     if (not isinstance(skips, list) or any(not isinstance(skip, dict)
             or not isinstance(skip.get("reason"), str) or not skip["reason"] for skip in skips)):
         raise ValueError("skip records require a reason")
 
 
-def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft):
-    _validate_sample(record, rank, slot, sources[0])
+def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft, text_only=False):
+    _validate_sample(record, rank, slot, sources[0], text_only)
     iteration = slot // ga + 1
-    for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", ga)):
+    for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", 0 if text_only else ga)):
         if _int(record[field], field) != expected:
             raise ValueError(f"{field} must be {expected}, found {record[field]}")
     _nonnegative(record["loss"], "loss")
@@ -102,7 +110,7 @@ def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft
         if not isinstance(samples, list) or len(samples) != len(sources) or record["num_questions"] != len(sources):
             raise ValueError("sample count differs from the configured packing")
         for sample_slot, (sample, source) in enumerate(zip(samples, sources, strict=True), start=first_sample):
-            _validate_sample(sample, rank, sample_slot, source)
+            _validate_sample(sample, rank, sample_slot, source, text_only)
         for field in ("sequence_length", "supervised_tokens", "vision_tokens", "action_rows", "action_scalars",
                       "state_dims"):
             if record[field] != sum(sample[field] for sample in samples):
@@ -125,7 +133,7 @@ def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft
     return samples if samples is not None else [record]
 
 
-def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft):
+def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=False):
     traces = {}
     for path in sorted((run / "trace").glob("dp_rank_*.jsonl")):
         match = _TRACE.fullmatch(path.name)
@@ -154,7 +162,7 @@ def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft):
                         if count > sft.sequence_length:
                             raise ValueError("sample count exceeds the token budget")
                     sources = [schedule.source_at(position) for position in range(first_sample, first_sample + count)]
-                    samples = _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft)
+                    samples = _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft, text_only)
                     if samples_per_pack is None and previous_real is not None:
                         if previous_real + samples[0]["sequence_length"] <= sft.sequence_length:
                             raise ValueError("first sample of this batch fits in the preceding token budget")
@@ -223,10 +231,17 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     if remainder or mbs != 1 or gbs != dp_size * ga:
         raise ValueError("snapshot has inconsistent ordinary DP, MBS or gradient accumulation")
     steps = _int(train["train_iters"], "train_iters", 1)
-    schedule = _source_schedule(data, manifest if manifest is not None else Path(data["manifest_toml"]))
+    text_only = settings.get("model", {}).get("text_only", False)
+    if text_only:
+        with Path(data["text_path"]).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != data["text_sha256"]:
+                raise ValueError("Text shard checksum mismatch")
+        schedule = SourceSchedule([1], seed=data["seed"], mode=mode)
+    else:
+        schedule = _source_schedule(data, manifest if manifest is not None else Path(data["manifest_toml"]))
     if mode == "coverage" and (ga != 1 or steps != len(schedule.ratios) or samples_per_pack != 1):
         raise ValueError("coverage requires one optimizer update per source with GA=1")
-    per_rank = _read_batches(run, schedule, steps * ga, dp_size, ga, mode == "coverage", sft)
+    per_rank = _read_batches(run, schedule, steps * ga, dp_size, ga, mode == "coverage", sft, text_only)
     slots_per_rank = [sum(row.get("num_questions", 1) for row in rows) for rows in per_rank]
     sources = [schedule.source_at(slot) for slot in range(max(slots_per_rank))]
     records = [record for rank_records in per_rank for record in rank_records]
@@ -267,6 +282,9 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
                                               microbatches=counts[source] * dp_size if samples_per_pack == 1 else None)
                        for source, rows in enumerate(grouped)},
     }
+    if text_only:
+        del report["manifest_toml_sha256"], report["ordered_pairs_sha256"]
+        report["text_sha256"] = data["text_sha256"]
     if samples_per_pack is None:
         report["pack_token_budget"] = sft.sequence_length
         report["sample_slots_per_rank"] = slots_per_rank

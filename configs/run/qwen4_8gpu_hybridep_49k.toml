@@ -1,0 +1,14 @@
+include = ["qwen4_8gpu_perf.toml"]
+
+[data]
+physical_workers = 12
+prefetch_limit = 256
+
+[sft]
+pack_token_budget = 49152
+
+[train]
+global_batch_size = 32
+moe_flex_dispatcher = "hybridep"
+fused_wgrad = true
+host_engram = true

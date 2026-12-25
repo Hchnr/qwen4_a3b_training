@@ -1,10 +1,14 @@
+import os
+
 import pytest
 
 torch = pytest.importorskip("torch")
 
 from qwen_sft.sft.action_text import CHAT_END_ID
 from qwen_sft.sft.collate import collate_microbatch, collate_one
-from qwen_sft.sft.conversation import EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, PAD_ID, SequenceLengths
+from qwen_sft.sft.conversation import (
+    EncodedSFT, IGNORE_INDEX, IMAGE_TOKEN_ID, PAD_ID, SequenceLengths, VIDEO_TOKEN_ID, VISION_START_ID,
+)
 
 
 def sample(image_rows, answer):
@@ -34,6 +38,7 @@ def test_multimodal_pack_preserves_shifted_targets_grid_order_and_padding_bounda
         assert torch.equal(combined[:, :lengths[0]], getattr(first, field))
         assert torch.equal(combined[:, lengths[0]:total], getattr(second, field))
     assert packed.input_ids[0, total:].tolist() == [PAD_ID] * 3
+    assert packed.position_ids is None and "position_ids" not in packed.as_dict()
     assert packed.labels[packed.loss_mask.bool()].tolist() == [40, CHAT_END_ID, 50, CHAT_END_ID]
     assert not packed.loss_mask[0, total:].any() and not packed.labels[0, total:].any()
 
@@ -61,3 +66,27 @@ def test_variable_pack_keeps_one_document_and_padding_in_bounded_segments():
     assert exact.segment_lengths == (physical,)
     with pytest.raises(ValueError, match="segment length"):
         collate_microbatch((first,), padding_length=32, max_segment_length=physical - 1)
+
+
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+@pytest.mark.parametrize("image_rows,padding", [((2, 4), 5), ((4,), 0)])
+def test_qwen4_cpu_mrope_matches_the_native_inputs(image_rows, padding):
+    from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
+
+    batches = tuple(sample(rows, answer) for rows, answer in zip(image_rows, (40, 50)))
+    physical = sum(batch.lengths.physical for batch in batches)
+    packed = collate_microbatch(
+        batches, padding_length=physical + padding,
+        max_segment_length=max(batch.lengths.physical for batch in batches), precompute_mrope=True,
+    )
+    expected = [
+        get_rope_index(2, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_ID, batch.input_ids,
+                       image_grid_thw=batch.image_grid_thw)[0]
+        for batch in batches
+    ]
+    expected.extend(torch.arange(width).view(1, 1, -1).expand(3, 1, -1)
+                    for width in packed.segment_lengths[len(batches):])
+    assert packed.position_ids is packed.as_dict()["position_ids"]
+    assert packed.position_ids.device.type == "cpu"
+    torch.testing.assert_close(packed.position_ids, torch.cat(expected, dim=-1), rtol=0, atol=0)

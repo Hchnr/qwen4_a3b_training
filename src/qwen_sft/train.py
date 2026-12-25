@@ -72,6 +72,7 @@ def parse_args():
     stop = parser.add_mutually_exclusive_group()
     stop.add_argument("--stop-after-save", type=int)
     stop.add_argument("--stop-after-step", type=int)
+    parser.add_argument("--no-checkpoint", action="store_true", help="Measure a fresh run without writing checkpoints")
     return parser.parse_args()
 
 
@@ -87,6 +88,8 @@ def main() -> None:
         raise ValueError("--stop-after-save must select a scheduled save iteration")
     if args.resume and args.resume.resolve(strict=True) != out:
         raise ValueError("Strict resume requires the original path for --out and --resume")
+    if args.no_checkpoint and (args.resume or args.stop_after_save is not None):
+        raise ValueError("--no-checkpoint cannot be used with --resume or --stop-after-save")
     if args.init and not args.init.is_dir():
         raise FileNotFoundError(args.init)
 
@@ -109,6 +112,8 @@ def main() -> None:
 
     if args.validate_config:
         cfg = build_recipe(settings, out)
+        if args.no_checkpoint:
+            cfg.checkpoint.save = None
         cfg.validate()
         print(json.dumps({
             **snapshot, "megatron_checkout": str(checkout),
@@ -147,6 +152,8 @@ def main() -> None:
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
                            resume_iteration=iteration, stop_iteration=stop)
+        if args.no_checkpoint:
+            cfg.checkpoint.save = None
         runtime = cfg.data.dataset._runtime
         if rank == 0:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")
@@ -157,12 +164,28 @@ def main() -> None:
 
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_qwen38,
+                torch_fsdp2=parallel.torch_fsdp2,
+                overlap_shared_expert=settings.train.overlap_shared_expert,
+                flex_dispatcher=cfg.model.transformer.moe_token_dispatcher_type == "flex",
+            )
+        hyper_connections = nullcontext()
+        if settings.train.compile_hyper_connections:
+            from qwen_sft.megatron.hyper_connections import compiled_hyper_connections
+
+            hyper_connections = compiled_hyper_connections(
+                triton_write=settings.train.triton_hc_write, joint_projection=settings.train.joint_hc_projection,
+                fused_grad=settings.train.fused_hc_grad,
             )
         optimizer_boundaries = nullcontext()
         if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:
             from qwen_sft.megatron.optimizer import cpu_offload_copy_bounds
 
             optimizer_boundaries = cpu_offload_copy_bounds()
+        host_engram = nullcontext()
+        if settings.train.host_engram:
+            from qwen_sft.megatron.host_engram_training import host_engram_training
+
+            host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp)
         try:
             loss_reports = []
             batch_check = None
@@ -170,12 +193,36 @@ def main() -> None:
                 from qwen_sft.megatron.provider import check_tensor_parallel_batch
 
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
-            forward_step = partial(action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check)
+            forward_step = partial(
+                action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
+                packed_gdn_metadata=settings.train.packed_gdn_metadata,
+            )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
-                router_metrics_interval=settings.train.router_metrics_interval,
+                router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
             )
-            with compiler_boundaries, optimizer_boundaries:
+            replay = nullcontext()
+            if settings.train.replay_moe_tail:
+                from qwen_sft.megatron.moe_tail import replay_moe_tail
+
+                replay = replay_moe_tail(reuse_size=settings.train.reuse_dispatch_size)
+            gdn = nullcontext()
+            if settings.train.triton_gdn_output:
+                from qwen_sft.megatron.gdn_output import fused_gdn_output
+
+                gdn = fused_gdn_output(strided_gate=settings.train.strided_gdn_gate)
+            state = nullcontext()
+            if settings.train.reuse_gdn_state:
+                from qwen_sft.megatron.gdn_state import reuse_gdn_state
+
+                state = reuse_gdn_state()
+            handle = nullcontext()
+            if settings.train.reuse_dispatch_handle:
+                from qwen_sft.megatron.dispatch_handle import reuse_dispatch_handle
+
+                handle = reuse_dispatch_handle()
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()

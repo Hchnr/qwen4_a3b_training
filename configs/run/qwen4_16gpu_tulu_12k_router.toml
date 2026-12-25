@@ -1,0 +1,5 @@
+# Keep the real top-8 gate. Fuse the routing operations with Transformer Engine.
+include = ["qwen4_16gpu_tulu_12k_tail.toml"]
+
+[train]
+moe_router_fusion = true

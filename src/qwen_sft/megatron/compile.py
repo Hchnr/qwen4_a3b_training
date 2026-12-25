@@ -5,7 +5,10 @@ from unittest.mock import patch
 
 
 @contextmanager
-def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool = True):
+def megatron_compiler_boundaries(
+    *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
+    overlap_shared_expert: bool = False, flex_dispatcher: bool = False,
+):
     import torch
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
@@ -37,7 +40,7 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool =
         rng_boundary,
     ):
         if qwen4:
-            from megatron.bridge.models.qwen.qwen4_exp.modeling import vl_model
+            from megatron.bridge.models.qwen.qwen4_exp.modeling import gated_residual, vl_model
             from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 
             # Keep Qwen4's async MoE metadata and position-ID walk outside the compiled graph.
@@ -45,9 +48,25 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool =
             model_boundaries.enter_context(patch.object(
                 MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize", torch.compiler.disable(synchronize),
             ))
+            if overlap_shared_expert:
+                from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
+
+                dispatcher = MoEFlexTokenDispatcher if flex_dispatcher else MoEAlltoAllTokenDispatcher
+                # The shared-expert stream wait and following in-place add
+                # leave a mutation on a control_deps output in AOTAutograd.
+                model_boundaries.enter_context(patch.object(
+                    dispatcher, "combine_postprocess",
+                    torch.compiler.disable(dispatcher.combine_postprocess),
+                ))
             model_boundaries.enter_context(patch.object(
                 vl_model, "get_rope_index", torch.compiler.disable(vl_model.get_rope_index),
             ))
+            if torch_fsdp2:
+                # The pinned Triton argument analysis cannot represent the grouped
+                # RMSNorm launch with static FSDP2 views. Keep the fused native kernel.
+                model_boundaries.enter_context(patch.object(
+                    gated_residual, "grouped_rmsnorm", torch.compiler.disable(gated_residual.grouped_rmsnorm),
+                ))
         else:
             # Dynamo can resume GDN after the FLA recurrence with an unbound
             # receiver for the nested jit_fuser norm. Enter through the eager
@@ -59,7 +78,7 @@ def megatron_compiler_boundaries(*, tensor_parallel: bool = False, qwen4: bool =
         yield
 
 
-def compile_model(models):
+def compile_model(models, *, dynamic=True):
     """Keep the vision encoder and indexed embedding splice outside Dynamo."""
     model, = models
     # The in-place API keeps Megatron's module type, parameter objects and
@@ -69,7 +88,7 @@ def compile_model(models):
     model.language_model.compile(
         backend="inductor",
         fullgraph=False,
-        dynamic=True,
+        dynamic=dynamic,
         options={"triton.cudagraphs": False, "emulate_precision_casts": True},
     )
     return models

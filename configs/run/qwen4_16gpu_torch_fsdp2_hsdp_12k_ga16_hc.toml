@@ -1,0 +1,5 @@
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml"]
+
+[train]
+compile = false
+compile_hyper_connections = true

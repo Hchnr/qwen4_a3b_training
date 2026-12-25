@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -31,7 +32,9 @@ def _run_rank(rank, address):
 
     def pack(samples):
         batches = [sample.batch for sample in samples]
-        return collate_microbatch(batches, padding_length=8, max_segment_length=4), {"samples": len(batches)}
+        batch = collate_microbatch(batches, padding_length=8, max_segment_length=4)
+        positions = batch.input_ids.unsqueeze(0) + torch.arange(3).view(-1, 1, 1)
+        return replace(batch, position_ids=positions), {"samples": len(batches)}
 
     def make_loader():
         return TransactionalLoader(
@@ -46,6 +49,9 @@ def _run_rank(rank, address):
             for _ in range(2):
                 batch = next(iterator)
                 assert batch.pixel_values.dtype == torch.bfloat16
+                torch.testing.assert_close(
+                    batch.position_ids, batch.input_ids.unsqueeze(0) + torch.arange(3).view(-1, 1, 1)
+                )
                 observed = (batch.input_ids.tolist(), batch.pixel_values.tolist(), batch.segment_lengths)
                 replicas = [None, None]
                 dist.all_gather_object(replicas, observed)
