@@ -177,6 +177,8 @@ def build_recipe(
             if settings.sft.sequence_length // settings.parallel.tp % HYBRIDEP_TOKEN_ALIGNMENT:
                 raise ValueError("The local packed sequence length is not aligned for HybridEP")
             transformer.moe_hybridep_routing_map_mode = "bool"
+            if settings.train.moe_router_fusion:
+                transformer.moe_router_fusion = True
             transformer.moe_permute_fusion_into_hybridep = not settings.train.hybridep_separate_permute
             transformer.moe_permute_fusion = False
         elif not HAVE_DEEP_EP:

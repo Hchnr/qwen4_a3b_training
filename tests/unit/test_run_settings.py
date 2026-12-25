@@ -122,6 +122,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]
     del legacy_params["train"]["replay_moe_tail"]
+    del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
@@ -454,3 +455,12 @@ def test_hybridep_separate_permute_is_opt_in():
     for invalid in (replace(train, moe_flex_dispatcher="deepep"), replace(train, hybridep_separate_permute=1)):
         with pytest.raises(ValueError, match="Separate permutation"):
             replace(base, train=invalid).validate()
+
+
+def test_fused_router_only_changes_the_route_implementation():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_tail.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_router.toml")
+    assert candidate == replace(base, train=replace(base.train, moe_router_fusion=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Fused router"):
+        replace(candidate, train=replace(candidate.train, moe_router_fusion=1)).validate()
