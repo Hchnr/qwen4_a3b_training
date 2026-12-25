@@ -67,4 +67,12 @@ def build_text_loader(settings, runtime, dp_group):
         fingerprints={"run": settings.fingerprint, "text": digest}, physical_workers=data.physical_workers,
         prefetch_limit=data.prefetch_limit, pack_token_budget=sft.pack_token_budget, collate=collate,
     )
+    if data.text_pack_lookahead:
+        from .text_packing import PackedTextSharder
+
+        # Text records have one logical stream per DP rank. Reordering the
+        # index mapping keeps delivered positions and checkpoint cursors monotonic.
+        runtime.loader._sharders[0] = PackedTextSharder(
+            runtime.loader._sharders[0], lengths, sft.pack_token_budget, data.text_pack_lookahead,
+        )
     return runtime.loader

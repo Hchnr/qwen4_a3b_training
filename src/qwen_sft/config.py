@@ -28,6 +28,7 @@ class DataSettings:
     precompute_mrope: bool = False
     text_path: str | None = None
     text_sha256: str | None = None
+    text_pack_lookahead: int = 0
 
 
 @dataclass(frozen=True)
@@ -160,9 +161,11 @@ class RunSettings:
     @property
     def fingerprint(self) -> str:
         settings = asdict(self)
-        # Transport does not change the samples, cursor, or loss seen by the model.
+        if not self.data.text_pack_lookahead:
+            del settings["data"]["text_pack_lookahead"]
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
+        # Transport does not change the samples, cursor, or loss seen by the model.
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"]
         if self.parallel.megatron_fsdp_version == 2:
@@ -327,6 +330,9 @@ class RunSettings:
             raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
+        if (type(data.text_pack_lookahead) is not int or not 0 <= data.text_pack_lookahead <= 256
+                or (data.text_pack_lookahead and not model.text_only)):
+            raise ValueError("Text packing lookahead requires text_only and an integer from 0 to 256")
         if model.text_only:
             if (model.is_qwen38 or model.trainable != "all" or not data.text_path or not data.text_sha256
                     or data.mode != "weighted" or not sft.pack_token_budget

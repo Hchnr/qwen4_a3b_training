@@ -96,6 +96,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["data"]["text_pack_lookahead"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"]
@@ -599,3 +600,15 @@ def test_gdn_single_stream_requires_fusion_and_changes_fingerprint():
     for changes in ({"fused_gdn_input": False}, {"gdn_input_single_stream": 1}):
         with pytest.raises(ValueError, match="Single-stream GDN input"):
             replace(fused, train=replace(fused.train, **changes)).validate()
+
+
+def test_text_packing_lookahead_is_opt_in_and_fingerprinted():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_shared_fusion.toml")
+    recipe = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_15k_packed_fusion.toml")
+    assert recipe.data.text_pack_lookahead == 64 and recipe.sft.sequence_length == 15360
+    tuned = replace(base, data=replace(base.data, text_pack_lookahead=64))
+    tuned.validate()
+    assert tuned.fingerprint != base.fingerprint
+    for invalid in (-1, True, 257, 2.5):
+        with pytest.raises(ValueError, match="Text packing lookahead"):
+            replace(base, data=replace(base.data, text_pack_lookahead=invalid)).validate()

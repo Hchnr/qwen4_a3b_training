@@ -1,0 +1,11 @@
+# Fixed 15K packs, bounded record reordering; use NCCL_BUFFSIZE=2097152.
+include = ["qwen4_16gpu_tulu_12k_shared_fusion.toml"]
+
+[data]
+text_pack_lookahead = 64
+
+[sft]
+pack_token_budget = 15360
+
+[train]
+global_batch_size = 208
