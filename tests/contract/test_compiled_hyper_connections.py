@@ -45,3 +45,23 @@ def test_hyper_connection_read_compiles_fixed_cuda_shapes_only(monkeypatch):
             backend="inductor", fullgraph=True, dynamic=False,
             options={"emulate_precision_casts": True, "triton.cudagraphs": False},
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA GPU")
+def test_hc_write_bf16():
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("requires SM90 or later")
+    from qwen_sft.megatron.hc_write import _Write
+
+    generator = torch.Generator(device="cuda").manual_seed(142)
+    args = [torch.randn(1024, 1, c, device="cuda", dtype=torch.bfloat16, requires_grad=True,
+                        generator=generator) for c in (8192, 4, 2048)]
+    r, g, x = args
+    ref = r + (g.unsqueeze(-1) * x.unsqueeze(2)).flatten(2)
+    y = _Write.apply(*args)
+    torch.testing.assert_close(y, ref, rtol=0, atol=0)
+    d = torch.randn_like(y)
+    actual = torch.autograd.grad(y, args, d)
+    expected = torch.autograd.grad(ref, args, d)
+    for a, b in zip(actual, expected, strict=True):
+        assert (a - b).float().norm() <= b.float().norm() * 1e-4

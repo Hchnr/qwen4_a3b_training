@@ -101,6 +101,7 @@ class TrainingSettings:
     activation_recompute: bool = False
     compile: bool = False
     compile_hyper_connections: bool = False
+    triton_hc_write: bool = False
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
     optimizer_release_cache: bool = True
@@ -155,6 +156,8 @@ class RunSettings:
             del settings["sft"]["pack_token_budget"]
         if not self.train.te_fused_cross_entropy:
             del settings["train"]["te_fused_cross_entropy"]
+        if not self.train.triton_hc_write:
+            del settings["train"]["triton_hc_write"]
         if not self.train.compile_hyper_connections:
             del settings["train"]["compile_hyper_connections"]
         if self.train.optimizer_release_cache:
@@ -309,6 +312,8 @@ class RunSettings:
             raise ValueError("Qwen4 Torch FSDP2 requires full SFT, WORLD Engram, EP and fixed-length compile")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if type(train.triton_hc_write) is not bool or (train.triton_hc_write and not train.compile_hyper_connections):
+            raise ValueError("Triton HC write requires compiled hyper connections")
         if type(train.compile_hyper_connections) is not bool:
             raise ValueError("compile_hyper_connections must be a boolean")
         if train.compile_hyper_connections and (model.is_qwen38 or not sft.fixed_length_padding):
