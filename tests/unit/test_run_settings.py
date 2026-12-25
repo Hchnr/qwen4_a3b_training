@@ -129,6 +129,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["hybridep_indices"]
     del legacy_params["train"]["triton_gdn_output"]
     del legacy_params["train"]["strided_gdn_gate"]
+    del legacy_params["train"]["fused_gdn_layout"]
     del legacy_params["train"]["reuse_gdn_state"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
@@ -547,3 +548,12 @@ def test_strided_gate_requires_triton_output():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Strided gate"):
         replace(candidate, train=replace(candidate.train, fused_gdn_input=True)).validate()
+
+
+def test_fused_gdn_layout_requires_strided_gate():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_stride.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_layout.toml")
+    assert candidate == replace(base, train=replace(base.train, fused_gdn_layout=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Fused GDN layout"):
+        replace(candidate, train=replace(candidate.train, strided_gdn_gate=False)).validate()

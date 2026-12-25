@@ -105,7 +105,7 @@ class SigNorm(torch.autograd.Function):
 
 
 @contextmanager
-def fused_gdn_output(*, strided_gate=False):
+def fused_gdn_output(*, strided_gate=False, fused_layout=False):
     """Use the packed BF16 fast path only for Qwen4's sigmoid output gate."""
     from megatron.bridge.models.qwen.qwen4_exp.modeling.model import (
         Qwen4ExpGatedDeltaNet,
@@ -142,13 +142,16 @@ def fused_gdn_output(*, strided_gate=False):
         prepare = patch.object(
             Qwen4ExpGatedDeltaNet,
             "_prepare_input_for_gated_delta_rule",
-            _strided_prepare(Qwen4ExpGatedDeltaNet._prepare_input_for_gated_delta_rule),
+            _strided_prepare(
+                Qwen4ExpGatedDeltaNet._prepare_input_for_gated_delta_rule,
+                fused_layout=fused_layout,
+            ),
         )
     with prepare, patch.object(Qwen4ExpGatedDeltaNet, "_apply_gated_norm", apply):
         yield
 
 
-def _strided_prepare(native):
+def _strided_prepare(native, *, fused_layout=False):
     """Retain the output gate view for the 16-key, 32-value head Qwen4 layout."""
     from megatron.core.ssm.gated_delta_net.common import l2norm
 
@@ -188,15 +191,29 @@ def _strided_prepare(native):
                 *features,
                 cp_size_headwise=cp_size_headwise,
             )
-        qk, v = qkv.split(4096, -1)
-        q, k = l2norm(qk.contiguous().view(1, seq_len, 32, 128)).chunk(2, dim=2)
+        if (
+            fused_layout
+            and qkv.is_contiguous()
+            and qkv.device == gate.device
+            and qkv.dtype == torch.bfloat16
+            and seq_len > 0
+        ):
+            from .gdn_layout import PackedGDNLayout
+
+            q, k, v = PackedGDNLayout.apply(qkv)
+        else:
+            qk, v = qkv.split(4096, -1)
+            q, k = l2norm(qk.contiguous().view(1, seq_len, 32, 128)).chunk(2, dim=2)
+            q = q.repeat_interleave(2, dim=2)
+            k = k.repeat_interleave(2, dim=2)
+            v = v.contiguous().view(1, seq_len, 32, 128)
         g, extras = self._compute_gates(
             A_log_local_cp, dt_bias_local_cp, batch, seq_len, *features
         )
         return dict(
-            q=q.repeat_interleave(2, dim=2),
-            k=k.repeat_interleave(2, dim=2),
-            v=v.contiguous().view(1, seq_len, 32, 128),
+            q=q,
+            k=k,
+            v=v,
             g=g.contiguous(),
             gate=gate,
             **extras,

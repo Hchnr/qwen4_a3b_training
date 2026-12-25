@@ -119,6 +119,7 @@ class TrainingSettings:
     hybridep_indices: bool = False
     triton_gdn_output: bool = False
     strided_gdn_gate: bool = False
+    fused_gdn_layout: bool = False
     reuse_gdn_state: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
@@ -182,6 +183,8 @@ class RunSettings:
             del settings["train"]["fused_wgrad"]
         if not self.train.reuse_gdn_state:
             del settings["train"]["reuse_gdn_state"]
+        if not self.train.fused_gdn_layout:
+            del settings["train"]["fused_gdn_layout"]
         if not self.train.strided_gdn_gate:
             del settings["train"]["strided_gdn_gate"]
         if not self.train.triton_gdn_output:
@@ -371,6 +374,8 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
+        if type(train.fused_gdn_layout) is not bool or (train.fused_gdn_layout and not train.strided_gdn_gate):
+            raise ValueError("Fused GDN layout requires strided gate preparation")
         if type(train.strided_gdn_gate) is not bool or (train.strided_gdn_gate and (
             not train.triton_gdn_output or train.fused_gdn_input
         )):
