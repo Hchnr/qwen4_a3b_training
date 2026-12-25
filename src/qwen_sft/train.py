@@ -201,7 +201,12 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
             )
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram:
+            replay = nullcontext()
+            if settings.train.replay_moe_tail:
+                from qwen_sft.megatron.moe_tail import replay_moe_tail
+
+                replay = replay_moe_tail()
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()

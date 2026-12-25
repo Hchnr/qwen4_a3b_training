@@ -111,6 +111,7 @@ class TrainingSettings:
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
     moe_use_grouped_tensor: bool = False
+    replay_moe_tail: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
     hybridep_separate_permute: bool = False
@@ -169,6 +170,8 @@ class RunSettings:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
+        if not self.train.replay_moe_tail:
+            del settings["train"]["replay_moe_tail"]
         if not self.train.moe_use_grouped_tensor:
             del settings["train"]["moe_use_grouped_tensor"]
         if not self.train.fused_expert_activation:
@@ -342,6 +345,12 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
+        if type(train.replay_moe_tail) is not bool or (train.replay_moe_tail and (
+            not train.moe_use_grouped_tensor or train.moe_flex_dispatcher != "hybridep"
+            or not train.activation_recompute or train.compile or not parallel.torch_fsdp2
+            or parallel.pp != 1 or parallel.tp != 1 or parallel.cp != 1 or train.overlap_shared_expert
+        )):
+            raise ValueError("MoE tail replay requires checkpointed HybridEP GroupedTensor with TP=PP=CP=1")
         if type(train.moe_use_grouped_tensor) is not bool or train.moe_use_grouped_tensor and model.is_qwen38:
             raise ValueError("moe_use_grouped_tensor requires a boolean and the Qwen4 MoE recipe")
         if type(train.fused_expert_activation) is not bool or train.fused_expert_activation and model.is_qwen38:
