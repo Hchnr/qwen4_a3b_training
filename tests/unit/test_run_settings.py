@@ -118,6 +118,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["triton_hc_write"]
     del legacy_params["train"]["joint_hc_projection"]
+    del legacy_params["train"]["fused_hc_grad"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]
@@ -516,3 +517,12 @@ def test_dispatch_size_requires_moe_replay():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Dispatch size"):
         replace(candidate, train=replace(candidate.train, replay_moe_tail=False)).validate()
+
+
+def test_hc_grad_requires_joint_projection():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_size.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hcgrad.toml")
+    assert candidate == replace(base, train=replace(base.train, fused_hc_grad=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Fused HC gradient"):
+        replace(candidate, train=replace(candidate.train, joint_hc_projection=False)).validate()

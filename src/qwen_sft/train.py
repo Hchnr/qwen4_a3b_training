@@ -174,6 +174,7 @@ def main() -> None:
 
             hyper_connections = compiled_hyper_connections(
                 triton_write=settings.train.triton_hc_write, joint_projection=settings.train.joint_hc_projection,
+                fused_grad=settings.train.fused_hc_grad,
             )
         optimizer_boundaries = nullcontext()
         if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:

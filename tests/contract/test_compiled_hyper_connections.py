@@ -78,3 +78,20 @@ def test_joint_projection_preserves_both_weight_gradients():
     grads = tuple(torch.randn_like(t) for t in expected)
     torch.testing.assert_close(torch.autograd.grad(actual, (x, w, g), grads),
                                torch.autograd.grad(expected, (x, w, g), grads))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_hc_grad_fuses_both_bf16_additions():
+    norms = pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp.modeling.norms")
+    from qwen_sft.megatron.hc_grad import SplitNorm
+
+    torch.manual_seed(91)
+    x = torch.randn(133, 1, 8192, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(8192, device=x.device, dtype=x.dtype, requires_grad=True)
+    grads = [torch.randn_like(x) for _ in range(3)]
+    z = norms.grouped_rmsnorm(x, w, 4, 1e-6)
+    outputs = SplitNorm.apply(x, w, 1e-6)
+    expected = torch.autograd.grad((z, z, x), (x, w), grads)
+    actual = torch.autograd.grad(outputs, (x, w), grads)
+    for a, b in zip((*outputs, *actual), (z, z, x, *expected), strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)

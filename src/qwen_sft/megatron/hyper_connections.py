@@ -28,9 +28,15 @@ def _cuda_residual_read(reference, native):
 
 
 @contextmanager
-def compiled_hyper_connections(*, triton_write=False, joint_projection=False):
+def compiled_hyper_connections(*, triton_write=False, joint_projection=False, fused_grad=False):
     """Use fixed-shape Inductor kernels for the two residual read functions."""
     from megatron.bridge.models.qwen.qwen4_exp.modeling import gated_residual, gated_residual_math
+
+    grad = nullcontext()
+    if fused_grad:
+        from .hc_grad import patch_hc_grad
+
+        grad = patch_hc_grad(gated_residual)
 
     write = nullcontext()
     if triton_write:
@@ -41,6 +47,7 @@ def compiled_hyper_connections(*, triton_write=False, joint_projection=False):
     mix = _cuda_residual_read(gated_residual_math._mix_reference, gated_residual.mix_residual_streams)
     with (
         write,
+        grad,
         _patch_joint_projection(gated_residual) if joint_projection else nullcontext(),
         patch.object(gated_residual, "activate_residual_gate", activate),
         patch.object(gated_residual, "mix_residual_streams", mix),

@@ -103,6 +103,7 @@ class TrainingSettings:
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
+    fused_hc_grad: bool = False
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
     optimizer_release_cache: bool = True
@@ -163,6 +164,8 @@ class RunSettings:
             del settings["sft"]["pack_token_budget"]
         if not self.train.te_fused_cross_entropy:
             del settings["train"]["te_fused_cross_entropy"]
+        if not self.train.fused_hc_grad:
+            del settings["train"]["fused_hc_grad"]
         if not self.train.joint_hc_projection:
             del settings["train"]["joint_hc_projection"]
         if not self.train.triton_hc_write:
@@ -333,6 +336,8 @@ class RunSettings:
             raise ValueError("Qwen4 Torch FSDP2 requires full SFT, WORLD Engram, EP and fixed-length compile")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if type(train.fused_hc_grad) is not bool or (train.fused_hc_grad and not train.joint_hc_projection):
+            raise ValueError("Fused HC gradient requires joint HC projection")
         if type(train.joint_hc_projection) is not bool or (
             train.joint_hc_projection and not train.compile_hyper_connections
         ):
