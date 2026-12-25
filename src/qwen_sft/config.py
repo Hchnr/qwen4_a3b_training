@@ -117,6 +117,7 @@ class TrainingSettings:
     replay_moe_tail: bool = False
     reuse_dispatch_size: bool = False
     packed_expert_weights: bool = False
+    share_expert_storage: bool = False
     expert_placement: list[list[int]] | None = None
     reuse_dispatch_handle: bool = False
     moe_router_fusion: bool = False
@@ -202,6 +203,8 @@ class RunSettings:
             del settings["train"]["hybridep_indices"]
         if not self.train.moe_router_fusion:
             del settings["train"]["moe_router_fusion"]
+        if not self.train.share_expert_storage:
+            del settings["train"]["share_expert_storage"]
         if not self.train.packed_expert_weights:
             del settings["train"]["packed_expert_weights"]
         if self.train.expert_placement is None:
@@ -522,6 +525,14 @@ class RunSettings:
         accumulate_experts = train.torch_fsdp2_accumulate_expert_gradients
         if type(accumulate_experts) is not bool or (accumulate_experts and not retain_experts):
             raise ValueError("Deferred expert gradient synchronization requires retained Torch FSDP2 expert layers")
+        if type(train.share_expert_storage) is not bool or (train.share_expert_storage and (
+            model.is_qwen38 or not parallel.torch_fsdp2 or parallel.ep != 8
+            or parallel.tp != 1 or parallel.pp != 1 or parallel.cp != 1
+            or not train.packed_expert_weights or retain_experts != 40
+            or not accumulate_experts or train.precision != "bf16"
+            or train.optimizer_cpu_offload or train.compile
+        )):
+            raise ValueError("Expert storage sharing requires packed BF16 FSDP2 EP8 experts, all retained, with GPU optimizer")
         bf16_moments = train.torch_fsdp2_bf16_adam_moments
         if type(bf16_moments) is not bool or (bf16_moments and (not parallel.torch_fsdp2 or model.is_qwen38)):
             raise ValueError("BF16 Adam moments require Qwen4 Torch FSDP2 with GPU optimizer shards")

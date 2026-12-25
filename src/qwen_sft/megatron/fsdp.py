@@ -89,6 +89,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         if torch_fsdp2_qwen4:
             stack.enter_context(_torch_fsdp2_expert_meshes(
                 packed_expert_weights=settings.train.packed_expert_weights,
+                share_expert_storage=settings.train.share_expert_storage,
                 expert_placement=settings.train.expert_placement,
                 hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
                 retain_dense_layers=settings.train.torch_fsdp2_retain_dense_layers,
@@ -232,7 +233,7 @@ def _torch_fsdp2_prefetch_decoder(layers):
 def _torch_fsdp2_expert_meshes(
     *, hybrid_shard, retain_expert_layers, retain_dense_layers=0,
     accumulate_expert_gradients=False, forward_prefetch=False, expert_placement=None,
-    packed_expert_weights=False,
+    packed_expert_weights=False, share_expert_storage=False,
 ):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
@@ -284,6 +285,14 @@ def _torch_fsdp2_expert_meshes(
                 init(wrapper, config, ddp_config, module, *args, **kwargs)
         else:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
+        if share_expert_storage:
+            from .expert_storage import share_expert_storage as share_storage
+
+            records, removed = share_storage([layer.mlp.experts for layer in layers])
+            if len(records) != 80 or removed != 4026531840:
+                raise RuntimeError("Unexpected Qwen4 expert storage geometry")
+            wrapper._qwen_expert_storage_aliases = records
+            print(f"Shared expert storage: {len(records)} parameters, {removed} redundant bytes removed", flush=True)
         # Keep the dense parent resident independently of its nested expert mesh.
         dense = tuple(layers[-retain_dense_layers:]) if retain_dense_layers else ()
         for layer in dense:

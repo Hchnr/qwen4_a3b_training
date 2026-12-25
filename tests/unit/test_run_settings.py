@@ -128,6 +128,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["reuse_dispatch_size"]
     del legacy_params["train"]["expert_placement"]
     del legacy_params["train"]["packed_expert_weights"]
+    del legacy_params["train"]["share_expert_storage"]
     del legacy_params["train"]["reuse_dispatch_handle"]
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]
@@ -574,3 +575,16 @@ def test_flex_dispatcher_sm_budget_is_explicit_and_fingerprinted():
     for invalid in (0, -1, True, 20.0, "20"):
         with pytest.raises(ValueError, match="positive integer"):
             replace(base, train=replace(base.train, moe_flex_dispatcher_num_sms=invalid)).validate()
+
+
+def test_expert_storage_sharing_requires_retained_gpu_experts():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_sm20.toml")
+    shared = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_shared_storage.toml")
+    assert shared == replace(base, train=replace(base.train, share_expert_storage=True))
+    assert shared.fingerprint != base.fingerprint
+    for changes in ({"share_expert_storage": 1}, {"packed_expert_weights": False},
+                    {"torch_fsdp2_retain_expert_layers": 39},
+                    {"torch_fsdp2_accumulate_expert_gradients": False},
+                    {"optimizer_cpu_offload": True}):
+        with pytest.raises(ValueError):
+            replace(shared, train=replace(shared.train, **changes)).validate()
