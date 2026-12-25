@@ -1,0 +1,4 @@
+include = ["qwen4_16gpu_tulu_12k_conv_replay.toml"]
+
+[train]
+moe_flex_dispatcher_num_sms = 20

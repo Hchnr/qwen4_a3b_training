@@ -127,6 +127,7 @@ class TrainingSettings:
     reuse_gdn_state: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
+    moe_flex_dispatcher_num_sms: int | None = None
     hybridep_separate_permute: bool = False
     overlap_shared_expert: bool = False
     overlap_expert_wgrad: bool = False
@@ -219,6 +220,8 @@ class RunSettings:
             del settings["train"]["host_engram"]
         if not self.train.hybridep_separate_permute:
             del settings["train"]["hybridep_separate_permute"]
+        if self.train.moe_flex_dispatcher_num_sms is None:
+            del settings["train"]["moe_flex_dispatcher_num_sms"]
         if self.train.moe_flex_dispatcher is None:
             del settings["train"]["moe_flex_dispatcher"]
         if not self.train.overlap_shared_expert:
@@ -468,6 +471,11 @@ class RunSettings:
             raise ValueError("Separate permutation requires HybridEP")
         if train.moe_flex_dispatcher not in (None, "ncclep", "deepep", "hybridep"):
             raise ValueError("moe_flex_dispatcher must be ncclep, deepep or hybridep")
+        if train.moe_flex_dispatcher_num_sms is not None and (
+            type(train.moe_flex_dispatcher_num_sms) is not int
+            or train.moe_flex_dispatcher_num_sms <= 0 or train.moe_flex_dispatcher is None
+        ):
+            raise ValueError("moe_flex_dispatcher_num_sms requires a positive integer and a flex dispatcher")
         if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2):
             raise ValueError("moe_flex_dispatcher requires Qwen4 expert parallelism")
         if train.moe_flex_dispatcher == "hybridep" and not sft.fixed_length_padding:

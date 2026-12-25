@@ -185,6 +185,8 @@ def build_recipe(
             raise RuntimeError("DeepEP expert dispatch requires the native DeepEP v1 extension")
         transformer.moe_token_dispatcher_type = "flex"
         transformer.moe_flex_dispatcher_backend = backend
+        if settings.train.moe_flex_dispatcher_num_sms is not None:
+            transformer.moe_flex_dispatcher_num_sms = settings.train.moe_flex_dispatcher_num_sms
         transformer.max_seq_length_per_sample = settings.sft.sequence_length
 
     cfg.data.dataset = Action58DatasetConfig(settings=settings)

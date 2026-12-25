@@ -138,6 +138,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
+    del legacy_params["train"]["moe_flex_dispatcher_num_sms"]
     del legacy_params["train"]["hybridep_separate_permute"]
     del legacy_params["train"]["overlap_shared_expert"]
     del legacy_params["train"]["overlap_expert_wgrad"]
@@ -561,3 +562,15 @@ def test_fused_gdn_layout_requires_strided_gate():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Fused GDN layout"):
         replace(candidate, train=replace(candidate.train, strided_gdn_gate=False)).validate()
+
+
+def test_flex_dispatcher_sm_budget_is_explicit_and_fingerprinted():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_conv_replay.toml")
+    tuned = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_sm20.toml")
+    assert base.train.moe_flex_dispatcher_num_sms is None
+    assert tuned.train.moe_flex_dispatcher_num_sms == 20
+    assert tuned == replace(base, train=replace(base.train, moe_flex_dispatcher_num_sms=20))
+    assert tuned.fingerprint != base.fingerprint
+    for invalid in (0, -1, True, 20.0, "20"):
+        with pytest.raises(ValueError, match="positive integer"):
+            replace(base, train=replace(base.train, moe_flex_dispatcher_num_sms=invalid)).validate()
