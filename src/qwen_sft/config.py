@@ -115,6 +115,7 @@ class TrainingSettings:
     moe_use_grouped_tensor: bool = False
     replay_moe_tail: bool = False
     reuse_dispatch_size: bool = False
+    packed_expert_weights: bool = False
     expert_placement: list[list[int]] | None = None
     reuse_dispatch_handle: bool = False
     moe_router_fusion: bool = False
@@ -197,6 +198,8 @@ class RunSettings:
             del settings["train"]["hybridep_indices"]
         if not self.train.moe_router_fusion:
             del settings["train"]["moe_router_fusion"]
+        if not self.train.packed_expert_weights:
+            del settings["train"]["packed_expert_weights"]
         if self.train.expert_placement is None:
             del settings["train"]["expert_placement"]
         if not self.train.reuse_dispatch_handle:
@@ -405,6 +408,12 @@ class RunSettings:
             train.moe_router_fusion and (model.is_qwen38 or train.moe_flex_dispatcher != "hybridep")
         ):
             raise ValueError("Fused router requires Qwen4 HybridEP")
+        if type(train.packed_expert_weights) is not bool or (train.packed_expert_weights and (
+            model.is_qwen38 or not parallel.torch_fsdp2 or parallel.ep != 8
+            or parallel.tp != 1 or parallel.pp != 1 or parallel.cp != 1
+            or not train.moe_use_grouped_tensor or train.fused_wgrad or train.overlap_expert_wgrad
+        )):
+            raise ValueError("Packed expert weights require Qwen4 FSDP2 EP8 GroupedTensor without delayed/fused wgrad")
         if train.expert_placement is not None:
             if (model.is_qwen38 or not parallel.torch_fsdp2 or parallel.ep != 8
                     or parallel.tp != 1 or parallel.pp != 1 or parallel.cp != 1

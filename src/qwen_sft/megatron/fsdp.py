@@ -88,6 +88,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         stack.enter_context(owned_engram)
         if torch_fsdp2_qwen4:
             stack.enter_context(_torch_fsdp2_expert_meshes(
+                packed_expert_weights=settings.train.packed_expert_weights,
                 expert_placement=settings.train.expert_placement,
                 hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
                 retain_dense_layers=settings.train.torch_fsdp2_retain_dense_layers,
@@ -231,6 +232,7 @@ def _torch_fsdp2_prefetch_decoder(layers):
 def _torch_fsdp2_expert_meshes(
     *, hybrid_shard, retain_expert_layers, retain_dense_layers=0,
     accumulate_expert_gradients=False, forward_prefetch=False, expert_placement=None,
+    packed_expert_weights=False,
 ):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
@@ -253,6 +255,10 @@ def _torch_fsdp2_expert_meshes(
 
             place_experts(unwrap_model(module).language_model.decoder.layers, expert_placement,
                           parallel_state.get_expert_model_parallel_group())
+        if packed_expert_weights:
+            from .expert_weights import pack_expert_weights
+
+            pack_expert_weights(unwrap_model(module).language_model.decoder.layers)
         expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
         engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
         retained = set()

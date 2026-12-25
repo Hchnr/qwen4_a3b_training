@@ -126,6 +126,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["replay_moe_tail"]
     del legacy_params["train"]["reuse_dispatch_size"]
     del legacy_params["train"]["expert_placement"]
+    del legacy_params["train"]["packed_expert_weights"]
     del legacy_params["train"]["reuse_dispatch_handle"]
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]

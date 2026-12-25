@@ -1,0 +1,4 @@
+include = ["qwen4_16gpu_tulu_12k_placement.toml"]
+
+[train]
+packed_expert_weights = true
