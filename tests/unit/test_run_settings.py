@@ -124,6 +124,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["replay_moe_tail"]
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]
+    del legacy_params["train"]["triton_gdn_output"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
@@ -474,3 +475,12 @@ def test_hybridep_indices_require_fused_router():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="HybridEP indices"):
         replace(candidate, train=replace(candidate.train, moe_router_fusion=False)).validate()
+
+
+def test_packed_gdn_output():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_router.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
+    assert candidate == replace(base, train=replace(base.train, triton_gdn_output=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Triton GDN output"):
+        replace(candidate, train=replace(candidate.train, triton_gdn_output=1)).validate()
