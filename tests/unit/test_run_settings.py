@@ -119,6 +119,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["triton_hc_write"]
     del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["replay_hc_projection"]
+    del legacy_params["train"]["reuse_conv_preactivation"]
     del legacy_params["train"]["fused_hc_grad"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]

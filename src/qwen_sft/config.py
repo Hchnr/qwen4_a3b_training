@@ -104,6 +104,7 @@ class TrainingSettings:
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
     replay_hc_projection: bool = False
+    reuse_conv_preactivation: bool = False
     fused_hc_grad: bool = False
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
@@ -172,6 +173,8 @@ class RunSettings:
             del settings["train"]["te_fused_cross_entropy"]
         if not self.train.fused_hc_grad:
             del settings["train"]["fused_hc_grad"]
+        if not self.train.reuse_conv_preactivation:
+            del settings["train"]["reuse_conv_preactivation"]
         if not self.train.replay_hc_projection:
             del settings["train"]["replay_hc_projection"]
         if not self.train.joint_hc_projection:
@@ -394,6 +397,11 @@ class RunSettings:
             not train.triton_gdn_output or train.fused_gdn_input
         )):
             raise ValueError("Strided gate requires Triton GDN output and native input preparation")
+        if type(train.reuse_conv_preactivation) is not bool or (train.reuse_conv_preactivation and (
+            model.is_qwen38 or train.precision != "bf16" or not train.activation_recompute
+            or train.compile or parallel.tp != 1 or parallel.pp != 1 or parallel.cp != 1
+        )):
+            raise ValueError("Convolution preactivation reuse requires checkpointed BF16 Qwen4 with TP=PP=CP=1")
         if type(train.reuse_gdn_state) is not bool or (train.reuse_gdn_state and (
             not train.triton_gdn_output or not train.activation_recompute or train.compile or parallel.pp != 1
         )):
