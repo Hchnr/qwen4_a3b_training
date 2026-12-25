@@ -500,3 +500,9 @@ def test_gdn_state_reuse():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="GDN state reuse"):
         replace(candidate, train=replace(candidate.train, triton_gdn_output=False)).validate()
+
+
+def test_state_with_compact_indices():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state_indices.toml")
+    assert candidate == replace(base, train=replace(base.train, hybridep_indices=True))
