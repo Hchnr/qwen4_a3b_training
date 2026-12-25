@@ -21,6 +21,20 @@ def test_trainable_ep_lookup_matches_unsharded_embedding(deduplicate, prefetch):
             "PREFETCH_ENGRAM_COUNTS": str(int(prefetch))}, check=True, timeout=90)
 
 
+@pytest.mark.parametrize("deduplicate, count", [(True, 9), (True, -1), (False, -1)])
+def test_invalid_engram_count_rejected_before_receive_allocation(deduplicate, count):
+    torch = pytest.importorskip("torch")
+    from qwen_sft.megatron.ep_ngram import _LookupPlan, trainable_lookup
+
+    rows = torch.tensor([0, 1])
+    plan = _LookupPlan(rows, rows, rows if deduplicate else None, torch.tensor([2, 0]),
+                       torch.tensor([2, count]), None)
+    embedding = SimpleNamespace(ep_size=2, local_num_embeddings=8,
+                                _qwen_sft_prefetched_lookup=(rows, plan))
+    with pytest.raises(RuntimeError, match=f"Invalid Engram receive count from peer 1: {count}"):
+        trainable_lookup(embedding, rows)
+
+
 @pytest.mark.parametrize("ineligible", ("missing_ddp", "zero_out_wgrad", "__fsdp_param__"))
 def test_compact_wgrad_uses_ordinary_autograd_for_ineligible_weights(ineligible):
     torch = pytest.importorskip("torch")

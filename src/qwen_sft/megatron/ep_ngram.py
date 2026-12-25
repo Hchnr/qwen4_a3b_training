@@ -75,6 +75,15 @@ def trainable_lookup(self, row_ids):
             raise RuntimeError("Engram lookup IDs changed after count prefetch")
     requests, order, inverse, send_splits, receive_splits = plan.finish()
 
+    # A deduplicating sender can request each owner-local row at most once.
+    # Validate the already materialized counts before sizing either receive buffer.
+    limit = self.local_num_embeddings if inverse is not None else None
+    for peer, count in enumerate(receive_splits):
+        if count < 0 or (limit is not None and count > limit):
+            raise RuntimeError(
+                f"Invalid Engram receive count from peer {peer}: {count} "
+                f"(deduplicated row limit={limit})"
+            )
     local_rows = requests.new_empty(sum(receive_splits))
     dist.all_to_all_single(local_rows, requests, receive_splits, send_splits, group=self.ep_group)
     if observe_rows is not None:
