@@ -205,7 +205,7 @@ def main() -> None:
             if settings.train.replay_moe_tail:
                 from qwen_sft.megatron.moe_tail import replay_moe_tail
 
-                replay = replay_moe_tail()
+                replay = replay_moe_tail(reuse_size=settings.train.reuse_dispatch_size)
             gdn = nullcontext()
             if settings.train.triton_gdn_output:
                 from qwen_sft.megatron.gdn_output import fused_gdn_output

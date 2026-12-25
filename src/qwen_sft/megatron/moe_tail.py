@@ -7,7 +7,7 @@ from unittest.mock import patch
 import torch
 
 
-def replay_moe_tail():
+def replay_moe_tail(*, reuse_size=False):
     from megatron.core.activation_policy.recompute import checkpointing
     from megatron.core.extensions.transformer_engine import TERowParallelGroupedLinear
     from megatron.core.transformer.moe import fused_a2a, token_dispatcher
@@ -19,17 +19,19 @@ def replay_moe_tail():
         checkpointing,
         grouped_linear,
         TERowParallelGroupedLinear,
+        reuse_size=reuse_size,
     )
 
 
 @contextmanager
-def _replay(dispatcher, operation, checkpoint, te, fc2):
+def _replay(dispatcher, operation, checkpoint, te, fc2, *, reuse_size=False):
     manager = dispatcher._HybridEPManager
     dispatch, combine = manager.dispatch, manager.combine
     native = dispatcher.hybrid_ep_combine
     forward = fc2.forward
     gemm = te.general_grouped_gemm_for_grouped_tensor
     saved = {}
+    sizes = {}
     owner = ContextVar("combine_owner")
     pending = ContextVar("replayed_projection", default=None)
     projecting = ContextVar("inside_fc2", default=False)
@@ -55,7 +57,30 @@ def _replay(dispatcher, operation, checkpoint, te, fc2):
                     "Expected a single cached HybridEP output per replay"
                 )
             pending.set((layer, False))
-        return dispatch(layer, *args, **kwargs)
+        if not reuse_size:
+            return dispatch(layer, *args, **kwargs)
+        if (
+            kwargs.get("rank_capacity") is not None
+            or layer.moe_expert_rank_capacity_factor is not None
+        ):
+            raise RuntimeError("Replay size requires dynamic HybridEP dispatch")
+        if checkpoint.is_activation_recomputing():
+            # Only reuse the allocation size. Rebuild the permutation and handle.
+            n, counts = sizes.pop(layer)
+            kwargs["rank_capacity"] = n
+            result = dispatch(layer, *args, **kwargs)
+            torch._assert_async(
+                (counts == layer.tokens_per_expert).all() & ~layer.over_budget.any(),
+                "HybridEP replay changed expert counts or exceeded the forward allocation",
+            )
+            return result
+        result = dispatch(layer, *args, **kwargs)
+        if checkpoint.is_checkpointing() and not torch.is_grad_enabled():
+            counts = layer.tokens_per_expert.to(
+                result.device, non_blocking=True
+            ).clone()
+            sizes[layer] = result.shape[0], counts
+        return result
 
     def project(layer, *args, **kwargs):
         token = projecting.set(True)
@@ -108,5 +133,5 @@ def _replay(dispatcher, operation, checkpoint, te, fc2):
         patch.object(te, "general_grouped_gemm_for_grouped_tensor", grouped),
     ):
         yield
-        if saved or pending.get() is not None:
+        if saved or sizes or pending.get() is not None:
             raise RuntimeError("Incomplete MoE checkpoint replay")

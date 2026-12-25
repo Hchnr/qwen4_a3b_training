@@ -1,13 +1,22 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from qwen_sft.megatron.moe_tail import _replay
 
 
-def test_replay_uses_current_permutation_for_backward():
+@pytest.mark.parametrize("reuse_size", [False, True])
+def test_replay_uses_current_permutation_for_backward(reuse_size):
     class M:
-        def dispatch(self, x):
+        moe_expert_rank_capacity_factor = None
+
+        def dispatch(self, x, rank_capacity=None):
+            assert rank_capacity == (
+                len(x) if reuse_size and torch.is_grad_enabled() else None
+            )
+            self.tokens_per_expert = torch.tensor([4, 8])
+            self.over_budget = torch.tensor([False])
             return x
 
         def combine(self, x, h):
@@ -44,7 +53,7 @@ def test_replay_uses_current_permutation_for_backward():
     ck = SimpleNamespace(
         is_checkpointing=lambda: True, is_activation_recomputing=torch.is_grad_enabled
     )
-    with _replay(d, Op, ck, te, FC2):
+    with _replay(d, Op, ck, te, FC2, reuse_size=reuse_size):
         for _ in range(4):
             m = M()
             x = torch.randn(12, 8, requires_grad=True)
@@ -60,3 +69,34 @@ def test_replay_uses_current_permutation_for_backward():
             torch.testing.assert_close(
                 torch.autograd.grad(y, (x, w), g), torch.autograd.grad(ref, (x, w), g)
             )
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_replay_rejects_invalid_dispatch(overflow):
+    class M:
+        moe_expert_rank_capacity_factor = None
+
+        def dispatch(self, x, rank_capacity=None):
+            mismatch = rank_capacity is not None and not overflow
+            self.tokens_per_expert = torch.tensor([3, 9] if mismatch else [4, 8])
+            self.over_budget = torch.tensor([overflow])
+            return x
+
+        def combine(self, x):
+            return d.hybrid_ep_combine(x, None, None, None, True)
+
+    d = SimpleNamespace(_HybridEPManager=M, hybrid_ep_combine=lambda x, *a: x)
+    ck = SimpleNamespace(
+        is_checkpointing=lambda: True, is_activation_recomputing=torch.is_grad_enabled
+    )
+    te = SimpleNamespace(general_grouped_gemm_for_grouped_tensor=None)
+    fc2 = SimpleNamespace(forward=None)
+    m = M()
+    x = torch.ones(12, 2)
+    with (
+        pytest.raises(RuntimeError, match="HybridEP replay changed"),
+        _replay(d, None, ck, te, fc2, reuse_size=True),
+    ):
+        with torch.no_grad():
+            m.combine(m.dispatch(x))
+        m.dispatch(x)

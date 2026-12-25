@@ -122,6 +122,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]
     del legacy_params["train"]["replay_moe_tail"]
+    del legacy_params["train"]["reuse_dispatch_size"]
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]
     del legacy_params["train"]["triton_gdn_output"]
@@ -506,3 +507,12 @@ def test_state_with_compact_indices():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state.toml")
     candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state_indices.toml")
     assert candidate == replace(base, train=replace(base.train, hybridep_indices=True))
+
+
+def test_dispatch_size_requires_moe_replay():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state_indices.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_size.toml")
+    assert candidate == replace(base, train=replace(base.train, reuse_dispatch_size=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Dispatch size"):
+        replace(candidate, train=replace(candidate.train, replay_moe_tail=False)).validate()
