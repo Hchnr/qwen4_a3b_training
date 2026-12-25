@@ -1,4 +1,4 @@
-"""Fuse both normalized-stream gradients and the residual addition into HC RMSNorm backward."""
+"""Single-read four-stream HC RMSNorm with fused gradient accumulation."""
 
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -7,6 +7,44 @@ import torch
 import triton
 import triton.language as tl
 from qwen_sft.megatron.hc_write import _round
+
+
+@triton.jit
+def _single_read(
+    x_ptr,
+    weight_ptr,
+    rstd_ptr,
+    output_ptr,
+    rows_count,
+    eps,
+    GROUPS: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    BM: tl.constexpr,
+    BC: tl.constexpr,
+):
+    width: tl.constexpr = GROUPS * CHANNELS
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    group = tl.program_id(1)
+    base = rows[:, None] * width + group * CHANNELS
+    square = tl.full((BM, BC), 0.0, tl.float32)
+    inputs = ()
+    for j in tl.static_range(0, CHANNELS, BC):
+        cols = j + tl.arange(0, BC)
+        vals = tl.load(
+            x_ptr + base + cols[None, :], mask=rows[:, None] < rows_count, other=0.0
+        ).to(tl.float32)
+        inputs += (vals,)
+        square += vals * vals
+    inv = tl.rsqrt(tl.sum(square, axis=1) / CHANNELS + eps)
+    tl.store(rstd_ptr + rows * GROUPS + group, inv, mask=rows < rows_count)
+    for i in tl.static_range(CHANNELS // BC):
+        cols = i * BC + tl.arange(0, BC)
+        gain = tl.load(weight_ptr + group * CHANNELS + cols).to(tl.float32) + 1.0
+        tl.store(
+            output_ptr + base + cols[None, :],
+            inputs[i] * inv[:, None] * gain[None, :],
+            mask=rows[:, None] < rows_count,
+        )
 
 
 @triton.jit
@@ -37,7 +75,27 @@ class SplitNorm(torch.autograd.Function):
     def forward(ctx, x, w, eps):
         from megatron.bridge.models.qwen.qwen4_exp.modeling import norms
 
-        z = norms._GroupedRMSNorm.forward(ctx, x, w, 4, eps, norms._WORKSPACE_BYTES)
+        # Keep the pinned 8 x 128 reduction order, retaining the 16 input
+        # tiles until the inverse RMS is available instead of loading twice.
+        n = x.numel() // 8192
+        z = torch.empty_like(x)
+        inv = x.new_empty((n, 4), dtype=torch.float32)
+        _single_read[(triton.cdiv(n, 8), 4)](
+            x,
+            w,
+            inv,
+            z,
+            n,
+            eps,
+            GROUPS=4,
+            CHANNELS=2048,
+            BM=8,
+            BC=128,
+            num_warps=8,
+            enable_fp_fusion=False,
+        )
+        ctx.save_for_backward(x, w, inv)
+        ctx.workspace_bytes = norms._WORKSPACE_BYTES
         return z, z.view_as(z), x.view_as(x)
 
     @staticmethod
