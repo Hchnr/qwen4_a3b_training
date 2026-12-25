@@ -217,7 +217,12 @@ def main() -> None:
                 from qwen_sft.megatron.gdn_state import reuse_gdn_state
 
                 state = reuse_gdn_state()
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state:
+            handle = nullcontext()
+            if settings.train.reuse_dispatch_handle:
+                from qwen_sft.megatron.dispatch_handle import reuse_dispatch_handle
+
+                handle = reuse_dispatch_handle()
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             runtime.close()

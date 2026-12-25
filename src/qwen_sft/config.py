@@ -114,6 +114,7 @@ class TrainingSettings:
     moe_use_grouped_tensor: bool = False
     replay_moe_tail: bool = False
     reuse_dispatch_size: bool = False
+    reuse_dispatch_handle: bool = False
     moe_router_fusion: bool = False
     hybridep_indices: bool = False
     triton_gdn_output: bool = False
@@ -186,6 +187,8 @@ class RunSettings:
             del settings["train"]["hybridep_indices"]
         if not self.train.moe_router_fusion:
             del settings["train"]["moe_router_fusion"]
+        if not self.train.reuse_dispatch_handle:
+            del settings["train"]["reuse_dispatch_handle"]
         if not self.train.reuse_dispatch_size:
             del settings["train"]["reuse_dispatch_size"]
         if not self.train.replay_moe_tail:
@@ -379,6 +382,10 @@ class RunSettings:
             train.moe_router_fusion and (model.is_qwen38 or train.moe_flex_dispatcher != "hybridep")
         ):
             raise ValueError("Fused router requires Qwen4 HybridEP")
+        if type(train.reuse_dispatch_handle) is not bool or (train.reuse_dispatch_handle and (
+            not train.replay_moe_tail or not train.hybridep_indices or train.reuse_dispatch_size
+        )):
+            raise ValueError("Handle replay requires compact MoE tail replay without separate size reuse")
         if type(train.reuse_dispatch_size) is not bool or (train.reuse_dispatch_size and not train.replay_moe_tail):
             raise ValueError("Dispatch size reuse requires MoE tail replay")
         if type(train.replay_moe_tail) is not bool or (train.replay_moe_tail and (

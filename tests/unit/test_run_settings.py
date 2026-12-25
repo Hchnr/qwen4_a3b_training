@@ -124,6 +124,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["moe_use_grouped_tensor"]
     del legacy_params["train"]["replay_moe_tail"]
     del legacy_params["train"]["reuse_dispatch_size"]
+    del legacy_params["train"]["reuse_dispatch_handle"]
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]
     del legacy_params["train"]["triton_gdn_output"]
@@ -526,3 +527,13 @@ def test_hc_grad_requires_joint_projection():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Fused HC gradient"):
         replace(candidate, train=replace(candidate.train, joint_hc_projection=False)).validate()
+
+
+def test_replay_handle_replaces_size_cache():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hcgrad.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_handle.toml")
+    assert candidate == replace(base, train=replace(base.train, reuse_dispatch_size=False, reuse_dispatch_handle=True))
+    assert base.fingerprint != candidate.fingerprint
+    for invalid in (dict(reuse_dispatch_size=True), dict(hybridep_indices=False), dict(replay_moe_tail=False)):
+        with pytest.raises(ValueError, match="Handle replay"):
+            replace(candidate, train=replace(candidate.train, **invalid)).validate()
