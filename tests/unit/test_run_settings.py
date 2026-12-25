@@ -122,6 +122,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
+    del legacy_params["train"]["hybridep_separate_permute"]
     del legacy_params["train"]["overlap_shared_expert"]
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
@@ -438,3 +439,15 @@ def test_dense_residency_requires_hybrid_decoder():
         train = replace(settings.train, torch_fsdp2_retain_dense_layers=count, torch_fsdp2_hybrid_shard=hybrid)
         with pytest.raises(ValueError, match="Dense residency"):
             replace(settings, train=train).validate()
+
+
+def test_hybridep_separate_permute_is_opt_in():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hc.toml")
+    assert not base.train.hybridep_separate_permute
+    train = replace(base.train, hybridep_separate_permute=True)
+    separate = replace(base, train=train)
+    separate.validate()
+    assert separate.fingerprint != base.fingerprint
+    for invalid in (replace(train, moe_flex_dispatcher="deepep"), replace(train, hybridep_separate_permute=1)):
+        with pytest.raises(ValueError, match="Separate permutation"):
+            replace(base, train=invalid).validate()

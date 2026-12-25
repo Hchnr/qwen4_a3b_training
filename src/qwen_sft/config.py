@@ -111,6 +111,7 @@ class TrainingSettings:
     moe_use_grouped_tensor: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
+    hybridep_separate_permute: bool = False
     overlap_shared_expert: bool = False
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
@@ -168,6 +169,8 @@ class RunSettings:
             del settings["train"]["fused_expert_activation"]
         if not self.train.host_engram:
             del settings["train"]["host_engram"]
+        if not self.train.hybridep_separate_permute:
+            del settings["train"]["hybridep_separate_permute"]
         if self.train.moe_flex_dispatcher is None:
             del settings["train"]["moe_flex_dispatcher"]
         if not self.train.overlap_shared_expert:
@@ -344,6 +347,10 @@ class RunSettings:
             or (parallel.megatron_fsdp and parallel.megatron_fsdp_version != 2)
         ):
             raise ValueError("host_engram requires full Qwen4 native DDP or Megatron FSDP v2 with CPU AdamW")
+        if type(train.hybridep_separate_permute) is not bool or (
+            train.hybridep_separate_permute and train.moe_flex_dispatcher != "hybridep"
+        ):
+            raise ValueError("Separate permutation requires HybridEP")
         if train.moe_flex_dispatcher not in (None, "ncclep", "deepep", "hybridep"):
             raise ValueError("moe_flex_dispatcher must be ncclep, deepep or hybridep")
         if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2):
