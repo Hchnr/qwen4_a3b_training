@@ -211,7 +211,7 @@ def main() -> None:
             if settings.train.triton_gdn_output:
                 from qwen_sft.megatron.gdn_output import fused_gdn_output
 
-                gdn = fused_gdn_output()
+                gdn = fused_gdn_output(strided_gate=settings.train.strided_gdn_gate)
             state = nullcontext()
             if settings.train.reuse_gdn_state:
                 from qwen_sft.megatron.gdn_state import reuse_gdn_state

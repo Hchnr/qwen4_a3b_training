@@ -101,6 +101,12 @@ PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-no
 
 性能复测可在启用 BF16 Adam 动量的配置上设置 `[train].torch_fsdp2_adam_master_remainders = true`，用 GPU BF16 参数和 int16 余数重建 FP32 主权重。梯度裁剪仍用临时 FP32 梯度，更新后释放。该配方沿用 Qwen4 FSDP2 的 `--no-checkpoint` 基准入口。
 
+### 16 卡 Tulu 3 纯文本全参 SFT
+
+[12K 配方](../configs/run/qwen4_16gpu_tulu_12k_stride.toml) 使用两节点各 8 张 H100、PyTorch FSDP2、节点内 EP8 和 GPU Adam。固定长度 12,288，保留 packing 和 padding。使用时通过本地配置覆盖 `[data].text_path`，指向 `tools/prepare_tulu.py` 生成的文本分片。
+
+该配方采用真实 Top-8 路由、HC 局部编译、融合的 HC 和 GDN 内核及检查点重算缓存。HybridEP 复用通信句柄前会校验路由索引。回退时可使用[仅复用派发长度的配方](../configs/run/qwen4_16gpu_tulu_12k_hcgrad.toml)。这些选项依赖项目固定的 Megatron、FLA 和 HybridEP 版本。短程吞吐测试未验证长期收敛。
+
 ## 历史八卡对照
 
 `configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持末层解冻范围。

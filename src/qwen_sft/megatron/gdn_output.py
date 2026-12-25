@@ -1,6 +1,6 @@
 """Qwen4 packed GDN output. One CTA handles all 32 value heads of a token."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 
 import torch
@@ -105,7 +105,7 @@ class SigNorm(torch.autograd.Function):
 
 
 @contextmanager
-def fused_gdn_output():
+def fused_gdn_output(*, strided_gate=False):
     """Use the packed BF16 fast path only for Qwen4's sigmoid output gate."""
     from megatron.bridge.models.qwen.qwen4_exp.modeling.model import (
         Qwen4ExpGatedDeltaNet,
@@ -137,5 +137,69 @@ def fused_gdn_output():
             )
         return native(self, x, gate)
 
-    with patch.object(Qwen4ExpGatedDeltaNet, "_apply_gated_norm", apply):
+    prepare = nullcontext()
+    if strided_gate:
+        prepare = patch.object(
+            Qwen4ExpGatedDeltaNet,
+            "_prepare_input_for_gated_delta_rule",
+            _strided_prepare(Qwen4ExpGatedDeltaNet._prepare_input_for_gated_delta_rule),
+        )
+    with prepare, patch.object(Qwen4ExpGatedDeltaNet, "_apply_gated_norm", apply):
         yield
+
+
+def _strided_prepare(native):
+    """Retain the output gate view for the 16-key, 32-value head Qwen4 layout."""
+    from megatron.core.ssm.gated_delta_net.common import l2norm
+
+    def prepare(
+        self,
+        qkv,
+        gate,
+        A_log_local_cp,
+        dt_bias_local_cp,
+        batch,
+        seq_len,
+        *features,
+        cp_size_headwise=None,
+    ):
+        if not (
+            batch == 1
+            and cp_size_headwise == 1
+            and self.gdn_backend == "fla"
+            and not self.config.deterministic_mode
+            and self.use_qk_l2norm
+            and self.num_key_heads == 16
+            and self.num_value_heads == 32
+            and self.key_head_dim == self.value_head_dim == 128
+            and qkv.shape == (1, seq_len, 8192)
+            and gate.shape == (1, seq_len, 32, 128)
+            and gate.is_cuda
+            and gate.dtype == torch.bfloat16
+        ):
+            return native(
+                self,
+                qkv,
+                gate,
+                A_log_local_cp,
+                dt_bias_local_cp,
+                batch,
+                seq_len,
+                *features,
+                cp_size_headwise=cp_size_headwise,
+            )
+        qk, v = qkv.split(4096, -1)
+        q, k = l2norm(qk.contiguous().view(1, seq_len, 32, 128)).chunk(2, dim=2)
+        g, extras = self._compute_gates(
+            A_log_local_cp, dt_bias_local_cp, batch, seq_len, *features
+        )
+        return dict(
+            q=q.repeat_interleave(2, dim=2),
+            k=k.repeat_interleave(2, dim=2),
+            v=v.contiguous().view(1, seq_len, 32, 128),
+            g=g.contiguous(),
+            gate=gate,
+            **extras,
+        )
+
+    return prepare

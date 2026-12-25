@@ -31,3 +31,43 @@ def test_gdn_output(center):
     actual = (z, *torch.autograd.grad(z, (x, g, m.weight), dy))
     for a, b in zip(ref, actual, strict=True):
         assert (a - b).float().norm() < 5e-4 * a.float().norm()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_prepare_keeps_gate_view_and_matches_native():
+    from types import SimpleNamespace
+
+    pytest.importorskip("megatron.core.ssm.gated_delta_net.common")
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.model import (
+        Qwen4ExpGatedDeltaNet,
+    )
+    from qwen_sft.megatron.gdn_output import _strided_prepare
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(deterministic_mode=False),
+        gdn_backend="fla",
+        use_qk_l2norm=True,
+        num_key_heads=16,
+        num_value_heads=32,
+        key_head_dim=128,
+        value_head_dim=128,
+        qk_dim_local_tp=2048,
+        v_dim_local_tp=4096,
+        _compute_gates=lambda *args: (args[0], {"beta": args[1]}),
+    )
+    x = torch.randn(1, 31, 12352, device="cuda", dtype=torch.bfloat16)
+    gate = x[..., 8192:12288].view(1, 31, 32, 128)
+    args = (
+        model,
+        x[..., :8192].contiguous(),
+        gate,
+        x[..., -32:],
+        x[..., -64:-32],
+        1,
+        31,
+    )
+    native = Qwen4ExpGatedDeltaNet._prepare_input_for_gated_delta_rule
+    expected = native(*args, cp_size_headwise=1)
+    actual = _strided_prepare(native)(*args, cp_size_headwise=1)
+    assert actual["gate"] is gate and not gate.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

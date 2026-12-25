@@ -128,6 +128,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["moe_router_fusion"]
     del legacy_params["train"]["hybridep_indices"]
     del legacy_params["train"]["triton_gdn_output"]
+    del legacy_params["train"]["strided_gdn_gate"]
     del legacy_params["train"]["reuse_gdn_state"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
@@ -537,3 +538,12 @@ def test_replay_handle_replaces_size_cache():
     for invalid in (dict(reuse_dispatch_size=True), dict(hybridep_indices=False), dict(replay_moe_tail=False)):
         with pytest.raises(ValueError, match="Handle replay"):
             replace(candidate, train=replace(candidate.train, **invalid)).validate()
+
+
+def test_strided_gate_requires_triton_output():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_handle.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_stride.toml")
+    assert candidate == replace(base, train=replace(base.train, strided_gdn_gate=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Strided gate"):
+        replace(candidate, train=replace(candidate.train, fused_gdn_input=True)).validate()
