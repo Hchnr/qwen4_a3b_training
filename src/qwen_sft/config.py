@@ -103,6 +103,7 @@ class TrainingSettings:
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
+    replay_hc_projection: bool = False
     fused_hc_grad: bool = False
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
@@ -170,6 +171,8 @@ class RunSettings:
             del settings["train"]["te_fused_cross_entropy"]
         if not self.train.fused_hc_grad:
             del settings["train"]["fused_hc_grad"]
+        if not self.train.replay_hc_projection:
+            del settings["train"]["replay_hc_projection"]
         if not self.train.joint_hc_projection:
             del settings["train"]["joint_hc_projection"]
         if not self.train.triton_hc_write:
@@ -356,6 +359,11 @@ class RunSettings:
             raise ValueError("Joint HC projection requires compiled hyper connections")
         if type(train.triton_hc_write) is not bool or (train.triton_hc_write and not train.compile_hyper_connections):
             raise ValueError("Triton HC write requires compiled hyper connections")
+        if type(train.replay_hc_projection) is not bool or (train.replay_hc_projection and (
+            not train.joint_hc_projection or not train.fused_hc_grad
+            or not train.activation_recompute or train.compile or parallel.pp != 1
+        )):
+            raise ValueError("HC projection replay requires checkpointed joint HC projection and fused HC gradients")
         if type(train.compile_hyper_connections) is not bool:
             raise ValueError("compile_hyper_connections must be a boolean")
         if train.compile_hyper_connections and (model.is_qwen38 or not sft.fixed_length_padding):

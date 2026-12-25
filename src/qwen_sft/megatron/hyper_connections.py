@@ -28,7 +28,8 @@ def _cuda_residual_read(reference, native):
 
 
 @contextmanager
-def compiled_hyper_connections(*, triton_write=False, joint_projection=False, fused_grad=False):
+def compiled_hyper_connections(*, triton_write=False, joint_projection=False, fused_grad=False,
+                               replay_projection=False):
     """Use fixed-shape Inductor kernels for the two residual read functions."""
     from megatron.bridge.models.qwen.qwen4_exp.modeling import gated_residual, gated_residual_math
 
@@ -45,7 +46,13 @@ def compiled_hyper_connections(*, triton_write=False, joint_projection=False, fu
         write = patch_write(gated_residual.GatedResidualHyperConnection)
     activate = _cuda_residual_read(gated_residual_math._activate_reference, gated_residual.activate_residual_gate)
     mix = _cuda_residual_read(gated_residual_math._mix_reference, gated_residual.mix_residual_streams)
+    projection = nullcontext()
+    if replay_projection:
+        from .hc_projection import replay_joint_projection
+
+        projection = replay_joint_projection()
     with (
+        projection,
         write,
         grad,
         _patch_joint_projection(gated_residual) if joint_projection else nullcontext(),
@@ -55,7 +62,7 @@ def compiled_hyper_connections(*, triton_write=False, joint_projection=False, fu
         yield
 
 
-def _joint_projection(x, down, gate):
+def _joint_projection(x, down, gate, *, owner=None):
     """Pad four gate rows to eight to keep the BF16 GEMM aligned."""
     weight = torch.cat((down, gate, torch.zeros_like(gate)))
     projected = torch.nn.functional.linear(x, weight)
@@ -72,7 +79,7 @@ def _patch_joint_projection(module):
                 or not hidden_states.is_cuda):
             return native(self, hidden_states)
         xn = module.gated_residual_group_rmsnorm(hidden_states, self.hc_norm.weight, self.n, self.norm_eps)
-        down, logits = _joint_projection(xn, self.input_mix_weight_down.weight, self.block_inject_weight.weight)
+        down, logits = _joint_projection(xn, self.input_mix_weight_down.weight, self.block_inject_weight.weight, owner=self)
         up = self.input_mix_weight_up(module.activate_residual_gate(down, self.n))
         return module.mix_residual_streams(up, xn, self.n), 2.0 * torch.sigmoid(logits / self.n)
 

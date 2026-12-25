@@ -173,6 +173,7 @@ def main() -> None:
             from qwen_sft.megatron.hyper_connections import compiled_hyper_connections
 
             hyper_connections = compiled_hyper_connections(
+                replay_projection=settings.train.replay_hc_projection,
                 triton_write=settings.train.triton_hc_write, joint_projection=settings.train.joint_hc_projection,
                 fused_grad=settings.train.fused_hc_grad,
             )

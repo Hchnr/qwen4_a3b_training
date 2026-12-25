@@ -199,7 +199,7 @@ def patch_hc_grad(module):
             )
         a, b, res = SplitNorm.apply(hidden_states, self.hc_norm.weight, self.norm_eps)
         down, logits = _joint_projection(
-            a, self.input_mix_weight_down.weight, self.block_inject_weight.weight
+            a, self.input_mix_weight_down.weight, self.block_inject_weight.weight, owner=self
         )
         up = self.input_mix_weight_up(module.activate_residual_gate(down, self.n))
         return (
