@@ -484,3 +484,9 @@ def test_packed_gdn_output():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Triton GDN output"):
         replace(candidate, train=replace(candidate.train, triton_gdn_output=1)).validate()
+
+
+def test_gdn_indices_combination():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
+    combo = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn_indices.toml")
+    assert combo == replace(base, train=replace(base.train, hybridep_indices=True))
