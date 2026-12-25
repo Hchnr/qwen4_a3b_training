@@ -117,6 +117,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["optimizer_release_cache"]
     del legacy_params["train"]["compile_hyper_connections"]
     del legacy_params["train"]["triton_hc_write"]
+    del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]

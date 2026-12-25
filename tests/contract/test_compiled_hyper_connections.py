@@ -65,3 +65,16 @@ def test_hc_write_bf16():
     expected = torch.autograd.grad(ref, args, d)
     for a, b in zip(actual, expected, strict=True):
         assert (a - b).float().norm() <= b.float().norm() * 1e-4
+
+
+def test_joint_projection_preserves_both_weight_gradients():
+    from qwen_sft.megatron.hyper_connections import _joint_projection
+
+    x, w, g = [torch.randn(*s, requires_grad=True, dtype=torch.float64)
+               for s in ((8, 1, 64), (256, 64), (4, 64))]
+    actual = _joint_projection(x, w, g)
+    expected = (x @ w.T, x @ g.T)
+    torch.testing.assert_close(actual, expected)
+    grads = tuple(torch.randn_like(t) for t in expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, (x, w, g), grads),
+                               torch.autograd.grad(expected, (x, w, g), grads))

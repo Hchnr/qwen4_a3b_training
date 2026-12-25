@@ -172,7 +172,9 @@ def main() -> None:
         if settings.train.compile_hyper_connections:
             from qwen_sft.megatron.hyper_connections import compiled_hyper_connections
 
-            hyper_connections = compiled_hyper_connections(triton_write=settings.train.triton_hc_write)
+            hyper_connections = compiled_hyper_connections(
+                triton_write=settings.train.triton_hc_write, joint_projection=settings.train.joint_hc_projection,
+            )
         optimizer_boundaries = nullcontext()
         if settings.train.optimizer_cpu_offload and not settings.parallel.megatron_fsdp:
             from qwen_sft.megatron.optimizer import cpu_offload_copy_bounds
