@@ -1,0 +1,9 @@
+# Fixed 14K packs with GBS448/GA28 on 16 GPUs; NCCL_BUFFSIZE=2097152.
+# Larger accumulation amortizes update communication while reducing activation peak.
+include = ["qwen4_16gpu_tulu_15k_packed_fusion.toml"]
+
+[sft]
+pack_token_budget = 14336
+
+[train]
+global_batch_size = 448
