@@ -1,0 +1,4 @@
+include = ["qwen4_16gpu_tulu_12k_shared_storage.toml"]
+
+[train]
+torch_fsdp2_retain_dense_layers = 16
