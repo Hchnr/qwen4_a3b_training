@@ -32,3 +32,12 @@ def test_qwen4_dense_estimator_rejects_long_qsa_segments():
         _step_geometry([row], dense_limit=10, merge_unit=4)
     with pytest.raises(ValueError, match="Sparse QSA documents"):
         _step_geometry([dict(row, sequence_length=11)], dense_limit=10, merge_unit=4)
+
+
+def test_text_only_compact_head_counts_only_supervised_rows():
+    row = dict(iteration=1, sequence_length=8, supervised_tokens=3, grid=[], vision_tokens=0)
+    geometry = _step_geometry([row], 10, 4, supervised_output=True)[1]
+    coefficients = {"lm_head": 10, "gdn": 2, "vision_core": 5}
+    assert _component_flops(coefficients, geometry) == {"lm_head": 30, "gdn": 16, "vision_core": 0}
+    full = _step_geometry([row], 10, 4)[1]
+    assert _component_flops(coefficients, full)["lm_head"] == 80

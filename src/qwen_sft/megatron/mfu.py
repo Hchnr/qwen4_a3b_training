@@ -99,10 +99,15 @@ _COMPONENT_GEOMETRY = {
 }
 
 
-def _step_geometry(rows, dense_limit, merge_unit):
+def _step_geometry(rows, dense_limit, merge_unit, *, supervised_output=False):
     steps = {}
     for row in rows:
         geometry = steps.setdefault(row["iteration"], Counter())
+        if supervised_output:
+            count = row["supervised_tokens"]
+            if not 0 < count <= row["sequence_length"]:
+                raise ValueError("Invalid supervised LM head row count")
+            geometry["projected_positions"] += count
         samples = row.get("samples", [row])
         for sample in samples:
             length = sample["sequence_length"]
@@ -128,8 +133,11 @@ def _step_geometry(rows, dense_limit, merge_unit):
 
 
 def _component_flops(coefficients, geometry):
-    return {name: count * geometry[_COMPONENT_GEOMETRY.get(name, "language_positions")]
-            for name, count in coefficients.items()}
+    result = {name: count * geometry[_COMPONENT_GEOMETRY.get(name, "language_positions")]
+              for name, count in coefficients.items()}
+    if "projected_positions" in geometry:
+        result["lm_head"] = coefficients["lm_head"] * geometry["projected_positions"]
+    return result
 
 
 def qwen4_mfu(report, snapshot, rows, peak_bf16_tflops):
@@ -148,7 +156,11 @@ def qwen4_mfu(report, snapshot, rows, peak_bf16_tflops):
     dense_limit = text["qsa_indexer_budget"] // ratio * ratio + ratio - 1
     merge_unit = model["vision_config"]["spatial_merge_size"] ** 2
     warmup = report["warmup_steps"]
-    geometry = _step_geometry((row for row in rows.values() if row["iteration"] > warmup), dense_limit, merge_unit)
+    supervised_output = snapshot["settings"]["train"].get("supervised_output", False)
+    geometry = _step_geometry(
+        (row for row in rows.values() if row["iteration"] > warmup), dense_limit, merge_unit,
+        supervised_output=supervised_output,
+    )
     peak_flops = peak_bf16_tflops * 1e12 * report["world_size"]
     step_results = {}
     totals = Counter()
@@ -168,6 +180,11 @@ def qwen4_mfu(report, snapshot, rows, peak_bf16_tflops):
     seconds = math.fsum(elapsed)
     return {
         "useful_mfu_percent": 100 * total / (peak_flops * seconds),
+        "lm_head_rows": "supervised" if supervised_output else "nonpadding",
+        "full_head_equivalent_mfu_percent": 100 * (total + coefficients["lm_head"] * sum(
+            batch["language_positions"] - batch.get("projected_positions", batch["language_positions"])
+            for batch in geometry.values()
+        )) / (peak_flops * seconds),
         "useful_tflop_sum": total / 1e12,
         "peak_bf16_tflops_per_gpu": peak_bf16_tflops,
         "timed_seconds_sum": seconds,
