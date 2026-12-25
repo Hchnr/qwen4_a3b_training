@@ -113,6 +113,7 @@ class TrainingSettings:
     moe_use_grouped_tensor: bool = False
     replay_moe_tail: bool = False
     moe_router_fusion: bool = False
+    hybridep_indices: bool = False
     host_engram: bool = False
     moe_flex_dispatcher: str | None = None
     hybridep_separate_permute: bool = False
@@ -171,6 +172,8 @@ class RunSettings:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
+        if not self.train.hybridep_indices:
+            del settings["train"]["hybridep_indices"]
         if not self.train.moe_router_fusion:
             del settings["train"]["moe_router_fusion"]
         if not self.train.replay_moe_tail:
@@ -348,6 +351,8 @@ class RunSettings:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
+        if type(train.hybridep_indices) is not bool or (train.hybridep_indices and not train.moe_router_fusion):
+            raise ValueError("HybridEP indices require the fused router")
         if type(train.moe_router_fusion) is not bool or (
             train.moe_router_fusion and (model.is_qwen38 or train.moe_flex_dispatcher != "hybridep")
         ):

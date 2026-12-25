@@ -123,6 +123,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["moe_use_grouped_tensor"]
     del legacy_params["train"]["replay_moe_tail"]
     del legacy_params["train"]["moe_router_fusion"]
+    del legacy_params["train"]["hybridep_indices"]
     del legacy_params["train"]["fused_expert_activation"]
     del legacy_params["train"]["host_engram"]
     del legacy_params["train"]["moe_flex_dispatcher"]
@@ -464,3 +465,12 @@ def test_fused_router_only_changes_the_route_implementation():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Fused router"):
         replace(candidate, train=replace(candidate.train, moe_router_fusion=1)).validate()
+
+
+def test_hybridep_indices_require_fused_router():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_router.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_indices.toml")
+    assert candidate == replace(base, train=replace(base.train, hybridep_indices=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="HybridEP indices"):
+        replace(candidate, train=replace(candidate.train, moe_router_fusion=False)).validate()

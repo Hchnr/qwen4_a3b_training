@@ -176,7 +176,7 @@ def build_recipe(
                 raise RuntimeError("HybridEP expert dispatch requires the native HybridEP extension")
             if settings.sft.sequence_length // settings.parallel.tp % HYBRIDEP_TOKEN_ALIGNMENT:
                 raise ValueError("The local packed sequence length is not aligned for HybridEP")
-            transformer.moe_hybridep_routing_map_mode = "bool"
+            transformer.moe_hybridep_routing_map_mode = "indices" if settings.train.hybridep_indices else "bool"
             if settings.train.moe_router_fusion:
                 transformer.moe_router_fusion = True
             transformer.moe_permute_fusion_into_hybridep = not settings.train.hybridep_separate_permute
