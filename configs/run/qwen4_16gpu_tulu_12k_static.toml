@@ -1,0 +1,5 @@
+include = ["qwen4_16gpu_tulu_12k_hc.toml"]
+
+[train]
+compile = true
+compile_hyper_connections = false

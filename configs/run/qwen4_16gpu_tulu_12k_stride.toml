@@ -1,0 +1,4 @@
+include = ["qwen4_16gpu_tulu_12k_handle.toml"]
+
+[train]
+strided_gdn_gate = true

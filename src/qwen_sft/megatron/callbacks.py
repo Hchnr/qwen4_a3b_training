@@ -108,7 +108,8 @@ class _EngramRowsProbe:
 
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
-                 router_metrics_interval: int = 0):
+                 router_metrics_interval: int = 0, text_only: bool = False):
+        self.text_only = text_only
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
@@ -157,6 +158,12 @@ class ActionTrainCallback(Callback):
         if self.router_metrics_interval:
             self._register_router_observers(model, loader.dp_rank, expected)
         model_params = list(model.named_parameters())
+        host_master = None
+        for name, module in model.named_modules():
+            if (owner := getattr(module, "_host_engram_owner", None)) is not None:
+                host_master = owner.master
+                model_params.append((f"{name}.weight", host_master))
+                break
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
         name = f"parameters_dp_rank_{loader.dp_rank:05d}"
@@ -176,6 +183,8 @@ class ActionTrainCallback(Callback):
         for name, parameter in model_params:
             if parameter.requires_grad and name.endswith(".ngram_embedding.weight"):
                 self._engram = _EngramRowsProbe(name, parameter, context.optimizer)
+                if parameter is host_master:
+                    self._engram.weight_source = "fp32_master"
                 model.get_submodule(name.removesuffix(".weight"))._observe_training_rows = self._engram.observe_rows
                 break
         probes = {
@@ -231,10 +240,18 @@ class ActionTrainCallback(Callback):
             return
         padding_mask = args[1] if len(args) > 1 else kwargs.get("padding_mask")
         _, routing_map = output
-        if (padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.dtype != torch.bool
-                or routing_map.ndim != 2 or routing_map.shape[1] != module.config.num_moe_experts):
-            raise RuntimeError("Router metrics require a Boolean dispatch map over all physical positions")
-        counts = routing_map.sum(dim=0, dtype=torch.int64)
+        experts = module.config.num_moe_experts
+        if padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.ndim != 2:
+            raise RuntimeError("Router metrics require dispatch assignments for all physical positions")
+        if routing_map.dtype == torch.bool and routing_map.shape[1] == experts:
+            counts = routing_map.sum(dim=0, dtype=torch.int64)
+        elif routing_map.dtype in (torch.int32, torch.int64) and routing_map.shape[1] == module.topk:
+            # Flex dispatch returns top-k expert IDs, with -1 for an omitted assignment.
+            indices = routing_map.flatten().long()
+            counts = torch.zeros(experts, dtype=torch.int64, device=indices.device)
+            counts.scatter_add_(0, indices.clamp_min(0), indices.ge(0).long())
+        else:
+            raise RuntimeError("Router metrics require a Boolean dispatch map or compact top-k expert IDs")
         self._router_counts[module.layer_number].append((routing_map.shape[0], counts))
 
     def _router_record(self, loader, iteration: int) -> dict:
@@ -312,11 +329,12 @@ class ActionTrainCallback(Callback):
         if observations.get("frozen_vision", {}).get("changed_values", 0):
             loader.abort()
             raise RuntimeError("Frozen vision parameters changed during the optimizer update")
-        if self.param_probes and self.vision_forwards != loader.grad_accumulation:
+        expected_vision = 0 if self.text_only else loader.grad_accumulation
+        if self.param_probes and self.vision_forwards != expected_vision:
             loader.abort()
             raise RuntimeError(
                 "Vision forward count differs from the delivered multimodal microbatches "
-                f"(observed {self.vision_forwards}, expected {loader.grad_accumulation})"
+                f"(observed {self.vision_forwards}, expected {expected_vision})"
             )
         local_loss = [{} for _ in loader.pending]
         if self.loss_reports is not None:

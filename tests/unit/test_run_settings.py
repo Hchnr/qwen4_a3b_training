@@ -41,15 +41,105 @@ def test_full_sft_preset_and_historical_sharded_benchmarks():
         assert not historical.train.optimizer_cpu_offload
 
 
+def test_qwen4_16gpu_ga16_benchmark():
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
+    assert settings.gradient_accumulation(16) == 16
+    assert settings.sft.pack_token_budget == 12288 and settings.sft.fixed_length_padding
+    assert settings.model.trainable == "all" and settings.train.compile
+    assert settings.parallel.ep == 8 and settings.train.torch_fsdp2_hybrid_shard
+    assert settings.train.torch_fsdp2_retain_expert_layers == 40
+    assert settings.train.torch_fsdp2_accumulate_expert_gradients
+    assert settings.train.torch_fsdp2_adam_master_remainders
+    assert not settings.train.optimizer_cpu_offload and not settings.train.host_engram
+
+
+def test_grouped_tensor_is_opt_in_for_qwen4_moe():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
+    grouped = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_grouped.toml")
+    assert not base.train.moe_use_grouped_tensor
+    assert grouped.train.moe_use_grouped_tensor
+    assert grouped.fingerprint != base.fingerprint
+    local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml")
+    assert local.train == replace(grouped.train, compile=False, compile_hyper_connections=True)
+    dense = load_run_settings(RUN_CONFIGS / "qwen38_8gpu_zero3_tp2.toml")
+    for settings, flag in ((dense, True), (base, "true")):
+        with pytest.raises(ValueError, match="moe_use_grouped_tensor"):
+            replace(settings, train=replace(settings.train, moe_use_grouped_tensor=flag)).validate()
+
+
+@pytest.mark.parametrize("ga", [32, 64])
+def test_qwen4_grouped_accumulation_only_changes_global_batch_size(ga):
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml")
+    larger = load_run_settings(RUN_CONFIGS / f"qwen4_16gpu_torch_fsdp2_hsdp_12k_ga{ga}_hc_grouped.toml")
+    assert larger.gradient_accumulation(16) == ga
+    assert larger.fingerprint == replace(base, train=replace(base.train, global_batch_size=16 * ga)).fingerprint
+
+
+def test_qwen4_ga16_local_compile_only_changes_compile_scope():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
+    local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
+    expected = replace(base, train=replace(base.train, compile=False, compile_hyper_connections=True))
+    assert local.fingerprint == expected.fingerprint
+
+
+def test_fsdp2_master_remainders_require_bf16_adam_moments():
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k.toml")
+    enabled = replace(settings, train=replace(settings.train, torch_fsdp2_adam_master_remainders=True))
+    enabled.validate()
+    assert enabled.fingerprint != settings.fingerprint
+
+    unsupported = replace(enabled, train=replace(enabled.train, torch_fsdp2_bf16_adam_moments=False))
+    with pytest.raises(ValueError, match="master remainders require"):
+        unsupported.validate()
+
+
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
+    del legacy_params["data"]["precompute_mrope"]
     del legacy_params["parallel"]["megatron_fsdp_version"]
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
+    del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
+    del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
+    del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
+    del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
+    del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
+    del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
+    del legacy_params["train"]["torch_fsdp2_adam_master_remainders"]
+    del legacy_params["train"]["torch_fsdp2_forward_prefetch"]
+    del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
+    del legacy_params["train"]["optimizer_offload_fraction"]
+    del legacy_params["train"]["optimizer_release_cache"]
+    del legacy_params["train"]["compile_hyper_connections"]
+    del legacy_params["train"]["triton_hc_write"]
+    del legacy_params["train"]["joint_hc_projection"]
+    del legacy_params["train"]["fused_hc_grad"]
+    del legacy_params["train"]["supervised_output"]
+    del legacy_params["train"]["fused_wgrad"]
+    del legacy_params["train"]["moe_use_grouped_tensor"]
+    del legacy_params["train"]["replay_moe_tail"]
+    del legacy_params["train"]["reuse_dispatch_size"]
+    del legacy_params["train"]["reuse_dispatch_handle"]
+    del legacy_params["train"]["moe_router_fusion"]
+    del legacy_params["train"]["hybridep_indices"]
+    del legacy_params["train"]["triton_gdn_output"]
+    del legacy_params["train"]["strided_gdn_gate"]
+    del legacy_params["train"]["reuse_gdn_state"]
+    del legacy_params["train"]["fused_expert_activation"]
+    del legacy_params["train"]["host_engram"]
+    del legacy_params["train"]["moe_flex_dispatcher"]
+    del legacy_params["train"]["hybridep_separate_permute"]
+    del legacy_params["train"]["overlap_shared_expert"]
+    del legacy_params["train"]["overlap_expert_wgrad"]
+    del legacy_params["train"]["packed_gdn_metadata"]
+    del legacy_params["train"]["fused_gdn_input"]
+    del legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
     settings = replace(full, sft=replace(full.sft, pack_token_budget=6144), parallel=replace(full.parallel, tp=2))
@@ -87,6 +177,58 @@ def test_full_training_strategy_presets_share_the_large_pack_budget():
         replace(sharded, train=replace(sharded.train, optimizer_cpu_offload=False)).validate()
     with pytest.raises(ValueError, match="singleton expert data parallel"):
         sharded.ordinary_dp_size(16)
+
+
+def test_world_engram_can_share_moe_experts_across_node_local_groups():
+    world = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    ep = replace(world, model=replace(world.model, ple_embedding_sharding="ep"))
+    assert world.parallel.ep == 8
+    assert world.ordinary_dp_size(8) == 8
+    assert world.ordinary_dp_size(16) == 16
+    assert world.ordinary_dp_size(32) == 32
+    assert world.gradient_accumulation(world.ordinary_dp_size(16)) == 8
+    assert world.fingerprint != ep.fingerprint
+    with pytest.raises(ValueError, match="multiple of both"):
+        world.ordinary_dp_size(12)
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        ep.ordinary_dp_size(16)
+
+
+@pytest.mark.parametrize(("section", "changes"), [
+    ("parallel", {"megatron_fsdp": False}),
+    ("parallel", {"megatron_fsdp_version": 1}),
+    ("train", {"optimizer_cpu_offload": False}),
+    ("model", {"trainable": "last_block", "freeze_ngram_embeddings": True}),
+])
+def test_world_engram_requires_native_fsdp_cpu_owners(section, changes):
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    invalid = replace(settings, **{section: replace(getattr(settings, section), **changes)})
+    with pytest.raises(ValueError, match="WORLD Engram"):
+        invalid.validate()
+
+
+def test_native_hybrid_optimizer_can_keep_a_fraction_of_its_shards_on_gpu(tmp_path):
+    path = tmp_path / "hybrid.toml"
+    baseline_path = RUN_CONFIGS / "full_sft8_tp_ep_long.toml"
+    baseline = load_run_settings(baseline_path)
+    path.write_text(f'include = ["{baseline_path}"]\n\n[train]\noptimizer_offload_fraction = 0.9\n')
+    settings = load_run_settings(path)
+    assert baseline.train.optimizer_offload_fraction == 1.0
+    assert settings.train.optimizer_offload_fraction == 0.9
+    assert settings.fingerprint != baseline.fingerprint
+
+    sharded = load_run_settings(RUN_CONFIGS / "full_sft8_megatron_fsdp_ep_long.toml")
+    with pytest.raises(ValueError, match="native hybrid optimizer"):
+        replace(sharded, train=replace(sharded.train, optimizer_offload_fraction=0.9)).validate()
+    with pytest.raises(ValueError, match="native hybrid optimizer"):
+        replace(settings, train=replace(settings.train, optimizer_cpu_offload=False)).validate()
+
+
+@pytest.mark.parametrize("fraction", [0, -0.1, 1.1, True, float("nan"), "0.9"])
+def test_optimizer_offload_fraction_has_a_finite_positive_numeric_budget(fraction):
+    settings = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    with pytest.raises(ValueError, match="optimizer_offload_fraction"):
+        replace(settings, train=replace(settings.train, optimizer_offload_fraction=fraction)).validate()
 
 
 @pytest.mark.parametrize(
@@ -136,6 +278,125 @@ def test_long_pack_presets_use_validated_lengths_and_fused_cross_entropy(name, b
     assert settings.train.te_fused_cross_entropy
 
 
+def test_qwen4_perf_preset_keeps_the_long_pack_workload_and_optimizer():
+    baseline = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    perf = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    assert perf == replace(
+        baseline, data=replace(baseline.data, tp_batch_broadcast=True, precompute_mrope=True),
+        train=replace(baseline.train, supervised_output=True, packed_gdn_metadata=True),
+    )
+
+
+def test_qwen4_hybridep_49k_preset_scales_input_prefetch_with_gradient_accumulation():
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_hybridep_49k.toml")
+    assert (preset.parallel.tp, preset.parallel.ep) == (2, 8)
+    assert preset.gradient_accumulation(preset.ordinary_dp_size(8)) == 8
+    assert preset.sft.fixed_length_padding and preset.sft.sequence_length == 49152
+    assert (preset.data.physical_workers, preset.data.prefetch_limit) == (12, 256)
+    assert preset.train.moe_flex_dispatcher == "hybridep" and preset.train.host_engram
+
+
+def test_qwen4_supervised_output_requires_packing():
+    preset = load_run_settings(RUN_CONFIGS / "full_sft8_tp_ep_long.toml")
+    compact = replace(preset, train=replace(preset.train, supervised_output=True))
+    compact.validate()
+    assert compact.fingerprint != preset.fingerprint
+    with pytest.raises(ValueError, match="packed Qwen4 training"):
+        replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
+
+
+@pytest.mark.parametrize("backend", ["ncclep", "deepep", "hybridep"])
+def test_qwen4_flex_requires_expert_parallelism(backend):
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    flex = replace(preset, train=replace(preset.train, moe_flex_dispatcher=backend))
+    flex.validate()
+    assert flex.fingerprint != preset.fingerprint
+    with pytest.raises(ValueError, match="expert parallelism"):
+        replace(flex, parallel=replace(flex.parallel, ep=1)).validate()
+
+
+def test_qwen4_fused_wgrad_requires_native_ddp_gradient_buffers():
+    tensor = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    sharded = load_run_settings(RUN_CONFIGS / "full_sft8_megatron_fsdp_ep_long.toml")
+    fused = replace(tensor, train=replace(tensor.train, fused_wgrad=True))
+    fused.validate()
+    assert fused.fingerprint != tensor.fingerprint
+    with pytest.raises(ValueError, match="native DDP gradient buffers"):
+        replace(sharded, train=replace(sharded.train, fused_wgrad=True)).validate()
+
+
+def test_qwen4_shared_expert_overlap_preserves_baseline_identity():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    overlap = replace(baseline, train=replace(baseline.train, overlap_shared_expert=True))
+    overlap.validate()
+    assert overlap.fingerprint != baseline.fingerprint
+    with pytest.raises(ValueError, match="Shared-expert overlap requires Qwen4 expert parallelism"):
+        replace(overlap, parallel=replace(overlap.parallel, ep=1)).validate()
+
+
+def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    compiled = replace(
+        baseline,
+        parallel=replace(baseline.parallel, megatron_fsdp=False, torch_fsdp2=True),
+        train=replace(baseline.train, optimizer_cpu_offload=False, compile=True),
+    )
+    compiled.validate()
+    assert compiled.ordinary_dp_size(16) == 16
+    replace(compiled, train=replace(compiled.train, overlap_shared_expert=True)).validate()
+    with pytest.raises(ValueError, match="fixed-length compile"):
+        replace(compiled, train=replace(compiled.train, compile=False)).validate()
+    local_compile = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_hc.toml")
+    assert not local_compile.train.compile
+    assert local_compile.train.compile_hyper_connections
+    assert local_compile.ordinary_dp_size(16) == 16
+    prefetch = replace(compiled, train=replace(compiled.train, torch_fsdp2_engram_count_prefetch=True))
+    prefetch.validate()
+    assert prefetch.fingerprint != compiled.fingerprint
+    with pytest.raises(ValueError, match="native optimizer shards"):
+        replace(compiled, train=replace(compiled.train, optimizer_cpu_offload=True)).validate()
+    local_reshard = replace(compiled, train=replace(compiled.train, torch_fsdp2_forward_reshard_size=8))
+    local_reshard.validate()
+    assert local_reshard.ordinary_dp_size(16) == 16
+    assert local_reshard.fingerprint != compiled.fingerprint
+    with pytest.raises(ValueError, match="must divide ordinary DP size"):
+        replace(local_reshard, train=replace(local_reshard.train, torch_fsdp2_forward_reshard_size=6)).ordinary_dp_size(16)
+    hybrid = replace(compiled, train=replace(compiled.train, torch_fsdp2_hybrid_shard=True))
+    hybrid.validate()
+    assert hybrid.fingerprint != compiled.fingerprint
+    retain_experts = replace(compiled, train=replace(compiled.train, torch_fsdp2_retain_expert_layers=8))
+    retain_experts.validate()
+    assert retain_experts.fingerprint != compiled.fingerprint
+
+
+def test_qwen4_host_engram_keeps_one_optimizer_owner_per_expert_shard():
+    preset = load_run_settings(RUN_CONFIGS / "qwen4_8gpu_perf.toml")
+    host = replace(preset, train=replace(preset.train, host_engram=True))
+    host.validate()
+    assert host.ordinary_dp_size(8) == 4
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        host.ordinary_dp_size(16)
+    with pytest.raises(ValueError, match="CPU AdamW"):
+        replace(host, train=replace(host.train, optimizer_cpu_offload=False)).validate()
+
+
+def test_qwen4_fsdp_host_engram_supports_ep_and_world_owners():
+    world = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_zero3_ep8_world_engram.toml")
+    host_world = replace(world, train=replace(world.train, host_engram=True))
+    host_world.validate()
+    assert host_world.ordinary_dp_size(16) == 16
+    assert host_world.fingerprint != world.fingerprint
+
+    host_ep = replace(host_world, model=replace(host_world.model, ple_embedding_sharding="ep"))
+    host_ep.validate()
+    assert host_ep.ordinary_dp_size(8) == 8
+    with pytest.raises(ValueError, match="singleton expert data parallel"):
+        host_ep.ordinary_dp_size(16)
+    legacy = replace(host_ep, parallel=replace(host_ep.parallel, megatron_fsdp_version=1))
+    with pytest.raises(ValueError, match="host_engram.*FSDP v2"):
+        legacy.validate()
+
+
 @pytest.mark.parametrize("workers, depth", [(0, 8), (4, 0)])
 def test_workers_and_global_prefetch_budget_must_be_enabled_together(workers, depth):
     settings = load_run_settings(RUN_CONFIGS / "benchmark8_fsdp.toml")
@@ -177,3 +438,112 @@ def test_last_block_freeze_preserves_native_frozen_parameters():
         "language_model.decoder.final_norm.weight",
         "language_model.decoder.final_norm.bias",
     }
+
+
+def test_dense_residency_requires_hybrid_decoder():
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hc.toml")
+    for count in (1, 40):
+        config = replace(settings, train=replace(settings.train, torch_fsdp2_retain_dense_layers=count))
+        config.validate()
+        assert config.fingerprint != settings.fingerprint
+    for count, hybrid in ((True, True), (-1, True), (41, True), (1, False)):
+        train = replace(settings.train, torch_fsdp2_retain_dense_layers=count, torch_fsdp2_hybrid_shard=hybrid)
+        with pytest.raises(ValueError, match="Dense residency"):
+            replace(settings, train=train).validate()
+
+
+def test_hybridep_separate_permute_is_opt_in():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hc.toml")
+    assert not base.train.hybridep_separate_permute
+    train = replace(base.train, hybridep_separate_permute=True)
+    separate = replace(base, train=train)
+    separate.validate()
+    assert separate.fingerprint != base.fingerprint
+    for invalid in (replace(train, moe_flex_dispatcher="deepep"), replace(train, hybridep_separate_permute=1)):
+        with pytest.raises(ValueError, match="Separate permutation"):
+            replace(base, train=invalid).validate()
+
+
+def test_fused_router_only_changes_the_route_implementation():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_tail.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_router.toml")
+    assert candidate == replace(base, train=replace(base.train, moe_router_fusion=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Fused router"):
+        replace(candidate, train=replace(candidate.train, moe_router_fusion=1)).validate()
+
+
+def test_hybridep_indices_require_fused_router():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_router.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_indices.toml")
+    assert candidate == replace(base, train=replace(base.train, hybridep_indices=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="HybridEP indices"):
+        replace(candidate, train=replace(candidate.train, moe_router_fusion=False)).validate()
+
+
+def test_packed_gdn_output():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_router.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
+    assert candidate == replace(base, train=replace(base.train, triton_gdn_output=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Triton GDN output"):
+        replace(candidate, train=replace(candidate.train, triton_gdn_output=1)).validate()
+
+
+def test_gdn_indices_combination():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
+    combo = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn_indices.toml")
+    assert combo == replace(base, train=replace(base.train, hybridep_indices=True))
+
+
+def test_gdn_state_reuse():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_gdn.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state.toml")
+    assert candidate == replace(base, train=replace(base.train, reuse_gdn_state=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="GDN state reuse"):
+        replace(candidate, train=replace(candidate.train, triton_gdn_output=False)).validate()
+
+
+def test_state_with_compact_indices():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state_indices.toml")
+    assert candidate == replace(base, train=replace(base.train, hybridep_indices=True))
+
+
+def test_dispatch_size_requires_moe_replay():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_state_indices.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_size.toml")
+    assert candidate == replace(base, train=replace(base.train, reuse_dispatch_size=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Dispatch size"):
+        replace(candidate, train=replace(candidate.train, replay_moe_tail=False)).validate()
+
+
+def test_hc_grad_requires_joint_projection():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_size.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hcgrad.toml")
+    assert candidate == replace(base, train=replace(base.train, fused_hc_grad=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Fused HC gradient"):
+        replace(candidate, train=replace(candidate.train, joint_hc_projection=False)).validate()
+
+
+def test_replay_handle_replaces_size_cache():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hcgrad.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_handle.toml")
+    assert candidate == replace(base, train=replace(base.train, reuse_dispatch_size=False, reuse_dispatch_handle=True))
+    assert base.fingerprint != candidate.fingerprint
+    for invalid in (dict(reuse_dispatch_size=True), dict(hybridep_indices=False), dict(replay_moe_tail=False)):
+        with pytest.raises(ValueError, match="Handle replay"):
+            replace(candidate, train=replace(candidate.train, **invalid)).validate()
+
+
+def test_strided_gate_requires_triton_output():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_handle.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_stride.toml")
+    assert candidate == replace(base, train=replace(base.train, strided_gdn_gate=True))
+    assert base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Strided gate"):
+        replace(candidate, train=replace(candidate.train, fused_gdn_input=True)).validate()

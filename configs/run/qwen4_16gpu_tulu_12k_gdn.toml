@@ -1,0 +1,4 @@
+include = ["qwen4_16gpu_tulu_12k_router.toml"]
+
+[train]
+triton_gdn_output = true

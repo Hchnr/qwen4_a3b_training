@@ -1,0 +1,6 @@
+# Experimental BF16 path for 2 x 8 H100 with the pinned Megatron and TE.
+include = ["qwen4_16gpu_tulu_12k_hc_write.toml"]
+
+[train]
+joint_hc_projection = true
+replay_moe_tail = true

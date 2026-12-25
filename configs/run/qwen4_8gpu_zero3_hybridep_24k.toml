@@ -1,0 +1,8 @@
+include = ["qwen4_8gpu_hybridep_tp1_24k.toml"]
+
+[parallel]
+megatron_fsdp = true
+
+[train]
+decoder_recompute_group_size = 1
+fused_wgrad = false

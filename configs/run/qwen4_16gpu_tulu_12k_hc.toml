@@ -1,0 +1,22 @@
+# From allenai/tulu-3-sft-mixture b14afda60f1bbebe55d5d2fa1e4df5042f97f8be,
+# data/train-00000-of-00006.parquet. Run tools/prepare_tulu.py with --max-length 2048.
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml"]
+
+[model]
+text_only = true
+
+[data]
+mode = "weighted"
+fixed_sources = []
+text_path = "data/tulu0.bin"
+text_sha256 = "af52e409a8de2ad0a9284b5b5b2b75e84563a60ae510c5d3205346ee605d5e69"
+physical_workers = 2
+prefetch_limit = 32
+
+[sft]
+max_sequence_length = 2048
+pack_token_budget = 12288
+fixed_length_padding = true
+
+[train]
+packed_gdn_metadata = true

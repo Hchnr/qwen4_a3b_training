@@ -93,3 +93,158 @@ def test_cpu_adamw_owner_key_is_preserved_on_load_and_selected_on_save(monkeypat
     saved = after.sharded_state_dict({})
     assert {key for key in saved if key.endswith("_owners")} == {save_key}
     assert torch.equal(saved[save_key]["0"]["weight"]["master_param"], initial.float())
+
+
+def _check_world_engram_constructor(rank, address):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+    import torch.distributed as dist
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+    from megatron.core import parallel_state
+
+    from qwen_sft.megatron.ep_ngram import world_engram_rows
+
+    dist.init_process_group("gloo", init_method=address, world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        singleton = [dist.new_group([peer]) for peer in range(2)][rank]
+        cfg = SimpleNamespace(expert_tensor_parallel_size=1, use_cpu_initialization=True,
+                              params_dtype=torch.bfloat16, perform_initialization=False)
+
+        def embedding(rows):
+            return FrozenEPNgramEmbedding(cfg, rows, 3, init_method=None,
+                                         ep_group=singleton, expt_dp_group=dist.group.WORLD)
+
+        with patch.object(parallel_state, "get_tensor_model_parallel_group", return_value=singleton):
+            with world_engram_rows():
+                placed = embedding(8)
+                with pytest.raises(ValueError, match="divisible by EP size"):
+                    embedding(7)
+        assert placed.ep_group is dist.group.WORLD and placed.expt_dp_group is singleton
+        assert placed.weight.shape == (4, 3)
+        shard = placed.sharded_state_dict()["weight"]
+        assert shard.global_shape == (8, 3)
+        assert shard.global_offset == (rank * 4, 0)
+        assert shard.replica_id == (0, 0, 0)
+
+        with (
+            patch.object(parallel_state, "get_tensor_model_parallel_group", return_value=dist.group.WORLD),
+            world_engram_rows(),
+            pytest.raises(ValueError, match="singleton tensor-parallel group"),
+        ):
+            embedding(8)
+
+        default = embedding(8)
+        assert default.ep_group is singleton and default.expt_dp_group is dist.group.WORLD
+        assert default.weight.shape == (8, 3)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_world_engram_uses_independent_row_owners(tmp_path):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding")
+    if not torch.distributed.is_gloo_available():
+        pytest.skip("Gloo is required for the CPU rank topology check")
+    torch.multiprocessing.spawn(_check_world_engram_constructor, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize("accumulation", [8, 16])
+def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumulation):
+    torch = pytest.importorskip("torch")
+    calculator = pytest.importorskip("megatron.core.num_microbatches_calculator")
+
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_delay_global_reduce
+
+    monkeypatch.setattr(calculator, "get_num_microbatches", lambda: accumulation)
+
+    class Expert(torch.nn.Identity):
+        def __init__(self):
+            super().__init__()
+            self.gradient_sync = []
+            self.reshard = []
+
+        def set_requires_gradient_sync(self, enabled, *, recurse):
+            assert not recurse
+            self.gradient_sync.append(enabled)
+
+        def set_reshard_after_backward(self, enabled, *, recurse):
+            assert not recurse
+            self.reshard.append(enabled)
+
+    class Model(torch.nn.Identity):
+        def __init__(self):
+            super().__init__()
+            self.expert = Expert()
+            self.all_reduce = []
+
+        def set_requires_all_reduce(self, enabled):
+            self.all_reduce.append(enabled)
+
+    model = Model()
+    value = torch.ones(())
+    dense = Expert()
+    _torch_fsdp2_delay_global_reduce(model, resident_units=(dense, model.expert))
+    for _ in range(2):
+        for _ in range(accumulation - 1):
+            model(value)
+        with torch.no_grad():
+            model(value)
+        model(value)
+
+    expected = ([False] * (accumulation - 1) + [True]) * 2
+    assert model.all_reduce == expected
+    assert model.expert.gradient_sync == expected
+    assert model.expert.reshard == expected
+    assert dense.gradient_sync == dense.reshard == expected
+
+
+def test_fsdp2_master_remainders_keep_fp32_gradients_through_update(monkeypatch):
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    native = pytest.importorskip("megatron.core.optimizer")
+    te = pytest.importorskip("transformer_engine.pytorch.optimizers")
+
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_bf16_adam_moments
+
+    parameter = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
+
+    class Adam:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+
+    class ShardWrapper:
+        def __init__(self, adam, config, init_state_fn):
+            self.config = config
+
+        def get_parameters(self):
+            return [parameter]
+
+        def step_with_ready_grads(self):
+            assert parameter.decoupled_grad.dtype == torch.float32
+            torch.testing.assert_close(parameter.decoupled_grad, torch.tensor([2.0, 3.0]))
+            return True
+
+    original_wrapper = native.Float16OptimizerWithFloat16Params
+    monkeypatch.setattr(native, "FP32Optimizer", ShardWrapper)
+    monkeypatch.setattr(native, "Adam", Adam)
+    monkeypatch.setattr(te, "FusedAdam", Adam)
+    config = SimpleNamespace(bf16=True, use_distributed_optimizer=False, use_precision_aware_optimizer=False)
+    with _torch_fsdp2_bf16_adam_moments(master_remainders=True):
+        fused = native.Adam()
+        assert fused.options == {
+            "master_weights": True, "store_param_remainders": True, "master_weight_dtype": torch.float32,
+            "use_decoupled_grad": True, "exp_avg_dtype": torch.bfloat16, "exp_avg_sq_dtype": torch.bfloat16,
+        }
+        wrapped = native.Float16OptimizerWithFloat16Params(fused, config, None, None)
+        assert wrapped.config.use_precision_aware_optimizer and not config.use_precision_aware_optimizer
+        parameter.grad = torch.tensor([2.0, 3.0], dtype=torch.bfloat16)
+        assert not wrapped.prepare_grads()
+        assert parameter.grad is None
+        assert wrapped.step_with_ready_grads()
+        assert parameter.decoupled_grad is None
+    assert native.Adam is Adam
+    assert native.Float16OptimizerWithFloat16Params is original_wrapper

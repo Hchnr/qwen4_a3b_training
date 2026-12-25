@@ -43,10 +43,33 @@ _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker
                   "sequence_length", "supervised_tokens", "vision_tokens")
 _PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
-_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope"})
+_PERFORMANCE_TRAIN_FIELDS = frozenset({
+    "compile", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
+    "decoder_recompute_group_size",
+    "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
+    "packed_gdn_metadata", "fused_gdn_input",
+    "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
+    "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
+    "torch_fsdp2_forward_prefetch", "torch_fsdp2_engram_count_prefetch",
+})
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
     "train": frozenset({"save_interval", "async_save", "strict_dataloader_state_load"}),
+}
+_LEGACY_DEFAULTS = {
+    "parallel": {"megatron_fsdp_version": 2, "torch_fsdp2": False},
+    "data": {"tp_batch_broadcast": False, "precompute_mrope": False},
+    "train": {
+        "compile_hyper_connections": False, "decoder_recompute_layers": None, "decoder_recompute_group_size": None,
+        "supervised_output": False, "fused_wgrad": False, "host_engram": False,
+        "moe_ncclep": False, "moe_flex_dispatcher": None,
+        "overlap_expert_wgrad": False, "packed_gdn_metadata": False, "fused_gdn_input": False,
+        "optimizer_offload_fraction": 1.0, "optimizer_release_cache": True,
+        "overlap_shared_expert": False, "torch_fsdp2_bf16_adam_moments": False,
+        "torch_fsdp2_adam_master_remainders": False,
+        "torch_fsdp2_forward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
+    },
 }
 
 
@@ -131,7 +154,7 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0):
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0, text_only=False):
     directory = run / "trace"
     if tp_rank:
         directory /= f"tp_rank_{tp_rank:05d}"
@@ -164,8 +187,8 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                         raise ValueError(f"invalid {key} at {path}:{slot + 1}")
                 sequence = _integer(sample["sequence_length"], "sequence_length", 1)
                 supervised = _integer(sample["supervised_tokens"], "supervised_tokens", 1)
-                vision = _integer(sample["vision_tokens"], "vision_tokens", 1)
-                if supervised + vision > sequence:
+                vision = _integer(sample["vision_tokens"], "vision_tokens", 0 if text_only else 1)
+                if (text_only and vision) or supervised + vision > sequence:
                     raise ValueError(f"inconsistent token counts at {path}:{slot + 1}")
                 questions = _integer(sample.get("num_questions", 1), "num_questions", 1)
                 physical = _integer(sample.get("physical_sequence_length", sequence), "physical_sequence_length", 1)
@@ -188,7 +211,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                             or sum(_integer(length, "padding segment length", 1)
                                    for length in segments[questions:]) != padding
                             or sum(lengths) != sequence
-                            or any(sample[field] != sum(_integer(row[field], field, 1) for row in samples)
+                            or any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
                                    for field in ("supervised_tokens", "vision_tokens"))):
                         raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
                 elif sample.get("samples") is not None:
@@ -280,7 +303,8 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
-    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget)
+    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget,
+                       text_only=settings.get("model", {}).get("text_only", False))
     device_rows = list(rows.values())
     tp = settings["parallel"]["tp"]
     for tp_rank in range(1, tp):
@@ -385,16 +409,21 @@ def _compare_inputs(left, right):
                            if left_info[name] != right_info[name]]
     backend_differences = []
     prefetch_differences = []
+    performance_differences = []
     left_cfg, right_cfg = left_snapshot["settings"], right_snapshot["settings"]
     for group in sorted(left_cfg.keys() | right_cfg.keys()):
         first, second = left_cfg.get(group, {}), right_cfg.get(group, {})
         if isinstance(first, dict) and isinstance(second, dict):
+            defaults = _LEGACY_DEFAULTS.get(group, {})
             for key in sorted(first.keys() | second.keys()):
-                if first.get(key) == second.get(key) or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS):
+                if (first.get(key, defaults.get(key)) == second.get(key, defaults.get(key))
+                        or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS)):
                     continue
                 field = f"settings.{group}.{key}"
                 if group == "data" and key in _PREFETCH_FIELDS:
                     prefetch_differences.append(field)
+                elif group == "train" and key in _PERFORMANCE_TRAIN_FIELDS:
+                    performance_differences.append(field)
                 elif not same_backend and key in _BACKEND_SPECIFIC_FIELDS.get(group, ()):
                     backend_differences.append(field)
                 else:
@@ -417,6 +446,7 @@ def _compare_inputs(left, right):
         "same_workload": matched, "setting_differences": differences, "compared_microbatches": len(common),
         "same_backend": same_backend, "backend_setting_differences": backend_differences,
         "prefetch_setting_differences": prefetch_differences,
+        "performance_setting_differences": performance_differences,
         "runtime_differences": runtime_differences,
         "unpaired_microbatches": len(left_rows.keys() ^ right_rows.keys()), "sample_mismatches_by_field": dict(mismatches),
         "first_sample_mismatch": first_mismatch,
@@ -432,7 +462,7 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=1)
     parser.add_argument("--wall-seconds", nargs=2, action="append", default=[], metavar=("LABEL", "SECONDS"))
     parser.add_argument("--gpu-csv", nargs=2, action="append", default=[], metavar=("LABEL", "NVIDIA_SMI_CSV"))
-    parser.add_argument("--peak-bf16-tflops", type=float, help="Dense BF16 peak per GPU for the Qwen3.8 MFU estimate")
+    parser.add_argument("--peak-bf16-tflops", type=float, help="Dense BF16 peak per GPU for the Qwen MFU estimate")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     labels = [run[0] for run in args.run]
@@ -451,8 +481,15 @@ def main():
             csv_path = Path(gpu_csv[label]) if label in gpu_csv else None
             result = _run_result(Path(run), Path(log), args.warmup_steps, wall, csv_path)
             if args.peak_bf16_tflops is not None:
+                from qwen_sft.assets import QWEN4_HF_REVISION
+
                 peak = _positive(args.peak_bf16_tflops, "peak BF16 TFLOPS")
-                result[0]["mfu"] = _qwen38_mfu(*result, peak)
+                if result[1]["settings"]["model"]["hf_revision"] == QWEN4_HF_REVISION:
+                    from qwen_sft.megatron.mfu import qwen4_mfu
+
+                    result[0]["mfu"] = qwen4_mfu(*result, peak)
+                else:
+                    result[0]["mfu"] = _qwen38_mfu(*result, peak)
             successful[label] = result
             report["runs"][label] = result[0]
         except (OSError, TypeError, KeyError, ValueError) as exc:

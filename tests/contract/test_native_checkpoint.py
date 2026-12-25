@@ -65,7 +65,8 @@ def test_engram_probe_uses_owned_requested_rows_and_fp32_master():
     assert probe.result()["sampled_values"] == 0
 
 
-def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(tmp_path, monkeypatch, compact):
     import torch
     from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
     from megatron.core.transformer.moe import router
@@ -103,6 +104,11 @@ def test_router_metrics_aggregate_microbatches_and_truncate_speculative_updates(
         torch.tensor([[True, True, False], [True, False, True]]),
         torch.tensor([[False, True, True], [True, True, False], [False, False, True]]),
     ]
+    if compact:
+        maps = [
+            torch.tensor([[0, 1], [0, 2]], dtype=torch.int32),
+            torch.tensor([[1, 2], [0, 1], [2, -1]], dtype=torch.int32),
+        ]
 
     def run_update(callback, loader, *, missing_call=False):
         callback.on_train_step_start(context)

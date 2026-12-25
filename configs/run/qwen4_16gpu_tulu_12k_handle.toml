@@ -1,0 +1,5 @@
+include = ["qwen4_16gpu_tulu_12k_hcgrad.toml"]
+
+[train]
+reuse_dispatch_size = false
+reuse_dispatch_handle = true
