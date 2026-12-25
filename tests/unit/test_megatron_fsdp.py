@@ -185,7 +185,8 @@ def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumula
 
     model = Model()
     value = torch.ones(())
-    _torch_fsdp2_delay_global_reduce(model, resident_experts=(model.expert,))
+    dense = Expert()
+    _torch_fsdp2_delay_global_reduce(model, resident_units=(dense, model.expert))
     for _ in range(2):
         for _ in range(accumulation - 1):
             model(value)
@@ -197,6 +198,7 @@ def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumula
     assert model.all_reduce == expected
     assert model.expert.gradient_sync == expected
     assert model.expert.reshard == expected
+    assert dense.gradient_sync == dense.reshard == expected
 
 
 def test_fsdp2_master_remainders_keep_fp32_gradients_through_update(monkeypatch):

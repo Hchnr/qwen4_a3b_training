@@ -89,6 +89,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         if torch_fsdp2_qwen4:
             stack.enter_context(_torch_fsdp2_expert_meshes(
                 hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
+                retain_dense_layers=settings.train.torch_fsdp2_retain_dense_layers,
                 retain_expert_layers=settings.train.torch_fsdp2_retain_expert_layers,
                 accumulate_expert_gradients=settings.train.torch_fsdp2_accumulate_expert_gradients,
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
@@ -200,7 +201,7 @@ def _torch_fsdp2_node_mesh(parallel_state):
     return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
 
 
-def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_experts=()):
+def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_units=()):
     from megatron.core.num_microbatches_calculator import get_num_microbatches
 
     microbatch = 0
@@ -213,9 +214,9 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_expe
             final = microbatch == 0
             if hybrid_shard:
                 model.set_requires_all_reduce(final)
-            for expert in resident_experts:
-                expert.set_requires_gradient_sync(final, recurse=False)
-                expert.set_reshard_after_backward(final, recurse=False)
+            for unit in resident_units:
+                unit.set_requires_gradient_sync(final, recurse=False)
+                unit.set_reshard_after_backward(final, recurse=False)
 
     module.register_forward_pre_hook(set_sync)
 
@@ -227,7 +228,8 @@ def _torch_fsdp2_prefetch_decoder(layers):
 
 @contextmanager
 def _torch_fsdp2_expert_meshes(
-    *, hybrid_shard, retain_expert_layers, accumulate_expert_gradients=False, forward_prefetch=False,
+    *, hybrid_shard, retain_expert_layers, retain_dense_layers=0,
+    accumulate_expert_gradients=False, forward_prefetch=False,
 ):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
@@ -248,7 +250,7 @@ def _torch_fsdp2_expert_meshes(
         expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
         engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
         retained = set()
-        if retain_expert_layers or forward_prefetch:
+        if retain_expert_layers or retain_dense_layers or forward_prefetch:
             layers = unwrap_model(module).language_model.decoder.layers
         if retain_expert_layers:
             retained = {layer.mlp.experts for layer in layers[-retain_expert_layers:]}
@@ -270,11 +272,16 @@ def _torch_fsdp2_expert_meshes(
                 init(wrapper, config, ddp_config, module, *args, **kwargs)
         else:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
+        # Keep the dense parent resident independently of its nested expert mesh.
+        dense = tuple(layers[-retain_dense_layers:]) if retain_dense_layers else ()
+        for layer in dense:
+            layer.set_reshard_after_forward(False, recurse=False)
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
         if hybrid_shard or accumulate_expert_gradients:
             _torch_fsdp2_delay_global_reduce(
-                module, hybrid_shard=hybrid_shard, resident_experts=retained if accumulate_expert_gradients else (),
+                module, hybrid_shard=hybrid_shard,
+                resident_units=dense + (tuple(retained) if accumulate_expert_gradients else ()),
             )
 
     with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_expert_meshes):

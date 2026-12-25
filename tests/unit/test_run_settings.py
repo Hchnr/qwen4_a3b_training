@@ -106,6 +106,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
     del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
+    del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
@@ -425,3 +426,15 @@ def test_last_block_freeze_preserves_native_frozen_parameters():
         "language_model.decoder.final_norm.weight",
         "language_model.decoder.final_norm.bias",
     }
+
+
+def test_dense_residency_requires_hybrid_decoder():
+    settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_hc.toml")
+    for count in (1, 40):
+        config = replace(settings, train=replace(settings.train, torch_fsdp2_retain_dense_layers=count))
+        config.validate()
+        assert config.fingerprint != settings.fingerprint
+    for count, hybrid in ((True, True), (-1, True), (41, True), (1, False)):
+        train = replace(settings.train, torch_fsdp2_retain_dense_layers=count, torch_fsdp2_hybrid_shard=hybrid)
+        with pytest.raises(ValueError, match="Dense residency"):
+            replace(settings, train=train).validate()
