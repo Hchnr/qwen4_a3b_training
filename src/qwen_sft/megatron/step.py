@@ -38,8 +38,8 @@ def action_vl_forward_step(
     output = model(
         input_ids=input_ids,
         labels=labels,
-        pixel_values=batch.pixel_values.to(device=device, dtype=torch.bfloat16),
-        image_grid_thw=batch.image_grid_thw.to(device),
+        pixel_values=batch.pixel_values.to(device=device, dtype=torch.bfloat16) if batch.pixel_values.numel() else None,
+        image_grid_thw=batch.image_grid_thw.to(device) if batch.image_grid_thw.numel() else None,
         **model_kwargs,
     )
     if output.shape != labels.shape:

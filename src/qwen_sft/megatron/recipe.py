@@ -9,6 +9,12 @@ from qwen_sft.assets import verify_model_assets
 from qwen_sft.config import RunSettings
 
 
+def freeze_unused_vision(models):
+    for model in models:
+        model.vision_model.requires_grad_(False)
+    return models
+
+
 def keep_last_block(models):
     if len(models) != 1:
         raise ValueError("Expected one complete Qwen4 VL stage")
@@ -60,6 +66,8 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         from .ep_ngram import enable_full_sft
 
         model.pre_wrap_hooks.append(partial(enable_full_sft, fused_wgrad=settings.train.fused_wgrad))
+        if settings.model.text_only:
+            model.pre_wrap_hooks.append(freeze_unused_vision)
         if settings.train.torch_fsdp2_engram_count_prefetch:
             from .ep_ngram import prefetch_engram_counts
 

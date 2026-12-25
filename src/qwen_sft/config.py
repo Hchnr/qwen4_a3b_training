@@ -26,6 +26,8 @@ class DataSettings:
     max_candidate_skips: int = 0
     tp_batch_broadcast: bool = False
     precompute_mrope: bool = False
+    text_path: str | None = None
+    text_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,8 @@ class RunSettings:
     def fingerprint(self) -> str:
         settings = asdict(self)
         # Transport does not change the samples, cursor, or loss seen by the model.
+        if not self.model.text_only:
+            del settings["data"]["text_path"], settings["data"]["text_sha256"]
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"]
         if self.parallel.megatron_fsdp_version == 2:
@@ -260,7 +264,14 @@ class RunSettings:
             raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
-        if (model.text_only or model.mtp or model.trainable not in {"all", "last_block"}
+        if model.text_only:
+            if (model.is_qwen38 or model.trainable != "all" or not data.text_path or not data.text_sha256
+                    or data.mode != "weighted" or not sft.pack_token_budget
+                    or sft.max_sequence_length > sft.sequence_length or parallel.tp != 1):
+                raise ValueError("Text SFT requires Qwen4 TP1, a hashed text shard and fixed token packing")
+        elif data.text_path or data.text_sha256:
+            raise ValueError("Text shards require text_only")
+        if (model.mtp or model.trainable not in {"all", "last_block"}
                 or type(model.freeze_ngram_embeddings) is not bool
                 or model.freeze_ngram_embeddings != (model.trainable == "last_block")
                 or model.ple_embedding_sharding not in ("ep", "world")

@@ -154,7 +154,7 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0):
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0, text_only=False):
     directory = run / "trace"
     if tp_rank:
         directory /= f"tp_rank_{tp_rank:05d}"
@@ -187,8 +187,8 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                         raise ValueError(f"invalid {key} at {path}:{slot + 1}")
                 sequence = _integer(sample["sequence_length"], "sequence_length", 1)
                 supervised = _integer(sample["supervised_tokens"], "supervised_tokens", 1)
-                vision = _integer(sample["vision_tokens"], "vision_tokens", 1)
-                if supervised + vision > sequence:
+                vision = _integer(sample["vision_tokens"], "vision_tokens", 0 if text_only else 1)
+                if (text_only and vision) or supervised + vision > sequence:
                     raise ValueError(f"inconsistent token counts at {path}:{slot + 1}")
                 questions = _integer(sample.get("num_questions", 1), "num_questions", 1)
                 physical = _integer(sample.get("physical_sequence_length", sequence), "physical_sequence_length", 1)
@@ -211,7 +211,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                             or sum(_integer(length, "padding segment length", 1)
                                    for length in segments[questions:]) != padding
                             or sum(lengths) != sequence
-                            or any(sample[field] != sum(_integer(row[field], field, 1) for row in samples)
+                            or any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
                                    for field in ("supervised_tokens", "vision_tokens"))):
                         raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
                 elif sample.get("samples") is not None:
@@ -303,7 +303,8 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
-    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget)
+    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget,
+                       text_only=settings.get("model", {}).get("text_only", False))
     device_rows = list(rows.values())
     tp = settings["parallel"]["tp"]
     for tp_rank in range(1, tp):

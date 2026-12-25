@@ -108,7 +108,8 @@ class _EngramRowsProbe:
 
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
-                 router_metrics_interval: int = 0):
+                 router_metrics_interval: int = 0, text_only: bool = False):
+        self.text_only = text_only
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
@@ -328,11 +329,12 @@ class ActionTrainCallback(Callback):
         if observations.get("frozen_vision", {}).get("changed_values", 0):
             loader.abort()
             raise RuntimeError("Frozen vision parameters changed during the optimizer update")
-        if self.param_probes and self.vision_forwards != loader.grad_accumulation:
+        expected_vision = 0 if self.text_only else loader.grad_accumulation
+        if self.param_probes and self.vision_forwards != expected_vision:
             loader.abort()
             raise RuntimeError(
                 "Vision forward count differs from the delivered multimodal microbatches "
-                f"(observed {self.vision_forwards}, expected {loader.grad_accumulation})"
+                f"(observed {self.vision_forwards}, expected {expected_vision})"
             )
         local_loss = [{} for _ in loader.pending]
         if self.loss_reports is not None:

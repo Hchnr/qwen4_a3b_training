@@ -197,7 +197,7 @@ def main() -> None:
             )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
-                router_metrics_interval=settings.train.router_metrics_interval,
+                router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
             )
             with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram:
                 pretrain(cfg, forward_step, callbacks=[callback])
