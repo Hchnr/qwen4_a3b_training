@@ -119,8 +119,20 @@ class EpisodeSharder:
 
     def _sort(self, epoch: int) -> np.ndarray:
         count = len(self.blocks)
+        # Preserve stable_seed's exact byte stream while avoiding repeated
+        # encoding and hashing of the common prefix for every episode block.
+        prefix = hashlib.blake2b(digest_size=8, person=b"cosmosdl")
+        for part in ("action-block", self.seed, epoch):
+            prefix.update(str(part).encode("utf-8"))
+            prefix.update(b"\0")
+
+        def block_key(block):
+            digest = prefix.copy()
+            digest.update(str(block).encode("utf-8"))
+            return int.from_bytes(digest.digest(), "big")
+
         keys = np.fromiter(
-            (stable_seed("action-block", self.seed, epoch, block) for block in range(count)),
+            (block_key(block) for block in range(count)),
             dtype=np.uint64,
             count=count,
         )

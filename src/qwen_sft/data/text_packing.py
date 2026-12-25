@@ -31,11 +31,13 @@ def packing_order(indices, lengths, budget, lookahead):
         if remaining == budget:
             selected = 0
         else:
-            fitting = [i for i, (_, size) in enumerate(pending) if size <= remaining]
-            if not fitting:
+            selected, largest = -1, 0
+            for i, (_, size) in enumerate(pending):
+                if largest < size <= remaining:
+                    selected, largest = i, size
+            if selected < 0:
                 remaining = budget
                 continue
-            selected = max(fitting, key=lambda i: pending[i][1])
         index, size = pending.pop(selected)
         ordered.append(index)
         remaining -= size
