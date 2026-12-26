@@ -24,6 +24,10 @@ PROMPT_GOLDENS = {
     2: ("85863a3d5c28f9685476831239e3b63dc42a3e5cd8eb3700774f1f44ae61fe05", (1, 12, 24)),
     3: ("9660d773e2c29e0de7b2a7d8cc7b3fdb50f047f512abcb5c3c59162c223e6488", (1, 12, 36)),
 }
+DENSE_PROMPT_GOLDENS = {
+    "QWEN38_HF_PATH": ("f45d2510b05f0b455bdb4b3125cc16727a76ffcfb42f862999dee0d9464d7ceb", (1, 12, 36)),
+    "QWEN35_HF_PATH": ("f45d2510b05f0b455bdb4b3125cc16727a76ffcfb42f862999dee0d9464d7ceb", (1, 12, 36)),
+}
 
 
 @pytest.fixture(scope="module")
@@ -86,6 +90,8 @@ def test_dense_native_vision_and_label_alignment(env_var, model_name):
     batch = collate_one(pair)
     assert batch.labels[batch.loss_mask.bool()].tolist() == answer
     assert pair.lengths.physical == batch.input_ids.shape[-1]
+    token_hash = hashlib.sha256(np.asarray(prompt.input_ids, dtype="<i4").tobytes()).hexdigest()
+    assert (token_hash, tuple(prompt.image_grid_thw[0].tolist())) == DENSE_PROMPT_GOLDENS[env_var]
 
 
 @pytest.mark.parametrize("views", [1, 2, 3])

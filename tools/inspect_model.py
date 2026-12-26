@@ -7,22 +7,13 @@ from dataclasses import asdict
 from pathlib import Path
 
 from qwen_sft.assets import (
-    QWEN4_HF_REVISION,
-    QWEN35_HF_REVISION,
-    QWEN38_HF_REVISION,
     compare_export,
     inspect_weights,
     model_revision,
+    model_spec,
     sha256_file,
     verify_model_assets,
 )
-
-
-_INVENTORY_COUNTS = {
-    QWEN4_HF_REVISION: (1466, 33, 31),
-    QWEN38_HF_REVISION: (1199, 18, 15),
-    QWEN35_HF_REVISION: (775, 4, 15),
-}
 
 
 def main() -> int:
@@ -37,7 +28,7 @@ def main() -> int:
     records = inspect_weights(args.hf)
     shards = sorted({record.shard for record in records.values()})
     skipped = sorted(name for name in records if name.startswith("mtp."))
-    if (len(records), len(shards), len(skipped)) != _INVENTORY_COUNTS[revision]:
+    if (len(records), len(shards), len(skipped)) != model_spec(revision).inventory:
         raise ValueError("Unexpected snapshot tensor or shard counts")
     args.out.mkdir(parents=True, exist_ok=False)
     with (args.out / "weight_map.json").open("w") as stream:

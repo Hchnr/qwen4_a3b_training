@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from qwen_sft.assets import DENSE_HF_REVISIONS, PINNED_MODEL_HASHES, QWEN35_HF_REVISION, QWEN38_HF_REVISION
+from qwen_sft.assets import MODEL_SPECS, PINNED_MODEL_HASHES
 
 
 @dataclass(frozen=True)
@@ -68,16 +68,23 @@ class ModelSettings:
     mtp: bool = False
 
     @property
+    def spec(self):
+        return MODEL_SPECS.get(self.hf_revision)
+
+    @property
     def is_dense(self) -> bool:
-        return self.hf_revision in DENSE_HF_REVISIONS
+        spec = self.spec
+        return bool(spec and spec.dense)
 
     @property
     def is_qwen38(self) -> bool:
-        return self.hf_revision == QWEN38_HF_REVISION
+        spec = self.spec
+        return bool(spec and spec.key == "qwen38")
 
     @property
     def is_qwen35(self) -> bool:
-        return self.hf_revision == QWEN35_HF_REVISION
+        spec = self.spec
+        return bool(spec and spec.key == "qwen35")
 
 
 @dataclass(frozen=True)
