@@ -233,6 +233,105 @@ def test_optimizer_offload_fraction_has_a_finite_positive_numeric_budget(fractio
 
 
 @pytest.mark.parametrize(
+    ("name", "tp", "budget", "dp", "accumulation", "offload", "fsdp", "version", "torch_fsdp2"),
+    [
+        ("qwen35_8gpu.toml", 1, 8192, 8, 1, True, False, 2, False),
+        ("qwen35_8gpu_tp2.toml", 2, 16384, 4, 2, True, False, 2, False),
+        ("qwen35_8gpu_tp4.toml", 4, 32768, 2, 4, True, False, 2, False),
+        ("qwen35_8gpu_tp8.toml", 8, 65536, 1, 8, True, False, 2, False),
+        ("qwen35_8gpu_zero3.toml", 1, 32768, 8, 1, True, True, 2, False),
+        ("qwen35_8gpu_zero3_tp2.toml", 2, 16384, 4, 1, False, True, 1, False),
+        ("qwen35_8gpu_zero3_tp4.toml", 4, 32768, 2, 1, False, True, 1, False),
+        ("qwen35_8gpu_torch_fsdp2.toml", 1, 16384, 8, 1, False, False, 2, True),
+    ],
+)
+def test_qwen35_eight_gpu_presets(name, tp, budget, dp, accumulation, offload, fsdp, version, torch_fsdp2):
+    settings = load_run_settings(RUN_CONFIGS / name)
+    assert settings.model.is_qwen35 and settings.model.is_dense and not settings.model.is_qwen38
+    assert settings.model.trainable == "all"
+    assert (settings.parallel.tp, settings.parallel.ep, settings.parallel.pp) == (tp, 1, 1)
+    assert settings.parallel.megatron_fsdp is fsdp
+    assert settings.parallel.megatron_fsdp_version == version
+    assert settings.parallel.torch_fsdp2 is torch_fsdp2
+    assert settings.ordinary_dp_size(8) == dp
+    assert settings.gradient_accumulation(dp) == accumulation
+    assert settings.sft.packing and settings.sft.fixed_length_padding
+    assert settings.sft.sequence_length == budget
+    assert settings.train.activation_recompute and settings.train.te_fused_cross_entropy
+    assert settings.train.optimizer_cpu_offload is offload
+    assert settings.data.tp_batch_broadcast is (tp > 1)
+    assert settings.data.physical_workers >= 8
+
+
+@pytest.mark.parametrize(
+    ("name", "tp", "budget", "offload", "overlap", "gbs", "accumulation"),
+    [
+        ("qwen35_8gpu_ddp_gpuopt.toml", 1, 16384, False, False, 8, 1),
+        ("qwen35_8gpu_tp2_gpuopt.toml", 2, 16384, False, False, 8, 2),
+        ("qwen35_8gpu_tp4_gpuopt.toml", 4, 32768, False, False, 8, 4),
+        ("qwen35_8gpu_tp8_gpuopt.toml", 8, 65536, False, False, 8, 8),
+        ("qwen35_8gpu_tp4_cpu_overlap.toml", 4, 32768, True, True, 8, 4),
+        ("qwen35_8gpu_tp4_gpuopt_gb32.toml", 4, 32768, False, False, 32, 16),
+    ],
+)
+def test_qwen35_performance_candidates(name, tp, budget, offload, overlap, gbs, accumulation):
+    settings = load_run_settings(RUN_CONFIGS / name)
+    assert settings.model.is_qwen35 and settings.model.is_dense
+    assert settings.parallel.tp == tp and settings.parallel.ep == 1
+    assert not settings.parallel.megatron_fsdp and not settings.parallel.torch_fsdp2
+    assert settings.sft.sequence_length == budget
+    assert settings.train.global_batch_size == gbs
+    assert settings.train.optimizer_cpu_offload is offload
+    assert settings.train.overlap_cpu_optimizer_d2h_h2d is overlap
+    dp = 8 // tp
+    assert settings.ordinary_dp_size(8) == dp
+    assert settings.gradient_accumulation(dp) == accumulation
+    assert settings.train.activation_recompute and settings.train.te_fused_cross_entropy
+
+
+def test_qwen35_rejects_qwen4_only_training_features():
+    settings = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_zero3_tp2.toml")
+    for changes, match in (
+        ({"precompute_mrope": True}, "packed Qwen4"),
+        ({"torch_fsdp2_hybrid_shard": True}, "Hybrid sharding"),
+        ({"moe_use_grouped_tensor": True}, "moe_use_grouped_tensor"),
+    ):
+        section = "data" if "precompute_mrope" in changes else "train"
+        invalid = replace(settings, **{section: replace(getattr(settings, section), **changes)})
+        with pytest.raises(ValueError, match=match):
+            invalid.validate()
+
+
+def test_qwen35_architecture_gating_rejects_wrong_shapes():
+    from types import SimpleNamespace
+
+    from qwen_sft.megatron.recipe import _configure_architecture
+
+    builder = type("Qwen35VLModelBuilder", (), {})
+    model = SimpleNamespace(
+        vision_config=object(), vocab_size=248_320, freeze_language_model=False,
+        freeze_vision_model=False, freeze_vision_projection=False,
+        hybrid_layer_pattern="G-G-G-*-",
+        transformer=SimpleNamespace(
+            mrope_section=[11, 11, 10], num_moe_experts=None, num_layers=64,
+            hidden_size=4096, num_attention_heads=16, num_query_groups=4, mtp_num_layers=1,
+        ),
+        get_builder_cls=lambda: builder,
+    )
+    settings = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_tp4.toml")
+    _configure_architecture(model, settings)
+    assert model.hybrid_layer_pattern == "G-G-G-*-" and model.transformer.mtp_num_layers is None
+    assert model.transformer.recompute_granularity == "full"
+    wrong = SimpleNamespace(
+        **{**vars(model), "transformer": SimpleNamespace(
+            **{**vars(model.transformer), "hidden_size": 5120}
+        )}
+    )
+    with pytest.raises(ValueError, match="pinned Qwen3.5-9B"):
+        _configure_architecture(wrong, settings)
+
+
+@pytest.mark.parametrize(
     ("tp", "dp", "sequence_length"),
     [(2, 4, 6144), (4, 2, 16384)],
 )

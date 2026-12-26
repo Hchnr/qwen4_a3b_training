@@ -342,14 +342,14 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
 
 
 def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
-    """Estimate useful forward and backward FLOPs for dense Qwen3.8 SFT."""
-    from qwen_sft.assets import QWEN38_HF_REVISION, inspect_weights, verify_model_assets
+    """Estimate useful forward and backward FLOPs for dense Qwen3.5/Qwen3.8 SFT."""
+    from qwen_sft.assets import DENSE_HF_REVISIONS, inspect_weights, verify_model_assets
 
     model = snapshot["settings"]["model"]
-    if model["hf_revision"] != QWEN38_HF_REVISION or model["trainable"] != "all":
-        raise ValueError("MFU accounting requires the pinned dense Qwen3.8 full SFT model")
+    if model["hf_revision"] not in DENSE_HF_REVISIONS or model["trainable"] != "all":
+        raise ValueError("MFU accounting requires a pinned dense Qwen3.5/Qwen3.8 full SFT model")
     root = Path(model["hf_path"])
-    verify_model_assets(root, QWEN38_HF_REVISION)
+    verify_model_assets(root, model["hf_revision"])
     cfg = json.loads((root / "config.json").read_text())
     text, vision = cfg["text_config"], cfg["vision_config"]
     weights = {name: math.prod(record.shape) for name, record in inspect_weights(root).items()
@@ -367,8 +367,10 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
     query_channels = text["num_attention_heads"] * text["head_dim"]
     gdn_state_size = text["linear_num_value_heads"] * text["linear_key_head_dim"] * text["linear_value_head_dim"]
     layer_types = (full_attention, linear_attention)
-    if layer_types != (16, 48) or not all(sizes[name] for name in ("mlp", "linear_attn", "self_attn", "vision_patches", "vision_merger")):
-        raise ValueError("Unexpected dense Qwen3.8 weights or layer types")
+    if not full_attention or not linear_attention or not all(
+        sizes[name] for name in ("mlp", "linear_attn", "self_attn", "vision_patches", "vision_merger")
+    ):
+        raise ValueError("Unexpected dense model weights or layer types")
 
     warmup = report["warmup_steps"]
     steady_rows = [row for row in rows.values() if row["iteration"] > warmup]

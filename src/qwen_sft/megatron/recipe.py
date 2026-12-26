@@ -40,11 +40,15 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     builder = model.get_builder_cls().__name__
     if not model.vision_config or model.vocab_size != 248_320 or not transformer.mrope_section:
         raise ValueError("Bridge did not select the pinned multimodal architecture")
-    if settings.model.is_qwen38:
+    if settings.model.is_dense:
+        name, layers, hidden, heads, groups = (
+            ("Qwen3.5-9B", 64, 4096, 16, 4) if settings.model.is_qwen35
+            else ("Qwen3.8-27B", 128, 5120, 24, 4)
+        )
         if (builder != "Qwen35VLModelBuilder" or transformer.num_moe_experts is not None
-                or transformer.num_layers != 128 or transformer.hidden_size != 5120
-                or (transformer.num_attention_heads, transformer.num_query_groups) != (24, 4)):
-            raise ValueError("Bridge did not select the pinned Qwen3.8-27B architecture")
+                or transformer.num_layers != layers or transformer.hidden_size != hidden
+                or (transformer.num_attention_heads, transformer.num_query_groups) != (heads, groups)):
+            raise ValueError(f"Bridge did not select the pinned {name} architecture")
         # Bridge counts each HF block as a mixer followed by a feed-forward
         # position. Drop the auxiliary prediction stack for Action58 SFT.
         model.hybrid_layer_pattern = model.hybrid_layer_pattern.partition("/")[0]
@@ -123,9 +127,9 @@ def build_recipe(
     model_path = Path(settings.model.hf_path).resolve(strict=True)
     verify_model_assets(model_path, settings.model.hf_revision)
     cfg = _pretrain_common()
-    qwen38 = settings.model.is_qwen38
+    dense = settings.model.is_dense
     model = AutoBridge.from_hf_pretrained(
-        model_path, text_only=False, local_files_only=True, trust_remote_code=not qwen38,
+        model_path, text_only=False, local_files_only=True, trust_remote_code=not dense,
     ).get_model_config()
     _configure_architecture(model, settings)
     transformer = model.transformer
@@ -195,7 +199,7 @@ def build_recipe(
     )
     cfg.tokenizer = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer", tokenizer_model=str(model_path),
-        trust_remote_code=not qwen38, tokenizer_hf_no_use_fast=not qwen38, vocab_size=model.vocab_size,
+        trust_remote_code=not dense, tokenizer_hf_no_use_fast=not dense, vocab_size=model.vocab_size,
     )
     train = settings.train
     if train.te_fused_cross_entropy:
@@ -243,8 +247,8 @@ def build_recipe(
         from .fsdp import prepare_fsdp_model
 
         cfg.model.pre_wrap_hooks.append(partial(
-            prepare_fsdp_model, init=init, has_engram=not qwen38,
-            trainable_engram=settings.model.trainable == "all" and not qwen38,
+            prepare_fsdp_model, init=init, has_engram=not dense,
+            trainable_engram=settings.model.trainable == "all" and not dense,
             host_engram=train.host_engram,
         ))
         transformer.perform_initialization = False
@@ -276,11 +280,11 @@ def build_recipe(
             check_for_nan_in_grad=True,
         )
         cfg.checkpoint.ckpt_format = "torch_dcp"
-        if not qwen38:
+        if not dense:
             cfg = configure_qwen4_torch_fsdp2_config(cfg)
     if train.compile:
         from .compile import compile_model
 
-        compiler = partial(compile_model, dynamic=False) if settings.parallel.torch_fsdp2 and not qwen38 else compile_model
+        compiler = partial(compile_model, dynamic=False) if settings.parallel.torch_fsdp2 and not dense else compile_model
         cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

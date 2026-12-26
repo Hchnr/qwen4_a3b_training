@@ -59,7 +59,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     )
     provider.is_distributed = True
     settings = config.data.dataset.settings
-    torch_fsdp2_qwen4 = settings.parallel.torch_fsdp2 and not settings.model.is_qwen38
+    torch_fsdp2_qwen4 = settings.parallel.torch_fsdp2 and not settings.model.is_dense
     if torch_fsdp2_qwen4 and (config.checkpoint.save or config.checkpoint.load):
         raise ValueError("Qwen4 Torch FSDP2 benchmarking requires fresh initialization and --no-checkpoint")
     cpu_owners = settings.train.optimizer_cpu_offload
@@ -69,9 +69,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     if host_engram and ((config.checkpoint.save and not config.checkpoint.save_optim)
                         or (config.checkpoint.load and not config.checkpoint.load_optim)):
         raise ValueError("FSDP Host Engram checkpoints require the FP32 CPU optimizer state")
-    cpu_optimizer = _fsdp_cpu_adamw(config.checkpoint, qwen38=settings.model.is_qwen38) if cpu_owners else nullcontext()
+    cpu_optimizer = _fsdp_cpu_adamw(config.checkpoint, dense=settings.model.is_dense) if cpu_owners else nullcontext()
     owned_engram = (
-        _trainable_engram_sharding() if cpu_owners and not (settings.model.is_qwen38 or host_engram) else nullcontext()
+        _trainable_engram_sharding() if cpu_owners and not (settings.model.is_dense or host_engram) else nullcontext()
     )
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
     with ExitStack() as stack:
@@ -331,7 +331,7 @@ def _torch_fsdp2_global_shard_norm():
     return patch.object(optimizer, "get_grad_norm_fp32", norm)
 
 
-def _fsdp_cpu_adamw(checkpoint, *, qwen38):
+def _fsdp_cpu_adamw(checkpoint, *, dense):
     from megatron.core import optimizer
 
     from .fsdp_optimizer import (
@@ -340,9 +340,9 @@ def _fsdp_cpu_adamw(checkpoint, *, qwen38):
         make_cpu_fsdp_optimizer,
     )
 
-    owner_key = CPU_ADAMW_OWNER_KEY if qwen38 else QWEN4_CPU_ADAMW_OWNER_KEY
+    owner_key = CPU_ADAMW_OWNER_KEY if dense else QWEN4_CPU_ADAMW_OWNER_KEY
     load_owner_key = owner_key
-    if qwen38 and checkpoint.load:
+    if dense and checkpoint.load:
         from megatron.training.checkpointing import get_load_checkpoint_path
 
         path = get_load_checkpoint_path(checkpoint.load, checkpoint)

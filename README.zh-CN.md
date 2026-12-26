@@ -38,5 +38,6 @@ CUDA_DEVICE_MAX_CONNECTIONS=1 PYTORCH_ALLOC_CONF=expandable_segments:True \
 ## 更多文档
 
 - [Qwen3.8 环境配置、训练方案与性能测试](docs/qwen3.8.md)
+- [Qwen3.5-9B 环境配置、八卡配方与 CPU 验证](docs/qwen3.5.md)
 - [CPU 验证、数据检查与训练审计](docs/validation.md)
 - [Qwen4 训练与实验复现](docs/qwen4.md)

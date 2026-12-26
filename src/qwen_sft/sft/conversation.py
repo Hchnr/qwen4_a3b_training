@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 from PIL import Image
 
-from qwen_sft.assets import QWEN38_HF_REVISION, model_revision, verify_model_assets
+from qwen_sft.assets import DENSE_HF_REVISIONS, model_revision, verify_model_assets
 
 from .action_text import ActionChunk, CHAT_END_ID, FORMAT, encode_state
 
@@ -181,7 +181,7 @@ class QwenSFTEncoder:
         directory = Path(hf_path).resolve(strict=True)
         revision = model_revision(directory) if revision is None else revision
         verify_model_assets(directory, revision)
-        if revision == QWEN38_HF_REVISION:
+        if revision in DENSE_HF_REVISIONS:
             processor = AutoProcessor.from_pretrained(directory, trust_remote_code=False, local_files_only=True)
             return _Qwen38SFTEncoder(processor, None, **kwargs)
         processor = AutoProcessor.from_pretrained(directory, trust_remote_code=True, local_files_only=True)

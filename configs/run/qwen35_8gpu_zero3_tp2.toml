@@ -1,0 +1,15 @@
+include = ["qwen35_8gpu_zero3.toml"]
+
+[parallel]
+tp = 2
+megatron_fsdp_version = 1
+
+[data]
+tp_batch_broadcast = true
+
+[sft]
+pack_token_budget = 16384
+
+[train]
+global_batch_size = 4
+optimizer_cpu_offload = false

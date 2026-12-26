@@ -64,11 +64,16 @@ def test_user_fields_golden():
     )
 
 
-def test_qwen38_native_vision_and_label_alignment():
-    model = os.environ.get("QWEN38_HF_PATH")
+@pytest.mark.parametrize(
+    ("env_var", "model_name"),
+    [("QWEN38_HF_PATH", "Qwen3.8"), ("QWEN35_HF_PATH", "Qwen3.5-9B")],
+)
+def test_dense_native_vision_and_label_alignment(env_var, model_name):
+    model = os.environ.get(env_var)
     if not model:
-        pytest.skip("set QWEN38_HF_PATH to exercise the official Qwen3.8 processor")
+        pytest.skip(f"set {env_var} to exercise the official {model_name} processor")
     encoder = QwenSFTEncoder.from_pretrained(model)
+    assert encoder.max_sequence_length == 2048
     window = _window(3)
     chunk = ActionChunk(ANSWER, 0, 1)
     prompt = encoder.encode_prompt(window, chunk)

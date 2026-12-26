@@ -8,6 +8,7 @@ from pathlib import Path
 
 from qwen_sft.assets import (
     QWEN4_HF_REVISION,
+    QWEN35_HF_REVISION,
     QWEN38_HF_REVISION,
     compare_export,
     inspect_weights,
@@ -17,7 +18,11 @@ from qwen_sft.assets import (
 )
 
 
-_INVENTORY_COUNTS = {QWEN4_HF_REVISION: (1466, 33, 31), QWEN38_HF_REVISION: (1199, 18, 15)}
+_INVENTORY_COUNTS = {
+    QWEN4_HF_REVISION: (1466, 33, 31),
+    QWEN38_HF_REVISION: (1199, 18, 15),
+    QWEN35_HF_REVISION: (775, 4, 15),
+}
 
 
 def main() -> int:

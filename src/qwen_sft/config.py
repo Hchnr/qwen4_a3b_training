@@ -6,7 +6,7 @@ import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from qwen_sft.assets import PINNED_MODEL_HASHES, QWEN38_HF_REVISION
+from qwen_sft.assets import DENSE_HF_REVISIONS, PINNED_MODEL_HASHES, QWEN35_HF_REVISION, QWEN38_HF_REVISION
 
 
 @dataclass(frozen=True)
@@ -68,8 +68,16 @@ class ModelSettings:
     mtp: bool = False
 
     @property
+    def is_dense(self) -> bool:
+        return self.hf_revision in DENSE_HF_REVISIONS
+
+    @property
     def is_qwen38(self) -> bool:
         return self.hf_revision == QWEN38_HF_REVISION
+
+    @property
+    def is_qwen35(self) -> bool:
+        return self.hf_revision == QWEN35_HF_REVISION
 
 
 @dataclass(frozen=True)
@@ -262,7 +270,7 @@ class RunSettings:
         expert_grid = parallel.etp * parallel.ep * parallel.pp
         if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
-        if (not self.model.is_qwen38 and parallel.megatron_fsdp
+        if (not self.model.is_dense and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
             raise ValueError("Trainable Megatron FSDP Engram requires singleton expert data parallel groups")
@@ -290,7 +298,7 @@ class RunSettings:
             raise ValueError("tp_batch_broadcast must be a boolean")
         if type(data.precompute_mrope) is not bool:
             raise ValueError("precompute_mrope must be a boolean")
-        if data.precompute_mrope and (model.is_qwen38 or not sft.packing):
+        if data.precompute_mrope and (model.is_dense or not sft.packing):
             raise ValueError("precompute_mrope requires packed Qwen4 training")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
                 or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
@@ -307,7 +315,7 @@ class RunSettings:
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
         if model.text_only:
-            if (model.is_qwen38 or model.trainable != "all" or not data.text_path or not data.text_sha256
+            if (model.is_dense or model.trainable != "all" or not data.text_path or not data.text_sha256
                     or data.mode != "weighted" or not sft.pack_token_budget
                     or sft.max_sequence_length > sft.sequence_length or parallel.tp != 1):
                 raise ValueError("Text SFT requires Qwen4 TP1, a hashed text shard and fixed token packing")
@@ -325,8 +333,8 @@ class RunSettings:
             or type(parallel.ep) is not int or parallel.ep < 1
         ):
             raise ValueError("The VL recipe requires TP in {1, 2, 4, 8}, PP=CP=ETP=1 and positive EP")
-        if model.is_qwen38 and (parallel.ep != 1 or model.trainable != "all" or train.router_metrics_interval):
-            raise ValueError("Qwen3.8 training requires dense full SFT with EP=1 and no router metrics")
+        if model.is_dense and (parallel.ep != 1 or model.trainable != "all" or train.router_metrics_interval):
+            raise ValueError("Dense Qwen3.5/Qwen3.8 training requires full SFT with EP=1 and no router metrics")
         if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
             raise ValueError("Tensor parallelism requires a fixed padded sequence length divisible by TP")
         if any(type(flag) is not bool for flag in (parallel.megatron_fsdp, parallel.torch_fsdp2)):
@@ -337,7 +345,7 @@ class RunSettings:
             raise ValueError("Megatron FSDP v1 requires megatron_fsdp")
         if parallel.torch_fsdp2 and (parallel.megatron_fsdp or parallel.tp != 1):
             raise ValueError("Native Torch FSDP2 requires TP=1 and Megatron FSDP disabled")
-        if parallel.torch_fsdp2 and not model.is_qwen38 and (
+        if parallel.torch_fsdp2 and not model.is_dense and (
             model.trainable != "all" or model.ple_embedding_sharding != "world"
             or parallel.ep < 2 or not sft.fixed_length_padding
             or not (train.compile or train.compile_hyper_connections)
@@ -355,7 +363,7 @@ class RunSettings:
             raise ValueError("Triton HC write requires compiled hyper connections")
         if type(train.compile_hyper_connections) is not bool:
             raise ValueError("compile_hyper_connections must be a boolean")
-        if train.compile_hyper_connections and (model.is_qwen38 or not sft.fixed_length_padding):
+        if train.compile_hyper_connections and (model.is_dense or not sft.fixed_length_padding):
             raise ValueError("compile_hyper_connections requires fixed-length Qwen4 training")
         if type(train.optimizer_release_cache) is not bool:
             raise ValueError("optimizer_release_cache must be a boolean")
@@ -368,11 +376,11 @@ class RunSettings:
             raise ValueError("te_fused_cross_entropy must be a boolean")
         if type(train.supervised_output) is not bool:
             raise ValueError("supervised_output must be a boolean")
-        if train.supervised_output and (model.is_qwen38 or not sft.packing):
+        if train.supervised_output and (model.is_dense or not sft.packing):
             raise ValueError("supervised_output requires packed Qwen4 training")
         if type(train.fused_wgrad) is not bool:
             raise ValueError("fused_wgrad must be a boolean")
-        if train.fused_wgrad and (model.is_qwen38 or parallel.megatron_fsdp or parallel.torch_fsdp2):
+        if train.fused_wgrad and (model.is_dense or parallel.megatron_fsdp or parallel.torch_fsdp2):
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
         if type(train.fused_gdn_layout) is not bool or (train.fused_gdn_layout and not train.strided_gdn_gate):
             raise ValueError("Fused GDN layout requires strided gate preparation")
@@ -385,13 +393,13 @@ class RunSettings:
         )):
             raise ValueError("GDN state reuse requires checkpointed Triton GDN output with PP=1")
         if type(train.triton_gdn_output) is not bool or (train.triton_gdn_output and (
-            model.is_qwen38 or not sft.packing or parallel.tp != 1 or parallel.cp != 1
+            model.is_dense or not sft.packing or parallel.tp != 1 or parallel.cp != 1
         )):
             raise ValueError("Triton GDN output requires packed Qwen4 with TP=CP=1")
         if type(train.hybridep_indices) is not bool or (train.hybridep_indices and not train.moe_router_fusion):
             raise ValueError("HybridEP indices require the fused router")
         if type(train.moe_router_fusion) is not bool or (
-            train.moe_router_fusion and (model.is_qwen38 or train.moe_flex_dispatcher != "hybridep")
+            train.moe_router_fusion and (model.is_dense or train.moe_flex_dispatcher != "hybridep")
         ):
             raise ValueError("Fused router requires Qwen4 HybridEP")
         if type(train.reuse_dispatch_handle) is not bool or (train.reuse_dispatch_handle and (
@@ -406,9 +414,9 @@ class RunSettings:
             or parallel.pp != 1 or parallel.tp != 1 or parallel.cp != 1 or train.overlap_shared_expert
         )):
             raise ValueError("MoE tail replay requires checkpointed HybridEP GroupedTensor with TP=PP=CP=1")
-        if type(train.moe_use_grouped_tensor) is not bool or train.moe_use_grouped_tensor and model.is_qwen38:
+        if type(train.moe_use_grouped_tensor) is not bool or train.moe_use_grouped_tensor and model.is_dense:
             raise ValueError("moe_use_grouped_tensor requires a boolean and the Qwen4 MoE recipe")
-        if type(train.fused_expert_activation) is not bool or train.fused_expert_activation and model.is_qwen38:
+        if type(train.fused_expert_activation) is not bool or train.fused_expert_activation and model.is_dense:
             raise ValueError("fused_expert_activation requires a boolean and the Qwen4 MoE recipe")
         if type(train.host_engram) is not bool:
             raise ValueError("host_engram must be a boolean")
@@ -416,10 +424,10 @@ class RunSettings:
             megatron_world = (
                 parallel.megatron_fsdp and parallel.megatron_fsdp_version == 2 and train.optimizer_cpu_offload
             )
-            if model.is_qwen38 or model.trainable != "all" or not (megatron_world or parallel.torch_fsdp2):
+            if model.is_dense or model.trainable != "all" or not (megatron_world or parallel.torch_fsdp2):
                 raise ValueError("WORLD Engram requires full Qwen4 Megatron FSDP v2 with CPU AdamW or Torch FSDP2")
         if train.host_engram and (
-            model.is_qwen38 or model.trainable != "all" or not train.optimizer_cpu_offload
+            model.is_dense or model.trainable != "all" or not train.optimizer_cpu_offload
             or (parallel.megatron_fsdp and parallel.megatron_fsdp_version != 2)
         ):
             raise ValueError("host_engram requires full Qwen4 native DDP or Megatron FSDP v2 with CPU AdamW")
@@ -429,27 +437,27 @@ class RunSettings:
             raise ValueError("Separate permutation requires HybridEP")
         if train.moe_flex_dispatcher not in (None, "ncclep", "deepep", "hybridep"):
             raise ValueError("moe_flex_dispatcher must be ncclep, deepep or hybridep")
-        if train.moe_flex_dispatcher and (model.is_qwen38 or parallel.ep < 2):
+        if train.moe_flex_dispatcher and (model.is_dense or parallel.ep < 2):
             raise ValueError("moe_flex_dispatcher requires Qwen4 expert parallelism")
         if train.moe_flex_dispatcher == "hybridep" and not sft.fixed_length_padding:
             raise ValueError("HybridEP requires fixed-length Action58 batches")
         if type(train.overlap_shared_expert) is not bool:
             raise ValueError("overlap_shared_expert must be a boolean")
-        if train.overlap_shared_expert and (model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp):
+        if train.overlap_shared_expert and (model.is_dense or parallel.ep < 2 or parallel.megatron_fsdp):
             raise ValueError("Shared-expert overlap requires Qwen4 expert parallelism with DDP or Torch FSDP2")
         if type(train.overlap_expert_wgrad) is not bool:
             raise ValueError("overlap_expert_wgrad must be a boolean")
         if train.overlap_expert_wgrad and (
-            model.is_qwen38 or parallel.ep < 2 or parallel.megatron_fsdp or parallel.torch_fsdp2
+            model.is_dense or parallel.ep < 2 or parallel.megatron_fsdp or parallel.torch_fsdp2
         ):
             raise ValueError("overlap_expert_wgrad requires Qwen4 expert parallelism with native DDP")
         if type(train.packed_gdn_metadata) is not bool:
             raise ValueError("packed_gdn_metadata must be a boolean")
-        if train.packed_gdn_metadata and (model.is_qwen38 or not sft.packing):
+        if train.packed_gdn_metadata and (model.is_dense or not sft.packing):
             raise ValueError("packed_gdn_metadata requires packed Qwen4 training")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
-        if train.fused_gdn_input and model.is_qwen38:
+        if train.fused_gdn_input and model.is_dense:
             raise ValueError("fused_gdn_input requires Qwen4")
         if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
             raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
@@ -462,52 +470,52 @@ class RunSettings:
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:
             raise ValueError("torch_fsdp2_hybrid_shard must be a boolean")
-        if train.torch_fsdp2_hybrid_shard and (not parallel.torch_fsdp2 or model.is_qwen38 or reshard_size is not None):
+        if train.torch_fsdp2_hybrid_shard and (not parallel.torch_fsdp2 or model.is_dense or reshard_size is not None):
             raise ValueError("Hybrid sharding requires Qwen4 Torch FSDP2 with the default forward reshard policy")
         dense = train.torch_fsdp2_retain_dense_layers
         if type(dense) is not int or not 0 <= dense <= 40 or (dense and not train.torch_fsdp2_hybrid_shard):
             raise ValueError("Dense residency requires hybrid FSDP2 and zero to 40 decoder layers")
         retain_experts = train.torch_fsdp2_retain_expert_layers
         if type(retain_experts) is not int or not 0 <= retain_experts <= 40 or (
-            retain_experts and (not parallel.torch_fsdp2 or model.is_qwen38)
+            retain_experts and (not parallel.torch_fsdp2 or model.is_dense)
         ):
             raise ValueError("Retaining expert weights requires Qwen4 Torch FSDP2 and zero to 40 layers")
         accumulate_experts = train.torch_fsdp2_accumulate_expert_gradients
         if type(accumulate_experts) is not bool or (accumulate_experts and not retain_experts):
             raise ValueError("Deferred expert gradient synchronization requires retained Torch FSDP2 expert layers")
         bf16_moments = train.torch_fsdp2_bf16_adam_moments
-        if type(bf16_moments) is not bool or (bf16_moments and (not parallel.torch_fsdp2 or model.is_qwen38)):
+        if type(bf16_moments) is not bool or (bf16_moments and (not parallel.torch_fsdp2 or model.is_dense)):
             raise ValueError("BF16 Adam moments require Qwen4 Torch FSDP2 with GPU optimizer shards")
         remainders = train.torch_fsdp2_adam_master_remainders
         if type(remainders) is not bool or (remainders and not bf16_moments):
             raise ValueError("Adam master remainders require Qwen4 Torch FSDP2 with BF16 Adam moments")
         forward_prefetch = train.torch_fsdp2_forward_prefetch
-        if type(forward_prefetch) is not bool or (forward_prefetch and (not parallel.torch_fsdp2 or model.is_qwen38)):
+        if type(forward_prefetch) is not bool or (forward_prefetch and (not parallel.torch_fsdp2 or model.is_dense)):
             raise ValueError("Decoder forward prefetch requires Qwen4 Torch FSDP2")
         engram_prefetch = train.torch_fsdp2_engram_count_prefetch
         if type(engram_prefetch) is not bool or (engram_prefetch and (
-            not parallel.torch_fsdp2 or model.is_qwen38 or parallel.pp != 1 or parallel.cp != 1 or not sft.packing
+            not parallel.torch_fsdp2 or model.is_dense or parallel.pp != 1 or parallel.cp != 1 or not sft.packing
         )):
             raise ValueError("Engram count prefetch requires packed Qwen4 Torch FSDP2 with PP=CP=1")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers
         if layers is not None and (
-            type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_qwen38
+            type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_dense
         ):
             raise ValueError("decoder_recompute_layers requires Qwen4 activation recomputation and 0 to 40 layers")
         group_size = train.decoder_recompute_group_size
         if group_size is not None and (
             type(group_size) is not int or not 1 <= group_size <= 40 or not train.activation_recompute
-            or model.is_qwen38 or layers is not None
+            or model.is_dense or layers is not None
         ):
             raise ValueError(
                 "decoder_recompute_group_size requires full Qwen4 decoder recomputation and 1 to 40 layers per group"
             )
         if parallel.megatron_fsdp:
             if parallel.megatron_fsdp_version == 1:
-                if not model.is_qwen38 or parallel.tp not in (2, 4):
-                    raise ValueError("The Megatron FSDP v1 recipe requires dense Qwen3.8 with TP=2 or TP=4")
+                if not model.is_dense or parallel.tp not in (2, 4):
+                    raise ValueError("The Megatron FSDP v1 recipe requires dense Qwen3.5/Qwen3.8 with TP=2 or TP=4")
                 if train.optimizer_cpu_offload:
                     raise ValueError("Megatron FSDP v1 uses the native device optimizer")
             else:
