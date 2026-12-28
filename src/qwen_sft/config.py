@@ -114,6 +114,8 @@ class TrainingSettings:
     activation_recompute: bool = False
     compile: bool = False
     compile_vision: bool = False
+    compile_static: bool = False
+    compile_vision_units: bool = False
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
@@ -266,6 +268,10 @@ class RunSettings:
             del settings["train"]["gdn_norm_fusion"]
         if not self.train.fused_residual_rmsnorm:
             del settings["train"]["fused_residual_rmsnorm"]
+        if not self.train.compile_static:
+            del settings["train"]["compile_static"]
+        if not self.train.compile_vision_units:
+            del settings["train"]["compile_vision_units"]
         if not self.train.compile_vision:
             del settings["train"]["compile_vision"]
         if self.train.fp8 is None:
@@ -569,6 +575,12 @@ class RunSettings:
             train.gdn_kernel_backend not in {"fla", "transformer_engine", "torch"} or not model.is_dense
         ):
             raise ValueError("gdn_kernel_backend selects dense Qwen3.5 Gated DeltaNet kernels")
+        if type(train.compile_static) is not bool or train.compile_static and not (train.compile and sft.fixed_length_padding):
+            raise ValueError("compile_static requires compile and fixed-length padding")
+        if type(train.compile_vision_units) is not bool or train.compile_vision_units and not (
+            train.compile_static and train.compile_vision and model.is_qwen35
+        ):
+            raise ValueError("compile_vision_units requires Qwen3.5 with compile_vision and compile_static")
         if type(train.compile_vision) is not bool or (train.compile_vision and not train.compile):
             raise ValueError("compile_vision requires compile")
         if type(train.gdn_norm_fusion) is not bool or (train.gdn_norm_fusion and not model.is_dense):

@@ -353,10 +353,9 @@ def build_recipe(
     if train.compile:
         from .compile import compile_model
 
-        compile_kwargs = {"vision": train.compile_vision}
-        if settings.parallel.torch_fsdp2 and not dense:
-            compiler = partial(compile_model, dynamic=False, **compile_kwargs)
-        else:
-            compiler = partial(compile_model, **compile_kwargs)
+        static = train.compile_static or (settings.parallel.torch_fsdp2 and not dense)
+        compiler = partial(
+            compile_model, dynamic=not static, vision=train.compile_vision, vision_units=train.compile_vision_units,
+        )
         cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

@@ -87,21 +87,23 @@ def megatron_compiler_boundaries(
         yield
 
 
-def compile_model(models, *, dynamic=True, vision=False):
-    """Keep the vision encoder and indexed embedding splice outside Dynamo."""
+def compile_model(models, *, dynamic=True, vision=False, vision_units=False):
+    """Compile in place so FSDP hooks, state dicts and native module types survive."""
     model, = models
-    # The in-place API keeps Megatron's module type, parameter objects and
-    # checkpoint keys. It also enters through Module.__call__ so native hooks
-    # registered by the distributed wrapper still run on the first invocation.
-    # Compiling the enclosing VL stage loses gradients at the visual stem.
-    model.language_model.compile(
-        backend="inductor",
-        fullgraph=False,
-        dynamic=dynamic,
-        options={"triton.cudagraphs": False, "emulate_precision_casts": True},
-    )
+    modules = [model.language_model]
     if vision and getattr(model, "vision_model", None) is not None:
-        model.vision_model.compile(
+        encoder = model.vision_model
+        if vision_units:
+            # Native full-recompute vision calls each layer via Module.__call__
+            # in both forward and replay. Leave grid-dependent Python and the
+            # checkpoint scheduler eager; specialize each tensor region by shape.
+            modules.extend((encoder.patch_embed, *encoder.decoder.layers, encoder.merger))
+        else:
+            modules.append(encoder)
+    # The enclosing VL stage's indexed vision/language splice stays eager;
+    # compiling that splice previously disconnected visual stem gradients.
+    for module in modules:
+        module.compile(
             backend="inductor",
             fullgraph=False,
             dynamic=dynamic,
