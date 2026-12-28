@@ -215,6 +215,7 @@ def main() -> None:
                 supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                 packed_gdn_metadata=settings.train.packed_gdn_metadata,
                 host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
+                masked_head=bool(settings.train.masked_head_chunk_rows),
             )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,

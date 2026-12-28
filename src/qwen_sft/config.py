@@ -137,6 +137,7 @@ class TrainingSettings:
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
+    masked_head_chunk_rows: int = 0
     supervised_output: bool = False
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
@@ -269,6 +270,8 @@ class RunSettings:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
             del settings["train"]["cache_mlp_fc2_replay"]
+        if not self.train.masked_head_chunk_rows:
+            del settings["train"]["masked_head_chunk_rows"]
         if not self.train.head_ce_chunk_rows:
             del settings["train"]["head_ce_chunk_rows"]
         if not self.train.cut_cross_entropy:
@@ -570,6 +573,14 @@ class RunSettings:
             or not train.activation_recompute or train.fused_wgrad
         )):
             raise ValueError("cache_mlp_fc2_replay requires Qwen3.5 BF16 FSDP2 with checkpointed activations")
+        if type(train.masked_head_chunk_rows) is not int or train.masked_head_chunk_rows < 0:
+            raise ValueError("masked_head_chunk_rows must be a nonnegative integer")
+        if train.masked_head_chunk_rows and (
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or not sft.packing
+            or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1) or train.fp8 is not None or train.precision != "bf16"
+            or train.head_ce_chunk_rows or train.supervised_output or train.cut_cross_entropy
+        ):
+            raise ValueError("masked_head_chunk_rows requires the packed Action58 BF16 TP1/PP1/CP1 Torch FSDP2 head")
         if type(train.head_ce_chunk_rows) is not int or train.head_ce_chunk_rows < 0:
             raise ValueError("head_ce_chunk_rows must be a nonnegative integer")
         if train.head_ce_chunk_rows and (

@@ -7,7 +7,7 @@ import torch
 
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
-    packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None,
+    packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None, masked_head=False,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
@@ -30,6 +30,10 @@ def action_vl_forward_step(
         model_kwargs["packed_seq_params"] = action58_packed_seq_params(
             input_ids, batch.segment_lengths, retain_host_offsets=packed_gdn_metadata,
         )
+    if masked_head:
+        if not batch.segment_lengths:
+            raise ValueError("Masked head requires a packed Action58 batch")
+        model_kwargs["packed_seq_params"].action58_head_loss_mask = loss_mask
     if supervised_output_tp is not None:
         from .supervised_output import prepare_supervised_output
 
@@ -53,6 +57,20 @@ def action_vl_forward_step(
         image_grid_thw=image_grid,
         **model_kwargs,
     )
+    if masked_head:
+        rows, scalar = output
+        if rows.shape != labels.shape or rows.requires_grad or scalar.ndim != 0:
+            raise RuntimeError("Expected detached row losses and a masked scalar from the Action58 head")
+
+        def scalar_loss(value):
+            # Keep native NaN/spike handling, token counts and reported sums.
+            # Megatron applies its original global normalization after backward.
+            _, count, metrics = masked_next_token_loss(loss_mask, rows)
+            if loss_reports is not None:
+                loss_reports.append(metrics["lm loss"])
+            return value, count, metrics
+
+        return scalar, scalar_loss
     if output.shape != labels.shape:
         raise RuntimeError("Expected one native cross-entropy value per shifted token")
 
