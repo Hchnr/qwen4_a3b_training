@@ -103,6 +103,8 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["ddp_bf16_grad_buffer"]
+    del legacy_params["train"]["ddp_overlap_communication"]
+    del legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
     del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
