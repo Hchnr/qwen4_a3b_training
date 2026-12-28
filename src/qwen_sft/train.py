@@ -247,11 +247,15 @@ def main() -> None:
                 from qwen_sft.megatron.telemetry import megatron_phase_timing
 
                 phase_timing = megatron_phase_timing(telemetry.phase)
-            fc2_cache = nullcontext()
-            if settings.train.cache_mlp_fc2_replay:
-                from qwen_sft.megatron.fc2_replay import fc2_checkpoint_cache
+            projection_cache = nullcontext()
+            if settings.train.gdn_input_replay_positions:
+                from qwen_sft.megatron.gdn_input_replay import gdn_input_checkpoint_cache
 
-                fc2_cache = fc2_checkpoint_cache()
+                projection_cache = gdn_input_checkpoint_cache()
+            elif settings.train.cache_mlp_fc2_replay:
+                from qwen_sft.megatron.fc2_replay import projection_checkpoint_cache
+
+                projection_cache = projection_checkpoint_cache()
             vision_rope = nullcontext()
             if settings.train.fused_vision_absolute_rope:
                 from qwen_sft.megatron.vision_rope import fused_vision_absolute_rope
@@ -269,7 +273,7 @@ def main() -> None:
                 grouped_replay = qwen35_grouped_replay()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
-                gdn, state, handle, phase_timing, grouped_replay, fc2_cache, vision_rope,
+                gdn, state, handle, phase_timing, grouped_replay, projection_cache, vision_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:

@@ -96,6 +96,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["balance_fixed_packs"]
@@ -922,3 +923,18 @@ def test_vision_frame_offsets_are_optional_and_require_host_metadata():
         replace(frames, data=replace(frames.data, host_vision_grid=False)).validate()
     stack = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_stack_validate24.toml")
     assert stack == replace(base, train=replace(base.train, train_iters=24, save_interval=24, torch_fsdp2_vision_stack=True))
+
+
+def test_selective_gdn_input_replay_recipe():
+    name = "gdn_input_replay_positions"
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_balance_grid_resident_gdn_input12.toml")
+    positions = (2, 4, 8, 10, 12, 16, 20, 24, 26, 28, 32, 56)
+    assert trial == replace(base, train=replace(base.train, gdn_input_replay_positions=positions))
+    assert name not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"][name] == positions
+    assert base.fingerprint != trial.fingerprint
+    for changes in ({name: (6,)}, {name: (1,)}, {name: (4, 4)}, {name: (4, 2)}, {name: (False,)},
+                    {"decoder_retain_mixer_positions": (4,)}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match=name):
+            replace(trial, train=replace(trial.train, **changes)).validate()
