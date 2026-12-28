@@ -25,8 +25,8 @@ class _MetaFactories(TorchFunctionMode):
 
 @pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned local Qwen3.5 snapshot and Torch/TE stack")
-@pytest.mark.parametrize("cp", [1, 2])
-def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp):
+@pytest.mark.parametrize("cp,chunked", [(1, False), (2, False), (2, True)])
+def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp, chunked):
     from torch.testing._internal.distributed.fake_pg import FakeStore
     from megatron.core import parallel_state
     from megatron.core.extensions.transformer_engine import TEDotProductAttention
@@ -38,7 +38,8 @@ def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp
     from qwen_sft.megatron.recipe import build_recipe
 
     configs = Path(__file__).resolve().parents[2] / "configs" / "run"
-    settings = load_run_settings(configs / f"qwen35_bf16_16128_g32_aligned_cp{cp}.toml")
+    suffix = "_no_recompute_ce1024" if chunked else ""
+    settings = load_run_settings(configs / f"qwen35_bf16_16128_g32_aligned_cp{cp}{suffix}.toml")
     cfg = build_recipe(settings, tmp_path)
     # Construct MCore's native rank lists. No collectives are executed by the fake backend.
     dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=8)
@@ -78,6 +79,13 @@ def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp
             assert (mixer.num_k_heads_local_tp // cp, mixer.num_v_heads_local_tp // cp) == (16 // cp, 32 // cp)
         for module in attention:
             assert module.cp_group is (groups.cp if cp == 2 else None)
+        from qwen_sft.megatron.linear_ce import enable_chunked_head
+        hooks = [hook for hook in cfg.model.pre_wrap_hooks if getattr(hook, "func", None) is enable_chunked_head]
+        assert len(hooks) == int(chunked)
+        if chunked:
+            assert hooks[0].keywords == {"chunk_rows": 1024}
+            hooks[0]([native])
+            assert native.language_model.output_layer.weight.shape == (248320, 4096)
         configure_torch_fsdp2_units([native])
         assert type(native.vision_model.merger) in native._fsdp_modules
 
