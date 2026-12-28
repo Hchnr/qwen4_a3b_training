@@ -44,3 +44,12 @@ def test_paired_and_explicit_current_analyzers_load_from_checkout(monkeypatch):
     current = PATH.parent / 'compare_performance.py'
     assert Path(audit.load_performance_analyzer(True).__file__).resolve() == current
     assert Path(audit.load_performance_analyzer(False, current=True).__file__).resolve() == current
+
+
+def test_pack_fingerprint_accepts_only_optional_logical_lengths_missing():
+    fields=('input_ids_hash','segment_lengths','logical_segment_lengths')
+    raw={'input_ids_hash':'abc','segment_lengths':[3,4]}
+    assert audit.pack_fingerprint(raw, fields) == audit.pack_fingerprint({**raw,'logical_segment_lengths':None},fields)
+    assert audit.pack_fingerprint(raw, fields) != audit.pack_fingerprint({**raw,'logical_segment_lengths':[3,4]},fields)
+    with pytest.raises(KeyError):
+        audit.pack_fingerprint({'segment_lengths':[3,4]}, fields)

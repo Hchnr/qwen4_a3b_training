@@ -43,6 +43,12 @@ def digest(row):
     return hashlib.sha256(json.dumps(row, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
 
 
+def pack_fingerprint(row, fields):
+    # With alignment=1 the collator legitimately omits this optional field;
+    # all other fingerprint fields remain required.
+    return digest({key: row.get(key) if key == 'logical_segment_lengths' else row[key] for key in fields})
+
+
 def totals(packs):
     values = {field: sum(p[field] for p in packs) for field in ('num_questions','physical_sequence_length','sequence_length','padding_tokens','supervised_tokens','vision_tokens')}
     values.update(padding_fraction=values['padding_tokens']/values['physical_sequence_length'],
@@ -105,7 +111,7 @@ def audit(label):
     hashes={};memory={};pack_fingerprints={};loaders={};probes={};init_probes={}
     for rank in range(8):
         packs=[rows[rank,j] for j in range(n*ga)]
-        pack_fingerprints[rank]=[digest({k:row[k] for k in digest_fields}) for row in packs]
+        pack_fingerprints[rank]=[pack_fingerprint(row, digest_fields) for row in packs]
         hashes[rank]=digest(pack_fingerprints[rank])
         loaders[rank]={}
         changed=Counter();by_step={}
