@@ -264,6 +264,11 @@ def build_recipe(
         # Return unused activation-cache blocks before the CPU update, so
         # NCCL can allocate its device buffers outside PyTorch's allocator.
         cfg.train.empty_unused_memory_level = int(train.optimizer_release_cache)
+    if train.ddp_bf16_grad_buffer:
+        # The model is replicated. Store and reduce gradients in the parameter dtype
+        # while retaining the distributed optimizer's sharded FP32 master and Adam states.
+        cfg.ddp.grad_reduce_in_fp32 = False
+        cfg.optimizer.use_distributed_optimizer = True
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters

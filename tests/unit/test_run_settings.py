@@ -102,6 +102,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["parallel"]["megatron_fsdp_version"]
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
+    del legacy_params["train"]["ddp_bf16_grad_buffer"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
     del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
@@ -420,6 +421,14 @@ def test_qwen4_supervised_output_requires_packing():
     assert compact.fingerprint != preset.fingerprint
     with pytest.raises(ValueError, match="requires packed training"):
         replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
+
+
+def test_ddp_bf16_grad_buffer_requires_native_dp():
+    preset = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_ddp_16k.toml")
+    assert preset.train.ddp_bf16_grad_buffer and not preset.train.optimizer_cpu_offload
+    assert preset.parallel.tp == 1 and not preset.parallel.torch_fsdp2
+    with pytest.raises(ValueError, match="ddp_bf16_grad_buffer"):
+        replace(preset, parallel=replace(preset.parallel, torch_fsdp2=True)).validate()
 
 
 def test_dense_supervised_output_preset():

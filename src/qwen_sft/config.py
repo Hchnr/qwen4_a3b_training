@@ -120,6 +120,7 @@ class TrainingSettings:
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
     optimizer_release_cache: bool = True
+    ddp_bf16_grad_buffer: bool = False
     te_fused_cross_entropy: bool = False
     cut_cross_entropy: bool = False
     supervised_output: bool = False
@@ -186,6 +187,8 @@ class RunSettings:
         if self.sft.pack_token_budget is None:
             # Preserve the fingerprint of existing fixed-count and unpacked runs.
             del settings["sft"]["pack_token_budget"]
+        if not self.train.ddp_bf16_grad_buffer:
+            del settings["train"]["ddp_bf16_grad_buffer"]
         if not self.train.te_fused_cross_entropy:
             del settings["train"]["te_fused_cross_entropy"]
         if not self.train.fused_hc_grad:
@@ -406,6 +409,11 @@ class RunSettings:
             raise ValueError("optimizer_offload_fraction must be greater than zero and at most one")
         if fraction != 1.0 and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
             raise ValueError("A partial optimizer_offload_fraction requires the native hybrid optimizer")
+        if type(train.ddp_bf16_grad_buffer) is not bool or (train.ddp_bf16_grad_buffer and (
+            not model.is_qwen35 or parallel.tp != 1 or parallel.torch_fsdp2 or parallel.megatron_fsdp
+            or train.fp8 is not None or train.optimizer_cpu_offload
+        )):
+            raise ValueError("ddp_bf16_grad_buffer requires Qwen3.5 BF16 native DDP, TP=1 and a GPU optimizer")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
         if type(train.cut_cross_entropy) is not bool:
