@@ -129,6 +129,7 @@ class TrainingSettings:
     ddp_overlap_communication: bool = False
     te_fused_cross_entropy: bool = False
     vision_balance: bool = False
+    vision_flash_attention: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     supervised_output: bool = False
@@ -240,6 +241,8 @@ class RunSettings:
             del settings["train"]["compile_hyper_connections"]
         if self.train.optimizer_release_cache:
             del settings["train"]["optimizer_release_cache"]
+        if not self.train.vision_flash_attention:
+            del settings["train"]["vision_flash_attention"]
         if not self.train.vision_balance:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
@@ -410,6 +413,12 @@ class RunSettings:
             or model.text_only or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("vision_balance requires Qwen3.5 BF16 FSDP2 with an eager vision entry and TP=PP=CP=1")
+        if type(train.vision_flash_attention) is not bool or train.vision_flash_attention and (
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or train.fp8 is not None
+            or train.compile_vlm or (train.compile_vision and not train.compile_vision_units)
+            or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
+        ):
+            raise ValueError("vision_flash_attention requires Qwen3.5 BF16 FSDP2 with eager vision metadata and TP=PP=CP=1")
         if type(data.host_vision_grid) is not bool:
             raise ValueError("host_vision_grid must be a boolean")
         if data.host_vision_grid and (

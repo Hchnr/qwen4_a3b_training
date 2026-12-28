@@ -105,6 +105,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["sft"]["pack_token_budget"]
     del legacy_params["train"]["ddp_bf16_grad_buffer"]
     del legacy_params["train"]["ddp_overlap_communication"]
+    del legacy_params["train"]["vision_flash_attention"]
     del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
@@ -865,3 +866,12 @@ def test_16k_gva_state_reuse_is_one_recipe_change():
     for change in ({"fla_grouped_value_heads": False}, {"activation_recompute": False}):
         with pytest.raises(ValueError, match="GDN state reuse"):
             replace(trial, train=replace(trial.train, **change)).validate()
+
+
+def test_vision_flash_attention_is_opt_in_for_native_qwen35_tower():
+    cfg = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_fa2.toml")
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    assert cfg == replace(base, train=replace(base.train, vision_flash_attention=True))
+    assert cfg.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match="vision_flash_attention"):
+        replace(cfg, train=replace(cfg.train, vision_flash_attention=1)).validate()

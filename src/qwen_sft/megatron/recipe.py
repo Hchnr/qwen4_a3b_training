@@ -102,6 +102,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .vision_grid import enable_host_vision_grid
 
             model.pre_wrap_hooks.append(partial(enable_host_vision_grid, cache_geometry=settings.data.fetch_cache))
+        if settings.train.vision_flash_attention:
+            from .vision_attention import enable_vision_flash_attention
+
+            model.pre_wrap_hooks.append(enable_vision_flash_attention)
         if settings.train.vision_balance:
             from .vision_balance import enable_balanced_vision
 
