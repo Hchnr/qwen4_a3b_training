@@ -116,7 +116,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
     del legacy_params["train"]["torch_fsdp2_adam_master_remainders"]
-    del legacy_params["train"]["torch_fsdp2_forward_prefetch"]
+    del legacy_params["train"]["torch_fsdp2_forward_prefetch"], legacy_params["train"]["defer_output_backward_prefetch"]
     del legacy_params["train"]["prewarm_fsdp2_scalar_collectives"]
     del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
     del legacy_params["train"]["optimizer_offload_fraction"]
@@ -796,3 +796,13 @@ def test_profiled_retained_ffns_preset():
                      {"decoder_recompute_group_size": 2}, {"activation_recompute": False}):
         with pytest.raises(ValueError, match="decoder_retain_mlp_positions"):
             replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+@pytest.mark.parametrize("ffns", [4, 6])
+def test_deferring_output_prefetch_only_changes_one_fsdp_schedule(ffns):
+    base = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_units_retain_ffn{ffns}.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_units_ffn{ffns}_defer_head.toml")
+    assert trial == replace(base, train=replace(base.train, defer_output_backward_prefetch=True))
+    assert trial.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match="defer_output_backward_prefetch"):
+        replace(trial, train=replace(trial.train, defer_output_backward_prefetch="true")).validate()

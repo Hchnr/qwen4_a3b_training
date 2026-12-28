@@ -173,6 +173,7 @@ class TrainingSettings:
     torch_fsdp2_adam_master_remainders: bool = False
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_forward_prefetch: bool = False
+    defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
     torch_fsdp2_vision_units: bool = True
     torch_fsdp2_engram_count_prefetch: bool = False
@@ -324,6 +325,8 @@ class RunSettings:
             del settings["train"]["prewarm_fsdp2_scalar_collectives"]
         if not self.train.torch_fsdp2_forward_prefetch:
             del settings["train"]["torch_fsdp2_forward_prefetch"]
+        if not self.train.defer_output_backward_prefetch:
+            del settings["train"]["defer_output_backward_prefetch"]
         if not self.train.torch_fsdp2_keep_params:
             del settings["train"]["torch_fsdp2_keep_params"]
         if self.train.torch_fsdp2_vision_units:
@@ -662,6 +665,12 @@ class RunSettings:
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and not parallel.torch_fsdp2):
             raise ValueError("Decoder forward prefetch requires Torch FSDP2")
+        defer_output = train.defer_output_backward_prefetch
+        if type(defer_output) is not bool or (defer_output and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
+            or not train.activation_recompute or train.decoder_recompute_layers == 0
+        )):
+            raise ValueError("defer_output_backward_prefetch requires Qwen3.5 BF16 Torch FSDP2 with decoder replay")
         keep_params = train.torch_fsdp2_keep_params
         if type(keep_params) is not bool or (keep_params and not parallel.torch_fsdp2):
             raise ValueError("Retained FSDP2 parameters require Torch FSDP2")
