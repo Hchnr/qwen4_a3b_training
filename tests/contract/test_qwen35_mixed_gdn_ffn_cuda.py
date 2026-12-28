@@ -19,7 +19,7 @@ from torch import distributed as dist, nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
-from test_qwen35_gdn_core_recompute import FLASHQLA_RECIPE, build_spec, packed
+from test_qwen35_gdn_core_recompute import FLASHQLA_RECIPE, build_spec, cpu_group, packed
 
 
 REAL_POSITIONS = (0, 1, 60, 61)
@@ -68,7 +68,7 @@ def test_mixed_schedule_guard_fails_closed(broken):
             _check_mixed_segments(decoder)
 
 
-def _make_language(tmp_path, tp, mesh, device, *, candidate):
+def _make_language(tmp_path, tp, mesh, device, *, candidate, meta_only=False):
     from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
     from megatron.core.jit import jit_fuser
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
@@ -80,7 +80,12 @@ def _make_language(tmp_path, tp, mesh, device, *, candidate):
     from qwen_sft.megatron.gdn_gva import _prepare_grouped_inputs
     from qwen_sft.megatron.recompute import configure_qwen35_replay_segments
 
-    builder, cfg, pg = build_spec(tmp_path, "cuda", recipe=FLASHQLA_RECIPE, model_group=tp)
+    if meta_only:
+        assert device.type == "meta" and mesh is None
+    else:
+        assert device.type == "cuda" and mesh is not None
+    builder, cfg, pg = build_spec(tmp_path, "meta" if meta_only else "cuda",
+                                  recipe=FLASHQLA_RECIPE, model_group=tp)
     assert cfg.params_dtype == torch.bfloat16 and cfg.fp8 is None and cfg.fp4 is None
     assert not cfg.cpu_offloading and not cfg.fine_grained_activation_offloading
     cfg.recompute_method = "uniform"
@@ -114,7 +119,8 @@ def _make_language(tmp_path, tp, mesh, device, *, candidate):
             layer.to(device)
             # Same initialized weights for both models and both DP ranks.
             torch.manual_seed(2104 + position)
-            torch.cuda.manual_seed_all(2104 + position)
+            if not meta_only:
+                torch.cuda.manual_seed_all(2104 + position)
             with torch.no_grad():
                 for name, parameter in layer.named_parameters():
                     if "norm" in name and parameter.ndim == 1:
@@ -170,13 +176,37 @@ def _make_language(tmp_path, tp, mesh, device, *, candidate):
         mixer.core_attention = mixer.gated_delta_rule = FlashQLAGatedDeltaNetAttention()
         mixer._prepare_input_for_gated_delta_rule = partial(jit_fuser(_prepare_grouped_inputs), mixer, l2norm)
 
-    # Use the production static compiler options before FSDP installs hooks.
-    model.compile(backend="inductor", fullgraph=False, dynamic=False,
-                  options={"triton.cudagraphs": False, "emulate_precision_casts": True})
-    for position in REAL_POSITIONS:
-        fully_shard(model.decoder.layers[position], mesh=mesh, reshard_after_forward=True)
-    fully_shard(model, mesh=mesh, reshard_after_forward=True)
+    if not meta_only:
+        # Use the production static compiler options before FSDP installs hooks.
+        model.compile(backend="inductor", fullgraph=False, dynamic=False,
+                      options={"triton.cudagraphs": False, "emulate_precision_casts": True})
+        for position in REAL_POSITIONS:
+            fully_shard(model.decoder.layers[position], mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh, reshard_after_forward=True)
     return model
+
+
+def test_native_mixed_model_meta_wiring(cpu_group, tmp_path, monkeypatch):
+    # Import native TE/Bridge before simulating a CUDA-capable meta build; TE
+    # import itself probes the real CUDA driver on a GPU-less controller.
+    from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention  # noqa: F401
+    from qwen_sft.megatron.gdn_core_recompute import _forward
+    from qwen_sft.megatron.gdn_flashqla import FlashQLAGatedDeltaNetAttention
+    from qwen_sft.megatron.swiglu_recompute import _retained_swiglu_forward
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
+    model = _make_language(tmp_path, cpu_group, None, torch.device("meta"), candidate=True, meta_only=True)
+    _check_mixed_segments(model.decoder)
+    for position in CORE_POSITIONS:
+        mixer = model.decoder.layers[position].self_attention
+        assert mixer.in_proj.weight.shape == (12352, 4096)
+        assert mixer.out_proj.weight.shape == (4096, 4096)
+        assert getattr(mixer.forward, "func", None) is _forward
+        assert type(mixer.gated_delta_rule) is FlashQLAGatedDeltaNetAttention
+    assert getattr(model.decoder.layers[61].mlp.forward, "func", None) is _retained_swiglu_forward
+    assert getattr(model.decoder.layers[1].mlp.forward, "func", None) is not _retained_swiglu_forward
 
 
 def _exact(actual, reference, name):
