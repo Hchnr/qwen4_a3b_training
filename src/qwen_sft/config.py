@@ -138,6 +138,7 @@ class TrainingSettings:
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
     masked_head_chunk_rows: int = 0
+    skip_masked_head_backward_unshard: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
@@ -275,6 +276,8 @@ class RunSettings:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
             del settings["train"]["cache_mlp_fc2_replay"]
+        if not self.train.skip_masked_head_backward_unshard:
+            del settings["train"]["skip_masked_head_backward_unshard"]
         if not self.train.masked_head_chunk_rows:
             del settings["train"]["masked_head_chunk_rows"]
         if not self.train.head_ce_chunk_rows:
@@ -578,6 +581,10 @@ class RunSettings:
             or not train.activation_recompute or train.fused_wgrad
         )):
             raise ValueError("cache_mlp_fc2_replay requires Qwen3.5 BF16 FSDP2 with checkpointed activations")
+        if type(train.skip_masked_head_backward_unshard) is not bool or (
+            train.skip_masked_head_backward_unshard and not train.masked_head_chunk_rows
+        ):
+            raise ValueError("skip_masked_head_backward_unshard requires the Action58 masked head")
         if type(train.masked_head_chunk_rows) is not int or train.masked_head_chunk_rows < 0:
             raise ValueError("masked_head_chunk_rows must be a nonnegative integer")
         if train.masked_head_chunk_rows and (
