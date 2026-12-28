@@ -491,10 +491,10 @@ class RunSettings:
             model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
             and not train.fp8 and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
             and data.mode == "fixed" and data.fetch_cache
-            and sft.pack_token_budget == 16384 and sft.fixed_length_padding
+            and sft.packing and sft.pack_token_budget is not None and sft.fixed_length_padding
             and train.global_batch_size == 32 and train.micro_batch_size == 1
         ):
-            raise ValueError("balance_fixed_packs requires fixed cached 16K Qwen3.5 DP8 packs with GBS32 and MBS1")
+            raise ValueError("balance_fixed_packs requires fixed cached Qwen3.5 DP8 packing with GBS32 and MBS1")
         if type(data.fixed_device_input_slots) is not int or not 2 <= data.fixed_device_input_slots <= 4 or (
             data.fixed_device_input_slots != 2 and not data.fixed_device_inputs
         ):
