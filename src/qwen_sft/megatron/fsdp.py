@@ -101,7 +101,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
-            or settings.train.skip_masked_head_backward_unshard or settings.train.torch_fsdp2_copy_engine_all_gather
+            or settings.train.skip_masked_head_backward_unshard or settings.train.dp_vocabulary_head
+            or settings.train.torch_fsdp2_copy_engine_all_gather
             or settings.train.torch_fsdp2_single_weight_all_gather
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
@@ -112,6 +113,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 vision_stack=settings.train.torch_fsdp2_vision_stack,
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
                 skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
+                dp_vocabulary_head=settings.train.dp_vocabulary_head,
                 copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
                 single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
             ))
@@ -303,11 +305,34 @@ def _preserve_native_logits_backward(head, _args, kwargs):
         head.set_unshard_in_backward(True)
 
 
+def _exclude_dp_vocabulary_head_from_prefetch(model):
+    from torch.distributed.fsdp import FSDPModule
+
+    head = model.language_model.output_layer
+    parameters = tuple(head.parameters())
+    if not isinstance(head, FSDPModule) or len(parameters) != 1 or parameters[0] is not head.weight:
+        raise RuntimeError("DP vocabulary head requires a separate native FSDP2 owner for its weight")
+    # The labeled path bypasses the head's native forward and backward hooks.
+    # Keep any later unit's backward prefetch aimed at the preceding unit.
+    head_state = head._get_fsdp_state()
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            state = module._get_fsdp_state()
+            if head_state in state._states_to_forward_prefetch:
+                state._states_to_forward_prefetch.remove(head_state)
+            if head_state in state._states_to_backward_prefetch:
+                targets = (
+                    target for item in state._states_to_backward_prefetch
+                    for target in (head_state._states_to_backward_prefetch if item is head_state else [item])
+                )
+                state._states_to_backward_prefetch = list(dict.fromkeys(targets))
+
+
 @contextmanager
 def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
-    copy_engine_all_gather=False, single_weight_all_gather=False,
+    copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -372,6 +397,8 @@ def _torch_fsdp2_dense_schedule(
             _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident)
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
+        if dp_vocabulary_head:
+            _exclude_dp_vocabulary_head_from_prefetch(model)
 
     with ExitStack() as schedule:
         schedule.enter_context(patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_schedule))

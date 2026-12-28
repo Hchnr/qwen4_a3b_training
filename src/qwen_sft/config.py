@@ -144,6 +144,7 @@ class TrainingSettings:
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
     masked_head_chunk_rows: int = 0
+    dp_vocabulary_head: bool = False
     skip_masked_head_backward_unshard: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
@@ -329,6 +330,8 @@ class RunSettings:
             del settings["train"]["cache_mlp_fc2_replay"]
         if not self.train.skip_masked_head_backward_unshard:
             del settings["train"]["skip_masked_head_backward_unshard"]
+        if not self.train.dp_vocabulary_head:
+            del settings["train"]["dp_vocabulary_head"]
         if not self.train.masked_head_chunk_rows:
             del settings["train"]["masked_head_chunk_rows"]
         if not self.train.head_ce_chunk_rows:
@@ -670,6 +673,13 @@ class RunSettings:
             raise ValueError("skip_masked_head_backward_unshard requires the Action58 masked head")
         if type(train.masked_head_chunk_rows) is not int or train.masked_head_chunk_rows < 0:
             raise ValueError("masked_head_chunk_rows must be a nonnegative integer")
+        if type(train.dp_vocabulary_head) is not bool or train.dp_vocabulary_head and (
+            not train.masked_head_chunk_rows or data.mode != "fixed" or not sft.fixed_length_padding
+            or train.skip_masked_head_backward_unshard or train.torch_fsdp2_accumulate_output_layer
+            or train.defer_output_backward_prefetch or train.torch_fsdp2_single_weight_all_gather
+            or train.torch_fsdp2_keep_params or train.torch_fsdp2_forward_reshard_size is not None
+        ):
+            raise ValueError("dp_vocabulary_head requires fixed-length Action58 masked-head packs and ordinary head sharding")
         if train.masked_head_chunk_rows and (
             not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or not sft.packing
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1) or train.fp8 is not None or train.precision != "bf16"
