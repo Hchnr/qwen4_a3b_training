@@ -169,6 +169,7 @@ class TrainingSettings:
     decoder_retain_mlp_positions: tuple[int, ...] = ()
     decoder_retain_mixer_positions: tuple[int, ...] = ()
     gdn_input_replay_positions: tuple[int, ...] = ()
+    gdn_core_recompute_positions: tuple[int, ...] = ()
     reuse_terminal_mixer_output: bool = False
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
@@ -200,6 +201,8 @@ class TrainingSettings:
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         if not self.decoder_retain_mixer_positions:
             omit |= {"decoder_retain_mixer_positions"}
+        if not self.gdn_core_recompute_positions:
+            omit |= {"gdn_core_recompute_positions"}
         if not self.gdn_input_replay_positions:
             omit |= {"gdn_input_replay_positions"}
         if not self.reuse_terminal_mixer_output:
@@ -221,6 +224,8 @@ class RunSettings:
             del settings["train"]["dynamo_recompile_limit"]
         if not self.train.decoder_retain_mixer_positions:
             del settings["train"]["decoder_retain_mixer_positions"]
+        if not self.train.gdn_core_recompute_positions:
+            del settings["train"]["gdn_core_recompute_positions"]
         if not self.train.gdn_input_replay_positions:
             del settings["train"]["gdn_input_replay_positions"]
         if not self.train.reuse_terminal_mixer_output:
@@ -835,6 +840,17 @@ class RunSettings:
             or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
         )):
             raise ValueError("reuse_terminal_mixer_output requires individually checkpointed Qwen3.5 BF16 mixers and 32 retained FFNs")
+        core = train.gdn_core_recompute_positions
+        if (type(core) is not tuple or any(type(i) is not int or i not in range(0, 64, 2) or i % 8 == 6 for i in core)
+                or tuple(sorted(set(core))) != core):
+            raise ValueError("gdn_core_recompute_positions must be unique increasing native GDN decoder positions")
+        if core and (not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
+                or not parallel.torch_fsdp2 or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
+                or not train.fla_grouped_value_heads or not train.activation_recompute
+                or train.decoder_retain_mlp_layers != 32 or train.decoder_recompute_gdn_only
+                or train.reuse_terminal_mixer_output or set(core).intersection(train.decoder_retain_mixer_positions)
+                or set(core).intersection(train.gdn_input_replay_positions)):
+            raise ValueError("gdn_core_recompute_positions requires individually retained Qwen3.5 BF16 FSDP2 TP1 GVA mixers")
         cached_gdn = train.gdn_input_replay_positions
         if (type(cached_gdn) is not tuple or any(type(i) is not int or i not in range(0, 64, 2)
                                                   or i % 8 == 6 for i in cached_gdn)
@@ -944,7 +960,8 @@ def load_run_settings(path: Path | str) -> RunSettings:
     data = sections["data"]
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
     train = sections["train"]
-    for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions"):
+    for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions",
+                "gdn_core_recompute_positions"):
         if key in train:
             if not isinstance(train[key], list):
                 raise ValueError(f"{key} must be an array")

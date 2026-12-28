@@ -146,6 +146,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["gdn_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]

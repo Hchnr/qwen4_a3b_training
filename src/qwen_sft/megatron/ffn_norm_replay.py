@@ -1,4 +1,4 @@
-"""Drop the retained BF16 FFN's normalized FC1 input and rebuild it for native TE wgrad."""
+"""Rebuild the normalized input of selected native BF16 TE projections for wgrad."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,21 +26,24 @@ def _projection(native, *args, **kwargs):
     try:
         result = native(*args, **kwargs)
         if not call.saved:
-            raise RuntimeError("Retained FFN projection bypassed the pinned TE LayerNormLinear save path")
+            raise RuntimeError("Retained projection bypassed the pinned TE LayerNormLinear save path")
         return result
     finally:
         _active.reset(token)
 
 
-def configure_retained_ffn_norm(layers):
+def configure_projection_norm_replay(projection):
     from megatron.core.extensions.transformer_engine import TELayerNormColumnParallelLinear
 
+    if (type(projection) is not TELayerNormColumnParallelLinear or projection.normalization != "RMSNorm"
+            or projection.tp_size != 1 or projection.use_bias):
+        raise ValueError("Norm replay requires a bias-free native TE TP1 RMSNorm projection")
+    projection.forward = partial(_projection, projection.forward)
+
+
+def configure_retained_ffn_norm(layers):
     for layer in layers:
-        projection = layer.mlp.linear_fc1
-        if (type(projection) is not TELayerNormColumnParallelLinear or projection.normalization != "RMSNorm"
-                or projection.tp_size != 1 or projection.use_bias):
-            raise ValueError("Retained FFN norm replay requires the bias-free native TE TP1 RMSNorm FC1")
-        projection.forward = partial(_projection, projection.forward)
+        configure_projection_norm_replay(layer.mlp.linear_fc1)
 
 
 @contextmanager
