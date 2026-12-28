@@ -131,4 +131,4 @@ def _rank_test(rank, size, rendezvous, compile_units):
 @pytest.mark.parametrize("size,compile_units", [(3, False), (8, True)])
 def test_gloo_reassigns_whole_images_and_returns_gradients_in_owner_order(tmp_path: Path, size, compile_units):
     uri = (tmp_path / "gloo-rendezvous").as_uri()
-    mp.start_processes(_rank_test, args=(size, uri, compile_units), nprocs=size, start_method="fork")
+    mp.spawn(_rank_test, args=(size, uri, compile_units), nprocs=size)

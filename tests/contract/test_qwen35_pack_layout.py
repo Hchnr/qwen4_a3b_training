@@ -132,7 +132,7 @@ def _run(rank, world, rendezvous):
 
 
 def test_fixed_layout_gloo_resume_and_original_ce(tmp_path):
-    mp.start_processes(_run, args=(8, Path(tmp_path / "rendezvous").as_uri()), nprocs=8, start_method="fork")
+    mp.spawn(_run, args=(8, Path(tmp_path / "rendezvous").as_uri()), nprocs=8)
 
 
 def test_known_16k_skew():
