@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_chunk_ce2048.toml"]
+
+[train]
+decoder_retain_mixer_positions = [48, 50, 52, 54, 56, 58, 60, 62]

@@ -88,6 +88,19 @@ def test_qwen35_resident_head_only_changes_output_layer_accumulation(name, ga):
         replace(base, train=replace(base.train, torch_fsdp2_accumulate_output_layer=1)).validate()
 
 
+def test_chunked_full_vocab_head_changes_only_projection_workspace():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    chunked = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_chunk_ce2048.toml")
+    assert chunked == replace(base, train=replace(base.train, head_ce_chunk_rows=2048))
+    assert chunked.fingerprint != base.fingerprint and chunked.gradient_accumulation(8) == 4
+    mixers = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_chunk_ce2048_mix8.toml")
+    assert mixers == replace(chunked, train=replace(chunked.train, decoder_retain_mixer_positions=tuple(range(48, 64, 2))))
+    for unsupported in ({"head_ce_chunk_rows": True}, {"head_ce_chunk_rows": -1}, {"supervised_output": True},
+                        {"cut_cross_entropy": True}):
+        with pytest.raises(ValueError, match="head_ce_chunk_rows"):
+            replace(chunked, train=replace(chunked.train, **unsupported)).validate()
+
+
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
     local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
@@ -146,7 +159,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["fused_hc_grad"]
     for key in (
-        "cut_cross_entropy", "fused_vision_absolute_rope", "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
+        "cut_cross_entropy", "head_ce_chunk_rows", "fused_vision_absolute_rope", "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
         "compile_vision", "compile_static", "compile_vlm", "compile_vision_units", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
     ):
         del legacy_params["train"][key]
