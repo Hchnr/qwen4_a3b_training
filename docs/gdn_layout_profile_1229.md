@@ -78,3 +78,58 @@ retries and each rank. Compare raw rank 0/6 traces and same-pack 24-step MFU
 only after correctness. The removable copy sum is not the upper bound on net
 step savings: the replacement kernel must still perform copies and L2 math,
 and the 74ms mostly overlaps NCCL. There is no evidence it saves 50ms/step.
+
+## GDN backward resources and document scheduling
+
+The same current profile attributes 96 calls/step to Hopper
+`tilelang_fused_chunk_gdr_bwd`: rank 0 step 5 totals 102.82 ms, of which
+96.30 ms is not concurrent with NCCL; rank 6 totals 103.37 ms, of which
+72.05 ms is not concurrent with NCCL. The kernel is 512 threads/CTA,
+128 registers/thread, static+dynamic shared memory 2,048+230,400 =
+232,448 bytes/CTA. The trace's H100 reports 233,472 B shared and 65,536
+registers per SM, hence static resource accounting permits at most one such
+CTA per SM (16 of 64 possible warps). This is an occupancy ceiling, not
+observed occupancy or a measurement of Tensor Core utilization. Warp-specialized
+kernels intentionally trade occupancy for in-block concurrency; a twice-higher
+occupancy is not a promised speedup. To save 50 ms from this kernel alone
+would require approximately 1.95× speedup before accounting for other
+contention or launch changes. Enabling two CTAs would require roughly halving
+both register and shared-memory footprints and may introduce more HBM traffic,
+synchronization or recomputation. Source: pinned FlashQLA
+`flash_qla/ops/gated_delta_rule/chunk/hopper/fused_bwd.py`.
+
+The kernel uses one CTA per (document, V-head), and loops backwards over that
+document's 64-token chunks. As a **CPU scheduling model**, using the same
+132-SM greedy queue model, sorting documents longest-first reduced summed
+schedule depth by 9.6% for the 640 real packs in the attn8 non-profiler
+run's steps 5–24. Each pack contains 18–35 physical segments. Rank 0,
+step 5 simulated depths are 75→65, 75→65, 75→65, 72→70 across microbatches;
+rank 6 gives 75→65, 66→64, 76→67, 67→65. This model treats all chunks as
+identical costs, assumes CUDA block dispatch order and no concurrent work, and
+is not a GPU timing. Real CUDA launch scheduling does not promise this ideal
+assignment. Even naively applying the aggregate 9.6% to the whole ~103 ms
+backward kernel gives only ~10 ms/step, not a measured or guaranteed gain.
+
+A lower-risk scheduling-only experiment would leave actual packed rows,
+position IDs, pixels and labels unchanged, pass a per-microbatch document
+permutation into the kernel, map the CTA's document ID through it, and use the
+original offsets for all reads and writes. This changes kernel order, not the
+GDN mathematical boundaries, but needs proof of correct original-index output,
+no cross-document races or gradient leakage, two live microbatch/recompute
+contexts, multi-rank GA4 and optimizer parity. Static offsets/version checks
+and CPU-derived permutations are required. Without a GPU A/B it remains a
+low expected gain; no change to the training input order is proposed.
+
+For the other large kernel, current `causal_conv1d_channellast_bwd` totals
+78.32/74.39 ms for rank 0/6 step 5; 74.40/70.55 ms do not overlap NCCL.
+The kernel is 128 threads, 214 registers/thread, 38,160 B shared. Static
+register accounting allows at most two CTAs/SM. Saving 50 ms from rank 0's
+96 calls alone would require reducing the average from ~0.816 to ~0.295 ms,
+roughly 2.77× faster. If one models one read of x, one read of dy and one
+write of dx, each a 252 MiB BF16 tensor, that target corresponds to ~2.69
+TB/s. This model ignores actual traffic, caching, reductions and other work,
+so it is a throughput reference, not a strict bound. The existing CUDA
+convolution already beat FLA on the measured real shape. Before any new
+kernel design, use GPU hardware counters for measured bandwidth, stalls,
+register spills and CTA occupancy; none of the static values establish a
+50-ms optimization.
