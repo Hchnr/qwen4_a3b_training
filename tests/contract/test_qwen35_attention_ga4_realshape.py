@@ -43,11 +43,24 @@ def _stage(message):
 
 
 def _same(a, b, name):
-    a, b = _local(a), _local(b)
-    assert a.dtype == b.dtype and a.shape == b.shape, name
-    if a.is_floating_point():
-        assert torch.isfinite(a).all() and torch.isfinite(b).all(), name
-    torch.testing.assert_close(a, b, rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}")
+    _stage(f"compare {name} begin")
+    failure = None
+    try:
+        a, b = _local(a), _local(b)
+        assert a.dtype == b.dtype and a.shape == b.shape, name
+        if a.is_floating_point():
+            assert torch.isfinite(a).all() and torch.isfinite(b).all(), name
+        torch.testing.assert_close(a, b, rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}")
+    except Exception as exc:
+        failure = str(exc)
+    # Neither rank may start the next FSDP collective after its peer has
+    # failed a local comparison. Keep the exact zero-tolerance criterion.
+    passed = torch.tensor(int(failure is None), dtype=torch.int32,
+                          device=torch.device("cuda", torch.cuda.current_device()))
+    dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+    if not passed.item():
+        raise AssertionError(f"distributed comparison failed for {name}; local detail: {failure}")
+    _stage(f"compare {name} done")
 
 
 def _positions(lengths, device):
@@ -174,6 +187,10 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                         )
                         _stage(f"step={step + 1} micro={micro + 1} {name} backward begin")
                         y.backward(dy)
+                        # FSDP2 reductions can be asynchronous. Make every
+                        # lane finish on both ranks before scheduling another.
+                        torch.cuda.synchronize()
+                        dist.barrier()
                         _stage(f"step={step + 1} micro={micro + 1} {name} backward done")
                         assert x.grad is not None
                         if isolate:
@@ -191,6 +208,7 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                             _same(params[name][key].grad, params["baseline_a"][key].grad,
                                   f"gradient step={step} micro={micro} {name} {key}")
                         _stage(f"step={step + 1} micro={micro + 1} compare {name} done")
+                    dist.barrier()
                     del outputs, input_grads, seed, dy, rope
                 for wrapper in wrappers.values():
                     assert not wrapper.prepare_grads()
