@@ -24,9 +24,27 @@ def test_vision_uses_frame_boundaries_and_rejects_other_masks():
                              packed_seq_params=params, attention_bias=None)
 
 
+def test_fa3_receives_actual_host_max_and_no_fa2_only_arguments():
+    params = frames("cpu")
+    x = torch.zeros(452, 16, 72, dtype=torch.bfloat16)
+
+    def kernel(q, k, v, cu_q, cu_k, *, max_seqlen_q, max_seqlen_k, causal):
+        assert q is k is v is x
+        assert cu_q is cu_k is params.cu_seqlens_q
+        assert max_seqlen_q == max_seqlen_k == 204 and not causal
+        return q
+
+    assert _per_frame_attention(kernel, x, x, x, None, attn_mask_type=SimpleNamespace(name="no_mask"),
+                                packed_seq_params=params, attention_bias=None) is x
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs BF16 CUDA")
-def test_fa2_matches_independent_fp32_frames_and_gradients():
-    from flash_attn import flash_attn_varlen_func
+@pytest.mark.parametrize("backend", ["fa2", "fa3"])
+def test_flash_matches_independent_fp32_frames_and_gradients(backend):
+    if backend == "fa3":
+        flash_attn_varlen_func = pytest.importorskip("flash_attn_3.flash_attn_interface").flash_attn_varlen_func
+    else:
+        from flash_attn import flash_attn_varlen_func
     from megatron.core.transformer.enums import AttnMaskType
 
     torch.manual_seed(81)

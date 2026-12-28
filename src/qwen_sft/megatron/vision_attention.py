@@ -1,4 +1,4 @@
-"""Use FA2 only for the unmasked per-frame attention in the Qwen3.5 visual encoder."""
+"""FlashAttention for unmasked per-frame attention in the Qwen3.5 visual encoder."""
 
 from functools import partial
 
@@ -22,13 +22,16 @@ def _per_frame_attention(kernel, query, key, value, attention_mask, *, attn_mask
     if (attention_mask is not None or attention_bias is not None or attn_mask_type.name != "no_mask"
             or params is None or params.qkv_format != "thd" or query.dtype != torch.bfloat16
             or query.shape != key.shape or query.shape != value.shape or query.shape[1:] != (16, 72)):
-        raise ValueError("FA2 vision expects unmasked BF16 frame self-attention [T, 16, 72]")
+        raise ValueError("Vision FlashAttention expects unmasked BF16 frame self-attention [T, 16, 72]")
     return kernel(query, key, value, params.cu_seqlens_q, params.cu_seqlens_kv,
-                  params.max_seqlen_q, params.max_seqlen_kv, dropout_p=0.0, causal=False)
+                  max_seqlen_q=params.max_seqlen_q, max_seqlen_k=params.max_seqlen_kv, causal=False)
 
 
-def enable_vision_flash_attention(models):
-    from flash_attn import flash_attn_varlen_func
+def enable_vision_flash_attention(models, *, fa3=False):
+    if fa3:
+        from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
+    else:
+        from flash_attn import flash_attn_varlen_func
 
     model, = models
     vision = model.vision_model
