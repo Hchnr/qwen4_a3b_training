@@ -6,7 +6,8 @@ import torch
 from qwen_sft.megatron.vision_grid import copy_vision_grid, enable_host_vision_grid
 
 
-def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_grids():
+@pytest.mark.parametrize("cache_geometry", [False, True])
+def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_grids(cache_geometry):
     native = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.vision_model")
     from megatron.bridge.models.qwen.qwen3.modeling.utils import reorganize_inputs
 
@@ -32,7 +33,7 @@ def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_g
 
     vision.fast_pos_embed_interpolate = interpolate
     vision.rot_pos_emb = rotary
-    enable_host_vision_grid([SimpleNamespace(vision_model=vision)])
+    enable_host_vision_grid([SimpleNamespace(vision_model=vision)], cache_geometry=cache_geometry)
 
     # Shapes observed in the 32K Action58 pack, plus one multi-frame grid.
     host = torch.tensor([[1, 28, 34], [1, 32, 30], [1, 24, 42], [2, 6, 8]])
@@ -40,7 +41,7 @@ def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_g
     _, grid, _ = reorganize_inputs(torch.zeros(1, 1, dtype=torch.long),
                                    pixel_values=torch.ones(1), image_grid_thw=copied)
     assert grid is copied and copied is not host
-    for expected_source in (host, grid):
+    for trial, expected_source in enumerate((host, host, grid)):
         got = vision.fast_pos_embed_interpolate(grid)
         expected = native_interpolate(grid)
         assert torch.equal(got, expected)
@@ -49,7 +50,13 @@ def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_g
         assert torch.equal(torch.autograd.grad(got, vision.pos_embed.weight, dy)[0],
                            torch.autograd.grad(expected, vision.pos_embed.weight, dy)[0])
         assert torch.equal(vision.rot_pos_emb(grid), native_rotary(grid))
-        assert all(source is expected_source for source in observed)
+        if cache_geometry and expected_source is host:
+            assert not observed
+        else:
+            assert len(observed) == 2 and all(source is expected_source for source in observed)
         observed.clear()
         # A modified grid no longer aliases the original geometry.
-        grid[0, 1] += 2
+        with torch.no_grad():
+            vision.pos_embed.weight.add_(0.125)
+        if trial == 1:
+            grid[0, 1] += 2
