@@ -144,6 +144,7 @@ class TrainingSettings:
     packed_gdn_metadata: bool = False
     fused_gdn_input: bool = False
     fla_grouped_value_heads: bool = False
+    fused_vision_absolute_rope: bool = False
     gdn_kernel_backend: str | None = None
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
@@ -242,6 +243,8 @@ class RunSettings:
             del settings["train"]["overlap_expert_wgrad"]
         if not self.train.packed_gdn_metadata:
             del settings["train"]["packed_gdn_metadata"]
+        if not self.train.fused_vision_absolute_rope:
+            del settings["train"]["fused_vision_absolute_rope"]
         if not self.train.fla_grouped_value_heads:
             del settings["train"]["fla_grouped_value_heads"]
         if not self.train.fused_gdn_input:
@@ -513,6 +516,11 @@ class RunSettings:
             raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
+        if type(train.fused_vision_absolute_rope) is not bool or (train.fused_vision_absolute_rope and (
+            not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
+            or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1) or not sft.packing
+        )):
+            raise ValueError("Fused vision absolute RoPE requires packed BF16 Qwen3.5 TP1/PP1/CP1")
         if type(train.fla_grouped_value_heads) is not bool:
             raise ValueError("fla_grouped_value_heads must be a boolean")
         if train.fla_grouped_value_heads or (train.fused_gdn_input and model.is_dense):

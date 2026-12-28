@@ -236,6 +236,11 @@ def main() -> None:
                 from qwen_sft.megatron.telemetry import megatron_phase_timing
 
                 phase_timing = megatron_phase_timing(telemetry.phase)
+            vision_rope = nullcontext()
+            if settings.train.fused_vision_absolute_rope:
+                from qwen_sft.megatron.vision_rope import fused_vision_absolute_rope
+
+                vision_rope = fused_vision_absolute_rope()
             grouped_replay = nullcontext()
             if (settings.model.is_qwen35 and settings.train.decoder_recompute_layers is not None
                     and settings.train.decoder_recompute_group_size is not None):
@@ -244,7 +249,7 @@ def main() -> None:
                 grouped_replay = qwen35_grouped_replay()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
-                gdn, state, handle, phase_timing, grouped_replay,
+                gdn, state, handle, phase_timing, grouped_replay, vision_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
