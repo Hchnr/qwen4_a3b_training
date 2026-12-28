@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core19_compact_lrope_visionstack_headag_probe8.toml"]
+
+[train]
+train_iters = 24
+save_interval = 24
