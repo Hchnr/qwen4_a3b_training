@@ -12,6 +12,21 @@ import torch.nn.functional as F
 from benchmark_vision_fa3 import bench
 
 
+def comparison_calls(reference, flashqla, inputs, offsets):
+    q, k, v, g, beta = inputs
+    repeats = v.size(2) // q.size(2)
+
+    def cudnn():
+        # The current TE path expands Q and K before calling cuDNN. Keep the
+        # compact buffers as the gradient inputs for both backends.
+        return reference(q.repeat_interleave(repeats, dim=2), k.repeat_interleave(repeats, dim=2),
+                         v, g, beta, cu_seqlens=offsets)[0]
+
+    grouped = partial(flashqla, *inputs, cu_seqlens=offsets, is_train=True)
+    return {"cudnn": cudnn, "flashqla_auto": lambda: grouped()[0],
+            "flashqla_no_cp": lambda: grouped(auto_cp=False)[0]}
+
+
 def packed_layouts(path, iteration):
     with path.open() as stream:
         rows = [row for line in stream if (row := json.loads(line))["iteration"] == iteration]
@@ -70,7 +85,9 @@ def main():
         parser.error("measure at least two repetitions")
 
     layouts = packed_layouts(args.trace, args.step)
-    print(json.dumps({"step": args.step, "layouts": layouts, "torch": torch.__version__}), flush=True)
+    print(json.dumps({"step": args.step, "layouts": layouts, "torch": torch.__version__,
+                      "qk_heads": 16, "value_heads": 32, "head_dim": 128,
+                      "cudnn_includes_qk_expansion": True}), flush=True)
     if args.preflight:
         return
 
@@ -79,13 +96,13 @@ def main():
 
     assert torch.cuda.get_device_capability() == (9, 0), "requires an H100"
     torch.manual_seed(35)
-    # The native TE input at TP=CP=1 has expanded 32-head Q and K.
-    shape = (1, 16128, 32, 128)
-    q, k = (F.normalize(torch.randn(shape, device="cuda"), dim=-1).bfloat16().requires_grad_() for _ in range(2))
-    v = torch.randn(shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    qk_shape = (1, 16128, 16, 128)
+    value_shape = (1, 16128, 32, 128)
+    q, k = (F.normalize(torch.randn(qk_shape, device="cuda"), dim=-1).bfloat16().requires_grad_() for _ in range(2))
+    v = torch.randn(value_shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     decay = torch.tensor([0.02] * 8 + [0.5] * 24, device="cuda")
-    log_gate = (-F.softplus(torch.randn(shape[:3], device="cuda")) * decay).requires_grad_()
-    beta = torch.randn(shape[:3], device="cuda").sigmoid().requires_grad_()
+    log_gate = (-F.softplus(torch.randn(value_shape[:3], device="cuda")) * decay).requires_grad_()
+    beta = torch.randn(value_shape[:3], device="cuda").sigmoid().requires_grad_()
     inputs = q, k, v, log_gate, beta
     dy = torch.randn_like(v) * 0.125
     reference = TEGatedDeltaNetAttention(32, 128, 128, layer_number=1).train()
@@ -93,10 +110,7 @@ def main():
     for lengths in layouts:
         counts = torch.tensor((0, *lengths), dtype=torch.int32, device="cpu")
         offsets = counts.cumsum(0, dtype=torch.int32).to("cuda")
-        qla = partial(chunk_gated_delta_rule, *inputs, cu_seqlens=offsets, is_train=True)
-        native = partial(reference, *inputs, cu_seqlens=offsets)
-        calls = {"cudnn": lambda: native()[0], "flashqla_auto": lambda: qla()[0],
-                 "flashqla_no_cp": lambda: qla(auto_cp=False)[0]}
+        calls = comparison_calls(reference, chunk_gated_delta_rule, inputs, offsets)
         errors = check_backends(calls, inputs, dy, lengths[0])
         bench(inputs, calls, dy, 4)
         timings = bench(inputs, calls, dy, args.reps)
