@@ -12,7 +12,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 
-from gate import BASE, CONFIG, compare, frame_grids
+from gate import BASE, CONFIG, compare, delta_diagnostics, frame_grids
 from weights import load_layer_weights
 
 
@@ -100,7 +100,8 @@ def run(args, weights, grids, sizes):
                 raise ValueError("--bda-graph must match the supplied configuration")
             provider = build_recipe(settings, Path(tmp)).model
             reference, candidate = (make_model(provider, weights) for _ in range(2))
-            candidate_forward = forward_step if args.no_mark else vision_cudagraph_microbatches(forward_step, provider.transformer)
+            candidate_forward = (forward_step if args.no_mark or args.baseline_repeat else
+                                 vision_cudagraph_microbatches(forward_step, provider.transformer))
             counts = Counter()
             phase = None
             native_execute = CUDAGraphTreeManager.execute_node
@@ -117,7 +118,7 @@ def run(args, weights, grids, sizes):
                     stage = SimpleNamespace(language_model=torch.nn.Identity(), vision_model=model)
                     compile_model([stage], dynamic=False, vision=True, vision_units=True,
                                   vision_bda_cudagraphs=capture and args.bda_graph)
-                generator = torch.Generator(device="cuda").manual_seed(132)
+                generator = torch.Generator(device="cuda").manual_seed(args.seed)
                 for step in range(args.updates):
                     for model in (reference, candidate):
                         model.zero_grad(set_to_none=True)
@@ -141,9 +142,22 @@ def run(args, weights, grids, sizes):
                     changed = [name for name, value in expected_delta.items() if torch.count_nonzero(value)]
                     assert set(changed) == {n for n, v in actual_delta.items() if torch.count_nonzero(v)}
                     assert {n.split(".")[0] for n in changed} == {"0", "1", "2"}
-                    delta_errors = compare({n: actual_delta[n] for n in changed}, {n: expected_delta[n] for n in changed})
+                    try:
+                        delta_errors = compare({n: actual_delta[n] for n in changed}, {n: expected_delta[n] for n in changed})
+                    except AssertionError as error:
+                        name = str(error).split(" max_abs=", 1)[0]
+                        if name in expected_delta and name in actual_delta:
+                            print(json.dumps({"update": step, "delta_gate": "failed", "parameter": name,
+                                              "absolute_weight_error": weight_errors.get(name),
+                                              "delta_diagnostics": delta_diagnostics(actual_delta[name], expected_delta[name])}),
+                                  flush=True)
+                        raise
                     print(json.dumps({"update": step, "weight_errors": weight_errors, "update_delta_errors": delta_errors}), flush=True)
-                assert all(counts["candidate", args.updates - 1, slot] for slot in range(4)), "missing final GA4 replay"
+                if args.baseline_repeat:
+                    assert not any(counts["candidate", step, slot] for step in range(args.updates) for slot in range(4)), \
+                        "baseline unexpectedly replayed a CUDA graph"
+                else:
+                    assert all(counts["candidate", args.updates - 1, slot] for slot in range(4)), "missing final GA4 replay"
         finally:
             parallel_state.destroy_model_parallel()
             dist.destroy_process_group()
@@ -156,8 +170,14 @@ if __name__ == "__main__":
     parser.add_argument("--updates", type=int, default=3)
     parser.add_argument("--no-mark", action="store_true")
     parser.add_argument("--bda-graph", action="store_true")
+    parser.add_argument("--baseline-repeat", action="store_true")
+    parser.add_argument("--seed", type=int, default=132)
     parser.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
+    if args.baseline_repeat == args.bda_graph:
+        parser.error("select exactly one of --baseline-repeat or --bda-graph")
+    if args.seed < 0:
+        parser.error("seed must be nonnegative")
     from qwen_sft.megatron.compile import vision_cudagraph_microbatches
     fake = SimpleNamespace(pipeline_model_parallel_size=1, virtual_pipeline_model_parallel_size=None,
                            overlap_moe_expert_parallel_comm=False)
@@ -172,7 +192,10 @@ if __name__ == "__main__":
     assert all(len(w) == 12 and all(v.dtype == torch.bfloat16 and torch.isfinite(v).all() for v in w.values()) for w in weights)
     grids, sizes = frame_grids()
     print(json.dumps({"weights_per_layer": [len(w) for w in weights], "frame_lengths": sizes,
-                      "ga": 4, "updates": args.updates, "mark_step_begin": not args.no_mark, "bda_graph": args.bda_graph}), flush=True)
+                      "ga": 4, "updates": args.updates, "seed": args.seed,
+                      "mark_step_begin": not args.no_mark and not args.baseline_repeat,
+                      "bda_graph": args.bda_graph, "baseline_repeat": args.baseline_repeat}), flush=True)
     if not args.preflight:
         run(args, weights, grids, sizes)
-        print("PASS: native three-layer BF16 THD reentrant GA4 numerical and CUDA graph replay gate", flush=True)
+        print("PASS: native three-layer BF16 THD reentrant GA4 " +
+              ("baseline-repeat numerical gate" if args.baseline_repeat else "numerical and CUDA graph replay gate"), flush=True)

@@ -37,3 +37,23 @@ its full-layer tolerance is documented in `gate.py`. Any failure rejects the
 candidate. Record peak memory and separately validate eight-rank ownership,
 loss/gradients, learning updates, input fingerprints and performance before
 using it in a training benchmark.
+
+## Uncaptured native-vs-native repeat
+
+If the three-layer gate reports an update-delta mismatch, run an independently
+scheduled control using the same checkpoint, inputs, seed and thresholds:
+
+```bash
+"$py" tools/vision_bda_graph_gate/gate_multi.py \
+  --config "$repo/configs/run/qwen35_bf16_16128_g32_flashqla_core21_compact_language_rope_visionstack_validate24.toml" \
+  --checkpoint "$b/init-recovered/iter_0000000" --baseline-repeat --seed 132 --updates 3
+```
+
+Both sides remain uncaptured and the gate rejects any candidate graph replay.
+The existing tolerances are unchanged. Each BF16 weight update is rounded on
+write before the gate computes `after.float() - before.float()`, so a small
+gradient difference near a rounding boundary can yield a much larger relative
+delta error; full-weight, gradient and delta results must all be reported.
+On a delta failure the log records aggregate disagreement counts and norms,
+not raw tensor contents. Repeat with separate seeds to measure variability;
+do not interpret a single control as proof of candidate correctness.

@@ -91,6 +91,23 @@ def compare(actual, expected):
     return result
 
 
+def delta_diagnostics(actual, expected):
+    """Summarize quantized-update disagreements without changing gate limits."""
+    if actual.shape != expected.shape:
+        raise ValueError("update delta shapes must match")
+    actual, expected = actual.float(), expected.float()
+    difference = actual - expected
+    return {
+        "elements": expected.numel(),
+        "different": int(torch.count_nonzero(difference)),
+        "expected_zero_actual_nonzero": int(torch.count_nonzero((expected == 0) & (actual != 0))),
+        "expected_nonzero_actual_zero": int(torch.count_nonzero((expected != 0) & (actual == 0))),
+        "expected_delta_l2": float(expected.norm()),
+        "difference_l2": float(difference.norm()),
+        "max_abs_difference": float(difference.abs().amax()) if difference.numel() else 0.0,
+    }
+
+
 def run(args, weights, grids, sizes):
     from megatron.core import parallel_state, tensor_parallel
     from qwen_sft.config import load_run_settings
