@@ -82,8 +82,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 stack.enter_context(patch.object(dcp, "load_state_dict",
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
         stack.enter_context(cpu_optimizer)
-        if settings.train.torch_fsdp2_bf16_adam_moments:
-            stack.enter_context(_torch_fsdp2_bf16_adam_moments(
+        if settings.train.torch_fsdp2_bf16_adam_moments or settings.train.torch_fsdp2_adam_master_remainders:
+            stack.enter_context(_torch_fsdp2_adam_storage(
+                bf16_moments=settings.train.torch_fsdp2_bf16_adam_moments,
                 master_remainders=settings.train.torch_fsdp2_adam_master_remainders,
             ))
         stack.enter_context(owned_engram)
@@ -121,19 +122,28 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
 
 
 @contextmanager
-def _torch_fsdp2_bf16_adam_moments(*, master_remainders=False):
+def _torch_fsdp2_adam_storage(*, bf16_moments, master_remainders):
     from megatron.core import optimizer
     from transformer_engine.pytorch.optimizers import FusedAdam
 
     if optimizer.Adam is not FusedAdam:
-        raise RuntimeError("BF16 Adam moments require Transformer Engine FusedAdam")
+        raise RuntimeError("FSDP2 Adam storage options require Transformer Engine FusedAdam")
 
-    class FusedAdamWithBF16Moments(FusedAdam):
+    class ShardedFusedAdam(FusedAdam):
         def __init__(self, *args, **kwargs):
             if master_remainders:
                 kwargs.update(master_weights=True, store_param_remainders=True, master_weight_dtype=torch.float32,
                               use_decoupled_grad=True)
-            super().__init__(*args, exp_avg_dtype=torch.bfloat16, exp_avg_sq_dtype=torch.bfloat16, **kwargs)
+            if bf16_moments:
+                kwargs.update(exp_avg_dtype=torch.bfloat16, exp_avg_sq_dtype=torch.bfloat16)
+            super().__init__(*args, **kwargs)
+
+        def initialize_state(self, param, store_param_remainders=None):
+            # The Megatron checkpoint template calls initialize_state(p); TE's
+            # ordinary lazy step supplies the second argument explicitly.
+            if store_param_remainders is None:
+                store_param_remainders = self.store_param_remainders and param.dtype == torch.bfloat16
+            super().initialize_state(param, store_param_remainders)
 
     class FP32ShardGradOptimizer(optimizer.FP32Optimizer):
         """Pass FP32 gradient shards to clipping and the fused update."""
@@ -164,7 +174,7 @@ def _torch_fsdp2_bf16_adam_moments(*, master_remainders=False):
         return FP32ShardGradOptimizer(adam, local_config, init_state_fn)
 
     with ExitStack() as stack:
-        stack.enter_context(patch.object(optimizer, "Adam", FusedAdamWithBF16Moments))
+        stack.enter_context(patch.object(optimizer, "Adam", ShardedFusedAdam))
         if master_remainders:
             stack.enter_context(patch.object(optimizer, "Float16OptimizerWithFloat16Params", wrap_shards))
         yield
