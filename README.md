@@ -38,5 +38,6 @@ The training log prints the iteration and loss. The run writes its configuration
 ## Further reading
 
 - [Qwen3.8 setup, training configurations and benchmarks](docs/qwen3.8.md)
+- [Qwen3.5-9B setup, eight-GPU presets and CPU checks](docs/qwen3.5.md)
 - [CPU validation, data checks and training audits](docs/validation.md)
 - [Qwen4 training and reproduction guide](docs/qwen4.md)

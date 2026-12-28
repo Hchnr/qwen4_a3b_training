@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_tp4.toml"]
+
+[train]
+overlap_cpu_optimizer_d2h_h2d = true

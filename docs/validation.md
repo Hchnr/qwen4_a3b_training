@@ -19,6 +19,7 @@ export LD_LIBRARY_PATH='' CUDA_VISIBLE_DEVICES=''
 
 QWEN4_HF_PATH=/share-mixed/project/eai_pwm/models/Qwen4-35B-A3B \
 QWEN38_HF_PATH=/share-mixed/project/eai_pwm/models/Qwen3.8-27B \
+QWEN35_HF_PATH=/share-mixed/project/eai_pwm/models/Flora/Qwen3.5-9B \
   python -m pytest -q tests/unit tests/contract
 ```
 

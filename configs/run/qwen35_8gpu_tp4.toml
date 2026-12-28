@@ -1,0 +1,11 @@
+include = ["qwen35_8gpu_tp2.toml"]
+
+[parallel]
+tp = 4
+
+[data]
+physical_workers = 12
+prefetch_limit = 384
+
+[sft]
+pack_token_budget = 32768

@@ -1,0 +1,7 @@
+include = ["qwen35_8gpu.toml"]
+
+[sft]
+pack_token_budget = 16384
+
+[train]
+optimizer_cpu_offload = false

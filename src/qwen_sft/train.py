@@ -149,6 +149,7 @@ def main() -> None:
 
         from qwen_sft.megatron.callbacks import ActionTrainCallback
         from qwen_sft.megatron.step import action_vl_forward_step
+        from qwen_sft.telemetry import TrainingTelemetry
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
                            resume_iteration=iteration, stop_iteration=stop)
@@ -163,7 +164,7 @@ def main() -> None:
             from qwen_sft.megatron.compile import megatron_compiler_boundaries
 
             compiler_boundaries = megatron_compiler_boundaries(
-                tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_qwen38,
+                tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_dense,
                 torch_fsdp2=parallel.torch_fsdp2,
                 overlap_shared_expert=settings.train.overlap_shared_expert,
                 flex_dispatcher=cfg.model.transformer.moe_token_dispatcher_type == "flex",
@@ -186,6 +187,7 @@ def main() -> None:
             from qwen_sft.megatron.host_engram_training import host_engram_training
 
             host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp)
+        telemetry = TrainingTelemetry(out, snapshot, model=settings.model, rank=rank)
         try:
             loss_reports = []
             batch_check = None
@@ -201,6 +203,7 @@ def main() -> None:
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
+                telemetry=telemetry,
             )
             replay = nullcontext()
             if settings.train.replay_moe_tail:
@@ -224,9 +227,15 @@ def main() -> None:
                 from qwen_sft.megatron.dispatch_handle import reuse_dispatch_handle
 
                 handle = reuse_dispatch_handle()
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle:
+            phase_timing = nullcontext()
+            if telemetry.enabled and rank == 0:
+                from qwen_sft.megatron.telemetry import megatron_phase_timing
+
+                phase_timing = megatron_phase_timing(telemetry.phase)
+            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle, phase_timing:
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
+            telemetry.close()
             runtime.close()
 
 

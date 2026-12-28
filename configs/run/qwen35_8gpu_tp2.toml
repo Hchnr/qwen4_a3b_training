@@ -1,0 +1,10 @@
+include = ["qwen35_8gpu.toml"]
+
+[parallel]
+tp = 2
+
+[data]
+tp_batch_broadcast = true
+
+[sft]
+pack_token_budget = 16384

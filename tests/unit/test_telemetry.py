@@ -1,0 +1,279 @@
+import json
+import sys
+import types
+
+import pytest
+
+from qwen_sft.megatron.telemetry import _timed, megatron_phase_timing
+from qwen_sft.telemetry import (
+    PhaseRecorder,
+    SwanLabSession,
+    TrainingTelemetry,
+    dense_coefficients,
+    dense_useful_flops,
+    step_metrics,
+    telemetry_enabled,
+)
+
+
+class _FakeSwanLab:
+    def __init__(self, *, fail_init=False):
+        self.calls = []
+        self.fail_init = fail_init
+
+    def login(self, **kwargs):
+        self.calls.append(("login", kwargs))
+
+    def init(self, **kwargs):
+        self.calls.append(("init", kwargs))
+        if self.fail_init:
+            raise RuntimeError("no network")
+
+    def log(self, data, step=None):
+        self.calls.append(("log", data, step))
+
+    def finish(self, **kwargs):
+        self.calls.append(("finish", kwargs))
+
+
+def _clear_env(monkeypatch):
+    for key in (
+        "QWEN_SFT_TELEMETRY", "SWANLAB_MODE", "SWANLAB_API_KEY", "SWANLAB_PROJECT",
+        "SWANLAB_NAME", "SWANLAB_HOST", "SWANLAB_WORKSPACE", "SWANLAB_GROUP",
+        "SWANLAB_TAGS", "SWANLAB_ID", "SWANLAB_RESUME", "SWANLAB_DESCRIPTION",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_telemetry_enabled_requires_explicit_environment(monkeypatch):
+    _clear_env(monkeypatch)
+    assert not telemetry_enabled()
+    monkeypatch.setenv("QWEN_SFT_TELEMETRY", "1")
+    assert telemetry_enabled()
+    monkeypatch.setenv("QWEN_SFT_TELEMETRY", "0")
+    assert not telemetry_enabled()
+    monkeypatch.delenv("QWEN_SFT_TELEMETRY")
+    monkeypatch.setenv("SWANLAB_MODE", "off")
+    assert not telemetry_enabled()
+    monkeypatch.setenv("SWANLAB_MODE", "local")
+    assert telemetry_enabled()
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("SWANLAB_API_KEY", "key")
+    assert telemetry_enabled()
+
+
+def test_phase_recorder_accumulates_only_while_active():
+    recorder = PhaseRecorder()
+    recorder.record("ignored", 1.0)
+    with recorder.phase("ignored"):
+        pass
+    assert recorder.seconds == {}
+    recorder.begin()
+    with recorder.phase("forward_backward"):
+        pass
+    recorder.record("forward_backward", 0.25)
+    seconds = recorder.end()
+    assert seconds["forward_backward"] >= 0.25
+    assert recorder.calls == {"forward_backward": 2}
+    assert not recorder.active
+
+
+def test_timed_wrapper_is_noop_when_inactive():
+    recorder = PhaseRecorder()
+
+    def value():
+        return 7
+
+    wrapped = _timed(recorder, value, "work")
+    assert wrapped() == 7 and recorder.calls == {}
+    recorder.begin()
+    assert wrapped() == 7
+    assert recorder.calls == {"work": 1}
+    recorder.end()
+
+
+def test_dense_coefficients_and_flops_match_reference_formula():
+    cfg = {
+        "text_config": {
+            "layer_types": ["full_attention", "linear_attention"],
+            "num_attention_heads": 2, "head_dim": 4,
+            "linear_num_value_heads": 2, "linear_key_head_dim": 3, "linear_value_head_dim": 5,
+        },
+        "vision_config": {"depth": 2, "hidden_size": 8, "spatial_merge_size": 2},
+    }
+    weights = {
+        "model.language_model.layers.0.mlp.weight": 10,
+        "model.language_model.layers.0.linear_attn.weight": 20,
+        "model.language_model.layers.1.self_attn.weight": 30,
+        "lm_head.weight": 40,
+        "model.visual.blocks.0.weight": 50,
+        "model.visual.merger.weight": 60,
+    }
+    coefficients = dense_coefficients(cfg, weights)
+    assert coefficients["linear_per_token"] == 6 * (10 + 20 + 30 + 40) + 21 * 1 * (2 * 3 * 5)
+    assert coefficients["causal_per_pair"] == 12 * 1 * (2 * 4)
+    assert coefficients["vision_per_patch"] == 6 * 50
+    assert coefficients["vision_per_merge"] == 6 * 60
+    assert coefficients["vision_quadratic"] == 12 * 2 * 8
+    assert coefficients["merge_unit"] == 4
+
+    rows = [{"sequence_length": 10, "samples": [{"sequence_length": 10, "grid": [[1, 2, 2]]}]}]
+    expected = (
+        coefficients["linear_per_token"] * 10
+        + coefficients["causal_per_pair"] * 55
+        + coefficients["vision_per_patch"] * 4
+        + coefficients["vision_per_merge"] * 1
+        + coefficients["vision_quadratic"] * 16
+    )
+    assert dense_useful_flops(coefficients, rows) == expected
+
+
+def test_megatron_phase_timing_records_train_step_phases(monkeypatch):
+    recorder = PhaseRecorder()
+    package = types.ModuleType("megatron")
+    training_package = types.ModuleType("megatron.training")
+    training = types.ModuleType("megatron.training.training")
+    training_package.training = training
+    package.training = training_package
+
+    class _Optimizer:
+        def __init__(self):
+            self.updates = 0
+
+        def step(self, *args, **kwargs):
+            self.updates += 1
+
+    def train_step(forward_step_func, data_iterator, model, optimizer, scheduler, config,
+                   forward_backward_func, *args, **kwargs):
+        forward_backward_func()
+        optimizer.step()
+        return {"lm loss": 1.0}
+
+    training.train_step = train_step
+    monkeypatch.setitem(sys.modules, "megatron", package)
+    monkeypatch.setitem(sys.modules, "megatron.training", training_package)
+    monkeypatch.setitem(sys.modules, "megatron.training.training", training)
+
+    optimizer = _Optimizer()
+    recorder.begin()
+    with megatron_phase_timing(recorder):
+        result = training.train_step(None, None, None, optimizer, None, None, lambda: None)
+    phases = recorder.end()
+    assert result == {"lm loss": 1.0} and optimizer.updates == 1
+    assert {"native_train_step", "forward_backward", "optimizer_step"} <= set(phases)
+    assert phases["native_train_step"] >= 0
+
+
+def test_step_metrics_computes_throughput_and_mfu():
+    metrics = step_metrics(
+        loss=1.5, grad_norm=0.25, learning_rate=1e-5, elapsed_seconds=2.0,
+        physical_tokens=2000, nonpadding_tokens=1600, supervised_tokens=800,
+        useful_flops=989.4e12 * 8 * 2, world_size=8, peak_bf16_tflops=989.4,
+        memory_allocated=60, memory_reserved=64, questions=16, consumed_samples=64,
+    )
+    assert metrics["physical_tokens_per_second"] == 1000
+    assert metrics["nonpadding_tokens_per_second"] == 800
+    assert metrics["supervised_tokens_per_second"] == 400
+    assert metrics["questions_per_second"] == 8
+    assert metrics["mfu_percent"] == pytest.approx(100.0)
+    assert metrics["consumed_samples"] == 64
+
+
+def test_swanlab_session_forwards_environment_and_closes(tmp_path, monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("SWANLAB_MODE", "online")
+    monkeypatch.setenv("SWANLAB_API_KEY", "secret")
+    monkeypatch.setenv("SWANLAB_HOST", "https://swan.example")
+    monkeypatch.setenv("SWANLAB_PROJECT", "qwen-sft-test")
+    monkeypatch.setenv("SWANLAB_NAME", "qwen35")
+    monkeypatch.setenv("SWANLAB_WORKSPACE", "team")
+    monkeypatch.setenv("SWANLAB_GROUP", "mfu")
+    monkeypatch.setenv("SWANLAB_TAGS", "qwen35, 8gpu")
+    fake = _FakeSwanLab()
+    session = SwanLabSession.open(tmp_path, {"world_size": 8}, module=fake)
+    assert session is not None
+    init = next(call for call in fake.calls if call[0] == "init")[1]
+    assert init["mode"] == "online" and init["project"] == "qwen-sft-test"
+    assert init["name"] == "qwen35" and init["workspace"] == "team" and init["group"] == "mfu"
+    assert init["tags"] == ["qwen35", "8gpu"]
+    assert init["config"] == {"world_size": 8}
+    assert ("login", {"api_key": "secret", "host": "https://swan.example"}) in fake.calls
+    session.log({"loss": 1.0}, 3)
+    session.close()
+    assert ("log", {"loss": 1.0}, 3) in fake.calls
+    finish = [call for call in fake.calls if call[0] == "finish"]
+    assert finish == [("finish", {"state": "success"})]
+
+
+def test_swanlab_failures_fall_back_without_breaking_training(tmp_path, monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("SWANLAB_MODE", "online")
+    session = SwanLabSession.open(tmp_path, {}, module=_FakeSwanLab(fail_init=True))
+    assert session is None
+
+    monkeypatch.setenv("SWANLAB_MODE", "disabled")
+    assert SwanLabSession.open(tmp_path, {}, module=_FakeSwanLab()) is None
+
+
+def test_training_telemetry_writes_local_jsonl_and_swanlab(tmp_path, monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("QWEN_SFT_TELEMETRY", "1")
+    monkeypatch.setenv("SWANLAB_MODE", "online")
+    monkeypatch.setenv("SWANLAB_PROJECT", "qwen-sft-test")
+    fake = _FakeSwanLab()
+    snapshot = {"world_size": 2, "settings": {"train": {"global_batch_size": 4}}}
+    telemetry = TrainingTelemetry(
+        tmp_path, snapshot, rank=0, swanlab_module=fake,
+        flop_counter=lambda rows: 989.4e12 * 2 * 2,
+    )
+    telemetry.begin_step()
+    with telemetry.track("forward_backward"):
+        pass
+    phases = telemetry.end_step()
+    telemetry.record_step(1, metrics_inputs={
+        "loss": 1.25, "grad_norm": 0.5, "learning_rate": 1e-5, "elapsed_seconds": 0.1,
+        "physical_tokens": 100, "nonpadding_tokens": 80, "supervised_tokens": 40,
+        "useful_flops": 989.4e12 * 2 * 2, "world_size": 2,
+        "memory_allocated": 40, "memory_reserved": 44, "questions": 4, "consumed_samples": 4,
+    }, phase_seconds=phases)
+    telemetry.flush_step(2.0)
+    telemetry.close()
+
+    rows = [json.loads(line) for line in (tmp_path / "telemetry" / "steps.jsonl").read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["iteration"] == 1
+    assert rows[0]["mfu_percent"] == pytest.approx(100.0)
+    assert rows[0]["physical_tokens_per_second"] == 50
+    assert rows[0]["phase_forward_backward_seconds"] >= 0
+    assert "phase_forward_backward_fraction" in rows[0]
+    logs = [call for call in fake.calls if call[0] == "log"]
+    assert len(logs) == 1 and logs[0][2] == 1 and logs[0][1]["loss"] == 1.25
+    assert any(call[0] == "finish" for call in fake.calls)
+
+
+def test_nonzero_rank_does_not_write_or_upload(tmp_path, monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("QWEN_SFT_TELEMETRY", "1")
+    monkeypatch.setenv("SWANLAB_MODE", "online")
+    fake = _FakeSwanLab()
+    telemetry = TrainingTelemetry(tmp_path, {"world_size": 2}, rank=1, swanlab_module=fake)
+    assert telemetry.enabled
+    telemetry.begin_step()
+    with telemetry.track("forward_backward"):
+        pass
+    assert telemetry.end_step() == {}
+    telemetry.record_step(1, metrics_inputs={"loss": 1.0}, phase_seconds={})
+    telemetry.log_step(1, {"loss": 1.0, "elapsed_seconds": 1.0})
+    telemetry.close()
+    assert fake.calls == []
+    assert not (tmp_path / "telemetry").exists()
+
+
+def test_disabled_telemetry_is_a_noop(tmp_path, monkeypatch):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("QWEN_SFT_TELEMETRY", "0")
+    telemetry = TrainingTelemetry(tmp_path, {"world_size": 1}, rank=0)
+    assert not telemetry.enabled
+    telemetry.begin_step()
+    telemetry.record_step(1, metrics_inputs={"loss": 1.0})
+    telemetry.close()
+    assert not (tmp_path / "telemetry").exists()

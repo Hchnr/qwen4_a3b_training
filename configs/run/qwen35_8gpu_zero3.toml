@@ -1,0 +1,7 @@
+include = ["qwen35_8gpu.toml"]
+
+[parallel]
+megatron_fsdp = true
+
+[sft]
+pack_token_budget = 32768

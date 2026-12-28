@@ -110,6 +110,7 @@ def _run(args, settings, device, torch, dist):
 
     from qwen_sft.data.action58 import LoaderRuntime, build_action58_loader
     from qwen_sft.fsdp_model import load_fsdp_qwen4
+    from qwen_sft.telemetry import TrainingTelemetry, step_metrics
     from qwen_sft.train import _run_snapshot
 
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -123,6 +124,7 @@ def _run(args, settings, device, torch, dist):
         snapshot["backend"] = "torch_fsdp2"
         (args.out / "run_config.json").write_text(json.dumps(snapshot, indent=2) + "\n")
     dist.barrier()
+    telemetry_snapshot = json.loads((args.out / "run_config.json").read_text(encoding="utf-8"))
     torch.manual_seed(settings.data.seed)
     model = load_fsdp_qwen4(Path(settings.model.hf_path), device=device)
     model.train()
@@ -155,6 +157,7 @@ def _run(args, settings, device, torch, dist):
 
     vision_hook = model.model.visual.register_forward_pre_hook(count_vision)
     runtime = LoaderRuntime()
+    telemetry = TrainingTelemetry(args.out, telemetry_snapshot, rank=rank)
     try:
         loader = build_action58_loader(settings, runtime, dp_group=dist.group.WORLD)
         path = args.out / "trace" / f"dp_rank_{rank:05d}.jsonl"
@@ -164,52 +167,75 @@ def _run(args, settings, device, torch, dist):
             print(f"[before the start of training step] datetime: {_timestamp()}", flush=True)
         for step in range(1, train.train_iters + 1):
             start = time.perf_counter()
+            telemetry.begin_step()
             vision_forwards = 0
             lr = learning_rate(train, step - 1)
             for group in optimizer.param_groups:
                 group["lr"] = lr
             optimizer.zero_grad(set_to_none=True)
-            batches = [next(loader) for _ in range(ga)]
+            with telemetry.track("dataloader_next"):
+                batches = [next(loader) for _ in range(ga)]
             token_count = torch.tensor(sum(batch.lengths.answer for batch in batches), device=device)
             dist.all_reduce(token_count)
             if int(token_count) < 1:
                 raise RuntimeError("Expected supervised answer tokens on this update")
             local_losses = []
-            for index, batch in enumerate(batches):
-                model.set_requires_gradient_sync(index == ga - 1)
-                loss = _answer_loss(model, batch, device, torch)
-                local_losses.append(loss.detach())
-                (loss / token_count).backward()
+            with telemetry.track("forward_backward"):
+                for index, batch in enumerate(batches):
+                    model.set_requires_gradient_sync(index == ga - 1)
+                    loss = _answer_loss(model, batch, device, torch)
+                    local_losses.append(loss.detach())
+                    (loss / token_count).backward()
             local_losses = torch.stack(local_losses)
             total_loss = local_losses.sum()
             dist.all_reduce(total_loss)
             ce = float(total_loss / token_count)
-            grad_norm = _clip_sharded_gradients(parameters, train.clip_grad, torch, dist)
+            with telemetry.track("grad_clip"):
+                grad_norm = _clip_sharded_gradients(parameters, train.clip_grad, torch, dist)
             if not math.isfinite(ce) or vision_forwards != ga:
                 raise RuntimeError("Expected finite loss and one vision forward per microbatch")
-            optimizer.step()
+            with telemetry.track("optimizer_step"):
+                optimizer.step()
             observed = {}
-            for name, (parameter_name, parameter, previous) in probes.items():
-                current = _sample(parameter, torch)
-                delta = int(torch.count_nonzero(current != previous))
-                if name.startswith("frozen_") and delta:
-                    raise RuntimeError(f"Frozen parameter sample changed for {parameter_name}")
-                changed[name] += delta
-                probes[name] = (parameter_name, parameter, current)
-                observed[name] = {"name": parameter_name, "sampled_values": current.numel(), "changed_values": delta}
-            records = loader.commit_update(step)
-            with path.open("a", encoding="utf-8") as stream:
-                for record, loss_sum in zip(records, local_losses.cpu().tolist(), strict=True):
-                    trace = record.to_record()
-                    trace.update(iteration=step, optimizer_step=step, lr=lr, loss=ce, grad_norm=grad_norm,
-                                 vision_forwards=vision_forwards, parameter_probes=observed,
-                                 local_loss_sum=loss_sum, local_loss_tokens=trace["supervised_tokens"],
-                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
-                                 cuda_peak_reserved=torch.cuda.max_memory_reserved())
-                    stream.write(json.dumps(trace, allow_nan=False) + "\n")
+            with telemetry.track("parameter_probe"):
+                for name, (parameter_name, parameter, previous) in probes.items():
+                    current = _sample(parameter, torch)
+                    delta = int(torch.count_nonzero(current != previous))
+                    if name.startswith("frozen_") and delta:
+                        raise RuntimeError(f"Frozen parameter sample changed for {parameter_name}")
+                    changed[name] += delta
+                    probes[name] = (parameter_name, parameter, current)
+                    observed[name] = {"name": parameter_name, "sampled_values": current.numel(), "changed_values": delta}
+            with telemetry.track("commit_update"):
+                records = loader.commit_update(step)
+            with telemetry.track("trace_write"):
+                with path.open("a", encoding="utf-8") as stream:
+                    for record, loss_sum in zip(records, local_losses.cpu().tolist(), strict=True):
+                        trace = record.to_record()
+                        trace.update(iteration=step, optimizer_step=step, lr=lr, loss=ce, grad_norm=grad_norm,
+                                     vision_forwards=vision_forwards, parameter_probes=observed,
+                                     local_loss_sum=loss_sum, local_loss_tokens=trace["supervised_tokens"],
+                                     cuda_peak_allocated=torch.cuda.max_memory_allocated(),
+                                     cuda_peak_reserved=torch.cuda.max_memory_reserved())
+                        stream.write(json.dumps(trace, allow_nan=False) + "\n")
             torch.cuda.synchronize()
             elapsed = torch.tensor(1000 * (time.perf_counter() - start), device=device)
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+            phases = telemetry.end_step()
+            if telemetry.enabled:
+                physical = torch.tensor(sum(batch.lengths.physical for batch in batches), device=device)
+                dist.all_reduce(physical)
+                physical = float(physical)
+            if rank == 0 and telemetry.enabled:
+                metrics = step_metrics(
+                    loss=ce, grad_norm=grad_norm, learning_rate=lr, elapsed_seconds=float(elapsed) / 1000,
+                    physical_tokens=physical, nonpadding_tokens=physical,
+                    supervised_tokens=float(token_count), world_size=world,
+                    memory_allocated=torch.cuda.max_memory_allocated() / 1024**3,
+                    memory_reserved=torch.cuda.max_memory_reserved() / 1024**3,
+                    consumed_samples=step * train.global_batch_size,
+                )
+                telemetry.log_step(step, metrics, phase_seconds=phases)
             if rank == 0:
                 print(f"[{_timestamp()}] iteration {step:>8}/{train.train_iters:>8} | "
                       f"consumed samples: {step * train.global_batch_size:>12} | "
@@ -229,6 +255,7 @@ def _run(args, settings, device, torch, dist):
         if rank == 0:
             print(f"[after training is done] datetime: {_timestamp()}", flush=True)
     finally:
+        telemetry.close()
         vision_hook.remove()
         runtime.close()
 

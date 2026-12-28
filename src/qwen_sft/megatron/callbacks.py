@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -108,7 +109,9 @@ class _EngramRowsProbe:
 
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
-                 router_metrics_interval: int = 0, text_only: bool = False):
+                 router_metrics_interval: int = 0, text_only: bool = False, telemetry=None):
+        self.telemetry = telemetry
+        self._telemetry_step_started = None
         self.text_only = text_only
         self.runtime = runtime
         self.out = out
@@ -289,6 +292,9 @@ class ActionTrainCallback(Callback):
 
     def on_train_step_start(self, context):
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
+        if self.telemetry is not None and self.telemetry.enabled:
+            self.telemetry.begin_step()
+            self._telemetry_step_started = time.perf_counter()
         self.vision_forwards = 0
         if self._engram is not None:
             self._engram.reset()
@@ -351,6 +357,7 @@ class ActionTrainCallback(Callback):
         self._observe_routers = False
         self._router_counts.clear()
         records = loader.commit_update(iteration)
+        telemetry_rows = []
         with self.trace.open("a") as stream:
             for record, report in zip(records, local_loss, strict=True):
                 metadata = record.to_record()
@@ -360,10 +367,62 @@ class ActionTrainCallback(Callback):
                                 vision_forwards=self.vision_forwards, parameter_probes=observations,
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
                                 cuda_peak_reserved=torch.cuda.max_memory_reserved())
+                if self.telemetry is not None and self.telemetry.enabled:
+                    telemetry_rows.append(metadata)
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
         if router_record is not None:
             with self.router_trace.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(router_record, allow_nan=False) + "\n")
+        if self.telemetry is not None and self.telemetry.enabled:
+            self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows)
+
+    def _record_telemetry(self, loader, iteration, loss, grad_norm, rows):
+        telemetry = self.telemetry
+        local_flops = telemetry.local_flops(rows)
+        physical = sum(row.get("physical_sequence_length", row["sequence_length"]) for row in rows)
+        nonpadding = sum(row["sequence_length"] for row in rows)
+        supervised = sum(row["supervised_tokens"] for row in rows)
+        questions = sum(row.get("num_questions", 1) for row in rows)
+        try:
+            world = dist.get_world_size()
+        except Exception:
+            world = 1
+        replica = max(1, world // max(1, loader.dp_size))
+        flops, physical, nonpadding, supervised, questions = telemetry.reduce_stats(
+            [local_flops, physical, nonpadding, supervised, questions], replica
+        )
+        phases = telemetry.end_step()
+        elapsed = (time.perf_counter() - self._telemetry_step_started
+                   if self._telemetry_step_started is not None else 0.0)
+        self._telemetry_step_started = None
+        memory_allocated = memory_reserved = None
+        if torch.cuda.is_available():
+            memory_allocated = torch.cuda.max_memory_allocated() / 1024**3
+            memory_reserved = torch.cuda.max_memory_reserved() / 1024**3
+        train = telemetry.snapshot.get("settings", {}).get("train", {})
+        global_batch_size = train.get("global_batch_size")
+        consumed_samples = (iteration * global_batch_size
+                            if isinstance(global_batch_size, int) and not isinstance(global_batch_size, bool)
+                            else None)
+        telemetry.record_step(iteration, metrics_inputs={
+            "loss": loss,
+            "grad_norm": grad_norm,
+            "learning_rate": self.learning_rate,
+            "elapsed_seconds": elapsed,
+            "physical_tokens": physical,
+            "nonpadding_tokens": nonpadding,
+            "supervised_tokens": supervised,
+            "useful_flops": flops,
+            "world_size": telemetry.world_size,
+            "memory_allocated": memory_allocated,
+            "memory_reserved": memory_reserved,
+            "questions": questions,
+            "consumed_samples": consumed_samples,
+        }, phase_seconds=phases)
+
+    def on_log(self, context):
+        if self.telemetry is not None:
+            self.telemetry.flush_step(context.elapsed_time_per_iteration)
 
     def on_checkpoint_saved(self, context):
         loader = self.runtime.loader
@@ -390,3 +449,8 @@ class ActionTrainCallback(Callback):
         for hook in self._router_hooks:
             hook.remove()
         self._router_hooks.clear()
+        if self.telemetry is not None:
+            try:
+                self.telemetry.flush_step()
+            except ValueError:
+                pass

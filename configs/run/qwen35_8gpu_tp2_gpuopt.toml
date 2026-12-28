@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_tp2.toml"]
+
+[train]
+optimizer_cpu_offload = false
