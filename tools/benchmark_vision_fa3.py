@@ -138,14 +138,16 @@ def bench(qkv, calls, dy, repetitions):
     # No synchronization, tensor factory, gradient zeroing, layout conversion, or parity check
     # is inserted between events. Autograd returns dQ/dK/dV instead of accumulating .grad.
     samples = defaultdict(list)
-    pairs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(4 * repetitions)]
+    names = tuple(calls)
+    pairs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+             for _ in range(2 * len(names) * repetitions)]
     for start, end in pairs:
         start.record()
         end.record()
     torch.cuda.synchronize()
     events = iter(pairs)
     for index in range(repetitions):
-        order = ("cudnn", "fa3") if index % 2 == 0 else ("fa3", "cudnn")
+        order = names if index % 2 == 0 else reversed(names)
         for name in order:
             for backward in (False, True):
                 start, end = next(events)
