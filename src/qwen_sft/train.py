@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 from contextlib import nullcontext
-from dataclasses import asdict
 from functools import partial
 from importlib import metadata
 from math import lcm
@@ -55,7 +54,7 @@ def _run_snapshot(settings, world_size: int) -> dict:
         packages["cut-cross-entropy"] = cce_version
     # Normalize TOML lists and tuples before comparing with the saved JSON snapshot.
     return {
-        "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
+        "settings": json.loads(json.dumps(settings.snapshot_dict())), "config_sha256": settings.fingerprint,
         "world_size": world_size,
         **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
         "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
@@ -169,6 +168,7 @@ def main() -> None:
 
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_dense,
+                recompile_limit=settings.train.dynamo_recompile_limit,
                 torch_fsdp2=parallel.torch_fsdp2,
                 qwen35_bf16=(
                     settings.model.is_qwen35 and settings.train.precision == "bf16" and settings.train.fp8 is None

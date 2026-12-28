@@ -115,6 +115,7 @@ class TrainingSettings:
     compile: bool = False
     compile_vision: bool = False
     compile_static: bool = False
+    dynamo_recompile_limit: int | None = None
     compile_vlm: bool = False
     compile_vision_units: bool = False
     compile_hyper_connections: bool = False
@@ -179,6 +180,13 @@ class TrainingSettings:
     torch_fsdp2_vision_units: bool = True
     torch_fsdp2_engram_count_prefetch: bool = False
 
+    def to_cfg_dict(self) -> dict:
+        """Serialize the native Megatron config, omitting unset launch tuning."""
+        from megatron.training.config.utils import serialize_dataclass
+
+        omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        return serialize_dataclass(self, skip_fields=omit)
+
 
 @dataclass(frozen=True)
 class RunSettings:
@@ -188,9 +196,15 @@ class RunSettings:
     parallel: ParallelSettings
     train: TrainingSettings
 
+    def snapshot_dict(self) -> dict:
+        settings = asdict(self)
+        if self.train.dynamo_recompile_limit is None:
+            del settings["train"]["dynamo_recompile_limit"]
+        return settings
+
     @property
     def fingerprint(self) -> str:
-        settings = asdict(self)
+        settings = self.snapshot_dict()
         # Transport does not change the samples, cursor, or loss seen by the model.
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
@@ -609,6 +623,12 @@ class RunSettings:
             raise ValueError("compile_vlm requires Qwen3.5 BF16 FSDP2 with static vision compilation")
         if type(train.compile_static) is not bool or train.compile_static and not (train.compile and sft.fixed_length_padding):
             raise ValueError("compile_static requires compile and fixed-length padding")
+        limit = train.dynamo_recompile_limit
+        if limit is not None and (
+            type(limit) is not int or limit < 1 or not model.is_qwen35 or train.fp8 is not None
+            or not parallel.torch_fsdp2 or not train.compile_static
+        ):
+            raise ValueError("dynamo_recompile_limit requires a positive integer and static Qwen3.5 BF16 FSDP2")
         if type(train.compile_vision_units) is not bool or train.compile_vision_units and not (
             train.compile_static and train.compile_vision and model.is_qwen35
         ):
