@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_fsdp2_c.toml"]
+
+[train]
+gdn_norm_fusion = true
+fused_residual_rmsnorm = true

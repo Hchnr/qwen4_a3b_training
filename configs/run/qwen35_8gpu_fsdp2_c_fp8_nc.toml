@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_fsdp2_c_fp8.toml"]
+
+[train]
+compile = false

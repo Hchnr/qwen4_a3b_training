@@ -1,0 +1,6 @@
+include = ["qwen35_8gpu_fsdp2_c_b32k_gb16_fuse_fp8_tw.toml"]
+
+[train]
+train_iters = 3
+warmup_iters = 1
+save_interval = 100

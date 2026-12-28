@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_fsdp2_c.toml"]
+
+[train]
+torch_fsdp2_forward_reshard_size = 4

@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_tp4_gpuopt.toml"]
+
+[train]
+compile = true
+activation_recompute = false
