@@ -877,3 +877,15 @@ def test_vision_flash_attention_is_opt_in_for_native_qwen35_tower():
     assert cfg.fingerprint != base.fingerprint
     with pytest.raises(ValueError, match="vision_flash_attention"):
         replace(cfg, train=replace(cfg.train, vision_flash_attention=1)).validate()
+
+
+@pytest.mark.parametrize("budget,ga,mixers", [(8192, 8, 32), (10752, 6, 20), (13568, 5, 10)])
+def test_qwen35_spends_freed_activation_space_on_mixers(budget, ga, mixers):
+    stem = f"qwen35_bf16_{budget}_g{8 * ga}_swiglu_grid"
+    ctrl = load_run_settings(RUN_CONFIGS / (stem + ".toml"))
+    test = load_run_settings(RUN_CONFIGS / (stem + "_mixers.toml"))
+    assert test == replace(ctrl, train=replace(ctrl.train, decoder_retain_mixer_positions=tuple(range(64-2*mixers, 64, 2))))
+    assert test.train.decoder_retain_mlp_layers == 32 and test.train.recompute_retained_swiglu
+    assert test.sft.sequence_length == budget and test.sft.fixed_length_padding
+    assert test.train.fp8 is None and test.train.precision == "bf16" and not test.train.optimizer_cpu_offload
+    assert test.gradient_accumulation(8) == ga
