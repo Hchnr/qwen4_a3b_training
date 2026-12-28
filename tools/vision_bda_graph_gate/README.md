@@ -57,3 +57,35 @@ delta error; full-weight, gradient and delta results must all be reported.
 On a delta failure the log records aggregate disagreement counts and norms,
 not raw tensor contents. Repeat with separate seeds to measure variability;
 do not interpret a single control as proof of candidate correctness.
+
+## Three-lane FSDP2 / GA4 / FP32 Adam diagnostics
+
+`fsdp_adam_metrics.py` is a diagnostic, not a PASS gate. After coordinating
+exclusive GPU use, for example with two local ranks and a fresh output path:
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+"$py" -m torch.distributed.run --standalone --nproc-per-node=2 \
+  tools/vision_bda_graph_gate/fsdp_adam_metrics.py \
+  --config "$repo/configs/run/qwen35_bf16_16128_g32_flashqla_core21_compact_lrope_visionstack_bdagraph_validate24.toml" \
+  --checkpoint "$b/init-recovered/iter_0000000" --world-size 2 --updates 3 \
+  --output /path/to/new/unique-diagnostic-output
+```
+
+Two independently constructed uncaptured models and a captured candidate get
+the same BF16 checkpoint parameters, synthetic input activations and upstream
+gradients. Three real vision blocks use the authentic THD frame layouts, FSDP2
+decoder ownership, four-microbatch resident accumulation and TE FusedAdam
+FP32 master remainders and FP32 moments. Each rank writes JSONL records with
+both trial-vs-baseline comparisons: all inputs, outputs, input and parameter
+gradients, clipped FP32 shards, and every FP32 master/moment and BF16 weight
+after each update. Records contain max absolute error, relative L2, reference
+and error norms, and nonfinite counts. A zero reference norm yields null
+relative L2 if the error is nonzero. BF16 update deltas are never a stopping
+criterion. A `complete_metrics_only` record is not a correctness decision:
+replay counts and all per-rank metrics require independent review.
+
+The test uses synthetic activations rather than end-to-end VLM data, and 2-rank
+FSDP is only a preliminary run: neither establishes 8-rank equivalence nor
+proves training correctness. The CPU/Gloo integration test verifies only the
+instrumentation's FSDP gradient stages, not CUDA graphs or GPU Adam.
