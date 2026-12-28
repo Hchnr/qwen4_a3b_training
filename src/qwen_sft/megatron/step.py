@@ -4,6 +4,8 @@ from functools import partial
 
 import torch
 
+from .loss_validation import capture_masked_loss_validation
+
 
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
@@ -74,7 +76,8 @@ def action_vl_forward_step(
         def scalar_loss(value):
             # Keep native NaN/spike handling, token counts and reported sums.
             # Megatron applies its original global normalization after backward.
-            _, count, metrics = masked_next_token_loss(loss_mask, rows)
+            with capture_masked_loss_validation():
+                _, count, metrics = masked_next_token_loss(loss_mask, rows)
             if loss_reports is not None:
                 loss_reports.append(metrics["lm loss"])
             return value, count, metrics

@@ -138,6 +138,20 @@ def test_dp_vocabulary_head_uses_the_same_fixed_pack_recipe():
             replace(trial, train=replace(trial.train, **conflict)).validate()
 
 
+def test_deferred_loss_keeps_the_measured_qwen35_recipe():
+    stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"{stem}_deferred_loss.toml")
+    assert trial == replace(base, train=replace(base.train, defer_masked_loss_validation=True))
+    assert base.snapshot_dict()["train"]["defer_masked_loss_validation"] is False
+    assert trial.snapshot_dict()["train"]["defer_masked_loss_validation"] is True
+    assert base.fingerprint != trial.fingerprint
+    for conflict in ({"defer_masked_loss_validation": 1},
+                     {"masked_head_chunk_rows": 0, "skip_masked_head_backward_unshard": False}):
+        with pytest.raises(ValueError, match="defer_masked_loss_validation"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
 def test_masked_action58_head_matches_baseline_recipe_and_keeps_full_rows():
     base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
     trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_masked_head4096.toml")
@@ -249,7 +263,9 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["fused_hc_grad"]
     for key in (
-        "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows", "dp_vocabulary_head", "skip_masked_head_backward_unshard", "fused_vision_absolute_rope", "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
+        "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows", "dp_vocabulary_head",
+        "defer_masked_loss_validation", "skip_masked_head_backward_unshard", "fused_vision_absolute_rope",
+        "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
         "compile_vision", "compile_static", "compile_vlm", "compile_vision_units", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
     ):
         del legacy_params["train"][key]

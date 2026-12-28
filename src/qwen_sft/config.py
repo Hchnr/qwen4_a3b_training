@@ -146,6 +146,7 @@ class TrainingSettings:
     head_ce_chunk_rows: int = 0
     masked_head_chunk_rows: int = 0
     dp_vocabulary_head: bool = False
+    defer_masked_loss_validation: bool = False
     skip_masked_head_backward_unshard: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
@@ -335,6 +336,8 @@ class RunSettings:
             del settings["train"]["skip_masked_head_backward_unshard"]
         if not self.train.dp_vocabulary_head:
             del settings["train"]["dp_vocabulary_head"]
+        if not self.train.defer_masked_loss_validation:
+            del settings["train"]["defer_masked_loss_validation"]
         if not self.train.masked_head_chunk_rows:
             del settings["train"]["masked_head_chunk_rows"]
         if not self.train.head_ce_chunk_rows:
@@ -682,6 +685,10 @@ class RunSettings:
             raise ValueError("skip_masked_head_backward_unshard requires the Action58 masked head")
         if type(train.masked_head_chunk_rows) is not int or train.masked_head_chunk_rows < 0:
             raise ValueError("masked_head_chunk_rows must be a nonnegative integer")
+        if type(train.defer_masked_loss_validation) is not bool or (
+            train.defer_masked_loss_validation and not train.masked_head_chunk_rows
+        ):
+            raise ValueError("defer_masked_loss_validation requires the Action58 masked head")
         if type(train.dp_vocabulary_head) is not bool or train.dp_vocabulary_head and (
             not train.masked_head_chunk_rows or data.mode != "fixed" or not sft.fixed_length_padding
             or train.skip_masked_head_backward_unshard or train.torch_fsdp2_accumulate_output_layer

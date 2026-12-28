@@ -75,6 +75,11 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         _trainable_engram_sharding() if cpu_owners and not (settings.model.is_dense or host_engram) else nullcontext()
     )
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
+    loss_validation = None
+    if settings.train.defer_masked_loss_validation:
+        from .loss_validation import MaskedLossValidation
+
+        loss_validation = MaskedLossValidation()
     with ExitStack() as stack:
         if config.checkpoint.load:
             stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
@@ -122,7 +127,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
 
             stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
-        pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+        pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks,
+                 tensor_metric_observer=loss_validation)
 
 
 @contextmanager
