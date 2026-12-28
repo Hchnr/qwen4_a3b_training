@@ -38,6 +38,10 @@ def _local(t):
     return t.to_local() if hasattr(t, "to_local") else t
 
 
+def _stage(message):
+    print(f"ATTN_REAL_GA4_STAGE rank={os.environ.get('RANK', '?')} {message}", flush=True)
+
+
 def _same(a, b, name):
     a, b = _local(a), _local(b)
     assert a.dtype == b.dtype and a.shape == b.shape, name
@@ -94,15 +98,18 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
     dist.init_process_group("nccl")
     try:
         rank = dist.get_rank()
+        _stage("process group initialized")
         trace = Path(os.environ.get("QWEN35_ATTN_TRACE_DIR", _TRACE))
         layouts = execution_segments(trace, execution_rank=rank, iterations=(5, 6, 7))
         assert len(layouts) == 12 and all(sum(p) == 16128 and len(p) > 1 for p, _ in layouts)
+        _stage("trace layouts validated")
         groups = [dist.new_group([i]) for i in range(2)]
         mesh = init_device_mesh("cuda", (2,))
         names = ("baseline_a", "baseline_b", "selective")
         layers, params, wrappers = {}, {}, {}
         opt_cfg = OptimizerConfig(bf16=True, params_dtype=torch.bfloat16, use_distributed_optimizer=False)
         for name in names:
+            _stage(f"build {name} begin")
             model, cfg, pg = build_spec(tmp_path, "cuda", recipe=RECIPE, model_group=groups[rank])
             # The gated kernel dispatch is the same one as the current recipe.
             cfg._qwen35_language_absolute_rope = True
@@ -125,15 +132,19 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                 attn.supports_two_stage_attention = _atomic_mixer
                 configure_projection_norm_replay(attn.linear_qkv)
             fully_shard(layer, mesh=mesh, reshard_after_forward=True)
+            _stage(f"build {name} sharded")
             layers[name], params[name] = layer, dict(layer.named_parameters())
             with _torch_fsdp2_adam_storage(bf16_moments=False, master_remainders=True):
                 adam = optimizer.Adam(layer.parameters(), lr=1e-5, betas=(0.9, 0.95), eps=1e-8,
                                       weight_decay=0.1, adam_w_mode=True)
                 wrappers[name] = optimizer.Float16OptimizerWithFloat16Params(adam, opt_cfg, None, None)
+            _stage(f"build {name} optimizer ready")
         for name in names[1:]:
+            _stage(f"initial compare {name} begin")
             assert params[name].keys() == params["baseline_a"].keys()
             for key in params[name]:
                 _same(params[name][key], params["baseline_a"][key], f"initial {name} {key}")
+            _stage(f"initial compare {name} done")
 
         with ExitStack() as stack:
             stack.enter_context(ffn_norm_replay())
@@ -142,6 +153,7 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                 for wrapper in wrappers.values():
                     wrapper.zero_grad()
                 for micro in range(4):
+                    _stage(f"step={step + 1} micro={micro + 1} begin")
                     physical, logical = layouts[step * 4 + micro]
                     packed = _packed(physical, logical, device)
                     isolate = micro == 0
@@ -149,6 +161,7 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                                              micro=micro, isolate=isolate)
                     outputs, input_grads = {}, {}
                     for name in names:
+                        _stage(f"step={step + 1} micro={micro + 1} {name} forward begin")
                         layer = layers[name]
                         x = seed.detach().clone().requires_grad_()
 
@@ -159,7 +172,9 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                         y = call(x) if name == "selective" else checkpoint(
                             call, False, x, tp_group=groups[rank]
                         )
+                        _stage(f"step={step + 1} micro={micro + 1} {name} backward begin")
                         y.backward(dy)
+                        _stage(f"step={step + 1} micro={micro + 1} {name} backward done")
                         assert x.grad is not None
                         if isolate:
                             start, end = physical[0], physical[0] + physical[1]
@@ -168,21 +183,25 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                             assert torch.count_nonzero(x.grad[start:end])
                         outputs[name], input_grads[name] = y.detach(), x.grad.detach()
                     for name in names[1:]:
+                        _stage(f"step={step + 1} micro={micro + 1} compare {name} begin")
                         _same(outputs[name], outputs["baseline_a"], f"output step={step} micro={micro} {name}")
                         _same(input_grads[name], input_grads["baseline_a"], f"dx step={step} micro={micro} {name}")
                         for key in params[name]:
                             assert params[name][key].grad is not None and params["baseline_a"][key].grad is not None, key
                             _same(params[name][key].grad, params["baseline_a"][key].grad,
                                   f"gradient step={step} micro={micro} {name} {key}")
+                        _stage(f"step={step + 1} micro={micro + 1} compare {name} done")
                     del outputs, input_grads, seed, dy, rope
                 for wrapper in wrappers.values():
                     assert not wrapper.prepare_grads()
+                _stage(f"step={step + 1} Adam prepare done")
                 for name in names[1:]:
                     for key in params[name]:
                         _same(params[name][key].decoupled_grad, params["baseline_a"][key].decoupled_grad,
                               f"fp32 prepared grad step={step} {name} {key}")
                 for wrapper in wrappers.values():
                     assert wrapper.step_with_ready_grads()
+                _stage(f"step={step + 1} Adam step done")
                 for name in names[1:]:
                     for key in params[name]:
                         _same(params[name][key], params["baseline_a"][key], f"bf16 weight {step} {name} {key}")
