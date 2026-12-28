@@ -232,7 +232,16 @@ def main() -> None:
                 from qwen_sft.megatron.telemetry import megatron_phase_timing
 
                 phase_timing = megatron_phase_timing(telemetry.phase)
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle, phase_timing:
+            grouped_replay = nullcontext()
+            if (settings.model.is_qwen35 and settings.train.decoder_recompute_layers is not None
+                    and settings.train.decoder_recompute_group_size is not None):
+                from qwen_sft.megatron.recompute import qwen35_grouped_replay
+
+                grouped_replay = qwen35_grouped_replay()
+            with (
+                compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
+                gdn, state, handle, phase_timing, grouped_replay,
+            ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
             telemetry.close()

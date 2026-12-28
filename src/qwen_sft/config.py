@@ -559,11 +559,14 @@ class RunSettings:
                 )
         group_size = train.decoder_recompute_group_size
         if group_size is not None and (
-            type(group_size) is not int or not 1 <= group_size <= 40 or not train.activation_recompute
-            or model.is_dense or layers is not None
+            type(group_size) is not int or not 1 <= group_size <= (64 if model.is_qwen35 else 40)
+            or not train.activation_recompute or model.is_qwen38
+            or (layers is not None and (not model.is_qwen35 or layers < group_size))
+            or (model.is_qwen35 and train.fp8 is not None)
         ):
             raise ValueError(
-                "decoder_recompute_group_size requires full Qwen4 decoder recomputation and 1 to 40 layers per group"
+                "decoder_recompute_group_size requires full Qwen4 decoder recomputation with groups of 1 to 40, "
+                "or BF16 Qwen3.5 decoder recomputation with groups fitting the replay prefix (up to 64 positions)"
             )
         if parallel.megatron_fsdp:
             if parallel.megatron_fsdp_version == 1:

@@ -1,6 +1,9 @@
 """Enable the pinned Megatron stacks' activation checkpointing for Qwen4 VL."""
 
 from copy import copy
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_size=None):
@@ -32,3 +35,45 @@ def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_si
     elif decoder_group_size is not None:
         language.config.recompute_num_layers = decoder_group_size
     return models
+
+
+def configure_qwen35_replay_prefix(models, *, count):
+    """Partition only the native replay loop, never the registered FSDP modules."""
+    model, = models
+    decoder = model.language_model.decoder
+    layers = tuple(decoder.layers)
+    if len(layers) != 64 or decoder.num_layers_per_pipeline_rank != len(layers):
+        raise ValueError("Grouped Qwen3.5 replay expects one complete 64-position Hybrid decoder")
+
+    # Both views point at the original layer objects. Their FSDP hooks, absolute
+    # layer numbers, initialized parameters and checkpoint names are unchanged.
+    tail_config = copy(decoder.config)
+    tail_config.recompute_method = "block"
+    tail_config.recompute_num_layers = 0
+    decoder._qwen35_replay_segments = tuple(
+        SimpleNamespace(config=config, layers=segment, num_layers_per_pipeline_rank=len(segment),
+                        pg_collection=decoder.pg_collection)
+        for config, segment in ((decoder.config, layers[:count]), (tail_config, layers[count:]))
+    )
+    return models
+
+
+def _forward_replay_segments(native_forward, decoder, *, hidden_states, **kwargs):
+    segments = getattr(decoder, "_qwen35_replay_segments", None)
+    if segments is None:
+        return native_forward(decoder, hidden_states=hidden_states, **kwargs)
+    # The pinned Qwen3.5 SFT decoder has no cross-attention or feature extraction.
+    if kwargs.get("context") is not None or kwargs.get("extract_layer_indices"):
+        raise ValueError("Grouped Qwen3.5 replay expects the language-only decoder boundary")
+    for segment in segments:
+        hidden_states = native_forward(segment, hidden_states=hidden_states, **kwargs)
+    return hidden_states
+
+
+def qwen35_grouped_replay():
+    """Keep the upstream layer runner and RNG checkpoint logic for both ranges."""
+    from megatron.core.models.hybrid import hybrid_block
+
+    return patch.object(
+        hybrid_block, "checkpointed_forward", partial(_forward_replay_segments, hybrid_block.checkpointed_forward),
+    )
