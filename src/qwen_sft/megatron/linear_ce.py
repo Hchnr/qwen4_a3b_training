@@ -17,9 +17,11 @@ def _linear_ce(head, hidden_states, labels):
     )
 
 
-def _head_forward(head, native, kernel, hidden_states, *args, ce_labels=None, **kwargs):
+def _head_forward(head, native, kernel, hidden_states, *args, ce_labels=None, ce_mask=None, **kwargs):
     if ce_labels is None:
         return native(hidden_states, *args, **kwargs)
+    if ce_mask is not None:
+        return kernel(head, hidden_states, ce_labels, mask=ce_mask)
     return kernel(head, hidden_states, ce_labels)
 
 
@@ -29,16 +31,27 @@ def _project_and_compute_loss(*, output_layer, hidden_states, labels, **_):
     return output_layer(hidden_states, ce_labels=labels)
 
 
-def _language_forward(native, *args, **kwargs):
+def _project_masked_sum(*, output_layer, hidden_states, labels, context, **_):
+    return output_layer(hidden_states, ce_labels=labels, ce_mask=context)
+
+
+def _language_forward(native, *args, action58_masked=False, **kwargs):
     if (kwargs.get("labels") is not None and kwargs.get("inference_context") is None
             and kwargs.get("inference_params") is None):
         if kwargs.get("output_processor") is not None:
             raise ValueError("Linear cross entropy cannot replace another output processor")
-        kwargs["output_processor"] = _project_and_compute_loss
+        if action58_masked:
+            mask = getattr(kwargs.get("packed_seq_params"), "action58_head_loss_mask", None)
+            if mask is None or kwargs.get("output_processor_context") is not None:
+                raise ValueError("Masked head requires the Action58 batch loss mask")
+            kwargs["output_processor"] = _project_masked_sum
+            kwargs["output_processor_context"] = mask
+        else:
+            kwargs["output_processor"] = _project_and_compute_loss
     return native(*args, **kwargs)
 
 
-def _enable_linear_ce(models, kernel):
+def _enable_linear_ce(models, kernel, *, action58_masked=False):
     """Set up the hybrid decoder's labeled output path before FSDP2 wrapping."""
     model, = models
     language = model.language_model
@@ -47,7 +60,7 @@ def _enable_linear_ce(models, kernel):
             or head.bias is not None or head.weight is None):
         raise ValueError("Linear cross entropy requires an untied, unscaled, bias-free head without MTP")
     head.forward = partial(_head_forward, head, head.forward, kernel)
-    language.forward = partial(_language_forward, language.forward)
+    language.forward = partial(_language_forward, language.forward, action58_masked=action58_masked)
     return models
 
 
@@ -59,3 +72,9 @@ def enable_chunked_head(models, *, chunk_rows):
     from .chunked_head import project_chunked
 
     return _enable_linear_ce(models, partial(project_chunked, chunk_rows=chunk_rows))
+
+
+def enable_masked_head(models, *, chunk_rows):
+    from .masked_head import project_masked
+
+    return _enable_linear_ce(models, partial(project_masked, chunk_rows=chunk_rows), action58_masked=True)
