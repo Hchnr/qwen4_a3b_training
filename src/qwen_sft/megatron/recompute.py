@@ -46,8 +46,9 @@ def configure_qwen35_replay_segments(
     model, = models
     decoder = model.language_model.decoder
     layers = tuple(decoder.layers)
-    if len(layers) != 64 or decoder.num_layers_per_pipeline_rank != len(layers):
-        raise ValueError("Grouped Qwen3.5 replay expects one complete 64-position Hybrid decoder")
+    num_positions = len(layers)
+    if num_positions not in (64, 128) or decoder.num_layers_per_pipeline_rank != num_positions:
+        raise ValueError("Grouped dense Qwen replay expects one complete 64- or 128-position Hybrid decoder")
 
     # Segment views point at the original layer objects. Their FSDP hooks, absolute
     # layer numbers, initialized parameters and checkpoint names are unchanged.
@@ -57,8 +58,8 @@ def configure_qwen35_replay_segments(
         from megatron.core.ssm.mlp_layer import MLPLayer
 
         positions = [i for i, layer in enumerate(layers) if isinstance(layer, MLPLayer)]
-        if positions != list(range(1, 64, 2)):
-            raise ValueError(f"Unexpected Qwen3.5 MLPLayer positions: {positions}")
+        if positions != list(range(1, num_positions, 2)):
+            raise ValueError(f"Unexpected dense Qwen MLPLayer positions: {positions}")
         selected_ffns = set(retain_positions or (positions[-retain_mlps:] if retain_mlps else ()))
         if (retain_mlps and retain_positions) or not selected_ffns.issubset(positions):
             raise ValueError("Only explicit Qwen3.5 MLPLayer positions can be retained")
@@ -67,18 +68,18 @@ def configure_qwen35_replay_segments(
             from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
 
             keep_mixers = set(retain_mixers)
-            if not keep_mixers.issubset(range(0, 64, 2)):
-                raise ValueError("Only even Qwen3.5 Hybrid positions are mixers")
+            if not keep_mixers.issubset(range(0, num_positions, 2)):
+                raise ValueError("Only even dense Qwen Hybrid positions are mixers")
             # Keep one native checkpointed_forward call per mixer/FFN pair for
             # both 16K all-FFN trials. block/0 saves both; block/1 keeps only the FFN.
             direct = copy(tail_config)
             direct.recompute_num_layers = 0
             tail_config.recompute_num_layers = 1
             spans = []
-            for i in range(0, 64, 2):
+            for i in range(0, num_positions, 2):
                 expected = Qwen3VLSelfAttention if i % 8 == 6 else GatedDeltaNet
                 if not isinstance(getattr(layers[i], "self_attention", None), expected):
-                    raise ValueError(f"Expected {expected.__name__} at Qwen3.5 decoder position {i}")
+                    raise ValueError(f"Expected {expected.__name__} at dense Qwen decoder position {i}")
                 if i in keep_mixers and i + 1 not in selected_ffns:
                     # The native block policy replays a prefix. Split this pair
                     # to keep the mixer but replay its FFN.
@@ -126,7 +127,7 @@ def _forward_replay_segments(native_forward, decoder, *, hidden_states, **kwargs
         return native_forward(decoder, hidden_states=hidden_states, **kwargs)
     # The pinned Qwen3.5 SFT decoder has no cross-attention or feature extraction.
     if kwargs.get("context") is not None or kwargs.get("extract_layer_indices"):
-        raise ValueError("Grouped Qwen3.5 replay expects the language-only decoder boundary")
+        raise ValueError("Grouped dense Qwen replay expects the language-only decoder boundary")
     for segment in segments:
         hidden_states = native_forward(segment, hidden_states=hidden_states, **kwargs)
     return hidden_states
