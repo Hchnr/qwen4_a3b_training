@@ -163,6 +163,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
     del legacy_params["train"]["vision_layer_cudagraphs"]
+    del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
@@ -407,6 +408,17 @@ def test_qwen35_static_vision_balance_keeps_collectives_outside_compile():
         cfg = load_run_settings(RUN_CONFIGS / name)
         with pytest.raises(ValueError, match="vision_balance"):
             replace(cfg, train=replace(cfg.train, vision_balance=True)).validate()
+
+
+def test_qwen35_spill_all_gather_reuses_balanced_core18_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18_spill_ag.toml")
+    assert trial == replace(base, train=replace(base.train, vision_balance_spill_all_gather=True))
+    assert trial.train.vision_balance and trial.gradient_accumulation(8) == 4
+    assert "vision_balance_spill_all_gather" not in base.snapshot_dict()["train"]
+    for invalid in (replace(trial.train, vision_balance=False), replace(trial.train, vision_balance_spill_all_gather=1)):
+        with pytest.raises(ValueError, match="vision_balance_spill_all_gather"):
+            replace(trial, train=invalid).validate()
 
 
 def test_qwen35_host_vision_grid_changes_only_geometry_transport():

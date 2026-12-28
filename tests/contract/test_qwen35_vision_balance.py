@@ -1,5 +1,6 @@
 from copy import deepcopy
 from functools import partial
+from math import prod
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -132,3 +133,96 @@ def _rank_test(rank, size, rendezvous, compile_units):
 def test_gloo_reassigns_whole_images_and_returns_gradients_in_owner_order(tmp_path: Path, size, compile_units):
     uri = (tmp_path / "gloo-rendezvous").as_uri()
     mp.spawn(_rank_test, args=(size, uri, compile_units), nprocs=size)
+
+
+def _spill_rank_test(rank, size, uri):
+    dist.init_process_group("gloo", init_method=uri, rank=rank, world_size=size)
+    # Distinct from WORLD so an implicit default group also fails the contract.
+    group = dist.new_group(backend="gloo")
+    try:
+        if size == 2:
+            workloads = [[[1, 2, 4, 2, 1], [1]], [[1], [1, 2, 4, 2, 1]]]
+        else:
+            # Multiple overflowing senders, unequal outgoing sizes, and both
+            # lower- and higher-numbered receivers around each source's self rows.
+            workloads = [[[1, 3, 5, 2, 1], [1, 2, 3], [2], [1, 1], [4, 3, 1, 5, 1], [2], [2, 2], [1]]]
+        workloads.extend([[[1]] * size, [[]] + [[2]] * (size - 1)])
+        for case, workload in enumerate(workloads):
+            grids = [[[1, 2, 2 * n] for n in lengths] for lengths in workload]
+            native = SmallVision()
+            balanced = deepcopy(native)
+            local = grids[rank]
+            grid = copy_vision_grid(torch.tensor(local, dtype=torch.long).reshape(-1, 3), "cpu")
+            rows = sum(map(prod, local))
+            pixels = torch.arange(rows * 2, dtype=torch.float64).reshape(rows, 2) + rank * 100 + 1 if rows else None
+            assign = image_destinations(grids) if all(grids) else None
+            active = case < len(workloads) - 2
+            assert (assign is not None) == active
+            expected_grid = local
+            payloads = []
+            if active:
+                expected_grid = [shape for src, source in enumerate(grids)
+                                 for shape, dst in zip(source, assign[src], strict=True) if dst == rank]
+                sent = [0] * size
+                received = [0] * size
+                for src, (source, targets) in enumerate(zip(grids, assign, strict=True)):
+                    for shape, dst in zip(source, targets, strict=True):
+                        if src != dst:
+                            sent[src] += prod(shape)
+                            received[dst] += prod(shape)
+                assert 0 in sent and max(sent) > 0
+                if size == 8:
+                    assert len(set(sent)) >= 3 and len(set(received)) >= 3
+                payloads = [(max(sent), sent[rank], 2), (max(received) // 4, received[rank] // 4, 4),
+                            (max(sent) // 4, sent[rank] // 4, 4)]
+            expected, expected_deep = native(pixels, grid)
+            dy = torch.arange(expected.numel(), dtype=torch.float64).reshape_as(expected).flip([0, 1]) + rank + 1
+            daux = torch.arange(expected.shape[0], dtype=torch.float64).flip([0]).unsqueeze(1) * 5 - rank - 2
+            torch.autograd.backward((expected, expected_deep[0]), (dy, daux))
+
+            gather = dist.all_gather_into_tensor
+            object_gather = dist.all_gather_object
+            observed = []
+
+            def observe(output, payload, **kwargs):
+                assert kwargs["group"] is group and not torch.compiler.is_compiling()
+                capacity, valid, width = payloads[len(observed)]
+                assert payload.shape == (capacity, width) and output.shape == (size * capacity, width)
+                assert payload[valid:].count_nonzero() == 0
+                observed.append(valid)
+                return gather(output, payload, **kwargs)
+
+            with (patch.object(dist, "all_gather_into_tensor", observe),
+                  patch.object(dist, "all_gather_object", wraps=object_gather) as metadata,
+                  patch.object(dist, "all_to_all_single", side_effect=AssertionError("unexpected all-to-all"))):
+                actual, deep = balanced_vision_forward(balanced, group, group, 2, pixels, grid, spill_all_gather=True)
+                assert metadata.call_count == 1 and metadata.call_args.kwargs["group"] is group
+                assert len(observed) == (2 if active else 0)
+                assert balanced.grids == expected_grid
+                assert torch.equal(actual, expected) and len(deep) == 1 and torch.equal(deep[0], expected_deep[0])
+                torch.autograd.backward((actual, deep[0]), (dy, daux))
+                assert len(observed) == (3 if active else 0)
+            for a, b in zip(native.parameters(), balanced.parameters(), strict=True):
+                dist.all_reduce(a.grad, group=group)
+                dist.all_reduce(b.grad, group=group)
+                assert torch.equal(a.grad, b.grad) and a.grad.abs().max() > 0
+            if case == 0:
+                reference = SmallVision().bfloat16()
+                candidate = deepcopy(reference)
+                outputs = []
+                for encoder, spill in ((reference, False), (candidate, True)):
+                    y, aux = balanced_vision_forward(encoder, group, group, 2, pixels.bfloat16(), grid,
+                                                     spill_all_gather=spill)
+                    assert y.dtype == aux[0].dtype == torch.bfloat16
+                    torch.autograd.backward((y, aux[0]), (dy.bfloat16(), daux.bfloat16()))
+                    outputs.append((y, aux[0], *(weight.grad for weight in encoder.parameters())))
+                assert all(torch.equal(a, b) for a, b in zip(*outputs, strict=True))
+    finally:
+        dist.destroy_process_group(group)
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("size", [2, 8])
+def test_gloo_spill_all_gather_preserves_native_vision_and_gradients(tmp_path, size):
+    uri = (tmp_path / "spill-pg").as_uri()
+    mp.start_processes(_spill_rank_test, args=(size, uri), nprocs=size, start_method="fork")

@@ -134,6 +134,7 @@ class TrainingSettings:
     ddp_overlap_communication: bool = False
     te_fused_cross_entropy: bool = False
     vision_balance: bool = False
+    vision_balance_spill_all_gather: bool = False
     vision_flash_attention: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
@@ -202,6 +203,8 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        if not self.vision_balance_spill_all_gather:
+            omit |= {"vision_balance_spill_all_gather"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.vision_layer_cudagraphs:
@@ -227,6 +230,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if not self.train.vision_balance_spill_all_gather:
+            del settings["train"]["vision_balance_spill_all_gather"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
         if self.train.dynamo_recompile_limit is None:
@@ -464,6 +469,10 @@ class RunSettings:
             or model.text_only or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("vision_balance requires Qwen3.5 BF16 FSDP2 with an eager vision entry and TP=PP=CP=1")
+        if type(train.vision_balance_spill_all_gather) is not bool or (
+            train.vision_balance_spill_all_gather and not train.vision_balance
+        ):
+            raise ValueError("vision_balance_spill_all_gather requires vision_balance")
         if type(train.vision_flash_attention) is not bool or train.vision_flash_attention and (
             not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or train.fp8 is not None
             or train.compile_vlm or (train.compile_vision and not train.compile_vision_units)
