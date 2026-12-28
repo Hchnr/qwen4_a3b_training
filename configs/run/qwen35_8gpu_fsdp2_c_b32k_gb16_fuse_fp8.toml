@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_fsdp2_c_b32k_gb16_fuse.toml"]
+
+[train]
+fp8 = "e4m3"
+fp8_recipe = "blockwise"
