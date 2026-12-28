@@ -1,6 +1,7 @@
 """Checkpoint the packed GDN core between its two native BF16 projections."""
 
 from functools import partial
+import os
 
 import torch
 
@@ -27,9 +28,16 @@ def _core(projected, mixer, packed):
     # At CP=SP=1 the native method reads only the sequence/batch axes and device
     # of its first argument before calling in_proj. The adapters for packed
     # offsets, convolution, the native recurrence and gated norm live on the real mixer.
-    return GatedDeltaNet.forward_pre_attn_and_core_attn(
-        _ProjectedCore(mixer), projected, attention_mask=None, packed_seq_params=packed
-    )
+    if os.environ.get("QWEN35_EXPERIMENT_FLASHQLA_REPLAY_H") != "1":
+        return GatedDeltaNet.forward_pre_attn_and_core_attn(
+            _ProjectedCore(mixer), projected, attention_mask=None, packed_seq_params=packed
+        )
+    from .gdn_flashqla_replay_h import replay_core_scope
+
+    with replay_core_scope():
+        return GatedDeltaNet.forward_pre_attn_and_core_attn(
+            _ProjectedCore(mixer), projected, attention_mask=None, packed_seq_params=packed
+        )
 
 
 @torch.compiler.disable

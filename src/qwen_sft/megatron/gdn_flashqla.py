@@ -33,6 +33,11 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
 
         from flash_qla import chunk_gated_delta_rule
 
+        from .gdn_flashqla_replay_h import enabled_for_replay, replay_h_gdn
+
+        if enabled_for_replay():
+            return replay_h_gdn(q, k, v, g.float(), beta.float(), cu_seqlens)
+
         # Checkpoint forward can run under no_grad. Keep the kernel's training
         # policy connected to the module mode for both forward and replay.
         return chunk_gated_delta_rule(

@@ -256,12 +256,23 @@ def test_metadata_gate_uses_checked_host_offsets():
 
 @pytest.mark.skipif(os.environ.get("QWEN35_MIXED_GDN_FFN_CUDA_GATE") != "1",
                     reason="explicit two-H100 mixed-replay correctness gate")
-def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path):
+def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path, monkeypatch):
     from qwen_sft.megatron.compile import megatron_compiler_boundaries
     from qwen_sft.megatron.ffn_norm_replay import ffn_norm_replay
     from qwen_sft.megatron.gdn_conv import packed_gdn_cuda_convolution
     from qwen_sft.megatron.packed_gdn import _equal_with_identity
     from qwen_sft.megatron.recompute import qwen35_grouped_replay
+    from qwen_sft.megatron import gdn_flashqla_replay_h as replay_h
+
+    h_gate = os.environ.get("QWEN35_FLASHQLA_REPLAY_H_FSDP_GATE") == "1"
+    events = []
+    original_h = replay_h.replay_h_gdn
+    def record_h(*args, **kwargs):
+        events.append(1)
+        return original_h(*args, **kwargs)
+    if h_gate:
+        monkeypatch.setattr(replay_h, "replay_h_gdn", record_h)
+    offsets_list = OFFSETS + ((0, 15, 65, 128),) if h_gate else OFFSETS
 
     assert torch.__version__.startswith("2.12.0a0+0291f960b6"), torch.__version__
     assert os.environ.get("WORLD_SIZE") == "2", "Launch exactly two ranks with torchrun"
@@ -306,18 +317,23 @@ def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path):
             for step in range(3):
                 for model in models.values():
                     model.zero_grad(set_to_none=True)
-                for micro, offsets in enumerate(OFFSETS):
-                    generator = torch.Generator(device=device).manual_seed(6000 + rank * 100 + step * 3 + micro)
+                for micro, offsets in enumerate(offsets_list):
+                    generator = torch.Generator(device=device).manual_seed(6000 + rank * 100 + step * len(offsets_list) + micro)
                     seed = torch.randn((128, 1, 4096), generator=generator, device=device, dtype=torch.bfloat16)
                     upstream = torch.randn(seed.shape, generator=generator, device=device, dtype=torch.bfloat16)
                     metadata = _metadata(offsets, device)
                     outputs, input_grads, param_grads = {}, {}, {}
                     for name, model in models.items():
+                        if h_gate:
+                            monkeypatch.setenv("QWEN35_EXPERIMENT_FLASHQLA_REPLAY_H", "1" if name == "candidate" else "0")
+                        before_h = len(events)
                         before = {key: len(value) for key, value in replay_events.items()}
                         x = seed.detach().clone().requires_grad_(True)
                         y = model(x, metadata)
                         forward_end = {key: len(value) for key, value in replay_events.items()}
-                        (y.float().mul(upstream.float()).sum() / (3 * y.numel())).backward()
+                        (y.float().mul(upstream.float()).sum() / (len(offsets_list) * y.numel())).backward()
+                        if h_gate:
+                            assert len(events) - before_h == (2 if name == "candidate" else 0)
                         if name == "candidate":
                             for key in ("core0", "core60", "ffn1"):
                                 assert False in replay_events[key][before[key]:forward_end[key]], key
