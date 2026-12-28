@@ -15,7 +15,7 @@ struct Context {
   cublasLtMatrixLayout_t a{}, b{}, c{};
   cublasLtMatmulPreference_t pref{};
   std::vector<cublasLtMatmulHeuristicResult_t> algos;
-  size_t workspace{}; int64_t stats[8]{};
+  size_t workspace{}; int64_t stats[8]{}; bool diagnostic_only=false;
   ~Context() { if(pref) cublasLtMatmulPreferenceDestroy(pref); if(c) cublasLtMatrixLayoutDestroy(c);
     if(b) cublasLtMatrixLayoutDestroy(b); if(a) cublasLtMatrixLayoutDestroy(a);
     if(op) cublasLtMatmulDescDestroy(op); if(h) cublasLtDestroy(h); }
@@ -107,7 +107,7 @@ extern "C" void *lt_create(int64_t m,int64_t n,int64_t k,int64_t lrs,int64_t lcs
   error_msg[0]=0;
   int64_t layout[8]{};
   if(lt_layout(m,n,k,lrs,lcs,rrs,rcs,layout) || (output_fp32!=0 && output_fp32!=1) ||
-     (enumerate_ids!=0 && enumerate_ids!=1) || requested<1 || requested>512 || workspace>size_t(512)*1024*1024 ||
+     (enumerate_ids!=0 && enumerate_ids!=1 && enumerate_ids!=2) || requested<1 || requested>512 || workspace>size_t(512)*1024*1024 ||
      (enumerate_ids && (requested>128 || workspace>size_t(32)*1024*1024))) {
     std::snprintf(error_msg,sizeof(error_msg),"invalid dimensions, strides or limits"); return nullptr;
   }
@@ -126,7 +126,7 @@ extern "C" void *lt_create(int64_t m,int64_t n,int64_t k,int64_t lrs,int64_t lcs
      !ok(cublasLtMatrixLayoutCreate(&c->c,output_fp32?CUDA_R_32F:CUDA_R_16BF,n,m,n))) return fail("create layout failed");
   if(!ok(cublasLtMatmulPreferenceCreate(&c->pref)) ||
      !ok(cublasLtMatmulPreferenceSetAttribute(c->pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace,sizeof(workspace)))) return fail("set workspace failed");
-  c->workspace=workspace; std::vector<cublasLtMatmulHeuristicResult_t> raw(requested); int count=0;
+  c->workspace=workspace; c->diagnostic_only=(enumerate_ids==2); std::vector<cublasLtMatmulHeuristicResult_t> raw(requested); int count=0;
   if(!ok(cublasLtMatmulAlgoGetHeuristic(c->h,c->op,c->a,c->b,c->c,c->c,c->pref,requested,raw.data(),&count))) return fail("heuristic search failed");
   c->stats[0]=count;
   std::set<std::array<int32_t,9>> seen;
@@ -140,14 +140,14 @@ extern "C" void *lt_create(int64_t m,int64_t n,int64_t k,int64_t lrs,int64_t lcs
     if(checked.state!=CUBLAS_STATUS_SUCCESS) return fail("unknown heuristic algorithm result state");
     if(checked.workspaceSize>workspace) continue;
     uint64_t flags=0; if(!numerical_flags(raw[i].algo,&flags)) return fail("heuristic numerical flags unavailable");
-    if(!bf16_fp32_flags(flags)) continue;
+    if(enumerate_ids!=2 && !bf16_fp32_flags(flags)) continue;
     std::array<int32_t,9> key{}; if(!algo_key(raw[i].algo,&key)) return fail("heuristic configuration metadata unavailable");
-    if(enumerate_ids && (key[2]!=1 || key[3]!=CUBLASLT_REDUCTION_SCHEME_NONE)) continue;
+    if(enumerate_ids==1 && (key[2]!=1 || key[3]!=CUBLASLT_REDUCTION_SCHEME_NONE)) continue;
     if(!seen.insert(key).second) { ++c->stats[6]; continue; }
     c->algos.push_back(raw[i]);
   }
   c->stats[1]=c->algos.size();
-  if(enumerate_ids) {
+  if(enumerate_ids==1) {
     int ids[512]{}, id_count=0; cudaDataType_t ctype=output_fp32?CUDA_R_32F:CUDA_R_16BF;
     if(!ok(cublasLtMatmulAlgoGetIds(c->h,CUBLAS_COMPUTE_32F,CUDA_R_32F,CUDA_R_16BF,CUDA_R_16BF,ctype,ctype,512,ids,&id_count))) return fail("algorithm ID query failed");
     if(id_count<=0 || id_count>=512) return fail("empty or truncated algorithm ID list");
@@ -209,8 +209,17 @@ extern "C" int lt_metadata(void *p,int i,int *values,size_t *ws,uint64_t *flags)
   for(int attr=0;attr<9;attr++) values[attr]=key[attr];
   *ws=c->algos[i].workspaceSize; if(!numerical_flags(c->algos[i].algo,flags) || !bf16_fp32_flags(*flags)) return -4; return 0;
 }
+// Capability-only path: return actual flags even when unsupported for scoring.
+extern "C" int lt_raw_metadata(void *p,int i,int *values,size_t *ws,uint64_t *flags) {
+  if(!p || !values || !ws || !flags) return -1; auto *c=static_cast<Context*>(p);
+  if(i<0 || size_t(i)>=c->algos.size()) return -2;
+  std::array<int32_t,9> key{}; if(!algo_key(c->algos[i].algo,&key)) return -3;
+  for(int attr=0;attr<9;attr++) values[attr]=key[attr];
+  *ws=c->algos[i].workspaceSize; return numerical_flags(c->algos[i].algo,flags) ? 0 : -4;
+}
 extern "C" int lt_run(void *p,int i,void *left,void *right,void *out,void *workspace,void *stream) {
   if(!p || !left || !right || !out) return -1; auto *c=static_cast<Context*>(p);
+  if(c->diagnostic_only) return -3;
   if(i<0 || size_t(i)>=c->algos.size() || (c->workspace && !workspace)) return -2;
   float alpha=1.f,beta=0.f;
   return int(cublasLtMatmul(c->h,c->op,&alpha,right,c->a,left,c->b,&beta,out,c->c,out,c->c,

@@ -93,6 +93,7 @@ def load_library(path):
     lib.lt_count.argtypes = [C.c_void_p]; lib.lt_count.restype = C.c_int
     lib.lt_metadata.argtypes = [C.c_void_p, C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_size_t), C.POINTER(C.c_uint64)]
     lib.lt_metadata.restype = C.c_int
+    lib.lt_raw_metadata.argtypes = list(lib.lt_metadata.argtypes); lib.lt_raw_metadata.restype = C.c_int
     lib.lt_run.argtypes = [C.c_void_p, C.c_int] + [C.c_void_p] * 5
     lib.lt_run.restype = C.c_int
     lib.lt_stats.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]; lib.lt_stats.restype = C.c_int

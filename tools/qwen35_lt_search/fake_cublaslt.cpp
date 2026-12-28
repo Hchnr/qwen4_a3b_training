@@ -55,7 +55,7 @@ cublasStatus_t cublasLtMatmulAlgoCheck(cublasLtHandle_t,cublasLtMatmulDesc_t,cub
 }
 cublasStatus_t cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t,cublasLtMatmulDesc_t,cublasLtMatrixLayout_t,cublasLtMatrixLayout_t,cublasLtMatrixLayout_t,cublasLtMatrixLayout_t,cublasLtMatmulPreference_t,int n,cublasLtMatmulHeuristicResult_t *r,int *count) {
   if(n<2)return CUBLAS_STATUS_INVALID_VALUE;std::memset(r,0,2*sizeof(*r));
-  for(int i=0;i<2;i++){put(&r[i].algo,0,66);put(&r[i].algo,1,10+i);put(&r[i].algo,2,1);put(&r[i].algo,6,2);r[i].state=CUBLAS_STATUS_SUCCESS;}
+  for(int i=0;i<2;i++){put(&r[i].algo,0,66);put(&r[i].algo,1,10+i);put(&r[i].algo,2,enabled("LT_FAKE_ZERO_SPLIT") ? 0 : 1);put(&r[i].algo,6,2);r[i].state=CUBLAS_STATUS_SUCCESS;}
   *count=2;return CUBLAS_STATUS_SUCCESS;
 }
 }

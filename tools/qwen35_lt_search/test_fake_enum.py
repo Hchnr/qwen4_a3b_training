@@ -32,6 +32,16 @@ for env in ('LT_FAKE_MISSING_CONFIG','LT_FAKE_MISSING_CAP','LT_FAKE_UNKNOWN_CHEC
     ctx=build()
     assert not ctx, f'{env} did not fail closed'
     del os.environ[env]
+# Read-only mode must report unknown flags and splitK literally; it never runs a matmul.
+os.environ['LT_FAKE_DISALLOW_BF16']='1'; os.environ['LT_FAKE_ZERO_SPLIT']='1'
+raw=lib.lt_create(16128,24576,4096,4096,1,1,4096,0,32*1024*1024,4,2,9231)
+assert raw and lib.lt_count(raw)==2
+raw_values=(C.c_int*9)();raw_ws=C.c_size_t();raw_flags=C.c_uint64()
+assert lib.lt_raw_metadata(raw,0,raw_values,C.byref(raw_ws),C.byref(raw_flags))==0
+assert raw_values[2]==0 and lib.lt_flags_allowed(raw_flags.value)==0
+assert lib.lt_run(raw,0,1,1,1,1,1)==-3
+assert lib.lt_metadata(raw,0,raw_values,C.byref(raw_ws),C.byref(raw_flags))!=0
+lib.lt_destroy(raw); del os.environ['LT_FAKE_DISALLOW_BF16'];del os.environ['LT_FAKE_ZERO_SPLIT']
 os.environ['LT_FAKE_BIG_VALID']='1'
 big,big_stats=read_context(9231)
 assert big_stats == [2,2,2,1,1392,1150,2,2],big_stats
