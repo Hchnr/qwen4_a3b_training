@@ -107,6 +107,27 @@ PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-no
 
 该配方采用真实 Top-8 路由、HC 局部编译、融合的 HC 和 GDN 内核及检查点重算缓存。HybridEP 复用通信句柄前会校验路由索引。回退时可使用[仅复用派发长度的配方](../configs/run/qwen4_16gpu_tulu_12k_hcgrad.toml)。这些选项依赖项目固定的 Megatron、FLA 和 HybridEP 版本。短程吞吐测试未验证长期收敛。
 
+### Qwen4 快速配方
+
+以下配方在现有最优链上补齐了从 Qwen3.5 复用的优化，均通过离线配置校验；真实 GPU 数值与吞吐验收待在空闲 GPU 上完成。
+
+| 配方 | 场景 | 新增选项 |
+|---|---|---|
+| [qwen4_16gpu_tulu_12k_router_fast](../configs/run/qwen4_16gpu_tulu_12k_router_fast.toml) | 16 卡 Tulu 纯文本 | 在原 Top-8 router 最优配置上启用 `prewarm_fsdp2_scalar_collectives` |
+| [qwen4_16gpu_tulu_12k_router_head](../configs/run/qwen4_16gpu_tulu_12k_router_head.toml) | 16 卡 Tulu 纯文本 | `supervised_output = false` + `head_ce_chunk_rows = 4096` 分块输出头预实验 |
+| [qwen4_16gpu_action58_12k_vision_fast](../configs/run/qwen4_16gpu_action58_12k_vision_fast.toml) | 16 卡 Action58 图文 | 原 HSDP grouped 配方上启用 vision flash attention、视觉 27 层重算、融合视觉绝对 RoPE、host vision grid/frame offsets、固定设备输入和 FSDP2 标量集合通信预热 |
+| [qwen4_8gpu_action58_fast](../configs/run/qwen4_8gpu_action58_fast.toml) | 8 卡 Action58 图文 | 原 HybridEP TP1 24K 配方上启用视觉 27 层重算、融合视觉绝对 RoPE、host vision grid/frame offsets |
+
+Qwen4 的视觉塔和语言塔共用上述视觉与输入管线开关；Qwen4 的 MoE/HC/QSA/Engram 路径仍保留原配方设置。新增的 `masked_head_chunk_rows`、`head_ce_chunk_rows`、`cut_cross_entropy` 与 `supervised_output` 在配置校验中已对 Qwen4 开放，其中 `masked_head_chunk_rows` 仅适用于图文 packed 训练，Tulu 纯文本请使用 `head_ce_chunk_rows`。旧的 Qwen4 recipe 均保持原样，不受影响。
+
+启动方式沿用对应基础配方的双节点或单节点命令，只需替换为新的配置名。例如 8 卡 Action58：
+
+```bash
+PYTORCH_ALLOC_CONF=expandable_segments:True torchrun --standalone --nproc-per-node=8 \
+  -m qwen_sft.train --config configs/run/qwen4_8gpu_action58_fast.toml \
+  --init "$INIT" --out "$OUT/action58-fast"
+```
+
 ## 历史八卡对照
 
 `configs/run/benchmark8.toml` 使用全参模式，在三个固定来源上每步处理 24 条问答。复现 v2 分布式对照时，用 `configs/run/benchmark8_last_block.toml` 保持末层解冻范围。

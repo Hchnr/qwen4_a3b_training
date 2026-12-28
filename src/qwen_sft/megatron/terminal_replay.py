@@ -181,9 +181,9 @@ def configure_terminal_replay(models):
 
     model, = models
     layers = model.language_model.decoder.layers
-    if len(layers) != 64:
-        raise ValueError("Expected all 64 hybrid decoder positions")
-    for pos in range(0, 64, 2):
+    if len(layers) not in (64, 128):
+        raise ValueError(f"Expected 64 or 128 dense hybrid decoder positions, found {len(layers)}")
+    for pos in range(0, len(layers), 2):
         layer = layers[pos]
         if pos % 8 == 6:
             layer_cls, mixer_cls, attr = Qwen35VLHybridAttentionLayer, Qwen3VLSelfAttention, "linear_proj"
@@ -193,7 +193,10 @@ def configure_terminal_replay(models):
             raise ValueError(f"Unexpected native mixer at decoder position {pos}")
         cfg, mixer = layer.config, layer.self_attention
         proj = getattr(mixer, attr)
-        if (type(proj) is not TERowParallelLinear or proj.weight.shape != (4096, 4096) or proj.use_bias
+        out_dim = (cfg.num_attention_heads * cfg.kv_channels if attr == "linear_proj"
+                   else mixer.num_value_heads * mixer.value_head_dim)
+        if (type(proj) is not TERowParallelLinear
+                or proj.weight.shape != (cfg.hidden_size, out_dim) or proj.use_bias
                 or proj.tp_size != 1 or layer.hidden_dropout != 0 or cfg.fp32_residual_connection
                 or cfg.context_parallel_size != 1 or cfg.fine_grained_activation_offloading or cfg.cpu_offloading
                 or cfg.residual_stream_recompute_num_layers is not None or cfg.cuda_graph_impl != "none"

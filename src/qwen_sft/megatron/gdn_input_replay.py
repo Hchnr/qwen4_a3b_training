@@ -86,14 +86,16 @@ def configure_gdn_input_replay(models, *, positions):
 
     model, = models
     layers = model.language_model.decoder.layers
-    if len(layers) != 64:
-        raise ValueError("Expected the complete Qwen3.5-9B decoder")
+    if len(layers) not in (64, 128):
+        raise ValueError("Expected the complete dense Qwen3.5/Qwen3.8 decoder")
     for index in positions:
         mixer = getattr(layers[index], "self_attention", None)
         if type(mixer) is not GatedDeltaNet:
             raise ValueError(f"Expected GatedDeltaNet at decoder position {index}")
         proj = mixer.in_proj
-        if (type(proj) is not TELayerNormColumnParallelLinear or proj.weight.shape != (12352, 4096)
+        hidden = layers[index].config.hidden_size
+        if (type(proj) is not TELayerNormColumnParallelLinear
+                or proj.weight.shape != (getattr(mixer, "in_proj_dim", proj.weight.shape[0]), hidden)
                 or proj.normalization != "RMSNorm" or proj.use_bias or proj.tp_size != 1
                 or proj.fwd_ln_sm_margin != proj.inf_ln_sm_margin):
             raise ValueError(f"Expected native TP1 GDN RMSNorm plus bias-free input projection at {index}")
