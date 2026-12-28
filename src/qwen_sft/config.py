@@ -163,6 +163,7 @@ class TrainingSettings:
     overlap_shared_expert: bool = False
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
+    packed_gdn_cuda_conv: bool = False
     fused_gdn_input: bool = False
     fla_grouped_value_heads: bool = False
     fused_vision_absolute_rope: bool = False
@@ -218,6 +219,8 @@ class TrainingSettings:
             omit |= {"decoder_retain_mixer_positions"}
         if not self.gdn_core_recompute_positions:
             omit |= {"gdn_core_recompute_positions"}
+        if not self.packed_gdn_cuda_conv:
+            omit |= {"packed_gdn_cuda_conv"}
         if not self.gdn_input_replay_positions:
             omit |= {"gdn_input_replay_positions"}
         if not self.reuse_terminal_mixer_output:
@@ -251,6 +254,8 @@ class RunSettings:
             del settings["train"]["decoder_retain_mixer_positions"]
         if not self.train.gdn_core_recompute_positions:
             del settings["train"]["gdn_core_recompute_positions"]
+        if not self.train.packed_gdn_cuda_conv:
+            del settings["train"]["packed_gdn_cuda_conv"]
         if not self.train.gdn_input_replay_positions:
             del settings["train"]["gdn_input_replay_positions"]
         if not self.train.reuse_terminal_mixer_output:
@@ -752,6 +757,12 @@ class RunSettings:
             raise ValueError("overlap_expert_wgrad requires Qwen4 expert parallelism with native DDP")
         if type(train.packed_gdn_metadata) is not bool:
             raise ValueError("packed_gdn_metadata must be a boolean")
+        if type(train.packed_gdn_cuda_conv) is not bool or train.packed_gdn_cuda_conv and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and sft.packing
+            and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1) and train.precision == "bf16"
+            and train.fp8 is None and train.packed_gdn_metadata and not train.fused_gdn_input
+        ):
+            raise ValueError("packed_gdn_cuda_conv requires packed Qwen3.5 BF16 FSDP2 with host offsets and TP=PP=CP=1")
         if train.packed_gdn_metadata and not sft.packing:
             raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:

@@ -253,6 +253,11 @@ def main() -> None:
                 from qwen_sft.megatron.gdn_state import reuse_gdn_state
 
                 state = reuse_gdn_state()
+            gdn_conv = nullcontext()
+            if settings.train.packed_gdn_cuda_conv:
+                from qwen_sft.megatron.gdn_conv import packed_gdn_cuda_convolution
+
+                gdn_conv = packed_gdn_cuda_convolution()
             handle = nullcontext()
             if settings.train.reuse_dispatch_handle:
                 from qwen_sft.megatron.dispatch_handle import reuse_dispatch_handle
@@ -299,7 +304,8 @@ def main() -> None:
                 grouped_replay = qwen35_grouped_replay()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
-                gdn, state, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache, vision_rope,
+                gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
+                vision_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
