@@ -1087,3 +1087,13 @@ def test_fixed_reference_pack_input_is_opt_in_and_identical_in_cp_pilots():
         replace(ref1, data=replace(ref1.data, balance_fixed_packs=True)).validate()
     with pytest.raises(ValueError, match="fixed_pack_reference_dp"):
         replace(ref1, data=replace(ref1.data, mode="weighted", fixed_sources=())).validate()
+
+
+def test_cp2_full_row_chunked_head_changes_only_head_storage_strategy():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024.toml")
+    assert candidate == replace(baseline, train=replace(baseline.train, head_ce_chunk_rows=1024))
+    assert candidate.data.pack_segment_alignment == 4 and candidate.parallel.cp == 2
+    for unsupported in ({"cut_cross_entropy": True}, {"supervised_output": True}, {"masked_head_chunk_rows": 1024}):
+        with pytest.raises(ValueError):
+            replace(candidate, train=replace(candidate.train, **unsupported)).validate()

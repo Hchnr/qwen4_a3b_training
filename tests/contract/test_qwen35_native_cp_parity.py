@@ -92,7 +92,7 @@ def test_native_cp_gate_geometry():
     assert all(batch.input_ids[:, index].eq(cfg.image_token_id).sum() == 1 for index in lanes)
 
 
-def _run_pass(cp, device, state=None):
+def _run_pass(cp, device, state=None, *, chunk_rows=None, head_capture=None):
     from megatron.core import parallel_state
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     from qwen_sft.megatron.step import action_vl_forward_step
@@ -116,6 +116,26 @@ def _run_pass(cp, device, state=None):
                     value.copy_(state[name])
             if state is not None:
                 assert params.keys() == state.keys()
+        if chunk_rows is not None:
+            from qwen_sft.megatron.linear_ce import enable_chunked_head
+
+            enable_chunked_head([model], chunk_rows=chunk_rows)
+        if head_capture is not None:
+            from torch.distributed.device_mesh import DeviceMesh
+            from torch.distributed.fsdp import fully_shard
+
+            head = model.language_model.output_layer
+            captured = []
+
+            def save_hidden(_module, inputs):
+                inputs[0].retain_grad()
+                captured.append(inputs[0])
+
+            head.register_forward_pre_hook(save_hidden)
+            # Exercise the real gather/reshard/reduce-scatter boundary on the same DP×CP mesh
+            # used by the production output head. The rest of the tiny model stays replicated.
+            fully_shard(head, mesh=DeviceMesh.from_group(groups.dp_cp, "cuda"))
+            params = dict(model.named_parameters())
         batch = _batch(device)
         rows, loss_fn = action_vl_forward_step(iter([batch]), model, context_parallel_size=cp)
         numerator, count, _ = loss_fn(rows)
@@ -124,10 +144,22 @@ def _run_pass(cp, device, state=None):
         grads = {}
         for name, parameter in params.items():
             assert parameter.requires_grad and parameter.grad is not None, name
-            grad = parameter.grad.detach().float()
-            if cp > 1:
-                dist.all_reduce(grad, group=groups.cp)
+            if head_capture is not None and name == "language_model.output_layer.weight":
+                from torch.distributed.tensor import DTensor
+                assert isinstance(parameter.grad, DTensor)
+                # Mean over the two FSDP ranks. CP1 samples are replicas, whereas CP2
+                # partitions one sample; undo only the CP averaging for the reference sum.
+                grad = parameter.grad.detach().full_tensor().float() * cp
+            else:
+                grad = parameter.grad.detach().float()
+                if cp > 1:
+                    dist.all_reduce(grad, group=groups.cp)
             grads[name] = grad.cpu()
+        if head_capture is not None:
+            assert len(captured) == 1 and captured[0].grad is not None
+            assert "language_model.output_layer.weight" in grads
+            head_capture["input"] = captured[0].detach().cpu()
+            head_capture["dinput"] = captured[0].grad.detach().float().cpu()
         pixel_grad = batch.pixel_values.grad.detach().float()
         if cp > 1:
             dist.all_reduce(pixel_grad, group=groups.cp)
@@ -137,13 +169,13 @@ def _run_pass(cp, device, state=None):
         parallel_state.destroy_model_parallel()
 
 
-def _check_gradient(name, actual, expected):
+def _check_gradient(name, actual, expected, rtol=.06):
     assert torch.isfinite(actual).all() and torch.isfinite(expected).all(), name
     # BF16 order of accumulation differs across the two CP partitions. Use a
     # tensor-relative norm so a wrong small parameter is not hidden by large gradients.
     error = (actual - expected).norm().item()
     scale = expected.norm().item()
-    assert error <= .06 * scale + 1e-8 * expected.numel() ** .5, (name, error, scale)
+    assert error <= rtol * scale + 1e-8 * expected.numel() ** .5, (name, error, scale)
 
 
 @pytest.mark.skipif(os.environ.get("QWEN35_NATIVE_CP_GATE") != "1", reason="explicit two-rank Hopper CUDA gate")
@@ -174,5 +206,61 @@ def test_cuda_native_packed_qwen35_cp2_matches_cp1():
             _check_gradient(name, actual[name], expected[name])
         assert pixel_reference.norm().item() > 0
         _check_gradient("image patch input", pixel_grad, pixel_reference)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(os.environ.get("QWEN35_CP_CHUNK_HEAD_GATE") != "1", reason="explicit two-rank Hopper CUDA gate")
+def test_cuda_packed_cp_chunked_head_matches_native_fsdp_head():
+    """Run with QWEN35_CP_CHUNK_HEAD_GATE=1 and two torchrun ranks, selecting -k cp_chunked_head."""
+    from megatron.training.global_vars import set_run_config
+
+    assert int(os.environ["WORLD_SIZE"]) == 2
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    assert torch.cuda.get_device_capability(device) == (9, 0)
+    dist.init_process_group("nccl", timeout=timedelta(minutes=2))
+    try:
+        set_run_config(SimpleNamespace(rerun_state_machine=SimpleNamespace(
+            check_for_nan_in_loss=False, check_for_spiky_loss=False,
+        )))
+        state = None
+        full_mask = _batch("cpu").loss_mask.bool()
+        for cp in (1, 2):
+            reference_head, chunked_head = {}, {}
+            saved, rows, loss, count, grads, pixels = _run_pass(cp, device, state, head_capture=reference_head)
+            if state is None:
+                state = saved
+                full_rows, full_loss = rows, loss
+                full_head, full_grads = reference_head, grads
+            lane = torch.arange(256) if cp == 1 else _lane_indices(dist.get_rank(), "cpu")
+            mask = full_mask.index_select(1, lane)
+            # Force four 128-word stripes in this tiny 512-word vocabulary.
+            _, actual, chunked_loss, chunked_count, chunked_grads, chunked_pixels = _run_pass(
+                cp, device, state, chunk_rows=len(lane) // 4, head_capture=chunked_head,
+            )
+            assert rows.shape == actual.shape == mask.shape
+            assert count == chunked_count == mask.sum().item()
+            assert torch.isfinite(actual).all() and torch.isfinite(rows).all()
+            torch.testing.assert_close(actual, rows, rtol=.002, atol=.02)
+            torch.testing.assert_close(actual[mask], full_rows.index_select(1, lane)[mask], rtol=.003, atol=.03)
+            assert abs(chunked_loss - loss) <= .002 * abs(loss) + .03
+            sums = torch.tensor([chunked_loss, chunked_count], device=device)
+            if cp > 1:
+                dist.all_reduce(sums)
+            assert sums[1].item() == full_mask.sum().item()
+            torch.testing.assert_close(sums[0].cpu(), torch.tensor(full_loss), rtol=.002, atol=.03)
+            torch.testing.assert_close(chunked_head["input"], reference_head["input"], rtol=.01, atol=.02)
+            _check_gradient("output head input", chunked_head["dinput"], reference_head["dinput"], rtol=.02)
+            _check_gradient("CP1 output head input", chunked_head["dinput"], full_head["dinput"].index_select(0, lane))
+            assert chunked_head["dinput"].transpose(0, 1)[~mask].count_nonzero() == 0
+            assert chunked_grads.keys() == grads.keys()
+            for name in grads:
+                _check_gradient(name, chunked_grads[name], grads[name],
+                                rtol=.02 if name == "language_model.output_layer.weight" else .06)
+                if cp == 2:
+                    _check_gradient(name, chunked_grads[name], full_grads[name])
+            assert grads["language_model.output_layer.weight"].norm() > 0
+            _check_gradient("image patch input", chunked_pixels, pixels)
     finally:
         dist.destroy_process_group()

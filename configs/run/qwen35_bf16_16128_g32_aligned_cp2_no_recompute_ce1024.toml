@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_aligned_cp2_no_recompute.toml"]
+
+[train]
+head_ce_chunk_rows = 1024

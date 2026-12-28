@@ -130,3 +130,29 @@ def test_gloo_fsdp2_sharded_head_updates(tmp_path):
     if not torch.distributed.is_gloo_available():
         pytest.skip("CPU FSDP2 contract requires Gloo")
     torch.multiprocessing.spawn(_compare_fsdp_shards, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
+
+
+def test_cp2_partition_preserves_row_losses_and_cross_lane_weight_gradient():
+    # Two packed documents. Mirror four chunks per document between CP lanes.
+    indices = torch.arange(64).view(2, 4, 8)
+    lanes = [indices[:, [rank, 3 - rank]].reshape(-1) for rank in (0, 1)]
+    gen = torch.Generator().manual_seed(2689)
+    hidden = torch.randn(64, 16, generator=gen).to(torch.bfloat16).requires_grad_()
+    weight = torch.randn(96, 16, generator=gen).to(torch.bfloat16).requires_grad_()
+    labels = torch.arange(64).mul(17).remainder(96)
+    mask = torch.zeros(64)
+    mask[3:23:2] = 1
+    mask[38:53:3] = 1
+    labels[mask == 0] = 0
+    native = _reference(hidden, weight, labels)
+    dx, dw = torch.autograd.grad((native * mask).sum() / mask.sum(), (hidden, weight))
+    aggregate = torch.zeros_like(dw, dtype=torch.float32)
+    for lane in lanes:
+        local = hidden.detach()[lane].requires_grad_()
+        rows = chunked_head_loss(local, weight, labels[lane], chunk_rows=8)
+        torch.testing.assert_close(rows, native[lane], rtol=3e-5, atol=3e-5)
+        dh, dweight = torch.autograd.grad((rows * mask[lane]).sum() / mask.sum(), (local, weight))
+        torch.testing.assert_close(dh, dx[lane], rtol=.016, atol=.002)
+        assert not dh[mask[lane] == 0].any()
+        aggregate.add_(dweight.float())
+    torch.testing.assert_close(aggregate, dw.float(), rtol=.016, atol=.002)
