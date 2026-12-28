@@ -12,7 +12,7 @@ import torch.nn.functional as F
 from benchmark_vision_fa3 import bench
 
 
-def comparison_calls(reference, flashqla, inputs, offsets):
+def comparison_calls(reference, flashqla, inputs, offsets, *, include_auto_cp=True):
     q, k, v, g, beta = inputs
     repeats = v.size(2) // q.size(2)
 
@@ -23,8 +23,10 @@ def comparison_calls(reference, flashqla, inputs, offsets):
                          v, g, beta, cu_seqlens=offsets)[0]
 
     grouped = partial(flashqla, *inputs, cu_seqlens=offsets, is_train=True)
-    return {"cudnn": cudnn, "flashqla_auto": lambda: grouped()[0],
-            "flashqla_no_cp": lambda: grouped(auto_cp=False)[0]}
+    calls = {"cudnn": cudnn, "flashqla_no_cp": lambda: grouped(auto_cp=False)[0]}
+    if include_auto_cp:
+        calls["flashqla_auto"] = lambda: grouped()[0]
+    return calls
 
 
 def packed_layouts(path, iteration):
@@ -79,6 +81,7 @@ def main():
     parser.add_argument("--trace", type=Path, required=True)
     parser.add_argument("--step", type=int, default=5)
     parser.add_argument("--reps", type=int, default=16)
+    parser.add_argument("--no-auto-cp", action="store_true", help="compare only the single-context kernel")
     parser.add_argument("--preflight", action="store_true", help="validate the real packed layouts without CUDA")
     args = parser.parse_args()
     if args.reps < 2:
@@ -87,6 +90,7 @@ def main():
     layouts = packed_layouts(args.trace, args.step)
     print(json.dumps({"step": args.step, "layouts": layouts, "torch": torch.__version__,
                       "qk_heads": 16, "value_heads": 32, "head_dim": 128,
+                      "include_auto_cp": not args.no_auto_cp,
                       "cudnn_includes_qk_expansion": True}), flush=True)
     if args.preflight:
         return
@@ -110,7 +114,8 @@ def main():
     for lengths in layouts:
         counts = torch.tensor((0, *lengths), dtype=torch.int32, device="cpu")
         offsets = counts.cumsum(0, dtype=torch.int32).to("cuda")
-        calls = comparison_calls(reference, chunk_gated_delta_rule, inputs, offsets)
+        calls = comparison_calls(reference, chunk_gated_delta_rule, inputs, offsets,
+                                 include_auto_cp=not args.no_auto_cp)
         errors = check_backends(calls, inputs, dy, lengths[0])
         bench(inputs, calls, dy, 4)
         timings = bench(inputs, calls, dy, args.reps)
