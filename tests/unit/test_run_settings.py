@@ -166,6 +166,8 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
+    del legacy_params["train"]["attention_core_recompute_positions"]
+    del legacy_params["train"]["fused_language_absolute_rope"], legacy_params["train"]["packed_gdn_cuda_conv"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
@@ -1111,3 +1113,18 @@ def test_cp2_full_row_chunked_head_changes_only_head_storage_strategy():
     for unsupported in ({"cut_cross_entropy": True}, {"supervised_output": True}, {"masked_head_chunk_rows": 1024}):
         with pytest.raises(ValueError):
             replace(candidate, train=replace(candidate.train, **unsupported)).validate()
+
+
+def test_checkpoint_only_native_gated_attention_between_its_projections():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance_attn4.toml")
+    positions = (38, 46, 54, 62)
+    assert candidate == replace(base, train=replace(base.train, attention_core_recompute_positions=positions))
+    assert "attention_core_recompute_positions" not in base.snapshot_dict()["train"]
+    assert candidate.fingerprint != base.fingerprint
+    for updates in ({"attention_core_recompute_positions": (4,)}, {"attention_core_recompute_positions": (6, 6)},
+                    {"attention_core_recompute_positions": (14, 6)}, {"decoder_retain_mixer_positions": (46,)},
+                    {"decoder_retain_mlp_layers": 24}):
+        with pytest.raises(ValueError, match="attention_core_recompute_positions|gdn_core_recompute_positions"):
+            replace(candidate, train=replace(candidate.train, **updates)).validate()
+    replace(candidate, train=replace(candidate.train, fused_language_absolute_rope=True)).validate()
