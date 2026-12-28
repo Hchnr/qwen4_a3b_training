@@ -99,11 +99,12 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         elif settings.parallel.torch_fsdp2 and (
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
-            or settings.train.defer_output_backward_prefetch
+            or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
                 accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
+                accumulate_output=settings.train.torch_fsdp2_accumulate_output_layer,
                 accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
                 vision_stack=settings.train.torch_fsdp2_vision_stack,
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
@@ -281,7 +282,8 @@ def _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, 
 
 @contextmanager
 def _torch_fsdp2_dense_schedule(
-    *, forward_prefetch, accumulate_layers, accumulate_vision, defer_output_prefetch=False, vision_stack=False,
+    *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
+    defer_output_prefetch=False, vision_stack=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -310,6 +312,13 @@ def _torch_fsdp2_dense_schedule(
         if accumulate_layers > len(layers):
             raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
         resident = layers[-accumulate_layers:] if accumulate_layers else []
+        if accumulate_output:
+            from torch.distributed.fsdp import FSDPModule
+
+            head = model.language_model.output_layer
+            if model.language_model.share_embeddings_and_output_weights or not isinstance(head, FSDPModule):
+                raise ValueError("Output layer accumulation requires an untied, separately wrapped FSDP2 head")
+            resident.append(head)
         if accumulate_vision:
             resident.extend([model.vision_model.decoder] if vision_stack else model.vision_model.decoder.layers)
         if resident:

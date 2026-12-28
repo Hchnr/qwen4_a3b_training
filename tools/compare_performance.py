@@ -53,7 +53,7 @@ _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
     "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
     "torch_fsdp2_forward_prefetch", "defer_output_backward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
-    "torch_fsdp2_accumulate_vision_layers", "torch_fsdp2_vision_stack", "prewarm_fsdp2_scalar_collectives",
+    "torch_fsdp2_accumulate_output_layer", "torch_fsdp2_accumulate_vision_layers", "torch_fsdp2_vision_stack", "prewarm_fsdp2_scalar_collectives",
 })
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
@@ -75,7 +75,7 @@ _LEGACY_DEFAULTS = {
         "torch_fsdp2_adam_master_remainders": False,
         "torch_fsdp2_forward_prefetch": False, "defer_output_backward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
         "torch_fsdp2_accumulate_dense_layers": 0, "torch_fsdp2_accumulate_vision_layers": False,
-        "torch_fsdp2_vision_stack": False,
+        "torch_fsdp2_accumulate_output_layer": False, "torch_fsdp2_vision_stack": False,
         "prewarm_fsdp2_scalar_collectives": False,
     },
 }
