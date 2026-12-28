@@ -8,6 +8,7 @@ import torch
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
     packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None, masked_head=False,
+    context_parallel_size=1,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
@@ -22,13 +23,21 @@ def action_vl_forward_step(
     labels = batch.labels.to(device)
     loss_mask = batch.loss_mask.to(device)
     model_kwargs = {}
+    if context_parallel_size > 1:
+        if masked_head or supervised_output_tp is not None:
+            raise ValueError("Action58 context parallelism requires the native per-token output head")
+        # Bridge uses its own packed CP indices to partition labels and mask together.
+        model_kwargs["loss_mask"] = loss_mask
     if batch.position_ids is not None:
         model_kwargs["position_ids"] = batch.position_ids.to(device, non_blocking=True)
     if batch.segment_lengths:
         from .packing import action58_packed_seq_params
 
+        offsets = {}
+        if logical_lengths := getattr(batch, "logical_segment_lengths", ()):
+            offsets["logical_segment_lengths"] = logical_lengths
         model_kwargs["packed_seq_params"] = action58_packed_seq_params(
-            input_ids, batch.segment_lengths, retain_host_offsets=packed_gdn_metadata,
+            input_ids, batch.segment_lengths, retain_host_offsets=packed_gdn_metadata, **offsets,
         )
     if masked_head:
         if not batch.segment_lengths:
@@ -71,7 +80,14 @@ def action_vl_forward_step(
             return value, count, metrics
 
         return scalar, scalar_loss
-    if output.shape != labels.shape:
+    if context_parallel_size > 1:
+        if not isinstance(output, tuple) or len(output) != 2:
+            raise RuntimeError("Expected Bridge to return local cross-entropy and its matching context-parallel mask")
+        output, loss_mask = output
+        if (output.shape != loss_mask.shape or output.shape[:-1] != labels.shape[:-1]
+                or output.shape[-1] * context_parallel_size != labels.shape[-1]):
+            raise RuntimeError("Expected one loss per local physical position in the context-parallel partition")
+    elif output.shape != labels.shape:
         raise RuntimeError("Expected one native cross-entropy value per shifted token")
 
     loss = partial(masked_next_token_loss, loss_mask)

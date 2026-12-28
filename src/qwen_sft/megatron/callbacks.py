@@ -135,7 +135,7 @@ def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
                  router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
-                 prewarm_fsdp2_scalar_collectives: bool = False):
+                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
@@ -157,9 +157,14 @@ class ActionTrainCallback(Callback):
         self._engram = None
         self._tp_rank = 0
         self._tp_size = 1
+        self._cp_size = context_parallel_size
+        self._cp_group = None
+        self._cp_rank = 0
 
     def _trace_directory(self, name: str) -> Path:
         directory = self.out / name
+        if self._cp_rank:
+            directory /= f"cp_rank_{self._cp_rank:05d}"
         if self._tp_rank:
             # TP0 owns the DP-level record. Other lanes still cover distinct EP owners.
             directory /= f"tp_rank_{self._tp_rank:05d}"
@@ -182,6 +187,11 @@ class ActionTrainCallback(Callback):
             # can still be a Float16Module. Observe the actual VL stage.
             model = unwrap_model(model.module)
         tp_group = getattr(getattr(model, "pg_collection", None), "tp", None)
+        if self._cp_size > 1:
+            self._cp_group = getattr(getattr(model, "pg_collection", None), "cp", None)
+            if self._cp_group is None or self._cp_group.size() != self._cp_size:
+                raise RuntimeError("Expected the configured Bridge context-parallel group for Action58 traces")
+            self._cp_rank = self._cp_group.rank()
         if tp_group is not None:
             self._tp_rank = tp_group.rank()
             self._tp_size = tp_group.size()
@@ -201,6 +211,8 @@ class ActionTrainCallback(Callback):
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
         name = f"parameters_dp_rank_{loader.dp_rank:05d}"
+        if self._cp_rank:
+            name += f"_cp_rank_{self._cp_rank:05d}"
         if self._tp_rank:
             name += f"_tp_rank_{self._tp_rank:05d}"
         audit = self.out / f"{name}.json"
@@ -379,7 +391,13 @@ class ActionTrainCallback(Callback):
             if len(self.loss_reports) != len(loader.pending):
                 loader.abort()
                 raise RuntimeError("Native loss reports differ from the delivered microbatch count")
-            values = torch.stack(self.loss_reports).cpu().tolist()
+            reports = torch.stack(self.loss_reports)
+            if self._cp_group is not None:
+                # The pack belongs to one DP owner. Combine its lane-local detached
+                # statistics once per update, leaving native loss and gradient reductions intact.
+                reports = reports.detach()
+                dist.all_reduce(reports, group=self._cp_group)
+            values = reports.cpu().tolist()
             if getattr(loader, "pack_layout", None) is not None:
                 counts = (self.telemetry.local_counts([record.to_record() for record in loader.pending])
                           if self.telemetry is not None and self.telemetry.enabled else None)

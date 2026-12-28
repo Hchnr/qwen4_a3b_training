@@ -219,6 +219,7 @@ def main() -> None:
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
             forward_step = partial(
                 action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                context_parallel_size=parallel.cp,
                 supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                 packed_gdn_metadata=settings.train.packed_gdn_metadata,
                 host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
@@ -226,6 +227,7 @@ def main() -> None:
             )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
+                context_parallel_size=parallel.cp,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry,
                 prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,
