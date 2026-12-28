@@ -272,3 +272,22 @@ def test_device_dtype_reinterpretation_and_grid_metadata_are_rejected():
     binding2.grid.data = binding2.grid.data.view(torch.int32)
     with pytest.raises(RuntimeError, match='device inputs changed'):
         validation_forward(Vision().train(), binding2, validation_only=True)
+
+
+def test_bf16_dedup_backward_can_differ_even_with_exact_forward():
+    # Identical A occurs twice; B may have identical activations but a distinct
+    # THW, so the valid mapping must keep it separate. BF16 aggregation rounds
+    # 256 + 1 before cancellation with -256 in the parameter gradient.
+    native_weight = nn.Parameter(torch.ones(1, 1, dtype=torch.bfloat16))
+    candidate_weight = nn.Parameter(native_weight.detach().clone())
+    native_input = torch.ones(4, 1, dtype=torch.bfloat16)
+    unique_input = torch.ones(2, 1, dtype=torch.bfloat16)
+    order = torch.tensor([0, 0, 1, 1])
+    native = native_input @ native_weight
+    candidate = (unique_input @ candidate_weight).index_select(0, order)
+    assert torch.equal(native, candidate)
+    upstream = torch.tensor([[256], [1], [-256], [0]], dtype=torch.bfloat16)
+    native.backward(upstream)
+    candidate.backward(upstream)
+    assert native_weight.grad.item() == 1
+    assert candidate_weight.grad.item() == 0
