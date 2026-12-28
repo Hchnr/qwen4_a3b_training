@@ -28,6 +28,7 @@ class DataSettings:
     precompute_mrope: bool = False
     host_vision_grid: bool = False
     fetch_cache: bool = True
+    balance_fixed_packs: bool = False
     text_path: str | None = None
     text_sha256: str | None = None
 
@@ -215,6 +216,8 @@ class RunSettings:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"], settings["data"]["host_vision_grid"]
+        if not self.data.balance_fixed_packs:
+            del settings["data"]["balance_fixed_packs"]
         if self.data.fetch_cache:
             del settings["data"]["fetch_cache"]
         if self.parallel.megatron_fsdp_version == 2:
@@ -418,6 +421,14 @@ class RunSettings:
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("host_vision_grid requires Qwen3.5 BF16 with TP=PP=CP=1 and eager vision geometry")
+        if type(data.balance_fixed_packs) is not bool or data.balance_fixed_packs and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+            and not train.fp8 and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+            and data.mode == "fixed" and data.fetch_cache
+            and sft.pack_token_budget == 16384 and sft.fixed_length_padding
+            and train.global_batch_size == 32 and train.micro_batch_size == 1
+        ):
+            raise ValueError("balance_fixed_packs requires fixed cached 16K Qwen3.5 DP8 packs with GBS32 and MBS1")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
         if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):

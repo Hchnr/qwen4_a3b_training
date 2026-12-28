@@ -373,17 +373,25 @@ class ActionTrainCallback(Callback):
                 "Vision forward count differs from the delivered multimodal microbatches "
                 f"(observed {self.vision_forwards}, expected {expected_vision})"
             )
+        reduced_counts = None
         local_loss = [{} for _ in loader.pending]
         if self.loss_reports is not None:
             if len(self.loss_reports) != len(loader.pending):
                 loader.abort()
                 raise RuntimeError("Native loss reports differ from the delivered microbatch count")
             values = torch.stack(self.loss_reports).cpu().tolist()
+            if getattr(loader, "pack_layout", None) is not None:
+                counts = (self.telemetry.local_counts([record.to_record() for record in loader.pending])
+                          if self.telemetry is not None and self.telemetry.enabled else None)
+                values, reduced_counts = loader.pack_layout.route_loss(values, self.telemetry, counts)
             for report, record, (loss_sum, tokens) in zip(local_loss, loader.pending, values, strict=True):
                 if int(tokens) != record.trace["supervised_tokens"] or not math.isfinite(loss_sum):
                     loader.abort()
                     raise RuntimeError("Native microbatch loss disagrees with the supervised batch")
                 report.update(local_loss_sum=loss_sum, local_loss_tokens=int(tokens))
+        if getattr(loader, "pack_layout", None) is not None:
+            for report, (rank, slot) in zip(local_loss, loader.pack_layout.execution_for_owner(), strict=True):
+                report.update(execution_rank=rank, execution_microbatch=slot)
         router_record = self._router_record(loader, iteration) if self._observe_routers else None
         self._observe_routers = False
         self._router_counts.clear()
@@ -421,19 +429,20 @@ class ActionTrainCallback(Callback):
             with self.router_trace.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(router_record, allow_nan=False) + "\n")
         if self.telemetry is not None and self.telemetry.enabled:
-            self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows)
+            self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows, reduced_counts)
 
-    def _record_telemetry(self, loader, iteration, loss, grad_norm, rows):
+    def _record_telemetry(self, loader, iteration, loss, grad_norm, rows, counts=None):
         telemetry = self.telemetry
-        local_counts = telemetry.local_counts(rows) or {}
-        keys = sorted(local_counts)
-        try:
-            world = dist.get_world_size()
-        except Exception:
-            world = 1
-        replica = max(1, world // max(1, loader.dp_size))
-        reduced = telemetry.reduce_stats([local_counts[key] for key in keys], replica)
-        counts = {key: value for key, value in zip(keys, reduced, strict=True)}
+        if counts is None:
+            local_counts = telemetry.local_counts(rows) or {}
+            keys = sorted(local_counts)
+            try:
+                world = dist.get_world_size()
+            except Exception:
+                world = 1
+            replica = max(1, world // max(1, loader.dp_size))
+            reduced = telemetry.reduce_stats([local_counts[key] for key in keys], replica)
+            counts = {key: value for key, value in zip(keys, reduced, strict=True)}
         flops, breakdown = telemetry.flop_breakdown(counts)
         if telemetry.mfu_coefficients is not None:
             counts["vision_merge_tokens"] = counts.get("vision_patch_count", 0.0) // max(
