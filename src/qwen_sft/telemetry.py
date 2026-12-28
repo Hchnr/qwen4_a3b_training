@@ -14,6 +14,8 @@ import importlib
 import json
 import math
 import os
+import queue
+import threading
 import time
 import warnings
 from collections import Counter
@@ -111,33 +113,106 @@ def dense_coefficients(cfg: dict, weights: dict[str, int]) -> dict[str, float]:
             6 * (sizes["mlp"] + sizes["linear_attn"] + sizes["self_attn"] + weights["lm_head.weight"])
             + 21 * linear_attention * gdn_state_size
         ),
+        "dense_mlp_per_token": 6 * sizes["mlp"],
+        "gdn_per_token": 6 * sizes["linear_attn"] + 21 * linear_attention * gdn_state_size,
+        "language_attention_per_token": 6 * sizes["self_attn"],
+        "lm_head_per_token": 6 * weights["lm_head.weight"],
         "causal_per_pair": 12 * full_attention * query_channels,
         "vision_per_patch": 6 * sizes["vision_patches"],
         "vision_per_merge": 6 * sizes["vision_merger"],
         "vision_quadratic": 12 * vision["depth"] * vision["hidden_size"],
         "merge_unit": vision["spatial_merge_size"] ** 2,
+        "full_attention_layers": full_attention,
+        "linear_attention_layers": linear_attention,
+        "query_channels": query_channels,
+        "gdn_state_size": gdn_state_size,
+        "mlp_params": sizes["mlp"],
+        "linear_attn_params": sizes["linear_attn"],
+        "self_attn_params": sizes["self_attn"],
+        "lm_head_params": weights["lm_head.weight"],
+        "vision_patch_params": sizes["vision_patches"],
+        "vision_merger_params": sizes["vision_merger"],
+        "vision_depth": vision["depth"],
+        "vision_hidden_size": vision["hidden_size"],
     }
+
+
+def raw_trace_counts(rows) -> dict[str, float]:
+    """Additive token/sample/vision counts available for every model family."""
+    rows = list(rows)
+    samples = [sample for row in rows for sample in row.get("samples", [row])]
+    lengths = [sample["sequence_length"] for sample in samples]
+    patch_counts = [math.prod(grid) for sample in samples for grid in sample.get("grid", [])]
+    nonpadding = sum(row["sequence_length"] for row in rows)
+    padding = sum(row.get("padding_tokens", 0) for row in rows)
+    return {
+        "tokens": float(nonpadding),
+        "nonpadding_tokens": float(nonpadding),
+        "padding_tokens": float(padding),
+        "physical_tokens": float(nonpadding + padding),
+        "supervised_tokens": float(sum(row.get("supervised_tokens", 0) for row in rows)),
+        "samples": float(len(samples)),
+        "images": float(sum(len(sample.get("grid", [])) for sample in samples)),
+        "questions": float(sum(row.get("num_questions", 1) for row in rows)),
+        "sequence_length_sum": float(sum(lengths)),
+        "sequence_length_count": float(len(lengths)),
+        "sequence_length_min": float(min(lengths)) if lengths else 0.0,
+        "sequence_length_max": float(max(lengths)) if lengths else 0.0,
+        "causal_pairs": float(sum(length * (length + 1) // 2 for length in lengths)),
+        "vision_patch_count": float(sum(patch_counts)),
+        "vision_square_sum": float(sum(count * count for count in patch_counts)),
+    }
+
+
+def dense_geometry(rows, *, merge_unit: int = 1) -> dict[str, float]:
+    """Extract additive token/vision geometry used by useful-MFU accounting."""
+    counts = raw_trace_counts(rows)
+    counts["vision_merge_tokens"] = counts["vision_patch_count"] // merge_unit
+    return counts
 
 
 def dense_useful_flops(coefficients: dict[str, float], rows) -> float:
     """Compute useful dense SFT FLOPs for trace rows using compare_performance rules."""
-    rows = list(rows)
-    tokens = sum(row["sequence_length"] for row in rows)
-    samples = [sample for row in rows for sample in row.get("samples", [row])]
-    causal_pairs = sum(sample["sequence_length"] * (sample["sequence_length"] + 1) // 2 for sample in samples)
-    patch_counts = [math.prod(grid) for sample in samples for grid in sample["grid"]]
-    merge_tokens = sum(patch_counts) // coefficients["merge_unit"]
+    geometry = dense_geometry(rows, merge_unit=coefficients["merge_unit"])
     return (
-        coefficients["linear_per_token"] * tokens
-        + coefficients["causal_per_pair"] * causal_pairs
-        + coefficients["vision_per_patch"] * sum(patch_counts)
-        + coefficients["vision_per_merge"] * merge_tokens
-        + coefficients["vision_quadratic"] * sum(count * count for count in patch_counts)
+        coefficients["linear_per_token"] * geometry["tokens"]
+        + coefficients["causal_per_pair"] * geometry["causal_pairs"]
+        + coefficients["vision_per_patch"] * geometry["vision_patch_count"]
+        + coefficients["vision_per_merge"] * geometry["vision_merge_tokens"]
+        + coefficients["vision_quadratic"] * geometry["vision_square_sum"]
     )
+
+
+def dense_flop_breakdown(coefficients: dict[str, float], geometry: dict[str, float]) -> dict[str, float]:
+    """Break useful FLOPs into the exact groups used by compare_performance."""
+    tokens = geometry["tokens"]
+    merge_tokens = geometry.get(
+        "vision_merge_tokens", geometry["vision_patch_count"] // max(1, coefficients["merge_unit"])
+    )
+    return {
+        "dense_mlp": coefficients["dense_mlp_per_token"] * tokens,
+        "gdn": coefficients["gdn_per_token"] * tokens,
+        "language_attention": (
+            coefficients["language_attention_per_token"] * tokens
+            + coefficients["causal_per_pair"] * geometry["causal_pairs"]
+        ),
+        "lm_head": coefficients["lm_head_per_token"] * tokens,
+        "vision": (
+            coefficients["vision_per_patch"] * geometry["vision_patch_count"]
+            + coefficients["vision_per_merge"] * merge_tokens
+            + coefficients["vision_quadratic"] * geometry["vision_square_sum"]
+        ),
+    }
 
 
 class DenseFlopCounter:
     """Load pinned dense model geometry once and count useful FLOPs per step."""
+
+    ADDITIVE_COUNTS = (
+        "tokens", "nonpadding_tokens", "padding_tokens", "physical_tokens", "supervised_tokens",
+        "samples", "images", "questions", "sequence_length_sum", "sequence_length_count",
+        "causal_pairs", "vision_patch_count", "vision_merge_tokens", "vision_square_sum",
+    )
 
     def __init__(self, model) -> None:
         hf_path, revision, trainable = _dense_fields(model)
@@ -154,6 +229,18 @@ class DenseFlopCounter:
 
     def __call__(self, rows) -> float:
         return dense_useful_flops(self.coefficients, rows)
+
+    def counts(self, rows) -> dict[str, float]:
+        geometry = dense_geometry(rows, merge_unit=self.coefficients["merge_unit"])
+        return {key: float(geometry[key]) for key in self.ADDITIVE_COUNTS}
+
+    def from_counts(self, counts: dict[str, float]) -> tuple[float, dict[str, float]]:
+        geometry = {key: float(counts.get(key, 0.0)) for key in self.ADDITIVE_COUNTS}
+        geometry["vision_merge_tokens"] = geometry["vision_patch_count"] // max(
+            1, int(self.coefficients["merge_unit"])
+        )
+        breakdown = dense_flop_breakdown(self.coefficients, geometry)
+        return sum(breakdown.values()), breakdown
 
 
 class SwanLabSession:
@@ -274,40 +361,193 @@ def step_metrics(
     memory_reserved: float | None = None,
     questions: float | None = None,
     consumed_samples: float | None = None,
+    geometry: dict[str, float] | None = None,
+    flop_breakdown: dict[str, float] | None = None,
+    mfu_coefficients: dict[str, float] | None = None,
+    megatron_tflops_per_gpu: float | None = None,
+    memory_current_allocated: float | None = None,
+    memory_current_reserved: float | None = None,
+    memory_free: float | None = None,
+    memory_total: float | None = None,
+    extra_metrics: dict[str, float] | None = None,
 ) -> dict[str, float]:
-    """Build flat scalar metrics shared by local JSONL and SwanLab."""
+    """Build flat legacy metrics plus grouped SwanLab-friendly metrics."""
     elapsed = _finite_number(elapsed_seconds)
     if elapsed is None or elapsed <= 0:
         raise ValueError("elapsed_seconds must be finite and positive")
+    geometry = {key: float(value) for key, value in (geometry or {}).items()}
+    peak = peak_bf16_tflops or float(os.environ.get("QWEN_SFT_PEAK_BF16_TFLOPS", DEFAULT_PEAK_BF16_TFLOPS))
     result = {
         "elapsed_seconds": elapsed,
         "loss": loss,
         "learning_rate": learning_rate,
+        "train/elapsed_seconds": elapsed,
+        "train/step_ms": elapsed * 1000,
+        "train/loss": loss,
+        "train/learning_rate": learning_rate,
     }
     if grad_norm is not None:
         result["grad_norm"] = grad_norm
+        result["train/grad_norm"] = grad_norm
     for name, count in (
         ("physical_tokens_per_second", physical_tokens),
         ("nonpadding_tokens_per_second", nonpadding_tokens),
         ("supervised_tokens_per_second", supervised_tokens),
     ):
-        result[name] = count / elapsed
-    result["physical_tokens"] = physical_tokens
-    result["nonpadding_tokens"] = nonpadding_tokens
-    result["supervised_tokens"] = supervised_tokens
+        value = count / elapsed
+        result[name] = value
+        result[f"throughput/{name}"] = value
+    for legacy, grouped, value in (
+        ("physical_tokens", "tokens/physical", physical_tokens),
+        ("nonpadding_tokens", "tokens/nonpadding", nonpadding_tokens),
+        ("supervised_tokens", "tokens/supervised", supervised_tokens),
+    ):
+        result[legacy] = value
+        result[grouped] = value
+    physical = max(physical_tokens, 0.0)
+    if physical > 0:
+        padding = geometry.get("padding_tokens", physical - nonpadding_tokens)
+        result["tokens/padding"] = padding
+        result["tokens/padding_ratio"] = padding / physical
+        result["tokens/padding_fraction"] = padding / physical
+        result["tokens/sequence_utilization"] = nonpadding_tokens / physical
+    if nonpadding_tokens > 0:
+        result["tokens/supervised_ratio"] = supervised_tokens / nonpadding_tokens
     if questions is not None:
         result["questions_per_second"] = questions / elapsed
+        result["throughput/questions_per_second"] = questions / elapsed
     if consumed_samples is not None:
         result["consumed_samples"] = consumed_samples
+        result["train/consumed_samples"] = consumed_samples
+    for key, value in (
+        ("samples", "throughput/samples_per_second"),
+        ("images", "throughput/images_per_second"),
+        ("questions", "throughput/pack_questions_per_second"),
+    ):
+        if key in geometry and geometry[key] > 0:
+            result[value] = geometry[key] / elapsed
+    for key in (
+        "samples", "images", "questions", "causal_pairs", "sequence_length_sum", "sequence_length_count",
+        "vision_patch_count", "vision_merge_tokens", "vision_square_sum",
+    ):
+        if key in geometry:
+            result[f"geometry/{key}"] = geometry[key]
+    count = geometry.get("sequence_length_count", 0)
+    if count > 0:
+        result["geometry/sequence_length_mean"] = geometry["sequence_length_sum"] / count
+    if geometry.get("samples", 0) > 0:
+        result["geometry/tokens_per_sample"] = nonpadding_tokens / geometry["samples"]
+        result["geometry/supervised_tokens_per_sample"] = supervised_tokens / geometry["samples"]
+    if geometry.get("questions", 0) > 0:
+        result["geometry/tokens_per_question"] = nonpadding_tokens / geometry["questions"]
+    if geometry.get("vision_patch_count", 0) > 0:
+        patches = geometry["vision_patch_count"]
+        result["geometry/vision_mean_patch_area"] = geometry["vision_square_sum"] / patches
+        if "vision_merge_tokens" in geometry:
+            result["geometry/vision_merge_ratio"] = geometry["vision_merge_tokens"] / patches
+
     if useful_flops > 0:
-        peak = peak_bf16_tflops or float(os.environ.get("QWEN_SFT_PEAK_BF16_TFLOPS", DEFAULT_PEAK_BF16_TFLOPS))
         result["useful_tflops_per_step"] = useful_flops / 1e12
         result["mfu_percent"] = 100 * useful_flops / (peak * 1e12 * world_size * elapsed)
+        result["flops/useful_total"] = useful_flops
+        result["flops/useful_tflops_per_step"] = useful_flops / 1e12
+        result["flops/useful_per_token"] = useful_flops / max(nonpadding_tokens, 1.0)
+        result["mfu/useful_percent"] = result["mfu_percent"]
+        result["mfu/useful_mfu_percent"] = result["mfu_percent"]
+        result["mfu/useful_tflop_sum"] = useful_flops / 1e12
+        result["mfu/useful_tflops_per_gpu"] = useful_flops / (elapsed * 1e12 * max(world_size, 1))
+    if flop_breakdown:
+        total = sum(flop_breakdown.values())
+        for name, count in flop_breakdown.items():
+            result[f"flops/{name}"] = count
+            share = 100 * count / total if total > 0 else 0.0
+            result[f"flops/useful_share_percent/{name}"] = share
+            result[f"mfu/useful_flops_share_percent/{name}"] = share
+    if mfu_coefficients:
+        for name, value in mfu_coefficients.items():
+            result[f"mfu/coefficient/{name}"] = value
+    for key in (
+        "tokens", "nonpadding_tokens", "physical_tokens", "padding_tokens", "supervised_tokens",
+        "samples", "images", "questions", "causal_pairs", "vision_patch_count",
+        "vision_merge_tokens", "vision_square_sum",
+    ):
+        if key in geometry:
+            result[f"mfu/count/{key}"] = geometry[key]
+    result["mfu/step_seconds"] = elapsed
+    result["mfu/peak_bf16_tflops_per_gpu"] = peak
+    result["mfu/world_size"] = world_size
+    if megatron_tflops_per_gpu is not None:
+        result["mfu/model_tflops_per_gpu"] = megatron_tflops_per_gpu
+        result["mfu/model_percent"] = 100 * megatron_tflops_per_gpu / peak
     if memory_allocated is not None:
         result["memory_allocated_gib"] = memory_allocated
+        result["memory/peak_allocated_gib"] = memory_allocated
     if memory_reserved is not None:
         result["memory_reserved_gib"] = memory_reserved
+        result["memory/peak_reserved_gib"] = memory_reserved
+    if memory_current_allocated is not None:
+        result["memory/allocated_gib"] = memory_current_allocated
+    if memory_current_reserved is not None:
+        result["memory/reserved_gib"] = memory_current_reserved
+    if memory_reserved is not None and memory_allocated is not None:
+        result["memory/fragmentation_gib"] = memory_reserved - memory_allocated
+    if memory_current_reserved is not None and memory_current_allocated is not None:
+        result["memory/cache_gib"] = memory_current_reserved - memory_current_allocated
+    if memory_free is not None:
+        result["memory/free_gib"] = memory_free
+    if memory_total is not None:
+        result["memory/total_gib"] = memory_total
+    if memory_total:
+        result["memory/used_ratio"] = 1.0 - max(memory_free or 0.0, 0.0) / memory_total
+    for key, value in (extra_metrics or {}).items():
+        result[key] = value
     return {key: value for key, value in result.items() if _finite_number(value) is not None}
+
+
+_WRITER_STOP = object()
+
+
+class _AsyncLogWriter:
+    """Single background thread for JSONL persistence and SwanLab uploads."""
+
+    def __init__(self, local_path: Path, swanlab: "SwanLabSession | None") -> None:
+        self.local_path = local_path
+        self.swanlab = swanlab
+        self.queue: queue.Queue = queue.Queue(maxsize=1024)
+        self.thread = threading.Thread(target=self._run, name="qwen-sft-telemetry", daemon=True)
+        self._stream = None
+        self._failed = False
+        self.thread.start()
+
+    def submit(self, row: dict, metrics: dict, step: int) -> None:
+        try:
+            self.queue.put_nowait((row, metrics, step))
+        except queue.Full:
+            if not self._failed:
+                warnings.warn("Telemetry writer queue is full; dropping metrics for this step", RuntimeWarning)
+                self._failed = True
+
+    def close(self) -> None:
+        self.queue.put((_WRITER_STOP, None, None))
+        self.thread.join()
+        if self._stream is not None:
+            self._stream.close()
+
+    def _run(self) -> None:
+        while True:
+            row, metrics, step = self.queue.get()
+            if row is _WRITER_STOP:
+                break
+            try:
+                self.local_path.parent.mkdir(parents=True, exist_ok=True)
+                if self._stream is None:
+                    self._stream = self.local_path.open("a", encoding="utf-8")
+                self._stream.write(json.dumps(row, allow_nan=False) + "\n")
+                self._stream.flush()
+            except Exception as exc:  # pragma: no cover - disk failures
+                warnings.warn(f"Telemetry JSONL write failed ({exc})", RuntimeWarning)
+            if self.swanlab is not None:
+                self.swanlab.log(metrics, step)
 
 
 class TrainingTelemetry:
@@ -322,6 +562,7 @@ class TrainingTelemetry:
         self.phase = PhaseRecorder()
         self.world_size = int(self.snapshot.get("world_size", 1) or 1)
         self._swanlab = None
+        self._writer = None
         self._flop_counter = flop_counter
         self._pending: dict | None = None
         self._local_path = self.out / "telemetry" / "steps.jsonl"
@@ -329,12 +570,20 @@ class TrainingTelemetry:
             return
         if model is not None and self._flop_counter is None:
             try:
-                self._flop_counter = DenseFlopCounter(model)
-            except Exception as exc:
-                if rank == 0:
-                    warnings.warn(f"Dense MFU telemetry disabled ({exc})", RuntimeWarning)
+                values = _as_mapping(model)
+                dense_model = (values.get("hf_revision") in DENSE_HF_REVISIONS
+                               and values.get("trainable", "all") == "all")
+            except Exception:
+                dense_model = False
+            if dense_model:
+                try:
+                    self._flop_counter = DenseFlopCounter(model)
+                except Exception as exc:
+                    if rank == 0:
+                        warnings.warn(f"Dense MFU telemetry disabled ({exc})", RuntimeWarning)
         if rank == 0:
             self._swanlab = SwanLabSession.open(self.out, self.snapshot, module=swanlab_module)
+            self._writer = _AsyncLogWriter(self._local_path, self._swanlab)
 
     @classmethod
     def from_env(cls, out: Path, snapshot: dict | None = None, **kwargs) -> "TrainingTelemetry":
@@ -358,6 +607,29 @@ class TrainingTelemetry:
         if not self.enabled or self._flop_counter is None:
             return 0.0
         return self._flop_counter(rows)
+
+    def local_counts(self, rows) -> dict[str, float] | None:
+        if not self.enabled:
+            return None
+        if self._flop_counter is not None:
+            return self._flop_counter.counts(rows)
+        return raw_trace_counts(rows)
+
+    def analyze_counts(self, rows) -> dict[str, float] | None:
+        if not self.enabled or self._flop_counter is None:
+            return None
+        return self._flop_counter.counts(rows)
+
+    def flop_breakdown(self, counts: dict[str, float] | None) -> tuple[float, dict[str, float]]:
+        if not self.enabled or self._flop_counter is None or not counts:
+            return 0.0, {}
+        return self._flop_counter.from_counts(counts)
+
+    @property
+    def mfu_coefficients(self) -> dict[str, float] | None:
+        if not self.enabled or self._flop_counter is None:
+            return None
+        return dict(self._flop_counter.coefficients)
 
     def reduce_stats(self, values: list[float], replica: int = 1) -> list[float]:
         """Sum per-rank counts across the world while counting TP/CP replicas once."""
@@ -384,17 +656,21 @@ class TrainingTelemetry:
             "phase_seconds": dict(phase_seconds or {}),
         }
 
-    def flush_step(self, elapsed_seconds: float | None = None) -> None:
+    def flush_step(self, elapsed_seconds: float | None = None, megatron_tflops_per_gpu: float | None = None) -> None:
         pending = self._pending
         self._pending = None
         if pending is None or self.rank != 0:
             return
-        inputs = pending["inputs"]
+        inputs = dict(pending["inputs"])
         elapsed = elapsed_seconds if elapsed_seconds is not None else inputs.get("elapsed_seconds")
-        metrics = step_metrics(
-            elapsed_seconds=elapsed,
-            **{key: value for key, value in inputs.items() if key != "elapsed_seconds"},
-        )
+        inputs.pop("elapsed_seconds", None)
+        if megatron_tflops_per_gpu is not None:
+            inputs["megatron_tflops_per_gpu"] = megatron_tflops_per_gpu
+        try:
+            metrics = step_metrics(elapsed_seconds=elapsed, **inputs)
+        except Exception as exc:
+            warnings.warn(f"Telemetry step metrics skipped ({exc})", RuntimeWarning)
+            return
         self.log_step(pending["iteration"], metrics, phase_seconds=pending["phase_seconds"])
 
     def log_step(self, iteration: int, metrics: dict, *, phase_seconds: dict[str, float] | None = None) -> None:
@@ -406,16 +682,19 @@ class TrainingTelemetry:
         elapsed = clean.get("elapsed_seconds")
         for name, seconds in phases.items():
             clean[f"phase_{name}_seconds"] = seconds
+            clean[f"phase/{name}_seconds"] = seconds
             if elapsed and elapsed > 0:
-                clean[f"phase_{name}_fraction"] = seconds / elapsed
+                fraction = seconds / elapsed
+                clean[f"phase_{name}_fraction"] = fraction
+                clean[f"phase/{name}_fraction"] = fraction
+            calls = self.phase.calls.get(name)
+            if calls is not None and self.phase.active is False:
+                clean[f"phase/{name}_calls"] = calls
         row = {"iteration": iteration, **clean}
         if phases:
             row["phase_seconds"] = phases
-        self._local_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._local_path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(row, allow_nan=False) + "\n")
-        if self._swanlab is not None:
-            self._swanlab.log(clean, step=iteration)
+        if self._writer is not None:
+            self._writer.submit(row, clean, iteration)
 
     def close(self, state: str = "success") -> None:
         if self.rank == 0:
@@ -423,5 +702,8 @@ class TrainingTelemetry:
                 self.flush_step()
             except ValueError:
                 self._pending = None
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
             if self._swanlab is not None:
                 self._swanlab.close(state)

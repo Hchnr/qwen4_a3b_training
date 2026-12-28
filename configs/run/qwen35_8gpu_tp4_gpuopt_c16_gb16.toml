@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_tp4_gpuopt_c16.toml"]
+
+[train]
+global_batch_size = 16

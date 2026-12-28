@@ -61,7 +61,21 @@ BRIDGE=/share-mixed/project/eai_pwm/home/hcr/venv/cosmos-swanlab-bridge/lib/pyth
 PYTHONPATH="$BRIDGE:${PYTHONPATH:-}"
 ```
 
-每步 `on_log` 时由 rank 0 上报：`loss`、`grad_norm`、`learning_rate`、`elapsed_seconds`、token 吞吐、`useful_tflops_per_step`、按 [compare_performance.py](../tools/compare_performance.py) 稠密口径计算的 `mfu_percent`、显存峰值，以及各阶段耗时 `phase_<name>_seconds` / `phase_<name>_fraction`（`native_train_step`、`forward_backward`、`optimizer_step`、`dataloader_next`、`empty_cache`、`cpu_adamw_fused`、`optimizer_enqueue_d2h`、`fsdp_cpu_*`、`tp_batch_*`）。Megatron 与 PyTorch FSDP2 入口均支持；阶段打点只在 rank 0 安装，使用主机时钟，不插入 CUDA 同步。SwanLab 不可用或网络失败时只发 warning 并继续本地记录，不中断训练。
+每步 `on_log` 时由 rank 0 上报，指标按 `/` 分组，方便 SwanLab 直接分面板：
+
+- `train/*`：`loss`、`grad_norm`、`learning_rate`、`elapsed_seconds`、`step_ms`、`consumed_samples`
+- `throughput/*`：physical / nonpadding / supervised tokens/s、questions/s、samples/s、images/s
+- `tokens/*`：physical / nonpadding / supervised / padding 数量、padding 比例、监督 token 占比
+- `geometry/*`：样本数、题目数、图片数、序列长度均值、causal pair 数、vision patch 数、merge token 数等原始统计
+- `flops/*`：`useful_total`、`dense_mlp`、`gdn`、`language_attention`、`lm_head`、`vision` 及各自 `useful_share_percent/*`
+- `mfu/*`：`useful_mfu_percent`（与 `compare_performance.py` 稠密口径一致）、`useful_tflop_sum`、`useful_tflops_per_gpu`、`model_tflops_per_gpu`（Megatron 原生吞吐）、`model_percent`、`peak_bf16_tflops_per_gpu`、`world_size`，以及直接算 MFU 所需的中间数据：
+  - `mfu/coefficient/*`：`linear_per_token`、`dense_mlp_per_token`、`gdn_per_token`、`language_attention_per_token`、`lm_head_per_token`、`causal_per_pair`、`vision_per_patch`、`vision_per_merge`、`vision_quadratic`、`merge_unit` 以及层数/参数量
+  - `mfu/count/*`：`tokens`、`causal_pairs`、`vision_patch_count`、`vision_merge_tokens`、`vision_square_sum`、`samples`、`images`、`questions`、`padding_tokens`、`supervised_tokens`
+  - 可直接复算：`useful = linear_per_token * tokens + causal_per_pair * causal_pairs + vision_per_patch * vision_patch_count + vision_per_merge * vision_merge_tokens + vision_quadratic * vision_square_sum`，`mfu% = 100 * useful / (peak * 1e12 * world_size * step_seconds)`
+- `memory/*`：当前/峰值 allocated、reserved、free、total、cache、fragmentation、显存使用率
+- `phase/*` 和兼容的 `phase_*`：各阶段 `seconds`、`fraction`、`calls`（`native_train_step`、`forward_backward`、`optimizer_step`、`dataloader_next`、`empty_cache`、`cpu_adamw_fused`、`optimizer_enqueue_d2h`、`fsdp_cpu_*`、`tp_batch_*` 等）
+
+另保留原有扁平 key（如 `mfu_percent`、`loss`、`physical_tokens_per_second`）兼容已有看板。阶段打点只在 rank 0 安装，使用主机时钟，不插入 CUDA 同步。SwanLab 不可用或网络失败时只发 warning 并继续本地记录，不中断训练。
 
 ## 后续待办
 

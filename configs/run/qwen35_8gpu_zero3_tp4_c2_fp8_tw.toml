@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_zero3_tp4_c2.toml"]
+
+[train]
+fp8 = "e4m3"
+fp8_recipe = "tensorwise"

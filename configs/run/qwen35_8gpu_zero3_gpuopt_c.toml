@@ -1,0 +1,6 @@
+include = ["qwen35_8gpu_zero3.toml"]
+
+[train]
+optimizer_cpu_offload = false
+compile = true
+activation_recompute = false

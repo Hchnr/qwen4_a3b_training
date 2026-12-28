@@ -110,7 +110,7 @@ def _run(args, settings, device, torch, dist):
 
     from qwen_sft.data.action58 import LoaderRuntime, build_action58_loader
     from qwen_sft.fsdp_model import load_fsdp_qwen4
-    from qwen_sft.telemetry import TrainingTelemetry, step_metrics
+    from qwen_sft.telemetry import TrainingTelemetry, raw_trace_counts, step_metrics
     from qwen_sft.train import _run_snapshot
 
     rank, world = dist.get_rank(), dist.get_world_size()
@@ -209,6 +209,7 @@ def _run(args, settings, device, torch, dist):
             with telemetry.track("commit_update"):
                 records = loader.commit_update(step)
             with telemetry.track("trace_write"):
+                trace_rows = []
                 with path.open("a", encoding="utf-8") as stream:
                     for record, loss_sum in zip(records, local_losses.cpu().tolist(), strict=True):
                         trace = record.to_record()
@@ -217,23 +218,32 @@ def _run(args, settings, device, torch, dist):
                                      local_loss_sum=loss_sum, local_loss_tokens=trace["supervised_tokens"],
                                      cuda_peak_allocated=torch.cuda.max_memory_allocated(),
                                      cuda_peak_reserved=torch.cuda.max_memory_reserved())
+                        trace_rows.append(trace)
                         stream.write(json.dumps(trace, allow_nan=False) + "\n")
             torch.cuda.synchronize()
             elapsed = torch.tensor(1000 * (time.perf_counter() - start), device=device)
             dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
             phases = telemetry.end_step()
             if telemetry.enabled:
-                physical = torch.tensor(sum(batch.lengths.physical for batch in batches), device=device)
-                dist.all_reduce(physical)
-                physical = float(physical)
+                local_counts = raw_trace_counts(trace_rows)
+                keys = sorted(local_counts)
+                count_tensor = torch.tensor([local_counts[key] for key in keys], dtype=torch.float64, device=device)
+                dist.all_reduce(count_tensor)
+                global_counts = dict(zip(keys, count_tensor.cpu().tolist(), strict=True))
             if rank == 0 and telemetry.enabled:
+                free_memory, total_memory = torch.cuda.mem_get_info()
                 metrics = step_metrics(
                     loss=ce, grad_norm=grad_norm, learning_rate=lr, elapsed_seconds=float(elapsed) / 1000,
-                    physical_tokens=physical, nonpadding_tokens=physical,
+                    physical_tokens=global_counts.get("physical_tokens", 0.0),
+                    nonpadding_tokens=global_counts.get("tokens", 0.0),
                     supervised_tokens=float(token_count), world_size=world,
                     memory_allocated=torch.cuda.max_memory_allocated() / 1024**3,
                     memory_reserved=torch.cuda.max_memory_reserved() / 1024**3,
                     consumed_samples=step * train.global_batch_size,
+                    geometry=global_counts, questions=global_counts.get("questions"),
+                    memory_current_allocated=torch.cuda.memory_allocated() / 1024**3,
+                    memory_current_reserved=torch.cuda.memory_reserved() / 1024**3,
+                    memory_free=free_memory / 1024**3, memory_total=total_memory / 1024**3,
                 )
                 telemetry.log_step(step, metrics, phase_seconds=phases)
             if rank == 0:

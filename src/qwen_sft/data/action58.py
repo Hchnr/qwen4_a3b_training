@@ -98,7 +98,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
     thread_data = threading.local()
     encoder_init_lock = threading.Lock()
 
-    def fetch(candidate):
+    def _fetch(candidate):
         if serial_encoder is not None:
             reader, encoder = metadata_reader, serial_encoder
         else:
@@ -135,7 +135,27 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
             "requested_rows": [chunk.row_start, chunk.row_end],
         }, token_count=batch.lengths.physical)
 
-    def collate(samples):
+    # Fixed-mode streams always resolve to the same (source, index, epoch=0) window, so the
+    # fetch result is memoized instead of re-reading and re-encoding it on every step.
+    cache: dict[tuple[int, int, int], Fetched] = {}
+    cache_lock = threading.Lock()
+
+    def fetch(candidate):
+        if not (data.fetch_cache and data.mode == "fixed"):
+            return _fetch(candidate)
+        cache_key = (candidate.source, candidate.index, candidate.epoch)
+        with cache_lock:
+            hit = cache.get(cache_key)
+        if hit is not None:
+            return hit
+        fetched = _fetch(candidate)
+        with cache_lock:
+            if len(cache) >= 256:
+                cache.clear()
+            cache[cache_key] = fetched
+        return fetched
+
+    def _collate(samples):
         padding_length = sft.sequence_length if sft.fixed_length_padding else None
         batch = collate_microbatch(
             tuple(sample.batch for sample in samples), padding_length=padding_length,
@@ -148,6 +168,26 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         for field in ("state_dims", "action_rows", "action_scalars"):
             trace[field] = sum(sample.trace[field] for sample in samples)
         return batch, trace
+
+    # In fixed mode the same pack composition recurs every few microbatches; memoize the
+    # concatenation and content hashes on the identity of the (cached) per-sample fetches.
+    collate_cache: dict[tuple[int, ...], tuple] = {}
+    collate_lock = threading.Lock()
+
+    def collate(samples):
+        if not (data.fetch_cache and data.mode == "fixed"):
+            return _collate(samples)
+        memo_key = tuple(id(sample.batch) for sample in samples)
+        with collate_lock:
+            hit = collate_cache.get(memo_key)
+        if hit is not None:
+            return hit
+        result = _collate(samples)
+        with collate_lock:
+            if len(collate_cache) >= 8:
+                collate_cache.clear()
+            collate_cache[memo_key] = result
+        return result
 
     runtime.loader = TransactionalLoader(
         schedule, source_blocks, fetch, dp_rank=dp_rank, dp_size=dp_size, grad_accumulation=accumulation,
