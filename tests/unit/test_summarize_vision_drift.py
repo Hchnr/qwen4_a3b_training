@@ -36,3 +36,18 @@ def test_vision_drift_reports_tensors_and_reconstructs_master(tmp_path):
     assert abs(grad['relative_l2'] - 1/np.sqrt(5)) < 1e-12
     master=next(x for x in result['tensors'] if x['name'].endswith('::master_param'))
     assert master['different']==0 and master['relative_l2']==0
+
+
+def test_selected_gradient_summary_includes_zeros_and_all_rank_shards(tmp_path, monkeypatch):
+    from tools import summarize_selected_gradients as selected
+    monkeypatch.setattr(selected,'NAMES',('vision_model.layer.weight',))
+    roots=[tmp_path/'a',tmp_path/'b',tmp_path/'paired']
+    for root,values in zip(roots,([0.,2.],[0.,3.],[1.,2.]),strict=True):
+        write_stage(root,'step-001-grad',[('vision_model.layer.weight','torch.float32',values)])
+        (root/'rank-00000'/'complete.json').write_text('{}')
+    report=selected.summarize(roots,world_size=1)
+    baseline,candidate=report['tensors']
+    assert baseline['comparison']=='A_vs_B' and baseline['different']==1 and baseline['max_abs']==1
+    assert baseline['relative_l2']==.5 and baseline['reference_zeros']==1 and baseline['candidate_zeros']==1
+    assert candidate['comparison']=='A_vs_paired' and candidate['different']==1
+    assert candidate['reference_zeros']==1 and candidate['candidate_zeros']==0
