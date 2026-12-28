@@ -38,6 +38,7 @@ def _signature(record):
         trace["mask_hash"],
         trace["pixels_hash"],
         tuple(trace["segment_lengths"]),
+        tuple(trace.get("logical_segment_lengths", ())),
         tuple(tuple(grid) for grid in trace["grid"]),
     )
 
@@ -72,7 +73,8 @@ class FixedPackLayout:
             (records[-1].samples[-1].global_id + 1) % self.period,
             [sum(prod(grid) for grid in r.trace["grid"]) for r in records],
             [
-                (b.lengths, b.segment_lengths, [(k, tuple(t.shape), t.dtype) for k, t in b.as_dict().items()])
+                (b.lengths, b.segment_lengths, b.logical_segment_lengths,
+                 [(k, tuple(t.shape), t.dtype) for k, t in b.as_dict().items()])
                 for b in batches
             ],
         )
@@ -87,7 +89,7 @@ class FixedPackLayout:
             for destination, (owner, slot) in enumerate(route):
                 if owner == destination or self.rank not in (owner, destination):
                     continue
-                lengths, segments, fields = all_meta[owner][3][slot]
+                lengths, segments, logical_segments, fields = all_meta[owner][3][slot]
                 recv = {}
                 if self.rank == owner:
                     for tensor in batches[slot].as_dict().values():
@@ -102,7 +104,9 @@ class FixedPackLayout:
                         requests.append(
                             dist.irecv(recv[field], src=dist.get_global_rank(self.group, owner), group=self.group)
                         )
-                    foreign[execution_slot] = TokenBatch(**recv, lengths=lengths, segment_lengths=segments)
+                    foreign[execution_slot] = TokenBatch(
+                        **recv, lengths=lengths, segment_lengths=segments, logical_segment_lengths=logical_segments,
+                    )
         for request in requests:
             request.wait()
         layout = _Layout(routes, tuple(map(_signature, records)), tuple(item[1] for item in all_meta), foreign)

@@ -29,9 +29,11 @@ class TokenBatch:
     pixel_values: Tensor
     image_grid_thw: Tensor
     lengths: SequenceLengths
-    # Empty in the single-sequence path. In THD, padding has separate short segments.
+    # Physical THD spans, including short padding-only segments. Empty for unpacked input.
     segment_lengths: tuple[int, ...] = ()
     position_ids: Tensor | None = None
+    # Per-segment valid prefix lengths when the physical THD strides include alignment.
+    logical_segment_lengths: tuple[int, ...] = ()
 
     @property
     def padding_tokens(self) -> int:
@@ -50,14 +52,14 @@ class TokenBatch:
         return tensors
 
 
-def _packed_mrope_positions(input_ids, image_grid_thw, segments):
+def _packed_mrope_positions(input_ids, image_grid_thw, segments, logical_segments):
     from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
 
     from qwen_sft.megatron.packing import action58_packed_seq_params
 
     # Qwen3.5 inherits Qwen3VLModel.forward; Qwen4ExpVLModel calls the same helper.
     # The encoder validates the image token IDs and spatial merge size for both.
-    params = action58_packed_seq_params(input_ids, segments)
+    params = action58_packed_seq_params(input_ids, segments, logical_segment_lengths=logical_segments)
     position_ids, _ = get_rope_index(
         2, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_ID, input_ids,
         image_grid_thw=image_grid_thw, packed_seq_params=params,
@@ -104,12 +106,13 @@ def collate_microbatch(
     padding_length: int | None = None,
     max_segment_length: int | None = None,
     precompute_mrope: bool = False,
+    pack_segment_alignment: int = 1,
 ) -> TokenBatch:
-    """Concatenate independently shifted samples and append only trailing padding."""
+    """Pack independently shifted documents and right-pad their physical spans."""
     import torch
 
     if not batches or any(
-        batch.segment_lengths or batch.padding_tokens or batch.input_ids.shape != (1, batch.lengths.physical)
+        batch.segment_lengths or batch.logical_segment_lengths or batch.padding_tokens or batch.input_ids.shape != (1, batch.lengths.physical)
         for batch in batches
     ):
         raise ValueError("Microbatch collation expects unpadded, independently shifted samples")
@@ -119,39 +122,55 @@ def collate_microbatch(
         sum(batch.lengths.image for batch in batches),
         sum(batch.lengths.physical for batch in batches),
     )
-    pad = 0 if padding_length is None else padding_length - lengths.physical
-    if pad < 0:
-        raise ValueError("The full microbatch exceeds its fixed padding length")
+    alignment = pack_segment_alignment
+    if type(alignment) is not int or alignment not in (1, 4):
+        raise ValueError("pack_segment_alignment must be 1 or 4")
+    if alignment > 1 and (padding_length is None or padding_length % alignment or max_segment_length is None
+                          or max_segment_length % alignment):
+        raise ValueError("Aligned packing requires aligned fixed pack and maximum segment lengths")
+    raw_lengths = tuple(batch.lengths.physical for batch in batches)
     if max_segment_length is not None and (
-        type(max_segment_length) is not int or max_segment_length < 1
-        or any(batch.lengths.physical > max_segment_length for batch in batches)
+        type(max_segment_length) is not int or max_segment_length < 1 or max(raw_lengths) > max_segment_length
     ):
         raise ValueError("A sample exceeds the packed segment length limit")
-    if len(batches) == 1 and not pad and max_segment_length is None and not precompute_mrope:
+    widths = tuple(n + (-n % alignment) for n in raw_lengths)
+    gaps = tuple(w - n for w, n in zip(widths, raw_lengths, strict=True))
+    tail = 0 if padding_length is None else padding_length - sum(widths)
+    if tail < 0:
+        raise ValueError("The full microbatch exceeds its fixed padding length")
+    if len(batches) == 1 and not tail and max_segment_length is None and not precompute_mrope:
         return batches[0]
 
-    input_ids = torch.cat([batch.input_ids for batch in batches], dim=1)
-    labels = torch.cat([batch.labels for batch in batches], dim=1)
-    loss_mask = torch.cat([batch.loss_mask for batch in batches], dim=1)
-    if pad:
-        input_ids = torch.nn.functional.pad(input_ids, (0, pad), value=PAD_ID)
-        labels = torch.nn.functional.pad(labels, (0, pad))
-        loss_mask = torch.nn.functional.pad(loss_mask, (0, pad))
-    segments = (
-        tuple(batch.lengths.physical for batch in batches)
-        if len(batches) > 1 or max_segment_length is not None else ()
-    )
-    if segments and pad:
-        count = min(len(segments), pad)
+    def assemble(name, value):
+        pieces = []
+        for batch, gap in zip(batches, gaps, strict=True):
+            tensor = getattr(batch, name)
+            pieces.append(torch.nn.functional.pad(tensor, (0, gap), value=value) if gap else tensor)
+        combined = torch.cat(pieces, dim=1)
+        return torch.nn.functional.pad(combined, (0, tail), value=value) if tail else combined
+
+    input_ids = assemble("input_ids", PAD_ID)
+    labels = assemble("labels", 0)
+    loss_mask = assemble("loss_mask", 0)
+    segments = widths if len(batches) > 1 or max_segment_length is not None else ()
+    dummy_widths = ()
+    if segments and tail:
+        # Partition the unoccupied suffix into positive, bounded THD segments.
+        # Their labels and loss mask are zero; the native Bridge requires positive logical lengths.
+        units = tail // alignment
+        count = min(len(segments), units)
         if max_segment_length is not None:
-            # Padding must not force sparse QSA attention on a short-document pack.
-            count = max(count, (pad + max_segment_length - 1) // max_segment_length)
-        width, extra = divmod(pad, count)
-        segments += (width + 1,) * extra + (width,) * (count - extra)
+            count = max(count, (tail + max_segment_length - 1) // max_segment_length)
+        width, extra = divmod(units, count)
+        dummy_widths = ((width + 1) * alignment,) * extra + (width * alignment,) * (count - extra)
+        segments += dummy_widths
+    logical_segments = raw_lengths + dummy_widths if alignment > 1 else ()
     image_grid_thw = torch.cat([batch.image_grid_thw for batch in batches])
-    position_ids = _packed_mrope_positions(input_ids, image_grid_thw, segments) if precompute_mrope else None
+    position_ids = (
+        _packed_mrope_positions(input_ids, image_grid_thw, segments, logical_segments) if precompute_mrope else None
+    )
     return TokenBatch(
         input_ids, labels, loss_mask,
         torch.cat([batch.pixel_values for batch in batches]),
-        image_grid_thw, lengths, segments, position_ids,
+        image_grid_thw, lengths, segments, position_ids, logical_segments,
     )

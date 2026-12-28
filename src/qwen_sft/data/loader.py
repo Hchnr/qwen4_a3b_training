@@ -156,6 +156,7 @@ class TransactionalLoader:
         wall_clock_replacement: bool = False,
         samples_per_microbatch: int = 1,
         pack_token_budget: int | None = None,
+        pack_segment_alignment: int = 1,
         collate: Callable[[tuple[Fetched, ...]], tuple[Any, Mapping[str, Any]]] | None = None,
     ) -> None:
         if type(dp_size) is not int or type(dp_rank) is not int or not 0 <= dp_rank < dp_size:
@@ -170,6 +171,9 @@ class TransactionalLoader:
             or samples_per_microbatch != 1 or schedule.mode == "coverage"
         ):
             raise ValueError("Variable packing requires a positive token budget, a collator and a repeating schedule")
+        if (type(pack_segment_alignment) is not int or pack_segment_alignment not in (1, 4)
+                or pack_segment_alignment > 1 and (pack_token_budget is None or pack_token_budget % pack_segment_alignment)):
+            raise ValueError("pack_segment_alignment requires an aligned variable packing budget")
         for value in (max_candidate_skips, physical_workers, prefetch_limit):
             if type(value) is not int or value < 0:
                 raise ValueError("skip budget, physical workers and prefetch limit must be nonnegative integers")
@@ -187,6 +191,7 @@ class TransactionalLoader:
         self.collate = collate
         self.samples_per_microbatch = samples_per_microbatch
         self.pack_token_budget = pack_token_budget
+        self.pack_segment_alignment = pack_segment_alignment
         self.max_candidate_skips = max_candidate_skips
         self.physical_workers = physical_workers
         self.prefetch_limit = prefetch_limit
@@ -228,6 +233,8 @@ class TransactionalLoader:
             self._execution["samples_per_microbatch"] = samples_per_microbatch
         if pack_token_budget is not None:
             self._execution["pack_token_budget"] = pack_token_budget
+        if pack_segment_alignment != 1:
+            self._execution["pack_segment_alignment"] = pack_segment_alignment
         self._initial_cursors = {
             (source, worker): (0, -1)
             for source in active_sources
@@ -355,15 +362,14 @@ class TransactionalLoader:
         self._fill()
         return result, delivered
 
-    @staticmethod
-    def _token_count(result: Fetched, sample: Delivered) -> int:
+    def _packed_width(self, result: Fetched, sample: Delivered) -> int:
         count = result.token_count
         if type(count) is not int or count < 1:
             raise ValueError(f"Source {sample.candidate.source}, window {sample.key}: missing positive sample token count")
-        return count
+        return count + (-count % self.pack_segment_alignment)
 
     def _add_fitting_samples(self, fetched: list[Fetched], samples: list[Delivered], budget: int) -> None:
-        tokens = self._token_count(fetched[0], samples[0])
+        tokens = self._packed_width(fetched[0], samples[0])
         if tokens > budget:
             sample = samples[0]
             raise ValueError(
@@ -372,7 +378,7 @@ class TransactionalLoader:
             )
         while tokens < budget:
             result, sample = self._peek_sample()
-            count = self._token_count(result, sample)
+            count = self._packed_width(result, sample)
             if tokens + count > budget:
                 break
             self._take_sample()

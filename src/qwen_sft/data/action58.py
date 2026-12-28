@@ -160,11 +160,13 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         batch = collate_microbatch(
             tuple(sample.batch for sample in samples), padding_length=padding_length,
             max_segment_length=sft.max_sequence_length if sft.pack_token_budget is not None else None,
-            precompute_mrope=data.precompute_mrope,
+            precompute_mrope=data.precompute_mrope, pack_segment_alignment=data.pack_segment_alignment,
         )
         trace = dict(samples[0].trace)
         trace.update(_batch_trace(batch), num_questions=len(samples), padding_tokens=batch.padding_tokens,
                      physical_sequence_length=batch.input_ids.shape[1], segment_lengths=batch.segment_lengths)
+        if batch.logical_segment_lengths:
+            trace["logical_segment_lengths"] = batch.logical_segment_lengths
         for field in ("state_dims", "action_rows", "action_scalars"):
             trace[field] = sum(sample.trace[field] for sample in samples)
         return batch, trace
@@ -198,7 +200,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
                    "ep": settings.parallel.ep, "etp": settings.parallel.etp},
         max_candidate_skips=data.max_candidate_skips, physical_workers=data.physical_workers,
         prefetch_limit=data.prefetch_limit, samples_per_microbatch=sft.samples_per_microbatch or 1,
-        pack_token_budget=sft.pack_token_budget,
+        pack_token_budget=sft.pack_token_budget, pack_segment_alignment=data.pack_segment_alignment,
         collate=collate if sft.packing or sft.fixed_length_padding else None,
     )
     return runtime.loader

@@ -409,3 +409,32 @@ def test_loader_stats_only_on_final_pack_and_reset(monkeypatch, setting):
     next(source)
     source.abort()
     assert source._stats is None
+
+
+def test_aligned_admission_retains_overflow_candidate_and_resumes_without_skips():
+    # Three length-5 documents fit a 16-row budget before alignment; only two fit after.
+    widths = (5, 5, 5, 3, 4, 9, 1)
+    def fetch(candidate):
+        n = widths[candidate.global_id % len(widths)]
+        return Fetched(candidate.global_id, str(candidate.index), 0, token_count=n)
+
+    def make(alignment):
+        return loader(fetch=fetch, pack_token_budget=16, pack_segment_alignment=alignment,
+                      grad_accumulation=1, collate=lambda rows: (tuple(r.batch for r in rows), {}))
+
+    legacy, aligned = make(1), make(4)
+    assert next(legacy) == (0, 1, 2)
+    assert next(aligned) == (0, 1)
+    aligned.commit_update(1)
+    state = aligned.save_state()
+    assert state["committed_sample_global_id"] == 1 and state["skip_watermark"] == 0
+    restored = make(4)
+    restored.restore_state(state)
+    for update, expected in enumerate(((2, 3, 4), (5, 6), (7, 8)), start=2):
+        assert next(aligned) == next(restored) == expected
+        assert aligned.commit_update(update) == restored.commit_update(update)
+    with pytest.raises(ValueError, match="__execution__"):
+        make(1).restore_state(state)
+    legacy.close()
+    aligned.close()
+    restored.close()

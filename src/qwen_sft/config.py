@@ -32,6 +32,7 @@ class DataSettings:
     fixed_device_input_slots: int = 2
     fetch_cache: bool = True
     balance_fixed_packs: bool = False
+    pack_segment_alignment: int = 1
     text_path: str | None = None
     text_sha256: str | None = None
 
@@ -230,6 +231,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if self.data.pack_segment_alignment == 1:
+            del settings["data"]["pack_segment_alignment"]
         if not self.train.vision_balance_spill_all_gather:
             del settings["train"]["vision_balance_spill_all_gather"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
@@ -524,6 +527,12 @@ class RunSettings:
             or not (sft.packing and sft.fixed_length_padding)
         ):
             raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
+        alignment = data.pack_segment_alignment
+        if type(alignment) is not int or alignment not in (1, 4) or alignment > 1 and not (
+            model.is_qwen35 and not model.text_only and sft.pack_token_budget
+            and sft.pack_token_budget % alignment == 0 and sft.max_sequence_length % alignment == 0
+        ):
+            raise ValueError("pack_segment_alignment=4 requires Qwen3.5 Action58 with aligned pack and segment limits")
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
         if model.text_only:

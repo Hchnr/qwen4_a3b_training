@@ -28,20 +28,37 @@ def action58_cpu_offsets(offsets) -> Action58Offsets | None:
     return metadata
 
 
-def action58_packed_seq_params(input_ids, segment_lengths, *, retain_host_offsets: bool = False):
+def _cumulative(lengths, device, retain_host_offsets):
+    offsets = (0, *accumulate(lengths))
+    if not retain_host_offsets:
+        return torch.tensor(offsets, dtype=torch.int32, device=device)
+    cpu_offsets = torch.tensor(offsets, dtype=torch.int32, device="cpu")
+    cumulative = cpu_offsets.to(device, copy=True)
+    if not cumulative.is_inference():
+        cumulative._action58_offsets = Action58Offsets(cpu_offsets, offsets[-1], cumulative._version)
+    return cumulative
+
+
+def action58_packed_seq_params(input_ids, segment_lengths, *, logical_segment_lengths=(), retain_host_offsets=False):
+    """Describe the physical THD rows and each segment's valid causal prefix."""
     total_tokens = input_ids.shape[1]
-    offsets = (0, *accumulate(segment_lengths))
-    if not segment_lengths or min(segment_lengths) <= 0 or offsets[-1] != total_tokens:
+    if not segment_lengths or min(segment_lengths) <= 0 or sum(segment_lengths) != total_tokens:
         raise ValueError("Action58 THD segments must cover every position exactly once")
-    if retain_host_offsets:
-        cpu_offsets = torch.tensor(offsets, dtype=torch.int32, device="cpu")
-        cumulative = cpu_offsets.to(input_ids.device, copy=True)
-        if not cumulative.is_inference():
-            cumulative._action58_offsets = Action58Offsets(cpu_offsets, total_tokens, cumulative._version)
-    else:
-        cumulative = torch.tensor(offsets, dtype=torch.int32, device=input_ids.device)
+    if logical_segment_lengths and (
+        len(logical_segment_lengths) != len(segment_lengths)
+        or any(not 0 < n <= width for n, width in zip(logical_segment_lengths, segment_lengths, strict=True))
+    ):
+        raise ValueError("Action58 logical lengths must fit the corresponding physical segments")
+    physical = _cumulative(segment_lengths, input_ids.device, retain_host_offsets)
+    logical = physical
+    metadata = {}
+    if logical_segment_lengths:
+        has_gaps = tuple(segment_lengths) != tuple(logical_segment_lengths)
+        if has_gaps:
+            logical = _cumulative(logical_segment_lengths, input_ids.device, retain_host_offsets)
+        metadata = dict(cu_seqlens_q_padded=physical, cu_seqlens_kv_padded=physical, pad_between_seqs=has_gaps)
     maximum = max(segment_lengths)
     return Action58PackedSeqParams(
-        qkv_format="thd", cu_seqlens_q=cumulative, cu_seqlens_kv=cumulative,
-        max_seqlen_q=maximum, max_seqlen_kv=maximum, total_tokens=total_tokens,
+        qkv_format="thd", cu_seqlens_q=logical, cu_seqlens_kv=logical,
+        max_seqlen_q=maximum, max_seqlen_kv=maximum, total_tokens=total_tokens, **metadata,
     )

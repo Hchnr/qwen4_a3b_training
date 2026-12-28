@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 
-def _run_rank(rank, address):
+def _run_rank(rank, address, alignment):
     import torch
     import torch.distributed as dist
 
@@ -32,14 +32,15 @@ def _run_rank(rank, address):
 
     def pack(samples):
         batches = [sample.batch for sample in samples]
-        batch = collate_microbatch(batches, padding_length=8, max_segment_length=4)
+        batch = collate_microbatch(batches, padding_length=8, max_segment_length=4, pack_segment_alignment=alignment)
         positions = batch.input_ids.unsqueeze(0) + torch.arange(3).view(-1, 1, 1)
         return replace(batch, position_ids=positions), {"samples": len(batches)}
 
     def make_loader():
         return TransactionalLoader(
             SourceSchedule([1]), [[(0, 24)]], fetch, dp_rank=0, dp_size=1, grad_accumulation=2,
-            fingerprints={"dataset": "test"}, max_candidate_skips=2, pack_token_budget=8, collate=pack,
+            fingerprints={"dataset": "test"}, max_candidate_skips=2, pack_token_budget=8,
+            pack_segment_alignment=alignment, collate=pack,
         )
 
     try:
@@ -52,7 +53,9 @@ def _run_rank(rank, address):
                 torch.testing.assert_close(
                     batch.position_ids, batch.input_ids.unsqueeze(0) + torch.arange(3).view(-1, 1, 1)
                 )
-                observed = (batch.input_ids.tolist(), batch.pixel_values.tolist(), batch.segment_lengths)
+                observed = (batch.input_ids.tolist(), batch.pixel_values.tolist(),
+                            batch.segment_lengths, batch.logical_segment_lengths)
+                assert bool(batch.logical_segment_lengths) == (alignment > 1)
                 replicas = [None, None]
                 dist.all_gather_object(replicas, observed)
                 assert replicas[0] == replicas[1]
@@ -73,8 +76,9 @@ def _run_rank(rank, address):
         dist.destroy_process_group()
 
 
-def test_tensor_parallel_owner_broadcasts_packs_and_replays_transactional_state(tmp_path):
+@pytest.mark.parametrize("alignment", [1, 4])
+def test_tensor_parallel_owner_broadcasts_packs_and_replays_transactional_state(tmp_path, alignment):
     torch = pytest.importorskip("torch")
     if not torch.distributed.is_gloo_available():
         pytest.skip("requires Gloo")
-    torch.multiprocessing.spawn(_run_rank, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2)
+    torch.multiprocessing.spawn(_run_rank, args=(f"file://{tmp_path / 'rendezvous'}", alignment), nprocs=2)

@@ -51,7 +51,8 @@ def _window(camera_columns=1, with_state=True):
     )
 
 
-def test_qwen35_host_mrope_matches_native_processor_grids_with_packed_padding():
+@pytest.mark.parametrize("alignment", [1, 4])
+def test_qwen35_host_mrope_matches_native_processor_grids_with_packed_padding(alignment):
     import torch
 
     model = os.environ.get("QWEN35_HF_PATH")
@@ -66,7 +67,8 @@ def test_qwen35_host_mrope_matches_native_processor_grids_with_packed_padding():
     batches = [collate_one(encoder.encode(_window(columns), chunk)) for columns in (1, 2, 3)]
     total = sum(b.lengths.physical for b in batches)
     packed = collate_microbatch(
-        batches, padding_length=total + 101, max_segment_length=2048, precompute_mrope=True,
+        batches, padding_length=total + 101 if alignment == 1 else 16128,
+        max_segment_length=2048, precompute_mrope=True, pack_segment_alignment=alignment,
     )
     assert len({tuple(row) for row in packed.image_grid_thw.tolist()}) == 3
     expected = [
@@ -75,6 +77,9 @@ def test_qwen35_host_mrope_matches_native_processor_grids_with_packed_padding():
             processor.vision_start_token_id, b.input_ids, image_grid_thw=b.image_grid_thw,
         )[0] for b in batches
     ]
+    for i, batch in enumerate(batches):
+        gap = packed.segment_lengths[i] - batch.lengths.physical
+        expected[i] = torch.nn.functional.pad(expected[i], (0, gap), value=1)
     expected.extend(torch.arange(n).view(1, 1, -1).expand(3, 1, -1)
                     for n in packed.segment_lengths[len(batches):])
     assert torch.equal(packed.position_ids, torch.cat(expected, dim=-1))
