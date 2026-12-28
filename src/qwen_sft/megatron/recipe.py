@@ -82,6 +82,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             model.pre_wrap_hooks.append(enable_cut_cross_entropy)
         if settings.train.gdn_kernel_backend is not None:
             transformer.gdn_kernel_backend = settings.train.gdn_kernel_backend
+        if settings.train.packed_gdn_metadata:
+            from .packed_gdn import enable_packed_gdn_metadata
+
+            model.pre_wrap_hooks.append(enable_packed_gdn_metadata)
         if settings.train.gdn_norm_fusion:
             transformer.gdn_gated_output_norm_fusion = True
         if settings.train.fused_residual_rmsnorm:
