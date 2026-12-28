@@ -98,6 +98,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     legacy_params = asdict(full)
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
+    del legacy_params["data"]["balance_fixed_packs"]
     del legacy_params["data"]["fixed_device_inputs"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
