@@ -135,7 +135,8 @@ def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
                  router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
-                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1):
+                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1,
+                 parity_directory: str | None = None, parity_steps: int = 0):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
@@ -160,6 +161,9 @@ class ActionTrainCallback(Callback):
         self._cp_size = context_parallel_size
         self._cp_group = None
         self._cp_rank = 0
+        self.parity_directory = parity_directory
+        self.parity_steps = parity_steps
+        self._full_model_parity = None
 
     def _trace_directory(self, name: str) -> Path:
         directory = self.out / name
@@ -254,6 +258,13 @@ class ActionTrainCallback(Callback):
                     if sample.numel():
                         self.param_probes[group] = (name, parameter, sample)
                         break
+        if self.parity_directory is not None:
+            from .full_model_parity import FullModelParity
+
+            self._full_model_parity = FullModelParity(
+                model, context.optimizer, self.parity_directory, dist.get_rank(), self.parity_steps,
+            )
+            self._full_model_parity.install()
 
     def _observe_vision(self, _module, _args):
         self.vision_forwards += 1
@@ -535,6 +546,8 @@ class ActionTrainCallback(Callback):
         dist.barrier()
 
     def on_train_end(self, context):
+        if self._full_model_parity is not None:
+            self._full_model_parity.close()
         for hook in self._router_hooks:
             hook.remove()
         self._router_hooks.clear()
