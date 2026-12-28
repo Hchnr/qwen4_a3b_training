@@ -441,5 +441,7 @@ def build_recipe(
         )
         if train.vision_layer_cudagraphs:
             compiler = partial(compiler, vision_layer_cudagraphs=True)
+        if train.vision_bda_cudagraphs:
+            compiler = partial(compiler, vision_bda_cudagraphs=True)
         cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

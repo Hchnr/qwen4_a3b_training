@@ -176,6 +176,7 @@ def main() -> None:
                 recompile_limit=settings.train.dynamo_recompile_limit,
                 fused_gdn_input=settings.train.fused_gdn_input,
                 vision_layer_cudagraphs=settings.train.vision_layer_cudagraphs,
+                vision_bda_cudagraphs=settings.train.vision_bda_cudagraphs,
                 torch_fsdp2=parallel.torch_fsdp2,
                 qwen35_bf16=(
                     settings.model.is_qwen35 and settings.train.precision == "bf16" and settings.train.fp8 is None
@@ -225,7 +226,7 @@ def main() -> None:
                 host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
                 masked_head=bool(settings.train.masked_head_chunk_rows),
             )
-            if settings.train.vision_layer_cudagraphs:
+            if settings.train.vision_layer_cudagraphs or settings.train.vision_bda_cudagraphs:
                 from qwen_sft.megatron.compile import vision_cudagraph_microbatches
 
                 forward_step = vision_cudagraph_microbatches(forward_step, cfg.model.transformer)

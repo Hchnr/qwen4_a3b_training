@@ -10,7 +10,7 @@ _VISION_RERECORD_LIMIT = 2
 
 
 def vision_cudagraph_microbatches(forward_step, transformer):
-    """Keep the captured vision layers and their checkpoint replay in one Trees generation."""
+    """Keep captured vision regions and checkpoint replay in one Trees generation."""
     import torch
 
     if (
@@ -99,6 +99,7 @@ def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
     overlap_shared_expert: bool = False, flex_dispatcher: bool = False, qwen35_bf16: bool = False,
     recompile_limit: int | None = None, vision_layer_cudagraphs: bool = False, fused_gdn_input: bool = False,
+    vision_bda_cudagraphs: bool = False,
 ):
     import torch
     from megatron.core import utils
@@ -130,7 +131,7 @@ def megatron_compiler_boundaries(
                      torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
         rng_boundary,
     ):
-        if vision_layer_cudagraphs:
+        if vision_layer_cudagraphs or vision_bda_cudagraphs:
             model_boundaries.enter_context(_vision_cudagraph_rerecord_limit())
         if recompile_limit is not None:
             model_boundaries.enter_context(torch._dynamo.config.patch(recompile_limit=recompile_limit))
@@ -189,7 +190,8 @@ def megatron_compiler_boundaries(
         yield
 
 
-def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm=False, vision_layer_cudagraphs=False):
+def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm=False, vision_layer_cudagraphs=False,
+                  vision_bda_cudagraphs=False):
     """Compile in place so FSDP hooks, state dicts and native module types survive."""
     model, = models
     # Install exactly one level of compile entry points. Module.compile
@@ -198,6 +200,13 @@ def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm
     captured_layers = set()
     if vision_layer_cudagraphs and (dynamic or not vision or not vision_units or vlm or model.vision_model is None):
         raise ValueError("vision_layer_cudagraphs requires static native vision decoder layer compilation")
+    if vision_bda_cudagraphs:
+        if (vision_layer_cudagraphs or dynamic or not vision or not vision_units or vlm
+                or getattr(model, "vision_model", None) is None):
+            raise ValueError("vision_bda_cudagraphs requires static native vision decoder layer compilation")
+        from .vision_bda_graph import configure_vision_bda_graph
+
+        configure_vision_bda_graph(model)
     if not vlm and vision and getattr(model, "vision_model", None) is not None:
         encoder = model.vision_model
         if vision_units:
