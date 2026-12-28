@@ -41,7 +41,8 @@ _TIMING_NOTES = {
 _HASH_FIELDS = ("key", "input_ids_hash", "labels_hash", "mask_hash", "pixels_hash")
 _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker", "chunk", "grid",
                   "sequence_length", "supervised_tokens", "vision_tokens")
-_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
+_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens",
+                "segment_lengths", "logical_segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
 _PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope", "balance_fixed_packs", "fixed_device_inputs", "fixed_device_input_slots", "host_vision_grid", "host_vision_frame_offsets"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
@@ -162,10 +163,29 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0, text_only=False):
+def _validate_packed_segments(sample, lengths, sequence, padding, alignment):
+    physical = sample.get("segment_lengths")
+    logical = sample.get("logical_segment_lengths") if alignment > 1 else physical
+    questions = len(lengths)
+    if (not isinstance(physical, list) or not isinstance(logical, list)
+            or logical[:questions] != lengths or sum(lengths) != sequence):
+        raise ValueError("inconsistent packed lengths")
+    aligned = [
+        ((_integer(length, "logical segment length", 1) + alignment - 1) // alignment) * alignment
+        for length in logical
+    ]
+    actual = [_integer(length, "physical segment length", 1) for length in physical]
+    if actual != aligned or sum(aligned) != sequence + padding:
+        raise ValueError("inconsistent packed segment alignment or padding")
+
+
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None,
+                tp_rank=0, cp_rank=0, text_only=False, segment_alignment=1):
     directory = run / "trace"
     if tp_rank:
         directory /= f"tp_rank_{tp_rank:05d}"
+    if cp_rank:
+        directory /= f"cp_rank_{cp_rank:05d}"
     rank_paths = {}
     for path in directory.glob("dp_rank_*.jsonl"):
         match = _TRACE_NAME.fullmatch(path.name)
@@ -214,14 +234,13 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                     ):
                         raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
                     lengths = [_integer(row["sequence_length"], "packed sample length", 1) for row in samples]
-                    segments = sample.get("segment_lengths")
-                    if (not isinstance(segments, list) or segments[:questions] != lengths
-                            or sum(_integer(length, "padding segment length", 1)
-                                   for length in segments[questions:]) != padding
-                            or sum(lengths) != sequence
-                            or any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
-                                   for field in ("supervised_tokens", "vision_tokens"))):
-                        raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
+                    try:
+                        _validate_packed_segments(sample, lengths, sequence, padding, segment_alignment)
+                    except ValueError as exc:
+                        raise ValueError(f"{exc} at {path}:{slot + 1}") from exc
+                    if any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
+                           for field in ("supervised_tokens", "vision_tokens")):
+                        raise ValueError(f"inconsistent packed labels at {path}:{slot + 1}")
                 elif sample.get("samples") is not None:
                     raise ValueError(f"unexpected packed samples at {path}:{slot + 1}")
                 first_sample += questions
@@ -311,17 +330,24 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
-    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget,
-                       text_only=settings.get("model", {}).get("text_only", False))
+    trace_settings = {
+        "samples_per_microbatch": questions,
+        "pack_token_budget": pack_budget,
+        "text_only": settings.get("model", {}).get("text_only", False),
+        "segment_alignment": _integer(settings["data"].get("pack_segment_alignment", 1), "pack_segment_alignment", 1),
+    }
+    rows = _trace_rows(run, dp, ga, len(steps), **trace_settings)
     device_rows = list(rows.values())
-    tp = settings["parallel"]["tp"]
-    for tp_rank in range(1, tp):
-        peer_rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions,
-                                pack_token_budget=pack_budget, tp_rank=tp_rank)
-        for slot, row in rows.items():
-            if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
-                raise ValueError(f"TP rank {tp_rank} has a different microbatch at DP rank and slot {slot}")
-        device_rows.extend(peer_rows.values())
+    for tp_rank in range(settings["parallel"]["tp"]):
+        for cp_rank in range(settings["parallel"]["cp"]):
+            if tp_rank == cp_rank == 0:
+                continue
+            peer_rows = _trace_rows(run, dp, ga, len(steps), tp_rank=tp_rank, cp_rank=cp_rank, **trace_settings)
+            for slot, row in rows.items():
+                if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
+                    lane = f"TP rank {tp_rank}, CP rank {cp_rank}" if cp_rank else f"TP rank {tp_rank}"
+                    raise ValueError(f"{lane} has a different microbatch at DP rank and slot {slot}")
+            device_rows.extend(peer_rows.values())
     steady = [row for row in rows.values() if row["iteration"] > warmup]
     durations = [seconds for step, seconds in steps.items() if step > warmup]
     timings = _throughput(steady, math.fsum(durations))

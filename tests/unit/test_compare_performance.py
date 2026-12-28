@@ -97,6 +97,53 @@ def test_benchmark_counts_variable_samples_and_contiguous_sample_ids(tmp_path):
         _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
 
 
+def test_benchmark_counts_aligned_context_parallel_packs_once(tmp_path):
+    run = tmp_path / "cp"
+    _benchmark(run, ep=1, step_ms=(10000, 2000, 4000))
+    config = run / "run_config.json"
+    snapshot = json.loads(config.read_text())
+    snapshot["world_size"] = 4
+    settings = snapshot["settings"]
+    settings["parallel"]["cp"] = 2
+    settings["data"]["pack_segment_alignment"] = 4
+    settings["sft"].update(packing=True, fixed_length_padding=True, pack_token_budget=12)
+    config.write_text(json.dumps(snapshot))
+    peer_dir = run / "trace" / "cp_rank_00001"
+    peer_dir.mkdir()
+    for path in (run / "trace").glob("dp_rank_*.jsonl"):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            length = row["sequence_length"]
+            row.update(num_questions=1, samples=[dict(row)], physical_sequence_length=12,
+                       padding_tokens=12 - length, segment_lengths=[8, 4],
+                       logical_segment_lengths=[length, 4])
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        peers = [dict(row, cuda_peak_allocated=7 * 1024**3, cuda_peak_reserved=8 * 1024**3) for row in rows]
+        (peer_dir / path.name).write_text("".join(json.dumps(row) + "\n" for row in peers))
+
+    result, _, _ = _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+    assert result["ordinary_dp"] == 2
+    assert result["steady"]["physical_tokens"] == 96
+    assert result["steady"]["nonpadding_tokens"] == 44
+    assert result["steady"]["supervised_tokens"] == 20
+    assert result["max_trace_allocated_gib"] == 7
+    assert result["max_trace_reserved_gib"] == 8
+
+    peer_path = peer_dir / "dp_rank_00000.jsonl"
+    peers = [json.loads(line) for line in peer_path.read_text().splitlines()]
+    peers[0]["pixels_hash"] = "a" * 64
+    peer_path.write_text("".join(json.dumps(row) + "\n" for row in peers))
+    with pytest.raises(ValueError, match="CP rank 1 has a different microbatch"):
+        _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+
+    original_path = run / "trace" / "dp_rank_00000.jsonl"
+    original = [json.loads(line) for line in original_path.read_text().splitlines()]
+    original[0]["segment_lengths"] = [6, 6]
+    original_path.write_text("".join(json.dumps(row) + "\n" for row in original))
+    with pytest.raises(ValueError, match="inconsistent packed segment alignment"):
+        _run_result(run, run / "native.log", warmup=1, wall_seconds=None, gpu_csv=None)
+
+
 def test_benchmark_counts_tp_batches_once_and_memory_on_every_lane(tmp_path):
     run = tmp_path / "run"
     _benchmark(run, ep=2, step_ms=(10000, 2000, 4000))
