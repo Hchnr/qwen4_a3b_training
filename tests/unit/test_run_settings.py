@@ -150,7 +150,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
-    del legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

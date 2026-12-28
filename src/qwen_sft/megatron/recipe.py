@@ -80,6 +80,14 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             elif replay_positions is not None:
                 transformer.recompute_method = "block"
                 transformer.recompute_num_layers = replay_positions
+        vision_layers = settings.train.vision_recompute_layers
+        if vision_layers is not None:
+            # None explicitly disables vision recomputation in Bridge. "inherit"
+            # instead copies the language decoder's recompute settings.
+            model.vision_recompute_granularity = "full" if vision_layers else None
+            model.vision_recompute_method = "block" if vision_layers else None
+            model.vision_recompute_num_layers = vision_layers or None
+            model.vision_recompute_modules = None
         if settings.data.host_vision_grid:
             from .vision_grid import enable_host_vision_grid
 

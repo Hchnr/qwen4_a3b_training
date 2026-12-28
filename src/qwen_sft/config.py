@@ -154,6 +154,7 @@ class TrainingSettings:
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
     decoder_recompute_gdn_only: bool = False
+    vision_recompute_layers: int | None = None
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
@@ -281,6 +282,8 @@ class RunSettings:
             del settings["train"]["fp8_param"]
         if not self.train.decoder_recompute_gdn_only:
             del settings["train"]["decoder_recompute_gdn_only"]
+        if self.train.vision_recompute_layers is None:
+            del settings["train"]["vision_recompute_layers"]
         if self.train.decoder_recompute_layers is None:
             del settings["train"]["decoder_recompute_layers"]
         if self.train.decoder_recompute_group_size is None:
@@ -656,6 +659,12 @@ class RunSettings:
         )):
             raise ValueError("decoder_recompute_gdn_only requires Qwen3.5 BF16 FSDP2 activation recomputation "
                              "without a decoder replay prefix, group size or cached MLP replay")
+        vision_layers = train.vision_recompute_layers
+        if vision_layers is not None and (
+            not model.is_qwen35 or train.fp8 is not None or train.precision != "bf16"
+            or type(vision_layers) is not int or not 0 <= vision_layers <= 27
+        ):
+            raise ValueError("vision_recompute_layers requires Qwen3.5 BF16 and 0 to 27 vision blocks")
         layers = train.decoder_recompute_layers
         if layers is not None:
             max_layers = 64 if model.is_qwen35 else 40
