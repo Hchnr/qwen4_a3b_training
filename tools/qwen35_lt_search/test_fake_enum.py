@@ -32,6 +32,10 @@ for env in ('LT_FAKE_MISSING_CONFIG','LT_FAKE_MISSING_CAP','LT_FAKE_UNKNOWN_CHEC
     ctx=build()
     assert not ctx, f'{env} did not fail closed'
     del os.environ[env]
+os.environ['LT_FAKE_BADCAP']='1'
+assert not build()
+assert 'ID=66 custom_max=99 swizzling=1' in lib.lt_error().decode()
+del os.environ['LT_FAKE_BADCAP']
 assert not lib.lt_create(16128,24576,4096,4096,1,1,4096,0,33*1024*1024,4,1,9231)
 assert not lib.lt_create(16128,24576,4096,4096,1,1,4096,0,32*1024*1024,129,1,9231)
 print('FAKE ENUM PASS: metadata, dedup, reservoir, workspace, BF16/FP32 flags, unexpected-status failure')

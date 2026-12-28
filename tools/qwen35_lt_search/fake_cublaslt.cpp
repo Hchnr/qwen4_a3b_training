@@ -37,7 +37,7 @@ cublasStatus_t cublasLtMatmulAlgoCapGetAttribute(const cublasLtMatmulAlgo_t *a,c
   if(attr==CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS) { data=&flags;n=8; }
   else if(attr==CUBLASLT_ALGO_CAP_TILE_IDS) { data=vec;n=enabled("LT_FAKE_ONLY_HEURISTIC") ? 8 : 12; }
   else if(attr==CUBLASLT_ALGO_CAP_STAGES_IDS) { vec[0]=2;vec[1]=3;data=vec;n=enabled("LT_FAKE_ONLY_HEURISTIC") ? 4 : 8; }
-  else if(attr==CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX || attr==CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT) { if(enabled("LT_FAKE_ONLY_HEURISTIC")) v=0; }
+  else if(attr==CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX || attr==CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT) { if(enabled("LT_FAKE_ONLY_HEURISTIC")) v=0; if(enabled("LT_FAKE_BADCAP") && attr==CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX) v=99; }
   else return CUBLAS_STATUS_INVALID_VALUE;
   *written=n;if(!buf && len==0) return CUBLAS_STATUS_SUCCESS;if(len!=n) return CUBLAS_STATUS_INVALID_VALUE;
   std::memcpy(buf,data,n);return CUBLAS_STATUS_SUCCESS;
