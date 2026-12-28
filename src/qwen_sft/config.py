@@ -353,8 +353,8 @@ class RunSettings:
             raise ValueError("precompute_mrope must be a boolean")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
-        if data.precompute_mrope and (model.is_dense or not sft.packing):
-            raise ValueError("precompute_mrope requires packed Qwen4 training")
+        if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):
+            raise ValueError("precompute_mrope requires packed Qwen4 or Qwen3.5 training")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
                 or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):

@@ -50,12 +50,13 @@ class TokenBatch:
         return tensors
 
 
-def _qwen4_packed_positions(input_ids, image_grid_thw, segments):
+def _packed_mrope_positions(input_ids, image_grid_thw, segments):
     from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
 
     from qwen_sft.megatron.packing import action58_packed_seq_params
 
-    # Match Qwen4ExpVLModel.forward and the processor's validated spatial merge size.
+    # Qwen3.5 inherits Qwen3VLModel.forward; Qwen4ExpVLModel calls the same helper.
+    # The encoder validates the image token IDs and spatial merge size for both.
     params = action58_packed_seq_params(input_ids, segments)
     position_ids, _ = get_rope_index(
         2, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VISION_START_ID, input_ids,
@@ -148,7 +149,7 @@ def collate_microbatch(
         width, extra = divmod(pad, count)
         segments += (width + 1,) * extra + (width,) * (count - extra)
     image_grid_thw = torch.cat([batch.image_grid_thw for batch in batches])
-    position_ids = _qwen4_packed_positions(input_ids, image_grid_thw, segments) if precompute_mrope else None
+    position_ids = _packed_mrope_positions(input_ids, image_grid_thw, segments) if precompute_mrope else None
     return TokenBatch(
         input_ids, labels, loss_mask,
         torch.cat([batch.pixel_values for batch in batches]),

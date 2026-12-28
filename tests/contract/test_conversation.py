@@ -51,6 +51,35 @@ def _window(camera_columns=1, with_state=True):
     )
 
 
+def test_qwen35_host_mrope_matches_native_processor_grids_with_packed_padding():
+    import torch
+
+    model = os.environ.get("QWEN35_HF_PATH")
+    if not model:
+        pytest.skip("set QWEN35_HF_PATH to exercise the official Qwen3.5 processor")
+    native = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.model")
+    from qwen_sft.sft.collate import collate_microbatch
+
+    encoder = QwenSFTEncoder.from_pretrained(model)
+    processor = encoder.processor
+    chunk = ActionChunk(ANSWER, 0, 1)
+    batches = [collate_one(encoder.encode(_window(columns), chunk)) for columns in (1, 2, 3)]
+    total = sum(b.lengths.physical for b in batches)
+    packed = collate_microbatch(
+        batches, padding_length=total + 101, max_segment_length=2048, precompute_mrope=True,
+    )
+    assert len({tuple(row) for row in packed.image_grid_thw.tolist()}) == 3
+    expected = [
+        native.get_rope_index(
+            processor.image_processor.merge_size, processor.image_token_id, processor.video_token_id,
+            processor.vision_start_token_id, b.input_ids, image_grid_thw=b.image_grid_thw,
+        )[0] for b in batches
+    ]
+    expected.extend(torch.arange(n).view(1, 1, -1).expand(3, 1, -1)
+                    for n in packed.segment_lengths[len(batches):])
+    assert torch.equal(packed.position_ids, torch.cat(expected, dim=-1))
+
+
 def test_user_fields_golden():
     assert format_prompt(_window(), ActionChunk(ANSWER, 0, 1)) == (
         'format=act128-v1 scale=1000 time=us\n'

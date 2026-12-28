@@ -303,14 +303,19 @@ def test_qwen35_performance_candidates(name, tp, budget, offload, overlap, gbs, 
 def test_qwen35_rejects_qwen4_only_training_features():
     settings = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_zero3_tp2.toml")
     for changes, match in (
-        ({"precompute_mrope": True}, "packed Qwen4"),
         ({"torch_fsdp2_hybrid_shard": True}, "Hybrid sharding"),
         ({"moe_use_grouped_tensor": True}, "moe_use_grouped_tensor"),
     ):
-        section = "data" if "precompute_mrope" in changes else "train"
-        invalid = replace(settings, **{section: replace(getattr(settings, section), **changes)})
+        invalid = replace(settings, train=replace(settings.train, **changes))
         with pytest.raises(ValueError, match=match):
             invalid.validate()
+
+
+def test_qwen35_host_mrope_only_changes_position_transport():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_cacheoff.toml")
+    host = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_host_mrope.toml")
+    assert host == replace(base, data=replace(base.data, precompute_mrope=True))
+    assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
 
 
 def test_qwen35_architecture_gating_rejects_wrong_shapes():
