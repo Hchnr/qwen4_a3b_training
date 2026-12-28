@@ -67,3 +67,18 @@ def test_weight_reconstruction_checks_every_shard(tmp_path):
     (tmp_path/'parity'/'rank-00001'/'initial-weights.bin').write_bytes(bytes(8192))
     import pytest
     with pytest.raises(ValueError,match='corrupt'):real_weight(tmp_path)
+
+
+def test_script_import_works_when_megatron_tools_shadows_ours(tmp_path):
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    fake=tmp_path/'tools';fake.mkdir();(fake/'__init__.py').write_text('# unrelated Megatron tools package\n')
+    repo=Path(__file__).resolve().parents[2]
+    env=os.environ.copy()
+    env.update(PYTHONDONTWRITEBYTECODE='1',CUDA_VISIBLE_DEVICES='',PYTHONPATH=f'{tmp_path}:{repo / "src"}:{repo}')
+    result=subprocess.run([sys.executable,str(repo/'tools/conv_repeat/run.py'),'--help'],env=env,
+                          text=True,capture_output=True,timeout=30)
+    assert result.returncode==0, result.stderr
+    assert '--attempt' in result.stdout and '--out' in result.stdout

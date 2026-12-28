@@ -11,7 +11,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from tools.conv_repeat.reference import deterministic_reference
+try:
+    from .reference import deterministic_reference
+except ImportError:
+    # Running as a script gives this directory sys.path[0]. Megatron also has
+    # a top-level `tools` package, so importing `tools.conv_repeat` is unsafe.
+    from reference import deterministic_reference
 
 
 WEIGHT_NAME='language_model.decoder.layers.60.self_attention.conv1d.weight'
