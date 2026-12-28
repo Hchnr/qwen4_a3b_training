@@ -15,7 +15,7 @@ struct Context {
   cublasLtMatrixLayout_t a{}, b{}, c{};
   cublasLtMatmulPreference_t pref{};
   std::vector<cublasLtMatmulHeuristicResult_t> algos;
-  size_t workspace{}; int64_t stats[8]{}; bool diagnostic_only=false;
+  size_t workspace{}; int64_t stats[8]{}; bool diagnostic_only=false; bool range_probe_allowed=false;
   ~Context() { if(pref) cublasLtMatmulPreferenceDestroy(pref); if(c) cublasLtMatrixLayoutDestroy(c);
     if(b) cublasLtMatrixLayoutDestroy(b); if(a) cublasLtMatrixLayoutDestroy(a);
     if(op) cublasLtMatmulDescDestroy(op); if(h) cublasLtDestroy(h); }
@@ -126,7 +126,10 @@ extern "C" void *lt_create(int64_t m,int64_t n,int64_t k,int64_t lrs,int64_t lcs
      !ok(cublasLtMatrixLayoutCreate(&c->c,output_fp32?CUDA_R_32F:CUDA_R_16BF,n,m,n))) return fail("create layout failed");
   if(!ok(cublasLtMatmulPreferenceCreate(&c->pref)) ||
      !ok(cublasLtMatmulPreferenceSetAttribute(c->pref,CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&workspace,sizeof(workspace)))) return fail("set workspace failed");
-  c->workspace=workspace; c->diagnostic_only=(enumerate_ids==2); std::vector<cublasLtMatmulHeuristicResult_t> raw(requested); int count=0;
+  c->workspace=workspace; c->diagnostic_only=(enumerate_ids==2);
+  c->range_probe_allowed=(enumerate_ids==2 && !output_fp32 && m<=1024 && n<=4096 && k==4096 &&
+                          lrs==k && lcs==1 && rrs==1 && rcs==k && workspace<=size_t(32)*1024*1024);
+  std::vector<cublasLtMatmulHeuristicResult_t> raw(requested); int count=0;
   if(!ok(cublasLtMatmulAlgoGetHeuristic(c->h,c->op,c->a,c->b,c->c,c->c,c->pref,requested,raw.data(),&count))) return fail("heuristic search failed");
   c->stats[0]=count;
   std::set<std::array<int32_t,9>> seen;
@@ -221,6 +224,19 @@ extern "C" int lt_run(void *p,int i,void *left,void *right,void *out,void *works
   if(!p || !left || !right || !out) return -1; auto *c=static_cast<Context*>(p);
   if(c->diagnostic_only) return -3;
   if(i<0 || size_t(i)>=c->algos.size() || (c->workspace && !workspace)) return -2;
+  float alpha=1.f,beta=0.f;
+  return int(cublasLtMatmul(c->h,c->op,&alpha,right,c->a,left,c->b,&beta,out,c->c,out,c->c,
+                           &c->algos[i].algo,workspace,c->workspace,reinterpret_cast<cudaStream_t>(stream)));
+}
+// Numeric-only ID66 diagnostic: no timing API, shape-limited and explicitly
+// inaccessible to the normal scoring path. The caller must supply synthetic BF16.
+extern "C" int lt_range_probe(void *p,int i,void *left,void *right,void *out,void *workspace,void *stream) {
+  if(!p || !left || !right || !out) return -1; auto *c=static_cast<Context*>(p);
+  if(!c->diagnostic_only || !c->range_probe_allowed || i<0 || size_t(i)>=c->algos.size() || (c->workspace && !workspace)) return -2;
+  std::array<int32_t,9> key{}; uint64_t flags=0;
+  if(!algo_key(c->algos[i].algo,&key) || !numerical_flags(c->algos[i].algo,&flags)) return -3;
+  // ID66 and this exact BF16-descriptor / reported-FP16-input metadata only.
+  if(key[0]!=66 || key[2]!=1 || key[3]!=CUBLASLT_REDUCTION_SCHEME_NONE || flags!=0x10202) return -4;
   float alpha=1.f,beta=0.f;
   return int(cublasLtMatmul(c->h,c->op,&alpha,right,c->a,left,c->b,&beta,out,c->c,out,c->c,
                            &c->algos[i].algo,workspace,c->workspace,reinterpret_cast<cudaStream_t>(stream)));

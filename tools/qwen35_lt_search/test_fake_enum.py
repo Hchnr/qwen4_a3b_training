@@ -40,8 +40,14 @@ raw_values=(C.c_int*9)();raw_ws=C.c_size_t();raw_flags=C.c_uint64()
 assert lib.lt_raw_metadata(raw,0,raw_values,C.byref(raw_ws),C.byref(raw_flags))==0
 assert raw_values[2]==0 and lib.lt_flags_allowed(raw_flags.value)==0
 assert lib.lt_run(raw,0,1,1,1,1,1)==-3
+assert lib.lt_range_probe(raw,0,1,1,1,1,1)==-2  # production-sized context is not a diagnostic probe
 assert lib.lt_metadata(raw,0,raw_values,C.byref(raw_ws),C.byref(raw_flags))!=0
-lib.lt_destroy(raw); del os.environ['LT_FAKE_DISALLOW_BF16'];del os.environ['LT_FAKE_ZERO_SPLIT']
+lib.lt_destroy(raw); del os.environ['LT_FAKE_ZERO_SPLIT']
+small=lib.lt_create(128,256,4096,4096,1,1,4096,0,32*1024*1024,4,2,9231)
+assert small and lib.lt_range_probe(small,0,1,1,1,1,1)==-4  # rejects FP8 flags before launch
+lib.lt_destroy(small); del os.environ['LT_FAKE_DISALLOW_BF16']
+regular=build(); assert regular and lib.lt_range_probe(regular,0,1,1,1,1,1)==-2
+lib.lt_destroy(regular)
 os.environ['LT_FAKE_BIG_VALID']='1'
 big,big_stats=read_context(9231)
 assert big_stats == [2,2,2,1,1392,1150,2,2],big_stats
