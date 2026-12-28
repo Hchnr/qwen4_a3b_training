@@ -9,6 +9,7 @@ assignments, but deliberately generated hidden states and RoPE angles. It
 does not include the vision tower or the complete language model.
 """
 
+import json
 import os
 from contextlib import ExitStack
 from functools import partial
@@ -27,6 +28,7 @@ from qwen_sft.megatron.gdn_core_recompute import _atomic_mixer
 from qwen_sft.megatron.language_rope import fused_language_absolute_rope
 from test_qwen35_attention_core_recompute import RECIPE
 from test_qwen35_gdn_core_recompute import build_spec
+from tools.attention_ga4_gate.capture import BoundaryCapture
 from tools.attention_ga4_gate.trace import execution_segments
 
 
@@ -159,6 +161,15 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                 _same(params[name][key], params["baseline_a"][key], f"initial {name} {key}")
             _stage(f"initial compare {name} done")
 
+        capture = BoundaryCapture() if os.environ.get("QWEN35_ATTN_BOUNDARY_DIAGNOSTIC") == "1" else None
+        if capture is not None:
+            for name in names:
+                attn = layers[name].self_attention
+                for label, module in (("qkv", attn.linear_qkv), ("qnorm", attn.q_layernorm),
+                                      ("knorm", attn.k_layernorm), ("sdpa", attn.core_attention),
+                                      ("out", attn.linear_proj)):
+                    capture.attach(name, module, label)
+
         with ExitStack() as stack:
             stack.enter_context(ffn_norm_replay())
             stack.enter_context(fused_language_absolute_rope())
@@ -167,6 +178,8 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                     wrapper.zero_grad()
                 for micro in range(4):
                     _stage(f"step={step + 1} micro={micro + 1} begin")
+                    if capture is not None:
+                        capture.enabled = step == 0 and micro == 3
                     physical, logical = layouts[step * 4 + micro]
                     packed = _packed(physical, logical, device)
                     isolate = micro == 0
@@ -199,6 +212,16 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                             assert not torch.count_nonzero(x.grad[end:])
                             assert torch.count_nonzero(x.grad[start:end])
                         outputs[name], input_grads[name] = y.detach(), x.grad.detach()
+                    if capture is not None and capture.enabled:
+                        for lane in names[1:]:
+                            for label in ("qkv", "qnorm", "knorm", "sdpa", "out"):
+                                for phase in ("forward", "backward"):
+                                    diff = capture.difference(lane, label, phase)
+                                    print(f"ATTN_BOUNDARY rank={rank} lane={lane} layer={label} "
+                                          f"phase={phase} {json.dumps(diff, sort_keys=True)}", flush=True)
+                        capture.enabled = False
+                        capture.clear()
+                        dist.barrier()
                     for name in names[1:]:
                         _stage(f"step={step + 1} micro={micro + 1} compare {name} begin")
                         _same(outputs[name], outputs["baseline_a"], f"output step={step} micro={micro} {name}")
