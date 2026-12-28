@@ -96,6 +96,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["dynamo_recompile_limit"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
@@ -818,3 +819,15 @@ def test_16k_retained_swiglu_recipes():
     assert len({keep24.fingerprint, gate24.fingerprint, gate32.fingerprint}) == 3
     with pytest.raises(ValueError, match="recompute_retained_swiglu"):
         replace(gate24, train=replace(gate24.train, decoder_retain_mlp_layers=0)).validate()
+
+
+def test_keep24_long_static_recompile_limit_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24_validate24_dynamo32.toml")
+    assert trial == replace(base, train=replace(base.train, dynamo_recompile_limit=32))
+    assert trial.train.train_iters == 24 and trial.fingerprint != base.fingerprint
+    assert "dynamo_recompile_limit" not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"]["dynamo_recompile_limit"] == 32
+    for limit in (False, 0, -1, "32", 2.5):
+        with pytest.raises(ValueError, match="dynamo_recompile_limit"):
+            replace(base, train=replace(base.train, dynamo_recompile_limit=limit)).validate()

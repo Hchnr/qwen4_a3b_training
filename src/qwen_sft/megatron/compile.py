@@ -8,6 +8,7 @@ from unittest.mock import patch
 def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
     overlap_shared_expert: bool = False, flex_dispatcher: bool = False, qwen35_bf16: bool = False,
+    recompile_limit: int | None = None,
 ):
     import torch
     from megatron.core import utils
@@ -39,6 +40,8 @@ def megatron_compiler_boundaries(
                      torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
         rng_boundary,
     ):
+        if recompile_limit is not None:
+            model_boundaries.enter_context(torch._dynamo.config.patch(recompile_limit=recompile_limit))
         if qwen4:
             from megatron.bridge.models.qwen.qwen4_exp.modeling import gated_residual, vl_model
             from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher

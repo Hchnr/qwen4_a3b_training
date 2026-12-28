@@ -367,3 +367,39 @@ def test_static_qwen35_recompute_gradients_and_shape_reuse(scope):
         stage.zero_grad(set_to_none=True)
         eager.zero_grad(set_to_none=True)
     assert graph_counts[1:] == [graph_counts[1]] * 3
+
+
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+def test_static_dynamo_recompile_limit_compiles_more_shapes_and_restores():
+    import torch
+    from torch._dynamo import config
+
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
+
+    def scale(x):
+        return x * 0.5
+
+    compiled_shapes = []
+
+    def backend(graph, inputs):
+        compiled_shapes.append(tuple(inputs[0].shape))
+        return graph.forward
+
+    # Leave the caller's pre-existing override intact after success and failure.
+    with config.patch(recompile_limit=3):
+        with megatron_compiler_boundaries(qwen4=False, qwen35_bf16=True):
+            assert config.recompile_limit == 3
+        with megatron_compiler_boundaries(qwen4=False, qwen35_bf16=True, recompile_limit=32):
+            assert config.recompile_limit == 32
+            fn = torch.compile(scale, backend=backend, dynamic=False)
+            for length in range(2, 12):
+                x = torch.ones(length)
+                torch.testing.assert_close(fn(x), scale(x))
+            assert compiled_shapes == [(i,) for i in range(2, 12)]
+        assert config.recompile_limit == 3
+        with pytest.raises(RuntimeError, match="training failed"):
+            with megatron_compiler_boundaries(qwen4=False, qwen35_bf16=True, recompile_limit=32):
+                assert config.recompile_limit == 32
+                raise RuntimeError("training failed")
+        assert config.recompile_limit == 3
