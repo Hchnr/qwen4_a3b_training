@@ -1,6 +1,7 @@
 """Use the current Action58 CPU grid for Qwen3.5 vision position geometry."""
 
 from functools import lru_cache, partial
+from itertools import accumulate
 
 import torch
 
@@ -38,6 +39,7 @@ def enable_host_vision_grid(models, *, cache_geometry=False):
     model, = models
     vision = model.vision_model
     if cache_geometry:
+        vision.build_packed_seq_params = partial(_packed_frames_from_host, vision.build_packed_seq_params)
         vision.fast_pos_embed_interpolate = partial(
             _cached_positions, vision, vision.fast_pos_embed_interpolate, rotary=False,
         )
@@ -48,6 +50,34 @@ def enable_host_vision_grid(models, *, cache_geometry=False):
     vision.fast_pos_embed_interpolate = partial(_positions_from_host, vision.fast_pos_embed_interpolate)
     vision.rot_pos_emb = partial(_positions_from_host, vision.rot_pos_emb)
     return models
+
+
+@lru_cache(maxsize=8)
+def _frame_offsets(shapes):
+    # A video contributes one independent non-causal sequence per frame.
+    lengths = [h * w for frames, h, w in shapes for _ in range(frames)]
+    if not lengths or min(lengths) < 1:
+        raise ValueError("Empty vision frame")
+    return torch.tensor([0, *accumulate(lengths)], dtype=torch.int32, device="cpu"), max(lengths)
+
+
+def _packed_frames_from_host(native, grid_thw):
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    host = host_vision_grid(grid_thw)
+    if host is None or not host.numel():
+        return native(grid_thw)
+    shapes = tuple(map(tuple, host.tolist()))
+    if any(min(shape) < 1 for shape in shapes):
+        return native(grid_thw)
+    # Keep the maximum as a Python integer through the whole attention loop.
+    # Never share a mutable cu_seqlens buffer across calls or CUDA streams.
+    cpu, maximum = _frame_offsets(shapes)
+    offsets = cpu.to(grid_thw.device, non_blocking=True, copy=True)
+    return PackedSeqParams(
+        qkv_format="thd", cu_seqlens_q=offsets, cu_seqlens_kv=offsets,
+        max_seqlen_q=maximum, max_seqlen_kv=maximum, pad_between_seqs=False,
+    )
 
 
 def _interpolation_axis(length, side):

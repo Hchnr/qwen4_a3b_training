@@ -60,3 +60,30 @@ def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_g
             vision.pos_embed.weight.add_(0.125)
         if trial == 1:
             grid[0, 1] += 2
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_host_packed_frames_follow_bridge_and_keep_offsets_private(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    native = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.vision_model")
+    from qwen_sft.megatron.vision_grid import _packed_frames_from_host
+
+    def build(grid):
+        return native.Qwen3VLVisionModel.build_packed_seq_params(None, grid)
+
+    host = torch.tensor([[1, 28, 34], [2, 6, 8], [1, 32, 30]])
+    grid = copy_vision_grid(host, device)
+    actual = _packed_frames_from_host(build, grid)
+    expected = build(grid)
+    assert torch.equal(actual.cu_seqlens_q, expected.cu_seqlens_q)
+    assert actual.cu_seqlens_q is actual.cu_seqlens_kv
+    assert actual.cu_seqlens_q.dtype == torch.int32
+    assert actual.cu_seqlens_q.tolist() == [0, 952, 1000, 1048, 2008]
+    assert type(actual.max_seqlen_q) is int
+    assert actual.max_seqlen_q == actual.max_seqlen_kv == int(expected.max_seqlen_q)
+    assert actual.pad_between_seqs is False
+    actual.cu_seqlens_q.zero_()
+    assert torch.equal(_packed_frames_from_host(build, grid).cu_seqlens_q, expected.cu_seqlens_q)
+    grid[0, 1] += 2
+    assert torch.equal(_packed_frames_from_host(build, grid).cu_seqlens_q, build(grid).cu_seqlens_q)
