@@ -1,0 +1,8 @@
+include = ["qwen35_bf16_16128_g32_balance_grid_validate24.toml"]
+
+[data]
+host_vision_frame_offsets = false
+
+[train]
+vision_balance = false
+torch_fsdp2_accumulate_vision_layers = false

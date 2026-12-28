@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_16128_g32_balance_grid_resident.toml"]
+
+[train]
+train_iters = 24
+save_interval = 24
