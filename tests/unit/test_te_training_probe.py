@@ -105,6 +105,8 @@ def test_non_executable_recovery_runner_runs_via_bash_and_clears_rank_env(tmp_pa
     runner.chmod(0o644)
     helper = Path(__file__).resolve().parents[2] / "tools/te_opaque_probe/invoke_recovery_runner.sh"
     env = dict(os.environ, RANK="7", PET_NNODES="2")
+    with pytest.raises(PermissionError):
+        subprocess.run([str(runner)], env=env, text=True, capture_output=True, check=True)
     result = subprocess.run(["bash", str(helper), str(runner), "literal argument", "second"],
                             env=env, text=True, capture_output=True, check=True)
     assert result.stdout.splitlines() == ["literal argument", "second", "rank=unset pet=unset"]
