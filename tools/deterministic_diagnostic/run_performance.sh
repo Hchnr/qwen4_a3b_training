@@ -23,6 +23,8 @@ finish(){ rc=$?; trap - EXIT; printf '%s\n' "$rc" >"$root/exit"; exit "$rc"; }
 trap finish EXIT
 exec >"$root/driver.log" 2>&1
 export PYTHONDONTWRITEBYTECODE=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+unset NVTE_EXT_MARGIN_SM FLA_TILELANG
 if [[ "$mode" == on ]]; then export QWEN35_DETERMINISTIC_DIAG=1; else unset QWEN35_DETERMINISTIC_DIAG; fi
 export PYTHONPATH="$b/causalconv-v170-torch212-sm90/site:$b/flashqla-source:/tmp/qwen4-kickoff-tilelang.RXWLxo:/tmp/qwen4-kickoff-megatron:$repo/src"
 export PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -33,6 +35,7 @@ while IFS= read -r name; do case "$name" in PET_*|TORCHELASTIC_*) unset "$name";
 "$BF16_PY" "$repo/tools/verify_revision_snapshot.py" "$repo" "$QWEN35_GATE_GIT_REPO" "$revision"
 printf 'host=%s mode=%s source=%s workspace=%s utc=%s\n' "$(hostname)" "$mode" "$revision" "$CUBLAS_WORKSPACE_CONFIG" "$(date -uIs)"
 cd "$repo"
+ulimit -n 65536
 port=$("$BF16_PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 pids=()
 for ((i=0; i<8; i++)); do
