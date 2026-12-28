@@ -1,0 +1,12 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core21_compact_language_rope_visionstack_validate24.toml"]
+
+[sft]
+pack_token_budget = 32256
+
+[train]
+global_batch_size = 16
+train_iters = 8
+save_interval = 8
+decoder_retain_mlp_layers = 8
+decoder_retain_mixer_positions = []
+gdn_core_recompute_positions = []
