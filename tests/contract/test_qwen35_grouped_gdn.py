@@ -106,3 +106,44 @@ def test_grouped_gdn_inputs_and_gradients(monkeypatch, device):
             assert torch.isfinite(actual).all()
             relative = (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)
             assert relative < 0.02
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="streamed pre-GDN fusion requires a CUDA device")
+def test_packed_qwen35_streamed_input_fusion():
+    gdn = pytest.importorskip("megatron.core.ssm.gated_delta_net")
+    from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
+
+    if causal_conv1d_bwd_function is None:
+        pytest.skip("requires the paired causal-conv1d extension")
+    torch.manual_seed(61)
+    cls = gdn.GatedDeltaNet
+    m = cls.__new__(cls)
+    torch.nn.Module.__init__(m)
+    m.tp_size = m.cp_size = 1
+    m.num_key_heads = m.num_k_heads_local_tp = 16
+    m.num_value_heads = m.num_v_heads_local_tp = 32
+    m.key_head_dim = m.value_head_dim = 128
+    m.qk_dim_local_tp, m.v_dim_local_tp = 16 * 128, 32 * 128
+    m.config = SimpleNamespace(deterministic_mode=False)
+    m.activation, m.conv_bias, m.use_qk_l2norm = "silu", False, True
+    conv_dim = 2 * m.qk_dim_local_tp + m.v_dim_local_tp
+    m.conv1d = torch.nn.Conv1d(conv_dim, conv_dim, 4, groups=conv_dim, bias=False, device="cuda", dtype=torch.bfloat16)
+    m.A_log = torch.nn.Parameter(torch.randn(32, device="cuda"))
+    m.dt_bias = torch.nn.Parameter(torch.randn(32, device="cuda"))
+    lengths = [2, 65, 66]
+    seq_len = sum(lengths)
+    cu = torch.tensor([0, 2, 67, seq_len], device="cuda", dtype=torch.int32)
+    seq_idx = torch.arange(3, dtype=torch.int32).repeat_interleave(torch.tensor(lengths))[None, :].cuda()
+    width = conv_dim + m.v_dim_local_tp + 2 * m.num_value_heads
+    proj = torch.randn(seq_len, 1, width, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+
+    native = m.pre_gated_delta_rule(proj, 1, seq_len, 1, None, cu_seqlens_q=cu)
+    fused = m._fused_streamed_pre_gated_delta_rule(proj, cu_seqlens_q=cu, seq_idx=seq_idx)
+    inputs = (proj, m.conv1d.weight, m.A_log, m.dt_bias)
+    grads = tuple(torch.randn_like(x) for x in native)
+    native_grads = torch.autograd.grad(native, inputs, grad_outputs=grads)
+    fused_grads = torch.autograd.grad(fused, inputs, grad_outputs=grads)
+    for actual, expected in zip((*fused, *fused_grads), (*native, *native_grads), strict=True):
+        assert actual.shape == expected.shape
+        relative = (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)
+        assert relative < 0.02
