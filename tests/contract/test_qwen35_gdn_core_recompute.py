@@ -16,12 +16,15 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
 from qwen_sft.megatron.gdn_core_recompute import _atomic_mixer, _forward, configure_gdn_core_recompute
+from qwen_sft.megatron.gdn_flashqla import FlashQLAGatedDeltaNetAttention, enable_gdn_flashqla
 
 CONFIGS = Path(__file__).resolve().parents[2] / "configs/run"
 RECIPE = CONFIGS / "qwen35_bf16_16128_g32_balance_ffn_norm_gdn_core6.toml"
 POSITIONS = (2, 4, 18, 20, 26, 28)
 TE_RECIPE = CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18_te_gdn.toml"
 TE_POSITIONS = tuple(i for i in range(0, 48, 2) if i % 8 != 6)
+FLASHQLA_RECIPE = CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_flashqla_validate24.toml"
+CORE24_POSITIONS = tuple(i for i in range(0, 64, 2) if i % 8 != 6)
 
 
 def test_only_six_checkpoint_boundaries_change():
@@ -92,7 +95,10 @@ def build_spec(tmp_path, device, *, recipe, model_group):
     return model, cfg, pg
 
 
-@pytest.mark.parametrize(("recipe", "positions"), [(RECIPE, POSITIONS), (TE_RECIPE, TE_POSITIONS)], ids=["fla", "te"])
+@pytest.mark.parametrize(
+    ("recipe", "positions"), [(RECIPE, POSITIONS), (TE_RECIPE, TE_POSITIONS), (FLASHQLA_RECIPE, CORE24_POSITIONS)],
+    ids=["fla", "te", "flashqla"],
+)
 def test_real_prewrap_and_native_segment_schedule(cpu_group, tmp_path, recipe, positions):
     from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
     from megatron.core.transformer.spec_utils import build_module
@@ -112,11 +118,20 @@ def test_real_prewrap_and_native_segment_schedule(cpu_group, tmp_path, recipe, p
             build_module(stack[c], config=cfg, layer_number=i + 1, pg_collection=pg)
             for i, c in enumerate(model.hybrid_layer_pattern)
         )
-    decoder = SimpleNamespace(layers=layers, config=cfg, num_layers_per_pipeline_rank=64, pg_collection=pg)
-    members = [SimpleNamespace(language_model=SimpleNamespace(decoder=decoder))]
+    decoder = nn.Module()
+    decoder.layers = layers
+    decoder.config = cfg
+    decoder.num_layers_per_pipeline_rank = 64
+    decoder.pg_collection = pg
+    language_model = nn.Module()
+    language_model.decoder = decoder
+    members = [SimpleNamespace(language_model=language_model)]
     hooks = {h.func: h for h in model.pre_wrap_hooks if isinstance(h, partial)}
     hooks[configure_qwen35_replay_segments](members)
     hooks[configure_gdn_core_recompute](members)
+    if recipe == FLASHQLA_RECIPE:
+        assert model.pre_wrap_hooks.index(hooks[configure_gdn_core_recompute]) < model.pre_wrap_hooks.index(enable_gdn_flashqla)
+        enable_gdn_flashqla(members)
     assert len(decoder._qwen35_replay_segments) == 32
     for pos in range(0, 64, 2):
         segment = decoder._qwen35_replay_segments[pos // 2]
@@ -128,10 +143,13 @@ def test_real_prewrap_and_native_segment_schedule(cpu_group, tmp_path, recipe, p
             assert (getattr(mixer.in_proj.forward, "func", None) is _projection) == (pos in positions)
         if pos in positions:
             assert mixer.supports_two_stage_attention is _atomic_mixer
-            if recipe == TE_RECIPE:
-                assert type(mixer.gated_delta_rule) is TEGatedDeltaNetAttention
+            if recipe != RECIPE:
+                core_type = FlashQLAGatedDeltaNetAttention if recipe == FLASHQLA_RECIPE else TEGatedDeltaNetAttention
+                assert type(mixer.gated_delta_rule) is core_type
                 assert mixer.core_attention is mixer.gated_delta_rule
-                assert mixer.gated_delta_rule.num_attention_heads == 32
+                assert not tuple(mixer.gated_delta_rule.parameters())
+                if recipe == TE_RECIPE:
+                    assert mixer.gated_delta_rule.num_attention_heads == 32
                 assert not mixer.gdn_pre_gated_delta_rule_fusion
 
 
@@ -194,8 +212,11 @@ def check_pair(layer, device, widths, *, gemm_log=None):
     if isinstance(recurrence, nn.Module):
         def before_te(module, args, kwargs):
             record_core(kwargs)
-            assert kwargs["q"].shape == kwargs["k"].shape == kwargs["v"].shape
-            assert kwargs["q"].shape[-2:] == (32, 128)
+            assert kwargs["q"].shape == kwargs["k"].shape
+            assert kwargs["q"].shape[:2] == kwargs["v"].shape[:2]
+            heads = 16 if isinstance(recurrence, FlashQLAGatedDeltaNetAttention) else 32
+            assert kwargs["q"].shape[-2:] == (heads, 128)
+            assert kwargs["v"].shape[-2:] == (32, 128)
             assert kwargs["q"].dtype == torch.bfloat16
 
         recurrence.register_forward_pre_hook(before_te, with_kwargs=True)
@@ -335,7 +356,7 @@ def test_native_core_and_fsdp_cpu(cpu_group, monkeypatch):
     check_pair(_ResidualLayer(CPUCore().to(torch.bfloat16)), "cpu", 8)
 
 
-@pytest.mark.parametrize("recipe", [RECIPE, TE_RECIPE], ids=["fla", "te"])
+@pytest.mark.parametrize("recipe", [RECIPE, TE_RECIPE, FLASHQLA_RECIPE], ids=["fla", "te", "flashqla"])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires native BF16 TE / FLA / NCCL")
 def test_cuda_native_gdn_projections_and_all_sharded_gradients(tmp_path, monkeypatch, recipe):
     from megatron.core.transformer.spec_utils import build_module
@@ -345,6 +366,8 @@ def test_cuda_native_gdn_projections_and_all_sharded_gradients(tmp_path, monkeyp
     from megatron.core.ssm.gated_delta_net.common import l2norm
     from megatron.core.jit import jit_fuser
 
+    if recipe == FLASHQLA_RECIPE:
+        pytest.importorskip("flash_qla")
     if "LOCAL_RANK" in os.environ:
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group("nccl")
@@ -357,11 +380,13 @@ def test_cuda_native_gdn_projections_and_all_sharded_gradients(tmp_path, monkeyp
         spec = model.hybrid_stack_spec().submodules.gdn_layer
         layer = build_module(spec, config=cfg, layer_number=3, pg_collection=pg)
         native = layer.self_attention
-        if recipe == RECIPE:
+        if recipe != TE_RECIPE:
             native._prepare_input_for_gated_delta_rule = partial(
                 jit_fuser(_prepare_grouped_inputs), native, l2norm
             )
-        else:
+        if recipe == FLASHQLA_RECIPE:
+            native.core_attention = native.gated_delta_rule = FlashQLAGatedDeltaNetAttention()
+        elif recipe == TE_RECIPE:
             from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
 
             assert type(native.gated_delta_rule) is TEGatedDeltaNetAttention

@@ -190,6 +190,7 @@ class TrainingSettings:
     fused_vision_absolute_rope: bool = False
     fused_language_absolute_rope: bool = False
     gdn_kernel_backend: str | None = None
+    gdn_flashqla: bool = False
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
     decoder_retain_mlp_layers: int = 0
@@ -253,6 +254,8 @@ class TrainingSettings:
             omit |= {"gdn_core_recompute_positions"}
         if not self.packed_gdn_cuda_conv:
             omit |= {"packed_gdn_cuda_conv"}
+        if not self.gdn_flashqla:
+            omit |= {"gdn_flashqla"}
         if not self.gdn_input_replay_positions:
             omit |= {"gdn_input_replay_positions"}
         if not self.reuse_terminal_mixer_output:
@@ -296,6 +299,8 @@ class RunSettings:
             del settings["train"]["gdn_core_recompute_positions"]
         if not self.train.packed_gdn_cuda_conv:
             del settings["train"]["packed_gdn_cuda_conv"]
+        if not self.train.gdn_flashqla:
+            del settings["train"]["gdn_flashqla"]
         if not self.train.fused_language_absolute_rope:
             del settings["train"]["fused_language_absolute_rope"]
         if not self.train.gdn_input_replay_positions:
@@ -857,6 +862,15 @@ class RunSettings:
             train.gdn_kernel_backend not in {"fla", "transformer_engine", "torch"} or not model.is_dense
         ):
             raise ValueError("gdn_kernel_backend selects dense Qwen3.5/Qwen3.8 Gated DeltaNet kernels")
+        if type(train.gdn_flashqla) is not bool or train.gdn_flashqla and not (
+            model.is_dense and not model.text_only and parallel.torch_fsdp2
+            and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1) and train.precision == "bf16"
+            and train.fp8 is None and data.mode == "fixed" and sft.packing and sft.fixed_length_padding
+            and train.gdn_kernel_backend == "transformer_engine"
+            and not (train.fused_gdn_input or train.fla_grouped_value_heads)
+        ):
+            raise ValueError("gdn_flashqla requires fixed packed dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2 with "
+                             "unfused TE GDN and TP=PP=CP=1")
         if type(train.compile_vlm) is not bool or train.compile_vlm and not (
             model.is_dense and parallel.torch_fsdp2 and train.fp8 is None and train.precision == "bf16"
             and train.compile_static and train.compile_vision and not train.compile_vision_units
