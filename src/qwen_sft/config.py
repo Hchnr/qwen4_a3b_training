@@ -138,6 +138,7 @@ class TrainingSettings:
     vision_balance: bool = False
     vision_balance_spill_all_gather: bool = False
     vision_flash_attention: bool = False
+    vision_fa3: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
@@ -211,6 +212,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.vision_layer_cudagraphs:
             omit |= {"vision_layer_cudagraphs"}
+        if not self.vision_fa3:
+            omit |= {"vision_fa3"}
         if not self.decoder_retain_mixer_positions:
             omit |= {"decoder_retain_mixer_positions"}
         if not self.gdn_core_recompute_positions:
@@ -293,6 +296,8 @@ class RunSettings:
             del settings["train"]["optimizer_release_cache"]
         if not self.train.vision_flash_attention:
             del settings["train"]["vision_flash_attention"]
+        if not self.train.vision_fa3:
+            del settings["train"]["vision_fa3"]
         if not self.train.vision_balance:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
@@ -479,7 +484,11 @@ class RunSettings:
             train.vision_balance_spill_all_gather and not train.vision_balance
         ):
             raise ValueError("vision_balance_spill_all_gather requires vision_balance")
-        if type(train.vision_flash_attention) is not bool or train.vision_flash_attention and (
+        if type(train.vision_fa3) is not bool or train.vision_fa3 and (
+            train.vision_flash_attention or train.precision != "bf16" or not data.host_vision_frame_offsets
+        ):
+            raise ValueError("vision_fa3 requires BF16 host frame offsets and a single vision attention backend")
+        if type(train.vision_flash_attention) is not bool or (train.vision_flash_attention or train.vision_fa3) and (
             not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or train.fp8 is not None
             or train.compile_vlm or (train.compile_vision and not train.compile_vision_units)
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)

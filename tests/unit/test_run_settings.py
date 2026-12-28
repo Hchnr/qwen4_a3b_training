@@ -181,6 +181,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["ddp_bf16_grad_buffer"]
     del legacy_params["train"]["ddp_overlap_communication"]
     del legacy_params["train"]["vision_flash_attention"]
+    del legacy_params["train"]["vision_fa3"]
     del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
@@ -953,6 +954,19 @@ def test_16k_gva_state_reuse_is_one_recipe_change():
     for change in ({"fla_grouped_value_heads": False}, {"activation_recompute": False}):
         with pytest.raises(ValueError, match="GDN state reuse"):
             replace(trial, train=replace(trial.train, **change)).validate()
+
+
+def test_vision_fa3_only_changes_the_native_vision_attention_backend():
+    cfg = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_core18_vision_fa3.toml")
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18_te_gdn.toml")
+    assert cfg == replace(base, train=replace(base.train, vision_fa3=True))
+    assert cfg.data.host_vision_frame_offsets and cfg.gradient_accumulation(8) == 4
+    for invalid in (
+        replace(cfg, train=replace(cfg.train, vision_flash_attention=True)),
+        replace(cfg, data=replace(cfg.data, host_vision_frame_offsets=False)),
+    ):
+        with pytest.raises(ValueError, match="vision_fa3"):
+            invalid.validate()
 
 
 def test_vision_flash_attention_is_opt_in_for_native_qwen35_tower():
