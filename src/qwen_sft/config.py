@@ -27,6 +27,7 @@ class DataSettings:
     tp_batch_broadcast: bool = False
     precompute_mrope: bool = False
     host_vision_grid: bool = False
+    fixed_device_inputs: bool = False
     fetch_cache: bool = True
     text_path: str | None = None
     text_sha256: str | None = None
@@ -213,6 +214,7 @@ class RunSettings:
         # Transport does not change the samples, cursor, or loss seen by the model.
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
+        del settings["data"]["fixed_device_inputs"]
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"], settings["data"]["host_vision_grid"]
         if self.data.fetch_cache:
@@ -418,6 +420,11 @@ class RunSettings:
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("host_vision_grid requires Qwen3.5 BF16 with TP=PP=CP=1 and eager vision geometry")
+        if type(data.fixed_device_inputs) is not bool or (data.fixed_device_inputs and (
+            not model.is_qwen35 or model.text_only or train.precision != "bf16" or train.fp8 is not None
+            or data.mode != "fixed" or not data.fetch_cache or data.tp_batch_broadcast
+        )):
+            raise ValueError("fixed_device_inputs requires fixed cached Qwen3.5 BF16 Action58 batches on each rank")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
         if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):

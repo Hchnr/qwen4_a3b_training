@@ -9,6 +9,10 @@ def copy_vision_grid(host_grid, device):
     if host_grid.device.type != "cpu":
         raise ValueError("host_vision_grid needs the collator's CPU image grid")
     grid = host_grid.to(device=device, copy=True)
+    return attach_host_vision_grid(host_grid, grid)
+
+
+def attach_host_vision_grid(host_grid, grid):
     # Native reorganize_inputs passes this exact tensor through on image-only
     # batches. A new grid (e.g. an empty-image dummy) always takes the native path.
     if not host_grid.is_inference() and not grid.is_inference():
