@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn4_validate24.toml"]
+
+[train]
+vision_bda_cudagraphs = true

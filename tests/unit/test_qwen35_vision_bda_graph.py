@@ -26,6 +26,17 @@ def _native_factory():
     return pytest.importorskip("megatron.core.fusions.fused_bias_dropout").get_bias_dropout_add
 
 
+def test_attention4_core22_recipe_changes_only_bda_graph_opt_in():
+    configs = Path(__file__).resolve().parents[2] / "configs/run"
+    stem = "qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn4"
+    base = load_run_settings(configs / f"{stem}_validate24.toml")
+    candidate = load_run_settings(configs / f"{stem}_bdagraph_validate24.toml")
+    assert not base.train.vision_bda_cudagraphs
+    assert candidate == replace(base, train=replace(base.train, vision_bda_cudagraphs=True))
+    assert candidate.fingerprint != base.fingerprint
+    assert candidate.gradient_accumulation(8) == 4
+
+
 def test_bda_recipe_changes_only_opt_in_capture_and_rejects_unsupported_configs():
     configs = Path(__file__).resolve().parents[2] / "configs/run"
     base = load_run_settings(configs / "qwen35_bf16_16128_g32_flashqla_core21_compact_language_rope_visionstack_validate24.toml")
