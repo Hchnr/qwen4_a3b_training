@@ -7,14 +7,23 @@ import torch
 from .loss_validation import capture_masked_loss_validation
 
 
-def _append_paired_loss_reports(loss_reports, values, loss_mask):
+def _paired_native_losses(values, loss_mask, native_loss, *, defer_validation=False):
     if values.ndim != 2 or values.shape != loss_mask.shape or values.shape[1] % 2:
         raise RuntimeError("Paired packs require two equal-width per-token loss slices")
     width = values.shape[1] // 2
+    results = []
     for offset in (0, width):
-        mask = loss_mask[:, offset:offset + width].detach().float()
-        pack_losses = values[:, offset:offset + width].detach().float()
-        loss_reports.append(torch.stack(((pack_losses * mask).sum(), mask.sum())))
+        mask = loss_mask[:, offset:offset + width]
+        pack_losses = values[:, offset:offset + width]
+        if defer_validation:
+            with capture_masked_loss_validation():
+                results.append(native_loss(mask, pack_losses))
+        else:
+            results.append(native_loss(mask, pack_losses))
+    reports = [item[2]["lm loss"] for item in results]
+    combined = (results[0][0] + results[1][0], results[0][1] + results[1][1],
+                {"lm loss": reports[0] + reports[1]})
+    return combined, reports
 
 
 def action_vl_forward_step(
@@ -86,12 +95,15 @@ def action_vl_forward_step(
         def scalar_loss(value):
             # Keep native NaN/spike handling, token counts and reported sums.
             # Megatron applies its original global normalization after backward.
-            with capture_masked_loss_validation():
-                _, count, metrics = masked_next_token_loss(loss_mask, rows)
-            if loss_reports is not None:
-                if pair_fixed_packs:
-                    _append_paired_loss_reports(loss_reports, rows, loss_mask)
-                else:
+            if pair_fixed_packs:
+                (_, count, metrics), reports = _paired_native_losses(
+                    rows, loss_mask, masked_next_token_loss, defer_validation=True)
+                if loss_reports is not None:
+                    loss_reports.extend(reports)
+            else:
+                with capture_masked_loss_validation():
+                    _, count, metrics = masked_next_token_loss(loss_mask, rows)
+                if loss_reports is not None:
                     loss_reports.append(metrics["lm loss"])
             return value, count, metrics
 
@@ -108,13 +120,16 @@ def action_vl_forward_step(
 
     loss = partial(masked_next_token_loss, loss_mask)
     if loss_reports is None:
+        if pair_fixed_packs:
+            return output, lambda values: _paired_native_losses(values, loss_mask, masked_next_token_loss)[0]
         return output, loss
 
     def record_loss(values):
-        result = loss(values)
         if pair_fixed_packs:
-            _append_paired_loss_reports(loss_reports, values, loss_mask)
+            result, reports = _paired_native_losses(values, loss_mask, masked_next_token_loss)
+            loss_reports.extend(reports)
         else:
+            result = loss(values)
             loss_reports.append(result[2]["lm loss"])
         return result
 

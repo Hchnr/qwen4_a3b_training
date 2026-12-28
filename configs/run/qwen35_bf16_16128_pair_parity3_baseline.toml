@@ -1,0 +1,7 @@
+include = ["qwen35_bf16_16128_pair_fixed_pack_ffn4_probe8.toml"]
+
+[train]
+micro_batch_size = 1
+pair_fixed_packs = false
+train_iters = 3
+save_interval = 3

@@ -110,9 +110,13 @@ def _geometry(snapshot):
     dp, remainder = divmod(world, model_parallel)
     mbs = _integer(settings["train"]["micro_batch_size"], "micro_batch_size", 1)
     batch = _integer(settings["train"]["global_batch_size"], "global_batch_size", 1)
-    if remainder or mbs != 1 or batch != dp * ga:
-        raise ValueError("expected DP × GA global batch size with one sequence row per microbatch")
-    return dp, ga, batch
+    paired = settings["train"].get("pair_fixed_packs", False)
+    if type(paired) is not bool or remainder or mbs != (2 if paired else 1) or batch != dp * ga * mbs:
+        raise ValueError("expected DP × physical GA × packs per call global batch size")
+    if paired and (dp, ga, batch, settings.get("sft", {}).get("pack_token_budget"),
+                   settings.get("data", {}).get("mode"), settings.get("data", {}).get("balance_fixed_packs")) != (8, 2, 32, 16128, "fixed", True):
+        raise ValueError("paired performance requires the supported DP8/GA2 four-slot fixed-pack geometry")
+    return dp, ga * mbs, batch
 
 
 def _read_steps(log, plan_steps, batch, warmup):
@@ -359,7 +363,9 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         "status": "PASS", "run": str(run), "native_log": str(native_log), "backend": backend,
         "strategy_settings": settings["parallel"],
         "prefetch_settings": {key: settings["data"][key] for key in sorted(_PREFETCH_FIELDS) if key in settings["data"]},
-        "world_size": snapshot["world_size"], "ordinary_dp": dp, "gradient_accumulation": ga, "global_batch_size": batch,
+        "world_size": snapshot["world_size"], "ordinary_dp": dp,
+        "gradient_accumulation": snapshot["gradient_accumulation"], "logical_pack_slots_per_rank": ga,
+        "packs_per_model_call": settings["train"]["micro_batch_size"], "global_batch_size": batch,
         "samples_per_microbatch": questions, "questions_per_update": batch * questions if questions else None,
         "steps": len(steps), "warmup_steps": warmup, "step_seconds": steps, "steady": timings,
         "all_native_steps": _throughput(all_rows, math.fsum(steps.values())),

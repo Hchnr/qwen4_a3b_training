@@ -108,6 +108,16 @@ def main() -> None:
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
     world_size = minimum_world_size if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    parity_directory = os.environ.get("QWEN35_PARITY_DIR")
+    if parity_directory and not args.validate_config:
+        from qwen_sft.megatron.full_model_parity import validate_parity_settings
+
+        validate_parity_settings(settings, world_size=world_size, directory=parity_directory,
+                                 init=args.init, resume=args.resume, no_checkpoint=args.no_checkpoint)
+        if rank == 0 and os.path.lexists(parity_directory):
+            raise FileExistsError(f"full-model parity output already exists: {parity_directory}")
+        if rank == 0:
+            print("DIAGNOSTIC ONLY: full-shard capture invalidates training performance measurements", flush=True)
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
     if not args.validate_config:
@@ -237,6 +247,8 @@ def main() -> None:
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry,
                 prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,
+                parity_directory=parity_directory if not args.validate_config else None,
+                parity_steps=settings.train.train_iters,
             )
             replay = nullcontext()
             if settings.train.replay_moe_tail:

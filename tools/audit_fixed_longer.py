@@ -45,9 +45,15 @@ def totals(packs):
     return values
 
 
-def validated_longer_ga(budget, actual_ga):
+def validated_longer_ga(budget, actual_ga, *, paired=False):
     # A short 16K reference can be replayed to verify against the original auditor.
     expected = {16128: 4, 24576: 3, 32256: 2}
+    if type(paired) is not bool:
+        raise ValueError("paired must be boolean")
+    if paired:
+        if (budget, actual_ga) != (16128, 2):
+            raise ValueError(f"Unexpected paired-pack geometry: {budget=}, {actual_ga=}")
+        return 4  # logical pack slots, not physical model calls
     if budget not in expected or actual_ga != expected[budget]:
         raise ValueError(f"Unexpected long-pack budget or GA: {budget=}, {actual_ga=}")
     return actual_ga
@@ -68,21 +74,31 @@ def audit(label):
     warm, n = cached['warmup_steps'], cached['steps']
     assert compiled_perf['status'] == cached['status'] == 'PASS'
     validate_window(n, warm)
-    native, config, rows = perf._run_result(p/'run',p/'train.log',warm,None,None)
+    raw_config = json.loads((p/'run'/'run_config.json').read_text())
+    requested_pair = raw_config['settings']['train'].get('pair_fixed_packs', False)
+    analyzer = perf
+    if requested_pair:
+        current_spec = importlib.util.spec_from_file_location("pair_perf", Path(__file__).resolve().with_name("compare_performance.py"))
+        analyzer = importlib.util.module_from_spec(current_spec)
+        current_spec.loader.exec_module(analyzer)
+    native, config, rows = analyzer._run_result(p/'run',p/'train.log',warm,None,None)
     cfg = config['settings']
     budget = cfg['sft']['pack_token_budget']
-    ga = validated_longer_ga(budget, config['gradient_accumulation'])
+    paired = cfg['train'].get('pair_fixed_packs', False)
+    ga = validated_longer_ga(budget, config['gradient_accumulation'], paired=paired)
     assert all(row["physical_sequence_length"] == budget for row in rows.values())
-    assert (config['world_size'],config['gradient_accumulation'],cfg['train']['global_batch_size'],cfg['sft']['pack_token_budget']) == (8,ga,8*ga,budget)
+    assert config['world_size'] == 8 and cfg['train']['global_batch_size'] == 8*ga
+    assert cfg['train']['micro_batch_size'] == (2 if paired else 1)
+    assert config['gradient_accumulation'] == ga // cfg['train']['micro_batch_size']
     assert cfg['train']['precision']=='bf16' and not cfg['train']['fp8'] and not cfg['train']['optimizer_cpu_offload'] and cfg['parallel']['torch_fsdp2'] and cfg['model']['trainable']=='all'
     assert native['steps'] == n and len(rows)==n*ga*8 and set(rows)=={(r,s) for r in range(8) for s in range(ga*n)}
-    official = perf._qwen38_mfu(native,config,rows,989.4)
+    official = analyzer._qwen38_mfu(native,config,rows,989.4)
     for field in ['useful_tflop_sum','useful_mfu_percent','timed_seconds_sum','lm_head_tokens']:
         assert same(official[field],cached['mfu'][field]),field
     assert official['lm_head_rows']=='nonpadding'
     tele = [json.loads(l) for l in (p/'run/telemetry/steps.jsonl').read_bytes().splitlines()]
     assert len(tele)==n and [v['iteration'] for v in tele]==list(range(1,n+1))
-    digest_fields = (*perf._SAMPLE_FIELDS,*perf._PACK_FIELDS,'action_rows','action_scalars','camera_valid','media_delta_s','requested_rows','state_dims','rank','global_id','skips')
+    digest_fields = (*analyzer._SAMPLE_FIELDS,*analyzer._PACK_FIELDS,'action_rows','action_scalars','camera_valid','media_delta_s','requested_rows','state_dims','rank','global_id','skips')
     ids=list(range(warm+1,n+1)); target=tuple(row for row in rows.values() if row['iteration']>warm)
     hashes={};memory={};pack_fingerprints={};loaders={};probes={};init_probes={}
     for rank in range(8):

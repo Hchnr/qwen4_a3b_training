@@ -64,18 +64,27 @@ def test_iterator_consumes_two_original_slots_and_invalidates_mutation():
 
 
 def test_per_pack_loss_and_supervised_counts_are_separate():
-    from qwen_sft.megatron.step import _append_paired_loss_reports
+    from qwen_sft.megatron.step import _paired_native_losses
 
     rows = torch.tensor([[1., 2., 3., 4., 10., 20., 30., 40.]], requires_grad=True)
     mask = torch.tensor([[1., 0., 1., 0., 0., 1., 1., 1.]])
-    reports = []
-    _append_paired_loss_reports(reports, rows, mask)
+    calls = []
+    def native(mask_part, rows_part):
+        calls.append((mask_part.shape, rows_part.shape))
+        loss = (mask_part * rows_part).sum()
+        count = mask_part.sum().to(torch.int32)
+        return loss, count, {"lm loss": torch.stack((loss.detach(), count))}
+    combined, reports = _paired_native_losses(rows, mask, native)
     assert len(reports) == 2
     assert torch.equal(reports[0], torch.tensor([4., 2.]))
     assert torch.equal(reports[1], torch.tensor([90., 3.]))
     assert all(not report.requires_grad for report in reports)
+    assert calls == [(torch.Size([1, 4]), torch.Size([1, 4]))] * 2
+    assert combined[1].item() == 5
+    combined[0].backward()
+    assert torch.equal(rows.grad, mask)
     with pytest.raises(RuntimeError):
-        _append_paired_loss_reports([], rows[:, :-1], mask[:, :-1])
+        _paired_native_losses(rows[:, :-1], mask[:, :-1], native)
 
 
 def test_pair_recipe_is_explicit_and_baseline_unchanged():
@@ -92,3 +101,68 @@ def test_pair_recipe_is_explicit_and_baseline_unchanged():
         replace(pair, train=replace(pair.train, pair_fixed_packs=False)).validate()
     with pytest.raises(ValueError):
         replace(pair, data=replace(pair.data, balance_fixed_packs=False)).validate()
+
+
+def test_pair_performance_geometry_counts_original_packs():
+    from tools.compare_performance import _geometry
+    from tools.audit_fixed_longer import validated_longer_ga
+    snap = {"world_size": 8, "gradient_accumulation": 2, "settings": {
+        "parallel": {"tp": 1, "pp": 1, "cp": 1},
+        "train": {"micro_batch_size": 2, "global_batch_size": 32, "pair_fixed_packs": True},
+        "sft": {"pack_token_budget": 16128}, "data": {"mode": "fixed", "balance_fixed_packs": True},
+    }}
+    assert _geometry(snap) == (8, 4, 32)
+    assert validated_longer_ga(16128, 2, paired=True) == 4
+    invalid = {**snap, "gradient_accumulation": 4}
+    with pytest.raises(ValueError):
+        _geometry(invalid)
+    with pytest.raises(ValueError):
+        validated_longer_ga(32256, 2, paired=True)
+
+
+def test_complete_pair_integrity_uses_four_pack_slots_and_two_vision_calls(tmp_path):
+    import hashlib
+    import json
+    from tools.audit_training_run import audit_training_run
+
+    manifest = tmp_path / 'manifest.toml'
+    manifest.write_text('[dataloader_train]\ndatasets = [{path = "a", ratio = 1}]\n')
+    snapshot = {'world_size': 8, 'gradient_accumulation': 2, 'settings': {
+        'parallel': {'tp': 1, 'pp': 1, 'cp': 1},
+        'train': {'train_iters': 1, 'micro_batch_size': 2, 'global_batch_size': 32, 'pair_fixed_packs': True},
+        'sft': {'packing': True, 'fixed_length_padding': True, 'pack_token_budget': 16128,
+                'max_sequence_length': 16128},
+        'data': {'mode': 'fixed', 'seed': 42, 'fixed_sources': [0], 'balance_fixed_packs': True,
+                 'expected_sources': 1, 'expected_ratio_sum': 1, 'manifest_toml': str(manifest),
+                 'manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                 'ordered_pairs_sha256': hashlib.sha256(b'[["a",1]]').hexdigest()},
+    }}
+    (tmp_path / 'run_config.json').write_text(json.dumps(snapshot))
+    (tmp_path / 'trace').mkdir()
+    for rank in range(8):
+        records = []
+        for slot in range(4):
+            record = {'rank': rank, 'global_id': slot, 'source': 0, 'iteration': 1, 'optimizer_step': 1,
+                      'key': hashlib.sha256(f'{rank}/{slot}'.encode()).hexdigest(), 'grid': [[1, 2, 2]],
+                      'camera_valid': [True], 'vision_forwards': 2, 'lr': .01, 'loss': 1., 'grad_norm': .5,
+                      'state_dims': 1, 'action_rows': 1, 'action_scalars': 1, 'supervised_tokens': 1,
+                      'vision_tokens': 1, 'sequence_length': 16000, 'physical_sequence_length': 16128,
+                      'padding_tokens': 128, 'segment_lengths': [16000, 128], 'num_questions': 1,
+                      'local_loss_tokens': 1, 'local_loss_sum': 1., 'skips': []}
+            record['samples'] = [dict(record)]
+            records.append(record)
+        path = tmp_path/'trace'/f'dp_rank_{rank:05d}.jsonl'
+        path.write_text(''.join(json.dumps(record)+'\n' for record in records))
+    report = audit_training_run(tmp_path)
+    assert report['gradient_accumulation'] == 2
+    assert report['logical_pack_slots_per_rank'] == 4
+    assert report['packs_per_model_call'] == 2
+    assert report['totals']['physical_tokens'] == 32 * 16128
+    assert report['totals']['nonpadding_tokens'] == 32 * 16000
+    assert report['totals']['local_ce_tokens'] == 32
+    first = tmp_path/'trace'/'dp_rank_00000.jsonl'
+    rows = [json.loads(x) for x in first.read_text().splitlines()]
+    rows[0]['vision_forwards'] = 4
+    first.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    with pytest.raises(ValueError, match='vision_forwards must be 2'):
+        audit_training_run(tmp_path)

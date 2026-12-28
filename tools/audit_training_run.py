@@ -86,10 +86,11 @@ def _validate_sample(record, rank, slot, source, text_only=False):
 
 
 def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft, text_only=False, *,
-                    segment_alignment=1, sample_rank=None):
+                    segment_alignment=1, sample_rank=None, vision_calls=None):
     _validate_sample(record, rank, slot, sources[0], text_only)
     iteration = slot // ga + 1
-    for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", 0 if text_only else ga)):
+    expected_vision = 0 if text_only else (ga if vision_calls is None else vision_calls)
+    for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", expected_vision)):
         if _int(record[field], field) != expected:
             raise ValueError(f"{field} must be {expected}, found {record[field]}")
     _nonnegative(record["loss"], "loss")
@@ -135,7 +136,8 @@ def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft
     return (samples if samples is not None else [record]), occupied
 
 
-def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=False, *, segment_alignment=1, reference_dp=None):
+def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=False, *, segment_alignment=1,
+                  reference_dp=None, vision_calls=None):
     traces = {}
     for path in sorted((run / "trace").glob("dp_rank_*.jsonl")):
         match = _TRACE.fullmatch(path.name)
@@ -167,7 +169,8 @@ def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=
                     first_sample = next_samples[sample_rank]
                     sources = [schedule.source_at(position) for position in range(first_sample, first_sample + count)]
                     samples, occupied = _validate_batch(record, rank, slot, first_sample, sources, ga, coverage,
-                                                        sft, text_only, segment_alignment=segment_alignment, sample_rank=sample_rank)
+                                                        sft, text_only, segment_alignment=segment_alignment,
+                                                        sample_rank=sample_rank, vision_calls=vision_calls)
                     previous_occupied = last_occupied.get(sample_rank)
                     if samples_per_pack is None and previous_occupied is not None:
                         if previous_occupied + record["segment_lengths"][0] <= sft.sequence_length:
@@ -229,13 +232,17 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     samples_per_pack = sft.samples_per_microbatch
     mode = data["mode"]
     world = _int(snapshot["world_size"], "world_size", 1)
-    ga = _int(snapshot["gradient_accumulation"], "gradient_accumulation", 1)
+    physical_ga = _int(snapshot["gradient_accumulation"], "gradient_accumulation", 1)
     dimensions = math.prod(_int(parallel[name], name, 1) for name in ("tp", "pp", "cp"))
     dp_size, remainder = divmod(world, dimensions)
     mbs = _int(train["micro_batch_size"], "micro_batch_size", 1)
     gbs = _int(train["global_batch_size"], "global_batch_size", 1)
-    if remainder or mbs != 1 or gbs != dp_size * ga:
+    paired = train.get("pair_fixed_packs", False)
+    if type(paired) is not bool or mbs != (2 if paired else 1) or remainder or gbs != dp_size * physical_ga * mbs:
         raise ValueError("snapshot has inconsistent ordinary DP, MBS or gradient accumulation")
+    if paired and (dp_size, physical_ga, gbs, sft.sequence_length, mode, data.get("balance_fixed_packs")) != (8, 2, 32, 16128, "fixed", True):
+        raise ValueError("paired audit requires the supported DP8/GA2 four-slot fixed-pack geometry")
+    ga = physical_ga * mbs
     steps = _int(train["train_iters"], "train_iters", 1)
     text_only = settings.get("model", {}).get("text_only", False)
     if text_only:
@@ -255,7 +262,7 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     ):
         raise ValueError("invalid fixed pack reference topology or packing settings")
     per_rank = _read_batches(run, schedule, steps * ga, dp_size, ga, mode == "coverage", sft, text_only,
-                             segment_alignment=alignment, reference_dp=reference_dp)
+                             segment_alignment=alignment, reference_dp=reference_dp, vision_calls=physical_ga)
     slots_per_rank = [sum(row.get("num_questions", 1) for row in rows) for rows in per_rank]
     reference_counts = Counter()
     if reference_dp:
@@ -291,7 +298,9 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
         "ordered_pairs_sha256": data["ordered_pairs_sha256"],
         "optimizer_updates": steps,
         "ordinary_dp_size": dp_size,
-        "gradient_accumulation": ga,
+        "gradient_accumulation": physical_ga,
+        "logical_pack_slots_per_rank": ga,
+        "packs_per_model_call": mbs,
         "observed_sources": sorted(counts),
         "source_by_slot": sources,
         "rank_local_ce_available": local_ce,
