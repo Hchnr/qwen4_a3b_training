@@ -341,6 +341,15 @@ def test_qwen35_host_vision_grid_changes_only_geometry_transport():
     assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
 
 
+def test_host_geometry_with_compiled_vision_blocks():
+    cfg = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_host_grid.toml")
+    assert cfg.train.compile_vision_units and cfg.data.host_vision_grid
+    for name in ("qwen35_bf16_gva_static_vision.toml", "qwen35_bf16_gva_static_vlm.toml"):
+        whole = load_run_settings(RUN_CONFIGS / name)
+        with pytest.raises(ValueError, match="host_vision_grid"):
+            replace(whole, data=replace(whole.data, host_vision_grid=True)).validate()
+
+
 def test_qwen35_architecture_gating_rejects_wrong_shapes():
     from types import SimpleNamespace
 

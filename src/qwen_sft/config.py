@@ -413,10 +413,11 @@ class RunSettings:
         if type(data.host_vision_grid) is not bool:
             raise ValueError("host_vision_grid must be a boolean")
         if data.host_vision_grid and (
-            not model.is_qwen35 or model.text_only or train.compile_vision or train.fp8 is not None
+            not model.is_qwen35 or model.text_only or train.fp8 is not None
+            or (train.compile_vision and not train.compile_vision_units) or train.compile_vlm
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
-            raise ValueError("host_vision_grid requires Qwen3.5 BF16 with TP=PP=CP=1 and eager vision")
+            raise ValueError("host_vision_grid requires Qwen3.5 BF16 with TP=PP=CP=1 and eager vision geometry")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
         if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):
