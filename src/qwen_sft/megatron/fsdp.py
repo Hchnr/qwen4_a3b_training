@@ -244,10 +244,11 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_unit
     from megatron.core.num_microbatches_calculator import get_num_microbatches
 
     microbatch = 0
+    calls = 0
 
     @torch.compiler.disable
     def set_sync(model, _args):
-        nonlocal microbatch
+        nonlocal microbatch, calls
         if model.training and torch.is_grad_enabled():
             microbatch = (microbatch + 1) % get_num_microbatches()
             final = microbatch == 0
@@ -256,6 +257,20 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_unit
             for unit in resident_units:
                 unit.set_requires_gradient_sync(final, recurse=False)
                 unit.set_reshard_after_backward(final, recurse=False)
+            if os.environ.get("QWEN35_PAIR_CAPTURE") == "1":
+                import json
+
+                calls += 1
+                states = [group for unit in resident_units for group in unit._get_fsdp_state()._fsdp_param_groups]
+                if not states or any(group.reduce_grads != final or group.reshard_after_backward != final for group in states):
+                    raise RuntimeError("Pair diagnostic observed unexpected resident FSDP synchronization state")
+                rank = torch.distributed.get_rank()
+                path = Path(os.environ["QWEN35_PARITY_DIR"]) / f"residency-rank-{rank:05d}.jsonl"
+                record = {"call": calls, "microbatches": get_num_microbatches(), "final": final,
+                          "reduce_grads": [group.reduce_grads for group in states],
+                          "reshard_after_backward": [group.reshard_after_backward for group in states]}
+                with path.open("a") as stream:
+                    stream.write(json.dumps(record) + "\n")
 
     module.register_forward_pre_hook(set_sync)
 

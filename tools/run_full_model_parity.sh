@@ -39,6 +39,9 @@ export QWEN35_PARITY_DIR="$root/parity"
 export PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_ORDER=PCI_BUS_ID
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
 export QWEN_SFT_TELEMETRY=1 QWEN_SFT_COMPILE_STATS=1 QWEN_SFT_LOADER_STATS=1
+while IFS= read -r name; do
+    case "$name" in PET_*|TORCHELASTIC_*) unset "$name";; esac
+done < <(compgen -e)
 port=$("$python" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 pids=""
 for ((i=0; i<8; i++)); do
@@ -66,7 +69,14 @@ for ((i=0; i<8; i++)); do
     printf -v rank '%05d' "$i"
     test -s "$root/parity/rank-$rank/complete.json"
     test -s "$root/run/trace/dp_rank_$rank.jsonl"
+    if [[ "$config" == qwen35_bf16_16128_pair_parity3_* ]]; then
+        test -s "$root/parity/pack-rank-$rank/complete.txt"
+    fi
 done
+if [[ ${QWEN35_PAIR_ISOLATION:-0} == 1 ]]; then
+    echo 'PERTURBED ISOLATION DIAGNOSTIC: trace inputs were altered; never audit as training or performance.'
+    exit 0
+fi
 "$python" "$repo/tools/audit_training_run.py" --run "$root/run" --out "$root/integrity.json"
 "$python" - "$root/integrity.json" <<'PY'
 import json

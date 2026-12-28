@@ -34,6 +34,8 @@ class TokenBatch:
     position_ids: Tensor | None = None
     # Per-segment valid prefix lengths when the physical THD strides include alignment.
     logical_segment_lengths: tuple[int, ...] = ()
+    # Diagnostic-only metadata identifying the two original pack vision spans.
+    paired_vision_tokens: tuple[int, ...] = ()
 
     @property
     def padding_tokens(self) -> int:

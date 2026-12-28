@@ -33,7 +33,8 @@ def validate_parity_settings(settings, *, world_size, directory, init, resume, n
                     and t.decoder_retain_mlp_layers == 12 and not t.pair_fixed_packs)
     geometry_pair = (s.pack_token_budget == 16128 and t.global_batch_size == 32
                      and t.micro_batch_size == (2 if t.pair_fixed_packs else 1)
-                     and t.decoder_retain_mlp_layers == 4 and not t.gdn_core_recompute_positions)
+                     and t.decoder_retain_mlp_layers == 4 and not t.gdn_core_recompute_positions
+                     and not t.vision_balance)
     if not (world_size == 8 and (p.tp, p.pp, p.cp, p.ep, p.etp) == (1, 1, 1, 1, 1)
             and p.torch_fsdp2 and not p.megatron_fsdp and m.is_qwen35 and not m.text_only
             and m.trainable == "all" and s.packing and s.fixed_length_padding

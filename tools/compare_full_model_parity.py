@@ -245,6 +245,7 @@ def compare_traces(run_a, run_b, *, steps, atol, rtol, world_size=8, ga=3, pack_
     optional = ("logical_segment_lengths",)
     numeric = ("local_loss_sum", "loss", "grad_norm")
     results, vision_tokens = [], 0
+    counts_by_step = [set() for _ in range(steps)]
     routes = [set() for _ in range(steps)]
     for rank in range(world_size):
         name = f"dp_rank_{rank:05d}.jsonl"
@@ -263,6 +264,7 @@ def compare_traces(run_a, run_b, *, steps, atol, rtol, world_size=8, ga=3, pack_
                 raise ValueError(f"Unexpected logical-pack trace geometry: {name} {slot}")
             if a["local_loss_tokens"] != a["supervised_tokens"] or b["local_loss_tokens"] != b["supervised_tokens"]:
                 raise ValueError(f"Loss token count mismatch: {name} {slot}")
+            counts_by_step[slot // ga].add(a["local_loss_tokens"])
             if a["lr"] != b["lr"]:
                 raise ValueError(f"Learning-rate mismatch: {name} {slot}")
             routes[slot // ga].add((a["execution_rank"], a["execution_microbatch"]))
@@ -277,6 +279,8 @@ def compare_traces(run_a, run_b, *, steps, atol, rtol, world_size=8, ga=3, pack_
     expected = {(rank, mb) for rank in range(world_size) for mb in range(ga)}
     if any(route != expected for route in routes) or vision_tokens <= 0:
         raise ValueError("Missing packed execution routes or actual vision tokens")
+    if pack_length == 16128 and ga == 4 and any(len(counts) < 2 for counts in counts_by_step):
+        raise ValueError("Pair gate requires unequal supervised-token counts in every optimizer update")
     return dict(status="PASS" if all(not x["exceeds_tolerance"] for x in results) else "MISMATCH",
                 compared_packs=steps * world_size * ga, vision_tokens=vision_tokens,
                 atol=atol, rtol=rtol, values=results)

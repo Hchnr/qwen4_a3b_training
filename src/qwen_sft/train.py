@@ -109,11 +109,18 @@ def main() -> None:
     world_size = minimum_world_size if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
     parity_directory = os.environ.get("QWEN35_PARITY_DIR")
+    if "QWEN35_PAIR_CAPTURE" in os.environ:
+        raise ValueError("QWEN35_PAIR_CAPTURE is reserved for internal parity diagnostics")
+    isolation = os.environ.get("QWEN35_PAIR_ISOLATION")
+    if isolation is not None and (isolation != "1" or not parity_directory or not settings.train.pair_fixed_packs):
+        raise ValueError("Document perturbation is restricted to explicitly enabled paired parity diagnostics")
     if parity_directory and not args.validate_config:
         from qwen_sft.megatron.full_model_parity import validate_parity_settings
 
         validate_parity_settings(settings, world_size=world_size, directory=parity_directory,
                                  init=args.init, resume=args.resume, no_checkpoint=args.no_checkpoint)
+        if settings.sft.pack_token_budget == 16128:
+            os.environ["QWEN35_PAIR_CAPTURE"] = "1"
         if rank == 0 and os.path.lexists(parity_directory):
             raise FileExistsError(f"full-model parity output already exists: {parity_directory}")
         if rank == 0:
@@ -222,6 +229,13 @@ def main() -> None:
                     host_vision_grid=host_vision_grid, slots=settings.data.fixed_device_input_slots,
                 )
             loss_reports = []
+            pack_capture = None
+            if parity_directory and settings.sft.pack_token_budget == 16128:
+                from qwen_sft.megatron.paired_pack_capture import PairedPackCapture
+
+                pack_capture = PairedPackCapture(parity_directory, rank, settings.train.train_iters,
+                                                 settings.train.pair_fixed_packs,
+                                                 perturb=os.environ.get("QWEN35_PAIR_ISOLATION") == "1")
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
                 from qwen_sft.megatron.provider import check_tensor_parallel_batch
@@ -235,6 +249,7 @@ def main() -> None:
                 host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
                 masked_head=bool(settings.train.masked_head_chunk_rows),
                 pair_fixed_packs=settings.train.pair_fixed_packs,
+                pack_capture=pack_capture,
             )
             if settings.train.vision_layer_cudagraphs:
                 from qwen_sft.megatron.compile import vision_cudagraph_microbatches
@@ -249,6 +264,7 @@ def main() -> None:
                 prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,
                 parity_directory=parity_directory if not args.validate_config else None,
                 parity_steps=settings.train.train_iters,
+                pack_capture=pack_capture,
             )
             replay = nullcontext()
             if settings.train.replay_moe_tail:

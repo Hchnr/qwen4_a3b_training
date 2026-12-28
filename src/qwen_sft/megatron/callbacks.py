@@ -136,12 +136,14 @@ class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
                  router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
                  prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1,
-                 pair_fixed_packs: bool = False, parity_directory: str | None = None, parity_steps: int = 0):
+                 pair_fixed_packs: bool = False, parity_directory: str | None = None, parity_steps: int = 0,
+                 pack_capture=None):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
         self.text_only = text_only
         self.pair_fixed_packs = pair_fixed_packs
+        self.pack_capture = pack_capture
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
@@ -452,6 +454,8 @@ class ActionTrainCallback(Callback):
                                 vision_forwards=self.vision_forwards, parameter_probes=observations,
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
                                 cuda_peak_reserved=torch.cuda.max_memory_reserved(), **compile_metrics)
+                if self.pack_capture is not None and self.pack_capture.perturb_enabled:
+                    metadata["pair_isolation_perturbation"] = True
                 if self.telemetry is not None and self.telemetry.enabled:
                     telemetry_rows.append(metadata)
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
@@ -547,6 +551,8 @@ class ActionTrainCallback(Callback):
         dist.barrier()
 
     def on_train_end(self, context):
+        if self.pack_capture is not None:
+            self.pack_capture.close()
         if self._full_model_parity is not None:
             self._full_model_parity.close()
         for hook in self._router_hooks:

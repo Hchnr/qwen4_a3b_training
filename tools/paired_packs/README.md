@@ -12,3 +12,48 @@ The candidate configuration `qwen35_bf16_16128_pair_fixed_pack_ffn4_probe8.toml`
 4. Capture peak allocated/reserved memory and per-rank allocator retries, plus all rerun/dataloader/trace/integrity diagnostics. Stop on OOM, nonfinite values, mismatched batches, missing gradients, or failed/inconclusive numeric gates; do not report an MFU.
 
 The isolated CPU tests cover concatenation, both physical and logical boundaries, labels/masks, pixel and grid ordering, per-pack loss/count reporting, guards, and cache invalidation. They do not validate the GPU kernels, multi-rank distributed reductions, full model, convergence or performance.
+
+## Full-model diagnostic runner and required audit sequence
+
+The recorder is gated by `QWEN35_PARITY_DIR` and fresh 3-step no-checkpoint runs. It writes full parameter and optimizer shards, and for every execution slot writes original token/label/mask/position tensors, THD segment lengths, vision grids, every full-vocabulary per-token CE value and all native vision/deepstack outputs. Inputs and outputs are recorded before the optimizer step. The FSDP hook additionally records the actual `reduce_grads` and `reshard_after_backward` flags of the resident vision unit at every physical call; these are state observations, not an NCCL collective trace. The gate compares all reduced parameter gradients and multi-step weight/Adam shards, which is also needed to detect an ineffective final sync. The gate requires at least two distinct supervised-token counts per update.
+
+On one idle 8×H100 node, after deploying an immutable source snapshot named `$b/src-$rev` and checking that the container stack and local initial weights match the pinned versions, run sequentially with distinct labels. Three recorded training lanes occupy roughly 1.3 TiB according to the preceding 9.4B diagnostic (439 GiB per 3-step lane), plus at least another 439 GiB for the perturbed lane; leave substantial free disk for raw logs and comparisons. Prior similar runs started roughly 7–10 minutes apart; reserve 30–50 minutes for four lanes plus compilation/retries and potentially substantial independent CPU comparison time. Timings are planning estimates, not measurements of this gate. All node GPU compute processes must be absent; the runner uses the common lock without unlinking it.
+
+```bash
+b=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe
+rev=REPLACE_WITH_COMMITTED_SOURCE_REVISION
+repo="$b/src-$rev"
+export BF16_PY="$b/runtime-recovery-1741/venv/bin/python"
+env -u QWEN35_PAIR_ISOLATION bash "$repo/tools/run_full_model_parity.sh" pair-base-a-UNIQUE "$rev" qwen35_bf16_16128_pair_parity3_baseline
+env -u QWEN35_PAIR_ISOLATION bash "$repo/tools/run_full_model_parity.sh" pair-base-b-UNIQUE "$rev" qwen35_bf16_16128_pair_parity3_baseline
+```
+
+The isolation lane intentionally alters one ordinary input token in the first document of each pair. Its trace is explicitly marked perturbed, it has no integrity PASS, and the standard training/performance audit rejects it. It is never used for MFU. Run the isolation comparison only after the regular paired candidate passes its data and numerical gates; initial weights must match bit-for-bit. Only the first update is used for isolation, since its altered gradient changes later model weights. Compare all remaining token CE rows in the first pack and all rows in the second pack, plus all visual outputs. A cross-document change is a failure against the tolerance independently established by repeated unchanged runs.
+
+Set `A`, `B`, `C` and `I` to the four *node-local attempt directories* under `/tmp/qwen35-bf16-PXjBhe/`. First compare A/B exactly, including input hashes, vision outputs and per-row CE. If any baseline values differ, stop and analyze that variation before choosing a justified threshold; do not use candidate results to choose it. The complete comparator requires explicit tolerances and checks every tensor and shard, exact global shape and coverage, FSDP layout, trace routing, optimizer metadata and initial weights. Also use the raw-byte initial-weights checker; the expected 640 tensors/9,409,813,744 elements are specific to this revision and must be revalidated when the model changes.
+
+```bash
+p="$BF16_PY"
+"$p" "$repo/tools/compare_full_model_parity.py" "$A/parity" "$B/parity" --reference-run "$A/run" --candidate-run "$B/run" --steps 3 --comparison repeat --atol 0 --rtol 0 --loss-atol 0 --loss-rtol 0 --out "$A/repeat-full.json"
+"$p" "$repo/tools/compare_pair_pack_capture.py" "$A/parity" "$B/parity" --steps 3 --atol 0 --rtol 0 --out "$A/repeat-packs.json"
+"$p" "$repo/tools/compare_initial_weights_bitwise.py" "$A/parity" "$B/parity" --reference-run "$A/run" --candidate-run "$B/run" --steps 3 --comparison repeat --expected-tensors 640 --expected-elements 9409813744 --out "$A/repeat-initial.json"
+```
+
+Only after the baseline is understood, run the paired and isolation lanes:
+
+```bash
+env -u QWEN35_PAIR_ISOLATION bash "$repo/tools/run_full_model_parity.sh" pair-candidate-UNIQUE "$rev" qwen35_bf16_16128_pair_parity3_paired
+QWEN35_PAIR_ISOLATION=1 bash "$repo/tools/run_full_model_parity.sh" pair-isolation-UNIQUE "$rev" qwen35_bf16_16128_pair_parity3_paired
+```
+
+Use independently justified tolerance variables `AUDIT_ATOL`, `AUDIT_RTOL`, `LOSS_ATOL`, `LOSS_RTOL`, `ROW_ATOL` and `ROW_RTOL` for all following comparisons. These commands write complete auditable results and fail on violations; they do not establish convergence by themselves.
+
+```bash
+"$p" "$repo/tools/compare_full_model_parity.py" "$A/parity" "$C/parity" --reference-run "$A/run" --candidate-run "$C/run" --steps 3 --comparison paired --atol "$AUDIT_ATOL" --rtol "$AUDIT_RTOL" --loss-atol "$LOSS_ATOL" --loss-rtol "$LOSS_RTOL" --out "$C/full.json"
+"$p" "$repo/tools/compare_pair_pack_capture.py" "$A/parity" "$C/parity" --steps 3 --atol "$ROW_ATOL" --rtol "$ROW_RTOL" --out "$C/packs.json"
+"$p" "$repo/tools/compare_initial_weights_bitwise.py" "$A/parity" "$C/parity" --reference-run "$A/run" --candidate-run "$C/run" --steps 3 --comparison paired --expected-tensors 640 --expected-elements 9409813744 --out "$C/initial.json"
+"$p" "$repo/tools/verify_pair_residency.py" "$A/parity" "$C/parity" --steps 3 --out "$C/residency.json"
+"$p" "$repo/tools/compare_pair_isolation.py" "$C/parity" "$I/parity" --atol "$ROW_ATOL" --rtol "$ROW_RTOL" --out "$I/isolation.json"
+```
+
+All results and run exits must pass before the 8-step performance screen. The full gate remains unrun: CPU tests of the observer and comparator do not prove that the pinned native GPU hook, allocator budget, grouped reductions, captured vision routing, or container stack work at 32,256 physical THD rows. A failed/OOM diagnostic must be retained and diagnosed before any further attempt.

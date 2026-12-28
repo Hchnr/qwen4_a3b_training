@@ -87,6 +87,8 @@ def _validate_sample(record, rank, slot, source, text_only=False):
 
 def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft, text_only=False, *,
                     segment_alignment=1, sample_rank=None, vision_calls=None):
+    if record.get("pair_isolation_perturbation"):
+        raise ValueError("perturbed isolation diagnostics cannot pass training integrity audit")
     _validate_sample(record, rank, slot, sources[0], text_only)
     iteration = slot // ga + 1
     expected_vision = 0 if text_only else (ga if vision_calls is None else vision_calls)

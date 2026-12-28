@@ -29,11 +29,13 @@ def _paired_native_losses(values, loss_mask, native_loss, *, defer_validation=Fa
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
     packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None, masked_head=False,
-    context_parallel_size=1, pair_fixed_packs=False,
+    context_parallel_size=1, pair_fixed_packs=False, pack_capture=None,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
     batch = next(data_iterator)
+    if pack_capture is not None:
+        batch = pack_capture.perturb_batch(batch)
     if batch_check is not None:
         batch_check()
     device = next(model.parameters()).device
@@ -80,13 +82,24 @@ def action_vl_forward_step(
             image_grid = copy_vision_grid(batch.image_grid_thw, device)
         else:
             image_grid = batch.image_grid_thw.to(device)
-    output = model(
-        input_ids=input_ids,
-        labels=labels,
-        pixel_values=batch.pixel_values.to(device=device, dtype=torch.bfloat16) if batch.pixel_values.numel() else None,
-        image_grid_thw=image_grid,
-        **model_kwargs,
-    )
+    handle = None
+    if pack_capture is not None:
+        from megatron.core.utils import unwrap_model
+
+        handle = unwrap_model(model).vision_model.register_forward_hook(pack_capture.vision_hook)
+    try:
+        output = model(
+            input_ids=input_ids,
+            labels=labels,
+            pixel_values=batch.pixel_values.to(device=device, dtype=torch.bfloat16) if batch.pixel_values.numel() else None,
+            image_grid_thw=image_grid,
+            **model_kwargs,
+        )
+    finally:
+        if handle is not None:
+            handle.remove()
+    if pack_capture is not None:
+        pack_capture.write(batch, output)
     if masked_head:
         rows, scalar = output
         if rows.shape != labels.shape or rows.requires_grad or scalar.ndim != 0:

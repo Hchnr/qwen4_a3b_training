@@ -199,6 +199,8 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                 sample = json.loads(line)
                 if not isinstance(sample, dict):
                     raise ValueError(f"expected a trace object at {path}:{slot + 1}")
+                if sample.get("pair_isolation_perturbation"):
+                    raise ValueError("perturbed isolation diagnostics are not performance runs")
                 missing = set(_SAMPLE_FIELDS) - sample.keys()
                 if missing:
                     raise ValueError(f"missing sample fields {sorted(missing)} at {path}:{slot + 1}")

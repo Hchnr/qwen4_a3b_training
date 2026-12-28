@@ -43,6 +43,7 @@ def combine_fixed_packs(first: TokenBatch, second: TokenBatch) -> TokenBatch:
         position_ids=(torch.cat((first.position_ids, second.position_ids), dim=-1)
                       if first.position_ids is not None else None),
         logical_segment_lengths=first.logical_segment_lengths + second.logical_segment_lengths,
+        paired_vision_tokens=(first.lengths.image, second.lengths.image),
     )
 
 
@@ -62,11 +63,13 @@ class PairedFixedPackIterator:
         key = (id(first), id(second))
         versions = tuple(t._version for batch in (first, second) for t in batch.as_dict().values())
         entry = self._cache.pop(key, None)
-        if entry is not None and entry[0] is first and entry[1] is second and entry[2] == versions:
+        if (entry is not None and entry[0] is first and entry[1] is second and entry[2] == versions
+                and entry[4] == tuple(t._version for t in entry[3].as_dict().values())):
             self._cache[key] = entry
             return entry[3]
         result = combine_fixed_packs(first, second)
-        self._cache[key] = (first, second, versions, result)
+        self._cache[key] = (first, second, versions, result,
+                            tuple(t._version for t in result.as_dict().values()))
         if len(self._cache) > 4:
             self._cache.popitem(last=False)
         return result

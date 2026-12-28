@@ -54,13 +54,17 @@ def test_pair_fails_closed_for_malformed_or_mixed_inputs(bad):
 
 def test_iterator_consumes_two_original_slots_and_invalidates_mutation():
     a, b = pack(), pack(100)
-    pair = PairedFixedPackIterator(iter([a, b, a, b, a, b]))
+    pair = PairedFixedPackIterator(iter([a, b, a, b, a, b, a, b]))
     first = next(pair)
     assert next(pair) is first
     a.labels[0, 0] = 999
     updated = next(pair)
     assert updated is not first
     assert updated.labels[0, 0].item() == 999
+    updated.labels[0, 1] = 888
+    repaired = next(pair)
+    assert repaired is not updated
+    assert repaired.labels[0, 1].item() == a.labels[0, 1].item()
 
 
 def test_per_pack_loss_and_supervised_counts_are_separate():
@@ -166,3 +170,101 @@ def test_complete_pair_integrity_uses_four_pack_slots_and_two_vision_calls(tmp_p
     first.write_text(''.join(json.dumps(row)+'\n' for row in rows))
     with pytest.raises(ValueError, match='vision_forwards must be 2'):
         audit_training_run(tmp_path)
+
+
+def test_gpu_gate_capture_splits_and_compares_every_original_pack(tmp_path):
+    from qwen_sft.megatron.paired_pack_capture import PairedPackCapture
+    from tools.compare_pair_pack_capture import compare
+
+    packs = [replace(pack(i * 100), image_grid_thw=torch.tensor([[1, 2, 2]])) for i in range(4)]
+    base = PairedPackCapture(tmp_path/'base', 0, 1, False)
+    pair = PairedPackCapture(tmp_path/'pair', 0, 1, True)
+    for p in packs:
+        base.vision_hook(None, None, (p.input_ids[:, :1].float().T, []))
+        base.write(p, (p.input_ids.float(), torch.tensor(0.)))
+    for first, second in zip(packs[::2], packs[1::2], strict=True):
+        both = combine_fixed_packs(first, second)
+        vision = torch.cat((first.input_ids[:, :1].float().T, second.input_ids[:, :1].float().T), dim=0)
+        pair.vision_hook(None, None, (vision, []))
+        pair.write(both, (both.input_ids.float(), torch.tensor(0.)))
+    base.close(); pair.close()
+    result = compare(tmp_path/'base', tmp_path/'pair', steps=1, world_size=1, atol=0., rtol=0.)
+    assert result['status'] == 'PASS' and len(result['packs']) == 4
+    path = tmp_path/'pair'/'pack-rank-00000'/'step-001-slot-01.pt'
+    content = torch.load(path, weights_only=True)
+    content['ce_rows'][0, 0] += 1
+    torch.save(content, path)
+    result = compare(tmp_path/'base', tmp_path/'pair', steps=1, world_size=1, atol=0., rtol=0.)
+    assert result['status'] == 'MISMATCH'
+    content['labels'][0, 0] += 1
+    torch.save(content, path)
+    with pytest.raises(ValueError, match='original inputs differ'):
+        compare(tmp_path/'base', tmp_path/'pair', steps=1, world_size=1, atol=0., rtol=0.)
+
+
+def test_document_isolation_gate_detects_cross_pack_leak(tmp_path):
+    from qwen_sft.megatron.paired_pack_capture import PairedPackCapture
+    from tools.compare_pair_isolation import compare
+
+    packs = [replace(pack(i * 100), image_grid_thw=torch.tensor([[1, 2, 2]])) for i in range(4)]
+    baseline = PairedPackCapture(tmp_path/'base', 0, 1, True)
+    perturbed = PairedPackCapture(tmp_path/'isolation', 0, 1, True, perturb=True)
+    for first, second in zip(packs[::2], packs[1::2], strict=True):
+        both = combine_fixed_packs(first, second)
+        changed = perturbed.perturb_batch(both)
+        vision = torch.tensor([[42.], [43.]])
+        for capture, batch in ((baseline, both), (perturbed, changed)):
+            capture.vision_hook(None, None, (vision, []))
+            capture.write(batch, (batch.input_ids.float(), torch.tensor(0.)))
+    baseline.close(); perturbed.close()
+    result = compare(tmp_path/'base', tmp_path/'isolation', world_size=1, atol=0., rtol=0.)
+    assert result['status'] == 'PASS'
+    path = tmp_path/'isolation'/'pack-rank-00000'/'step-001-slot-01.pt'
+    content = torch.load(path, weights_only=True)
+    content['ce_rows'][0, 0] += 1
+    torch.save(content, path)
+    assert compare(tmp_path/'base', tmp_path/'isolation', world_size=1, atol=0., rtol=0.)['status'] == 'MISMATCH'
+
+
+def test_resident_vision_sync_verification_detects_early_sync(tmp_path):
+    import json
+    from tools.verify_pair_residency import verify
+    path = tmp_path/'residency-rank-00000.jsonl'
+    rows = [{'call': i+1, 'microbatches': 2, 'final': i % 2 == 1,
+             'reduce_grads': [i % 2 == 1], 'reshard_after_backward': [i % 2 == 1]} for i in range(6)]
+    path.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+    assert verify(tmp_path, steps=3, world_size=1, calls_per_step=2)['status'] == 'PASS'
+    rows[0]['reduce_grads'] = [True]
+    path.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+    with pytest.raises(ValueError, match='synchronization flags'):
+        verify(tmp_path, steps=3, world_size=1, calls_per_step=2)
+
+
+def test_live_residency_hook_records_actual_fsdp_group_flags(tmp_path, monkeypatch):
+    import json
+    import sys
+    import types
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_delay_global_reduce
+
+    mod = types.ModuleType('megatron.core.num_microbatches_calculator')
+    mod.get_num_microbatches = lambda: 2
+    monkeypatch.setitem(sys.modules, 'megatron.core.num_microbatches_calculator', mod)
+    monkeypatch.setattr(torch.distributed, 'get_rank', lambda: 0)
+    monkeypatch.setenv('QWEN35_PAIR_CAPTURE', '1')
+    monkeypatch.setenv('QWEN35_PARITY_DIR', str(tmp_path))
+    class Unit:
+        def __init__(self):
+            self.group = types.SimpleNamespace(reduce_grads=True, reshard_after_backward=True)
+        def set_requires_gradient_sync(self, value, *, recurse):
+            self.group.reduce_grads = value
+        def set_reshard_after_backward(self, value, *, recurse):
+            self.group.reshard_after_backward = value
+        def _get_fsdp_state(self):
+            return types.SimpleNamespace(_fsdp_param_groups=[self.group])
+    unit = Unit()
+    model = torch.nn.Identity().train()
+    _torch_fsdp2_delay_global_reduce(model, hybrid_shard=False, resident_units=[unit])
+    model(torch.ones(1)); model(torch.ones(1))
+    rows = [json.loads(line) for line in (tmp_path/'residency-rank-00000.jsonl').read_text().splitlines()]
+    assert [(r['call'], r['final'], r['reduce_grads'], r['reshard_after_backward']) for r in rows] == [
+        (1, False, [False], [False]), (2, True, [True], [True])]
