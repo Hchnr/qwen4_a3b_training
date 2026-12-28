@@ -41,6 +41,7 @@ def test_only_six_checkpoint_boundaries_change():
         {"gdn_input_replay_positions": (4,)},
         {"fla_grouped_value_heads": False},
         {"decoder_retain_mlp_layers": 24},
+        {"decoder_retain_mlp_layers": 12},
     ):
         with pytest.raises(ValueError, match="gdn_core_recompute_positions"):
             replace(candidate, train=replace(candidate.train, **updates)).validate()

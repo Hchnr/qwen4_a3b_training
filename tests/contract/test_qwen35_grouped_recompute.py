@@ -13,6 +13,8 @@ from qwen_sft.megatron.recompute import configure_qwen35_replay_segments, qwen35
 @pytest.mark.parametrize("retain,positions,mixers", [
     (0, (), ()), (4, (), ()), (6, (), ()), (0, (19, 21, 25), ()),
     (32, (), (58, 60)), (32, (), tuple(range(6, 64, 8))), (0, (19, 21, 25), (58,)), (0, (), (60,)),
+    # Both a kept mixer followed by a replayed FFN and one followed by a kept FFN.
+    (12, (), (0, 60)),
 ])
 def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, retain, positions, mixers):
     from megatron.core.activation_policy.recompute import recompute
