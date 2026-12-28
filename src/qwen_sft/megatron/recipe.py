@@ -42,6 +42,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         raise ValueError("Bridge did not select the pinned multimodal architecture")
     if settings.model.is_dense:
         spec = model_spec(settings.model.hf_revision)
+        layers = spec.megatron_layers
         if (builder != "Qwen35VLModelBuilder" or transformer.num_moe_experts is not None
                 or transformer.num_layers != spec.megatron_layers or transformer.hidden_size != spec.hidden_size
                 or (transformer.num_attention_heads, transformer.num_query_groups)
@@ -237,6 +238,47 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         from .packed_gdn import enable_packed_gdn_metadata
 
         model.pre_wrap_hooks.append(enable_packed_gdn_metadata)
+    vision_layers = settings.train.vision_recompute_layers
+    if vision_layers is not None:
+        model.vision_recompute_granularity = "full" if vision_layers else None
+        model.vision_recompute_method = "block" if vision_layers else None
+        model.vision_recompute_num_layers = vision_layers or None
+        model.vision_recompute_modules = None
+    if settings.data.host_vision_grid:
+        from .vision_grid import enable_host_vision_grid
+
+        model.pre_wrap_hooks.append(partial(
+            enable_host_vision_grid, cache_geometry=settings.data.fetch_cache,
+            frame_offsets=settings.data.host_vision_frame_offsets,
+        ))
+    if settings.train.vision_flash_attention or settings.train.vision_fa3:
+        from .vision_attention import enable_vision_flash_attention
+
+        model.pre_wrap_hooks.append(partial(enable_vision_flash_attention, fa3=True)
+                                    if settings.train.vision_fa3 else enable_vision_flash_attention)
+    if settings.train.fused_vision_absolute_rope:
+        from .vision_rope import mark_vision_absolute_rope
+
+        model.pre_wrap_hooks.append(mark_vision_absolute_rope)
+    if settings.train.dp_vocabulary_head:
+        from .linear_ce import enable_dp_vocabulary_head
+
+        model.pre_wrap_hooks.append(partial(
+            enable_dp_vocabulary_head, chunk_rows=settings.train.masked_head_chunk_rows,
+            expected_rows=settings.sft.sequence_length * settings.train.micro_batch_size,
+        ))
+    elif settings.train.masked_head_chunk_rows:
+        from .linear_ce import enable_masked_head
+
+        model.pre_wrap_hooks.append(partial(enable_masked_head, chunk_rows=settings.train.masked_head_chunk_rows))
+    if settings.train.head_ce_chunk_rows:
+        from .linear_ce import enable_chunked_head
+
+        model.pre_wrap_hooks.append(partial(enable_chunked_head, chunk_rows=settings.train.head_ce_chunk_rows))
+    if settings.train.cut_cross_entropy:
+        from .linear_ce import enable_cut_cross_entropy
+
+        model.pre_wrap_hooks.append(enable_cut_cross_entropy)
 
 
 def build_recipe(

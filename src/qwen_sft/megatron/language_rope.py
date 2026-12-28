@@ -1,4 +1,4 @@
-"""Packed BF16 partial mRoPE for Qwen3.5 language Q/K with native per-token angles."""
+"""Packed BF16 partial mRoPE for dense Qwen3.5/Qwen3.8 language Q/K with native per-token angles."""
 
 from contextlib import contextmanager
 from functools import partial
@@ -70,21 +70,25 @@ def mark_language_absolute_rope(models):
     model, = models
     attention = [m for m in model.language_model.modules() if isinstance(m, Qwen3VLSelfAttention)]
     vision_configs = {id(m.config) for m in model.vision_model.modules() if hasattr(m, "config")}
-    if len(attention) != 8:
-        raise ValueError("Expected eight Qwen3.5-9B language full-attention modules")
+    decoder_layers = getattr(getattr(model.language_model, "decoder", None), "layers", None)
+    expected = len(decoder_layers) // 8 if decoder_layers is not None else 8
+    if len(attention) != expected or not attention:
+        raise ValueError(f"Expected {expected} dense Qwen language full-attention modules")
     for module in attention:
         cfg = module.config
-        if (id(cfg) in vision_configs or (cfg.num_attention_heads, cfg.num_query_groups, cfg.kv_channels) != (16, 4, 256)
+        heads = getattr(cfg, "num_attention_heads", None)
+        if (id(cfg) in vision_configs or heads not in (16, 24)
+                or (heads, getattr(cfg, "num_query_groups", None), getattr(cfg, "kv_channels", None)) != (heads, 4, 256)
                 or list(cfg.mrope_section) != [11, 11, 10] or cfg.context_parallel_size != 1
                 or cfg.apply_rotary_pos_emb_in_fp32 or cfg.apply_rope_fusion or cfg.rotary_interleaved):
-            raise ValueError("Expected a separate BF16 CP1 language configuration with partial mRoPE")
+            raise ValueError("Expected a separate BF16 CP1 dense Qwen language configuration with partial mRoPE")
         cfg._qwen35_language_absolute_rope = True
     return models
 
 
 def _dispatch(native, angles, t, freqs, config, cu_seqlens=None):
     if (getattr(config, "_qwen35_language_absolute_rope", False) and cu_seqlens is not None
-            and t.is_cuda and t.dtype == torch.bfloat16 and t.ndim == 3 and t.shape[1:] in ((4, 256), (16, 256))
+            and t.is_cuda and t.dtype == torch.bfloat16 and t.ndim == 3 and t.shape[1:] in ((4, 256), (16, 256), (24, 256))
             and t.shape[0] and freqs.shape == (t.shape[0], 1, 1, 64) and freqs.dtype == torch.float32
             and freqs.device == t.device and not freqs.requires_grad and not freqs.is_inference()
             and not torch.is_inference_mode_enabled()):
