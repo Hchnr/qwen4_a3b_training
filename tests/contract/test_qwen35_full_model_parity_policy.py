@@ -237,3 +237,16 @@ def test_residency_checks_every_rank_and_physical_call(tmp_path):
     target.write_text('\n'.join(json.dumps(x) for x in rows))
     with pytest.raises(ValueError,match='wrong resident FSDP synchronization flags'):
         p._residency_groups(tmp_path,4)
+
+
+def test_cli_preserves_inconclusive_without_overwriting(tmp_path, monkeypatch):
+    output=tmp_path/'out.json'
+    monkeypatch.setattr(p,'calibration',lambda _: (_ for _ in ()).throw(ValueError('bad baseline')))
+    argv=['policy.py','calibrate','--reference','no-a','--reference-run','no-ar',
+          '--baseline','no-b','--baseline-run','no-br','--out',str(output)]
+    monkeypatch.setattr(sys,'argv',argv)
+    with pytest.raises(ValueError,match='bad baseline'): p.main()
+    first=output.read_bytes(); result=json.loads(first)
+    assert result['status']=='INCONCLUSIVE' and result['error_type']=='ValueError'
+    with pytest.raises(ValueError,match='bad baseline'): p.main()
+    assert output.read_bytes()==first
