@@ -534,10 +534,16 @@ class RunSettings:
             not train.triton_gdn_output or train.fused_gdn_input
         )):
             raise ValueError("Strided gate requires Triton GDN output and native input preparation")
-        if type(train.reuse_gdn_state) is not bool or (train.reuse_gdn_state and (
+        if train.reuse_gdn_state and model.is_qwen35:
+            if (not train.fla_grouped_value_heads or not parallel.torch_fsdp2 or not sft.packing
+                    or not train.activation_recompute or train.decoder_recompute_layers == 0):
+                raise ValueError("GDN state reuse requires packed Qwen3.5 BF16 FSDP2 with checkpointed FLA GVA")
+        elif train.reuse_gdn_state and (
             not train.triton_gdn_output or not train.activation_recompute or train.compile or parallel.pp != 1
-        )):
+        ):
             raise ValueError("GDN state reuse requires checkpointed Triton GDN output with PP=1")
+        if type(train.reuse_gdn_state) is not bool:
+            raise ValueError("GDN state reuse must be a boolean")
         if type(train.triton_gdn_output) is not bool or (train.triton_gdn_output and (
             model.is_dense or not sft.packing or parallel.tp != 1 or parallel.cp != 1
         )):
