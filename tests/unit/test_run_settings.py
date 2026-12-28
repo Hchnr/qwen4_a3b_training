@@ -903,3 +903,10 @@ def test_qwen35_resident_visual_stack_changes_one_sharding_option():
     with pytest.raises(ValueError, match="vision stack"):
         replace(grouped, train=replace(grouped.train, torch_fsdp2_accumulate_vision_layers=False,
                                        torch_fsdp2_vision_units=False)).validate()
+
+
+def test_qwen35_balanced_prefetch_only_moves_decoder_gather():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_prefetch.toml")
+    assert candidate == replace(base, train=replace(base.train, torch_fsdp2_forward_prefetch=True))
+    assert candidate.train.torch_fsdp2_accumulate_vision_layers and candidate.train.compile_static
