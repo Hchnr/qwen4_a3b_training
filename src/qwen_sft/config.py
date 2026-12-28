@@ -27,6 +27,7 @@ class DataSettings:
     tp_batch_broadcast: bool = False
     precompute_mrope: bool = False
     host_vision_grid: bool = False
+    host_vision_frame_offsets: bool = False
     fixed_device_inputs: bool = False
     fetch_cache: bool = True
     balance_fixed_packs: bool = False
@@ -217,6 +218,7 @@ class RunSettings:
         # Transport does not change the samples, cursor, or loss seen by the model.
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
+        del settings["data"]["host_vision_frame_offsets"]
         del settings["data"]["fixed_device_inputs"]
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"], settings["data"]["host_vision_grid"]
@@ -427,6 +429,10 @@ class RunSettings:
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("vision_flash_attention requires Qwen3.5 BF16 FSDP2 with eager vision metadata and TP=PP=CP=1")
+        if type(data.host_vision_frame_offsets) is not bool or (data.host_vision_frame_offsets and not (
+            data.host_vision_grid and data.fetch_cache
+        )):
+            raise ValueError("host_vision_frame_offsets requires host_vision_grid and fetch_cache")
         if type(data.host_vision_grid) is not bool:
             raise ValueError("host_vision_grid must be a boolean")
         if data.host_vision_grid and (

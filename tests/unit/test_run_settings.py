@@ -99,6 +99,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["balance_fixed_packs"]
+    del legacy_params["data"]["host_vision_frame_offsets"]
     del legacy_params["data"]["fixed_device_inputs"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
@@ -906,7 +907,18 @@ def test_qwen35_resident_visual_stack_changes_one_sharding_option():
 
 
 def test_qwen35_balanced_prefetch_only_moves_decoder_gather():
-    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml")
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_frames.toml")
     candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_prefetch.toml")
     assert candidate == replace(base, train=replace(base.train, torch_fsdp2_forward_prefetch=True))
     assert candidate.train.torch_fsdp2_accumulate_vision_layers and candidate.train.compile_static
+
+
+def test_vision_frame_offsets_are_optional_and_require_host_metadata():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml")
+    frames = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_frames.toml")
+    assert frames == replace(base, data=replace(base.data, host_vision_frame_offsets=True))
+    assert frames.fingerprint == base.fingerprint
+    with pytest.raises(ValueError, match="host_vision_frame_offsets"):
+        replace(frames, data=replace(frames.data, host_vision_grid=False)).validate()
+    stack = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_stack_validate24.toml")
+    assert stack == replace(base, train=replace(base.train, train_iters=24, save_interval=24, torch_fsdp2_vision_stack=True))

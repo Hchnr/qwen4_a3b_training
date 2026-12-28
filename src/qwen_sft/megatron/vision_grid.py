@@ -35,11 +35,12 @@ def _positions_from_host(native, grid_thw):
     return native(host if host is not None else grid_thw)
 
 
-def enable_host_vision_grid(models, *, cache_geometry=False):
+def enable_host_vision_grid(models, *, cache_geometry=False, frame_offsets=False):
     model, = models
     vision = model.vision_model
-    if cache_geometry:
+    if frame_offsets:
         vision.build_packed_seq_params = partial(_packed_frames_from_host, vision.build_packed_seq_params)
+    if cache_geometry:
         vision.fast_pos_embed_interpolate = partial(
             _cached_positions, vision, vision.fast_pos_embed_interpolate, rotary=False,
         )
