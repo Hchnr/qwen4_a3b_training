@@ -334,6 +334,8 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        from .allocator_retry_guard import verify as verify_allocator_retry
+        verify_allocator_retry()
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
         if self.telemetry is not None and self.telemetry.enabled:
             self.telemetry.begin_step()
@@ -349,6 +351,8 @@ class ActionTrainCallback(Callback):
             self._router_counts = {layer: [] for layer in self._router_topk} if self._observe_routers else {}
 
     def on_train_step_end(self, context):
+        from .allocator_retry_guard import verify as verify_allocator_retry
+        verify_allocator_retry()
         loader = self.runtime.loader
         if context.skipped_iter or not context.loss_dict or "lm loss" not in context.loss_dict:
             loader.abort()
