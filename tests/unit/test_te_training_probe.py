@@ -1,6 +1,8 @@
 """CPU contract for the opt-in TE training provenance and numeric audit."""
 import json
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -95,3 +97,18 @@ def test_two_rank_summaries_can_share_one_log_line():
     check_gdn_log(log)
     with pytest.raises(ValueError):
         check_gdn_log(log.replace("transformer_engine_compile.linear", "other"))
+
+
+def test_non_executable_recovery_runner_runs_via_bash_and_clears_rank_env(tmp_path):
+    runner = tmp_path / "not-executable.sh"
+    runner.write_text('printf "%s\\n" "$@"; printf "rank=%s pet=%s\\n" "${RANK-unset}" "${PET_NNODES-unset}"\n')
+    runner.chmod(0o644)
+    helper = Path(__file__).resolve().parents[2] / "tools/te_opaque_probe/invoke_recovery_runner.sh"
+    env = dict(os.environ, RANK="7", PET_NNODES="2")
+    result = subprocess.run(["bash", str(helper), str(runner), "literal argument", "second"],
+                            env=env, text=True, capture_output=True, check=True)
+    assert result.stdout.splitlines() == ["literal argument", "second", "rank=unset pet=unset"]
+    assert runner.stat().st_mode & 0o777 == 0o644
+    runner.write_text("exit 42\n")
+    failed = subprocess.run(["bash", str(helper), str(runner)], env=env, text=True, capture_output=True)
+    assert failed.returncode == 42

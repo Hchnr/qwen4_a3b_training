@@ -88,8 +88,7 @@ mkdir "$capture"
 export QWEN_TE_PROBE_CAPTURE=1 QWEN_TE_PROBE_OVERLAY="$out/overlay" QWEN_TE_PROBE_CAPTURE_DIR="$capture"
 export QWEN_BF16_GDN_BACKEND_PATH="$probe_repo/tools/te_opaque_probe/prelude:$out/overlay:$flash"
 
-env -u RANK -u LOCAL_RANK -u LOCAL_WORLD_SIZE -u WORLD_SIZE -u MASTER_ADDR -u MASTER_PORT \
-    -u PET_NNODES -u NODE_RANK -u GROUP_RANK -u ROLE_RANK -u ROLE_WORLD_SIZE \
+bash "$probe_repo/tools/te_opaque_probe/invoke_recovery_runner.sh" \
     "$base/run-after-node-recovery-v1.sh" recovered-run24-gdn-cuda-conv-v1.sh \
     "$label" "$revision" "$config"
 verify_scripts
