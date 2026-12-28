@@ -9,8 +9,8 @@ from torch.utils.checkpoint import checkpoint
 from qwen_sft.megatron.recompute import configure_qwen35_replay_segments, qwen35_grouped_replay
 
 
-@pytest.mark.parametrize("retain", [0, 4, 6])
-def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, retain):
+@pytest.mark.parametrize("retain,positions", [(0, ()), (4, ()), (6, ()), (0, (19, 21, 25))])
+def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, retain, positions):
     from megatron.core.activation_policy.recompute import recompute
     from megatron.core.models.hybrid import hybrid_block
     from megatron.core.ssm.mlp_layer import MLPLayer
@@ -45,10 +45,10 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, reta
         return checkpoint(fn, *args, use_reentrant=True)
 
     monkeypatch.setattr(recompute, "precision_aware_checkpoint", cpu_checkpoint)
-    dtype = torch.bfloat16 if retain else torch.float32
+    dtype = torch.bfloat16 if retain or positions else torch.float32
     layers = torch.nn.ModuleList(FFN() if i % 2 else Layer() for i in range(64)).to(dtype)
     native_config = SimpleNamespace(
-        recompute_method="uniform", recompute_num_layers=1 if retain else 4, fp8=None, fp4=None,
+        recompute_method="uniform", recompute_num_layers=1 if retain or positions else 4, fp8=None, fp4=None,
         enable_mhc_connections=False, distribute_saved_activations=False,
     )
     decoder = SimpleNamespace(layers=layers, config=native_config, num_layers_per_pipeline_rank=64,
@@ -65,7 +65,8 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, reta
     for layer in layers:
         layer.calls = 0
 
-    configure_qwen35_replay_segments([model], retain_mlps=retain, prefix=None if retain else 56)
+    configure_qwen35_replay_segments([model], retain_mlps=retain, retain_positions=positions,
+                                    prefix=None if retain or positions else 56)
     with qwen35_grouped_replay():
         y = hybrid_block.checkpointed_forward(
             decoder, hidden_states=x, attention_mask=None, context=None, context_mask=None,
@@ -76,13 +77,14 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, reta
     torch.testing.assert_close(y, baseline, atol=0, rtol=0)
     for grad, ref in zip((x.grad, *(p.grad for p in layers.parameters())), reference, strict=True):
         torch.testing.assert_close(grad, ref, atol=0, rtol=0)
-    if retain:
-        expected = [1 if i % 2 and i >= 64 - 2 * retain else 2 for i in range(64)]
+    if retain or positions:
+        selected = set(positions or range(65 - 2 * retain, 64, 2))
+        expected = [1 if i in selected else 2 for i in range(64)]
         assert [layer.calls for layer in layers] == expected
-        assert len(checkpoint_calls) == 64 - retain
+        assert len(checkpoint_calls) == 64 - len(selected)
         layers[1] = Layer()
         with pytest.raises(ValueError, match="Unexpected Qwen3.5 MLPLayer positions"):
-            configure_qwen35_replay_segments([model], retain_mlps=retain)
+            configure_qwen35_replay_segments([model], retain_mlps=retain, retain_positions=positions)
     else:
         assert [layer.calls for layer in layers] == [2] * 56 + [1] * 8
         assert len(checkpoint_calls) == 14

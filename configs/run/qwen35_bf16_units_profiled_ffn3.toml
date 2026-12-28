@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_gva_static_vision_units.toml"]
+
+[train]
+# 0-based decoder sublayers from the 32K BF16 GA2 rank-0 profile.
+decoder_retain_mlp_positions = [19, 21, 25]
