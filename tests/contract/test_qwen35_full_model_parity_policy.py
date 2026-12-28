@@ -139,23 +139,32 @@ def test_full_pair_streaming_coverage_and_frozen_policy(tmp_path, monkeypatch):
     a,b,c,bad=[tmp_path/x for x in ('a','b','c','bad')]
     make_snapshot(a); make_snapshot(b,grad_change=1e-6); make_snapshot(c,grad_change=2e-6)
     make_snapshot(bad,omit=True)
+    runs=[]
+    for name in ('run-a','run-b','run-c','run-bad'):
+        run=tmp_path/name; run.mkdir(); runs.append(run)
+        (run/'run_config.json').write_text(json.dumps(dict(gradient_accumulation=4,settings={
+            'train':{'global_batch_size':32,'micro_batch_size':1,'decoder_retain_mlp_layers':4},
+            'sft':{'pack_token_budget':16128}})))
+    ra,rb,rc,rd=runs
     monkeypatch.setattr(p.cmp,'compare_run_configs',lambda *args,**kwargs: {'status':'PASS'})
     monkeypatch.setattr(p.cmp,'compare_traces',lambda *args,**kwargs: {'values': []})
+    monkeypatch.setattr(p,'_residency_groups',lambda *args,**kwargs: 1)
+    monkeypatch.setattr(p,'compare_original_packs',lambda *args,**kwargs: {})
     monkeypatch.setattr(p,'_lr_zero',lambda *_:None)
-    metrics,_,info=p.evaluate_pair(a,b,'run-a','run-b','repeat')
+    metrics,_,info=p.evaluate_pair(a,b,ra,rb,'repeat')
     assert info['tensors']==16
     limits={k:p.threshold(m,*k.split('\0',1)) for k,m in metrics.items()}
     assert all(not p.check_metric(m,limits[k]) for k,m in metrics.items())
-    _,fail,_=p.evaluate_pair(a,c,'run-a','run-c','repeat',limits)
+    _,fail,_=p.evaluate_pair(a,c,ra,rc,'repeat',limits)
     assert fail==[]
     with pytest.raises(ValueError,match='Tensor or optimizer metadata mismatch'):
-        p.evaluate_pair(a,bad,'run-a','run-bad','repeat')
+        p.evaluate_pair(a,bad,ra,rd,'repeat')
     with pytest.raises(ValueError,match='Incomplete or extra optimizer'):
-        p.evaluate_pair(bad,bad,'run-bad','run-bad','repeat')
+        p.evaluate_pair(bad,bad,rd,rd,'repeat')
     # A valid manifest with corrupted payload must fail closed.
     target=c/'rank-00000'/'step-002-grad.bin'; raw=bytearray(target.read_bytes()); raw[0]^=1; target.write_bytes(raw)
     with pytest.raises(ValueError,match='checksum mismatch'):
-        p.evaluate_pair(a,c,'run-a','run-c','repeat',limits)
+        p.evaluate_pair(a,c,ra,rc,'repeat',limits)
 
 
 def test_inconclusive_calibration_bars_holdout_and_candidate(tmp_path, monkeypatch):
@@ -176,3 +185,55 @@ def test_inconclusive_calibration_bars_holdout_and_candidate(tmp_path, monkeypat
 def test_float32_master_step1_also_requires_exact():
     t=p.threshold(metric(dtype='torch.float32'),'step-001-optimizer','w::master_param')
     assert t['rms']==t['max_abs']==0
+
+
+def test_original_slots_ga4_vs_paired_physical_ga2_and_guards(tmp_path):
+    import torch
+    def make(root, calls):
+        for rank in range(2):
+            d=root/f'pack-rank-{rank:05d}';d.mkdir(parents=True)
+            (d/'complete.txt').write_text(f'steps=3 original_slots=4 physical_calls={calls}\n')
+            for step in range(1,4):
+                for slot in range(4):
+                    record=dict(input_ids=torch.full((1,8),rank*100+slot,dtype=torch.int64),
+                                labels=torch.arange(8).reshape(1,8),loss_mask=torch.ones(1,8),
+                                positions=torch.zeros(3,1,8,dtype=torch.int64),image_grid=torch.tensor([[1,2,2]]),
+                                segment_lengths=(3,5),logical_segment_lengths=(3,4),ce_rows=torch.ones(1,8),
+                                vision=[torch.ones((1,2),dtype=torch.bfloat16)])
+                    torch.save(record,d/f'step-{step:03d}-slot-{slot:02d}.pt')
+    a,b=tmp_path/'a',tmp_path/'b';make(a,12);make(b,6)
+    result=p.compare_original_packs(a,b,comparison='paired',world_size=2,pack_length=8)
+    assert len(result)==48 and all(m['difference_rms']==0 for m in result.values())
+    path=b/'pack-rank-00001'/'step-002-slot-01.pt'
+    record=torch.load(path,weights_only=True);record['positions'][0,0,0]=1;torch.save(record,path)
+    with pytest.raises(ValueError,match='Original pack input mismatch'):
+        p.compare_original_packs(a,b,comparison='paired',world_size=2,pack_length=8)
+    record['positions'][0,0,0]=0;record['segment_lengths']=(4,4);torch.save(record,path)
+    with pytest.raises(ValueError,match='boundary mismatch'):
+        p.compare_original_packs(a,b,comparison='paired',world_size=2,pack_length=8)
+    record['segment_lengths']=(3,5);record['ce_rows'][0,0]=float('nan');torch.save(record,path)
+    with pytest.raises(ValueError,match='Nonfinite pack output'):
+        p.compare_original_packs(a,b,comparison='paired',world_size=2,pack_length=8)
+    record['ce_rows'][0,0]=1;record['vision'][0]=torch.ones((2,2),dtype=torch.bfloat16);torch.save(record,path)
+    with pytest.raises(ValueError,match='Vision outputs do not cover'):
+        p.compare_original_packs(a,b,comparison='paired',world_size=2,pack_length=8)
+    (b/'pack-rank-00000'/'complete.txt').write_text('steps=3 original_slots=4 physical_calls=12\n')
+    with pytest.raises(ValueError,match='call/slot metadata'):
+        p.compare_original_packs(a,b,comparison='paired',world_size=2,pack_length=8)
+
+
+def test_residency_checks_every_rank_and_physical_call(tmp_path):
+    for rank in range(8):
+        lines=[]
+        for i in range(12):
+            final=i%4==3
+            lines.append(json.dumps(dict(call=i+1,microbatches=4,final=final,
+                                         reduce_grads=[final],reshard_after_backward=[final])))
+        (tmp_path/f'residency-rank-{rank:05d}.jsonl').write_text('\n'.join(lines))
+    assert p._residency_groups(tmp_path,4)==1
+    target=tmp_path/'residency-rank-00007.jsonl'
+    rows=[json.loads(x) for x in target.read_text().splitlines()]
+    rows[-1]['reduce_grads']=[False]
+    target.write_text('\n'.join(json.dumps(x) for x in rows))
+    with pytest.raises(ValueError,match='wrong resident FSDP synchronization flags'):
+        p._residency_groups(tmp_path,4)
