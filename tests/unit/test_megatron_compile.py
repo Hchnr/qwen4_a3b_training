@@ -289,3 +289,69 @@ def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
         torch.testing.assert_close(compiled(value), value.sin())
     assert compiling == [False]
     assert tp_random._set_cuda_rng_state is set_rng_state
+
+
+@pytest.mark.parametrize("scope", ["language", "vision_units", "vision"])
+def test_static_qwen35_recompute_gradients_and_shape_reuse(scope):
+    torch = pytest.importorskip("torch")
+    from torch._dynamo.utils import counters
+    from torch.utils.checkpoint import checkpoint
+
+    from qwen_sft.megatron.compile import compile_model
+
+    class Encoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.patch_embed = torch.nn.Linear(4, 8)
+            self.decoder = torch.nn.Module()
+            self.decoder.layers = torch.nn.ModuleList([torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.ReLU())])
+            self.merger = torch.nn.Linear(8, 4)
+
+        def forward(self, patches):
+            output = self.patch_embed(patches)
+            for layer in self.decoder.layers:
+                output = checkpoint(layer, output, use_reentrant=True)
+            return self.merger(output)
+
+    class Stage(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision_model = Encoder()
+            self.language_model = torch.nn.Linear(4, 6)
+
+        def forward(self, words, pixels):
+            # Same ownership as the native THD stage: fixed-length language
+            # inputs with a variable number of interior visual rows.
+            fused = words.clone()
+            fused[1:1 + len(pixels)] = self.vision_model(pixels)
+            return self.language_model(fused)
+
+    torch.manual_seed(23)
+    stage = Stage().to(torch.bfloat16)
+    eager = deepcopy(stage)
+    params = dict(stage.named_parameters())
+    compile_model([stage], dynamic=False, vision=scope != "language", vision_units=scope == "vision_units")
+    assert stage._compiled_call_impl is None
+    assert stage.language_model._compiled_call_impl is not None
+    assert (stage.vision_model._compiled_call_impl is not None) == (scope == "vision")
+    for module in (stage.vision_model.patch_embed, *stage.vision_model.decoder.layers, stage.vision_model.merger):
+        assert (module._compiled_call_impl is not None) == (scope == "vision_units")
+    assert all(params[key] is value for key, value in stage.named_parameters())
+    assert list(stage.state_dict()) == list(eager.state_dict())
+
+    graph_counts = []
+    for patch_rows in (3, 5, 3, 5):
+        tokens = torch.randn(12, 4, dtype=torch.bfloat16)
+        patches = torch.randn(patch_rows, 4, dtype=torch.bfloat16)
+        actual = stage(tokens, patches)
+        expected = eager(tokens, patches)
+        torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.008)
+        actual.float().sum().backward()
+        expected.float().sum().backward()
+        for compiled_param, eager_param in zip(stage.parameters(), eager.parameters(), strict=True):
+            assert compiled_param.grad is not None and compiled_param.grad.abs().max() > 0
+            torch.testing.assert_close(compiled_param.grad, eager_param.grad, atol=0.05, rtol=0.02)
+        graph_counts.append(counters["stats"]["unique_graphs"])
+        stage.zero_grad(set_to_none=True)
+        eager.zero_grad(set_to_none=True)
+    assert graph_counts[1:] == [graph_counts[1]] * 3
