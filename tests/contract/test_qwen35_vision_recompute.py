@@ -9,7 +9,8 @@ from torch.utils.checkpoint import checkpoint
 from qwen_sft.config import load_run_settings
 
 
-def test_bf16_vision_block_replays_only_requested_prefix(monkeypatch):
+@pytest.mark.parametrize("count", [18, 19, 21])
+def test_bf16_vision_block_replays_only_requested_prefix(monkeypatch, count):
     native = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.transformer_block")
 
     class Layer(torch.nn.Module):
@@ -25,7 +26,7 @@ def test_bf16_vision_block_replays_only_requested_prefix(monkeypatch):
 
     block = native.Qwen3VLVisionTransformerBlock.__new__(native.Qwen3VLVisionTransformerBlock)
     torch.nn.Module.__init__(block)
-    block.config = SimpleNamespace(fp8=False, recompute_method="block", recompute_num_layers=21,
+    block.config = SimpleNamespace(fp8=False, recompute_method="block", recompute_num_layers=count,
                                    distribute_saved_activations=False)
     block.layers = torch.nn.ModuleList([Layer(i) for i in range(27)])
     block.num_layers_per_pipeline_rank = 27
@@ -48,7 +49,7 @@ def test_bf16_vision_block_replays_only_requested_prefix(monkeypatch):
     assert features == [] and torch.equal(actual, expected)
     actual.float().sum().backward()
     expected.float().sum().backward()
-    assert [l.calls for l in block.layers] == [2] * 21 + [1] * 6
+    assert [l.calls for l in block.layers] == [2] * count + [1] * (27 - count)
     assert torch.equal(x.grad, ref.grad)
     for a, b in zip(block.layers, eager, strict=True):
         assert a.scale.grad is not None and torch.equal(a.scale.grad, b.scale.grad)
