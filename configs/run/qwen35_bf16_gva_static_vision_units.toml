@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_gva_static_vision.toml"]
+
+[train]
+compile_vision_units = true

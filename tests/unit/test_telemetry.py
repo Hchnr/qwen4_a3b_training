@@ -135,6 +135,13 @@ def test_dense_coefficients_and_flops_match_reference_formula():
     breakdown = dense_flop_breakdown(coefficients, geometry)
     assert sum(breakdown.values()) == expected
     assert set(breakdown) == {"dense_mlp", "gdn", "language_attention", "lm_head", "vision"}
+    rows[0]["supervised_tokens"] = 3
+    compact = dense_flop_breakdown(coefficients, dense_geometry(rows, merge_unit=coefficients["merge_unit"]),
+                                   supervised_output=True)
+    assert compact["lm_head"] == coefficients["lm_head_per_token"] * 3
+    assert compact | {"lm_head": breakdown["lm_head"]} == breakdown
+    assert dense_useful_flops(coefficients, rows, supervised_output=True) == sum(compact.values())
+
 
 
 def test_megatron_phase_timing_records_train_step_phases(monkeypatch):

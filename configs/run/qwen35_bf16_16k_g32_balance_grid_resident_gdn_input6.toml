@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16k_g32_balance_grid_resident_gdn_input12.toml"]
+
+[train]
+gdn_input_replay_positions = [2, 4, 10, 16, 20, 56]

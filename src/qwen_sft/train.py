@@ -7,7 +7,6 @@ import json
 import os
 import subprocess
 from contextlib import nullcontext
-from dataclasses import asdict
 from functools import partial
 from importlib import metadata
 from math import lcm
@@ -49,9 +48,13 @@ def _run_snapshot(settings, world_size: int) -> dict:
             packages[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             packages[name] = None
+    if settings.train.cut_cross_entropy:
+        from cut_cross_entropy import __version__ as cce_version
+
+        packages["cut-cross-entropy"] = cce_version
     # Normalize TOML lists and tuples before comparing with the saved JSON snapshot.
     return {
-        "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
+        "settings": json.loads(json.dumps(settings.snapshot_dict())), "config_sha256": settings.fingerprint,
         "world_size": world_size,
         **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
         "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
@@ -92,6 +95,11 @@ def main() -> None:
         raise ValueError("--no-checkpoint cannot be used with --resume or --stop-after-save")
     if args.init and not args.init.is_dir():
         raise FileNotFoundError(args.init)
+
+    if settings.train.torch_fsdp2_copy_engine_all_gather and not args.validate_config:
+        from qwen_sft.megatron.copy_engine import configure_copy_engine_process
+
+        configure_copy_engine_process()
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -165,7 +173,13 @@ def main() -> None:
 
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_dense,
+                recompile_limit=settings.train.dynamo_recompile_limit,
+                fused_gdn_input=settings.train.fused_gdn_input,
+                vision_layer_cudagraphs=settings.train.vision_layer_cudagraphs,
                 torch_fsdp2=parallel.torch_fsdp2,
+                qwen35_bf16=(
+                    settings.model.is_qwen35 and settings.train.precision == "bf16" and settings.train.fp8 is None
+                ),
                 overlap_shared_expert=settings.train.overlap_shared_expert,
                 flex_dispatcher=cfg.model.transformer.moe_token_dispatcher_type == "flex",
             )
@@ -188,7 +202,15 @@ def main() -> None:
 
             host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp)
         telemetry = TrainingTelemetry(out, snapshot, model=settings.model, rank=rank)
+        transfer = None
         try:
+            host_vision_grid = settings.data.host_vision_grid or settings.train.vision_balance
+            if settings.data.fixed_device_inputs:
+                from qwen_sft.megatron.input_transfer import FixedBatchTransfer
+
+                transfer = FixedBatchTransfer(
+                    host_vision_grid=host_vision_grid, slots=settings.data.fixed_device_input_slots,
+                )
             loss_reports = []
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
@@ -197,13 +219,22 @@ def main() -> None:
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
             forward_step = partial(
                 action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                context_parallel_size=parallel.cp,
                 supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                 packed_gdn_metadata=settings.train.packed_gdn_metadata,
+                host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
+                masked_head=bool(settings.train.masked_head_chunk_rows),
             )
+            if settings.train.vision_layer_cudagraphs:
+                from qwen_sft.megatron.compile import vision_cudagraph_microbatches
+
+                forward_step = vision_cudagraph_microbatches(forward_step, cfg.model.transformer)
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
+                context_parallel_size=parallel.cp,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry,
+                prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,
             )
             replay = nullcontext()
             if settings.train.replay_moe_tail:
@@ -222,6 +253,11 @@ def main() -> None:
                 from qwen_sft.megatron.gdn_state import reuse_gdn_state
 
                 state = reuse_gdn_state()
+            gdn_conv = nullcontext()
+            if settings.train.packed_gdn_cuda_conv:
+                from qwen_sft.megatron.gdn_conv import packed_gdn_cuda_convolution
+
+                gdn_conv = packed_gdn_cuda_convolution()
             handle = nullcontext()
             if settings.train.reuse_dispatch_handle:
                 from qwen_sft.megatron.dispatch_handle import reuse_dispatch_handle
@@ -232,9 +268,54 @@ def main() -> None:
                 from qwen_sft.megatron.telemetry import megatron_phase_timing
 
                 phase_timing = megatron_phase_timing(telemetry.phase)
-            with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle, phase_timing:
+            ffn_norm = nullcontext()
+            if settings.train.recompute_retained_ffn_norm:
+                from qwen_sft.megatron.ffn_norm_replay import ffn_norm_replay
+
+                ffn_norm = ffn_norm_replay()
+            terminal_cache = nullcontext()
+            if settings.train.reuse_terminal_mixer_output:
+                from qwen_sft.megatron.terminal_replay import terminal_checkpoint_replay
+
+                terminal_cache = terminal_checkpoint_replay()
+            projection_cache = nullcontext()
+            if settings.train.gdn_input_replay_positions:
+                from qwen_sft.megatron.gdn_input_replay import gdn_input_checkpoint_cache
+
+                projection_cache = gdn_input_checkpoint_cache()
+            elif settings.train.cache_mlp_fc2_replay:
+                from qwen_sft.megatron.fc2_replay import projection_checkpoint_cache
+
+                projection_cache = projection_checkpoint_cache()
+            vision_rope = nullcontext()
+            if settings.train.fused_vision_absolute_rope:
+                from qwen_sft.megatron.vision_rope import fused_vision_absolute_rope
+
+                vision_rope = fused_vision_absolute_rope()
+            language_rope = nullcontext()
+            if settings.train.fused_language_absolute_rope:
+                from qwen_sft.megatron.language_rope import fused_language_absolute_rope
+
+                language_rope = fused_language_absolute_rope()
+            grouped_replay = nullcontext()
+            if settings.model.is_qwen35 and (
+                settings.train.decoder_retain_mlp_layers or settings.train.decoder_retain_mlp_positions
+                or settings.train.decoder_retain_mixer_positions
+                or (settings.train.decoder_recompute_layers is not None
+                    and settings.train.decoder_recompute_group_size is not None)
+            ):
+                from qwen_sft.megatron.recompute import qwen35_grouped_replay
+
+                grouped_replay = qwen35_grouped_replay()
+            with (
+                compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
+                gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
+                vision_rope, language_rope,
+            ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
+            if transfer is not None:
+                print(f"[rank{rank}] Fixed input transfer hits={transfer.hits} uploads={transfer.uploads} bypasses={transfer.bypasses}", flush=True)
             telemetry.close()
             runtime.close()
 

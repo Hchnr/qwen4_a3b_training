@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_static_units_16k_g32_keep24_swiglu.toml"]
+
+[train]
+dynamo_recompile_limit = 32

@@ -201,14 +201,15 @@ def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumula
     assert dense.gradient_sync == dense.reshard == expected
 
 
-def test_fsdp2_master_remainders_keep_fp32_gradients_through_update(monkeypatch):
+@pytest.mark.parametrize("bf16_moments", [False, True])
+def test_fsdp2_master_remainders_keep_fp32_gradients_through_update(monkeypatch, bf16_moments):
     from types import SimpleNamespace
 
     torch = pytest.importorskip("torch")
     native = pytest.importorskip("megatron.core.optimizer")
     te = pytest.importorskip("transformer_engine.pytorch.optimizers")
 
-    from qwen_sft.megatron.fsdp import _torch_fsdp2_bf16_adam_moments
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_adam_storage
 
     parameter = torch.nn.Parameter(torch.ones(2, dtype=torch.bfloat16))
 
@@ -233,11 +234,12 @@ def test_fsdp2_master_remainders_keep_fp32_gradients_through_update(monkeypatch)
     monkeypatch.setattr(native, "Adam", Adam)
     monkeypatch.setattr(te, "FusedAdam", Adam)
     config = SimpleNamespace(bf16=True, use_distributed_optimizer=False, use_precision_aware_optimizer=False)
-    with _torch_fsdp2_bf16_adam_moments(master_remainders=True):
+    with _torch_fsdp2_adam_storage(bf16_moments=bf16_moments, master_remainders=True):
         fused = native.Adam()
         assert fused.options == {
             "master_weights": True, "store_param_remainders": True, "master_weight_dtype": torch.float32,
-            "use_decoupled_grad": True, "exp_avg_dtype": torch.bfloat16, "exp_avg_sq_dtype": torch.bfloat16,
+            "use_decoupled_grad": True,
+            **({"exp_avg_dtype": torch.bfloat16, "exp_avg_sq_dtype": torch.bfloat16} if bf16_moments else {}),
         }
         wrapped = native.Float16OptimizerWithFloat16Params(fused, config, None, None)
         assert wrapped.config.use_precision_aware_optimizer and not config.use_precision_aware_optimizer

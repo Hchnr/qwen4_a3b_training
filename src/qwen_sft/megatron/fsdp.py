@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import fields, replace
 from functools import partial
+from inspect import signature
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -74,6 +75,11 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         _trainable_engram_sharding() if cpu_owners and not (settings.model.is_dense or host_engram) else nullcontext()
     )
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
+    loss_validation = None
+    if settings.train.defer_masked_loss_validation:
+        from .loss_validation import MaskedLossValidation
+
+        loss_validation = MaskedLossValidation()
     with ExitStack() as stack:
         if config.checkpoint.load:
             stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
@@ -81,8 +87,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 stack.enter_context(patch.object(dcp, "load_state_dict",
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
         stack.enter_context(cpu_optimizer)
-        if settings.train.torch_fsdp2_bf16_adam_moments:
-            stack.enter_context(_torch_fsdp2_bf16_adam_moments(
+        if settings.train.torch_fsdp2_bf16_adam_moments or settings.train.torch_fsdp2_adam_master_remainders:
+            stack.enter_context(_torch_fsdp2_adam_storage(
+                bf16_moments=settings.train.torch_fsdp2_bf16_adam_moments,
                 master_remainders=settings.train.torch_fsdp2_adam_master_remainders,
             ))
         stack.enter_context(owned_engram)
@@ -95,30 +102,58 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
             ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
-        elif settings.parallel.torch_fsdp2 and settings.train.torch_fsdp2_forward_prefetch:
-            stack.enter_context(_torch_fsdp2_dense_forward_prefetch())
+        elif settings.parallel.torch_fsdp2 and (
+            settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
+            or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
+            or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
+            or settings.train.skip_masked_head_backward_unshard or settings.train.dp_vocabulary_head
+            or settings.train.torch_fsdp2_copy_engine_all_gather
+            or settings.train.torch_fsdp2_single_weight_all_gather
+        ):
+            stack.enter_context(_torch_fsdp2_dense_schedule(
+                forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
+                accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
+                accumulate_output=settings.train.torch_fsdp2_accumulate_output_layer,
+                accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
+                vision_stack=settings.train.torch_fsdp2_vision_stack,
+                defer_output_prefetch=settings.train.defer_output_backward_prefetch,
+                skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
+                dp_vocabulary_head=settings.train.dp_vocabulary_head,
+                copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
+                single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
+            ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
 
             stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
-        pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
+        pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks,
+                 tensor_metric_observer=loss_validation)
 
 
 @contextmanager
-def _torch_fsdp2_bf16_adam_moments(*, master_remainders=False):
+def _torch_fsdp2_adam_storage(*, bf16_moments, master_remainders):
     from megatron.core import optimizer
     from transformer_engine.pytorch.optimizers import FusedAdam
 
     if optimizer.Adam is not FusedAdam:
-        raise RuntimeError("BF16 Adam moments require Transformer Engine FusedAdam")
+        raise RuntimeError("FSDP2 Adam storage options require Transformer Engine FusedAdam")
 
-    class FusedAdamWithBF16Moments(FusedAdam):
+    class ShardedFusedAdam(FusedAdam):
         def __init__(self, *args, **kwargs):
             if master_remainders:
                 kwargs.update(master_weights=True, store_param_remainders=True, master_weight_dtype=torch.float32,
                               use_decoupled_grad=True)
-            super().__init__(*args, exp_avg_dtype=torch.bfloat16, exp_avg_sq_dtype=torch.bfloat16, **kwargs)
+            if bf16_moments:
+                kwargs.update(exp_avg_dtype=torch.bfloat16, exp_avg_sq_dtype=torch.bfloat16)
+            super().__init__(*args, **kwargs)
+
+        def initialize_state(self, param, store_param_remainders=None):
+            # The Megatron checkpoint template calls initialize_state(p); TE's
+            # ordinary lazy step supplies the second argument explicitly.
+            if store_param_remainders is None:
+                store_param_remainders = self.store_param_remainders and param.dtype == torch.bfloat16
+            super().initialize_state(param, store_param_remainders)
 
     class FP32ShardGradOptimizer(optimizer.FP32Optimizer):
         """Pass FP32 gradient shards to clipping and the fused update."""
@@ -149,7 +184,7 @@ def _torch_fsdp2_bf16_adam_moments(*, master_remainders=False):
         return FP32ShardGradOptimizer(adam, local_config, init_state_fn)
 
     with ExitStack() as stack:
-        stack.enter_context(patch.object(optimizer, "Adam", FusedAdamWithBF16Moments))
+        stack.enter_context(patch.object(optimizer, "Adam", ShardedFusedAdam))
         if master_remainders:
             stack.enter_context(patch.object(optimizer, "Float16OptimizerWithFloat16Params", wrap_shards))
         yield
@@ -229,19 +264,150 @@ def _torch_fsdp2_prefetch_decoder(layers):
         layer.set_modules_to_forward_prefetch([next_layer])
 
 
+def _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs):
+    """Use native wrapping/prefetch order, replacing only the visual decoder subtree."""
+    from megatron.core import tensor_parallel
+    from torch.distributed.fsdp import FSDPModule
+
+    call = signature(init).bind(wrapper, config, ddp_config, module, *args, **kwargs)
+    call.apply_defaults()
+    # Core adds the class selectors of *all* modules to its defaults before wrapping.
+    # Evaluate that same selection once. TransformerLayer can match both towers, so
+    # dropping a class globally would also change the language model's sharding.
+    native_types = set(call.arguments["sub_modules_to_wrap"])
+    if config.transformer_impl == "local":
+        native_types.discard(tensor_parallel.ColumnParallelLinear)
+    modules = tuple(module.modules())
+    inside_decoder = {id(child) for child in decoder.modules()}
+    with ExitStack() as stack:
+        for child in modules:
+            extra_types = getattr(child, "_fsdp_modules", ())
+            if extra_types:
+                native_types.update(extra_types)
+                stack.enter_context(patch.object(child, "_fsdp_modules", ()))
+        types = tuple(native_types)
+        owners = {id(child) for child in modules if id(child) not in inside_decoder and isinstance(child, types)}
+        owners.add(id(decoder))
+
+        class SelectedUnits:
+            # The pinned native wrapper tests each selector with isinstance().
+            def __instancecheck__(self, candidate):
+                return id(candidate) in owners
+
+        call.arguments["sub_modules_to_wrap"] = {SelectedUnits()}
+        init(*call.args, **call.kwargs)
+
+    if not isinstance(decoder, FSDPModule) or any(
+        isinstance(child, FSDPModule) for child in decoder.modules() if child is not decoder
+    ):
+        raise RuntimeError("Expected a single FSDP2 owner for the complete Qwen3.5 vision decoder")
+
+
+def _preserve_native_logits_backward(head, _args, kwargs):
+    if torch.is_grad_enabled() and (kwargs.get("ce_labels") is None or kwargs.get("ce_mask") is None):
+        # Ordinary logits need the weight for dX. An arbitrary caller can keep
+        # that graph alive across later forwards, so leave native unsharding
+        # enabled for this wrapper after such a call. no_grad inference is safe.
+        head.set_unshard_in_backward(True)
+
+
+def _exclude_dp_vocabulary_head_from_prefetch(model):
+    from torch.distributed.fsdp import FSDPModule
+
+    head = model.language_model.output_layer
+    parameters = tuple(head.parameters())
+    if not isinstance(head, FSDPModule) or len(parameters) != 1 or parameters[0] is not head.weight:
+        raise RuntimeError("DP vocabulary head requires a separate native FSDP2 owner for its weight")
+    # The labeled path bypasses the head's native forward and backward hooks.
+    # Keep any later unit's backward prefetch aimed at the preceding unit.
+    head_state = head._get_fsdp_state()
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            state = module._get_fsdp_state()
+            if head_state in state._states_to_forward_prefetch:
+                state._states_to_forward_prefetch.remove(head_state)
+            if head_state in state._states_to_backward_prefetch:
+                targets = (
+                    target for item in state._states_to_backward_prefetch
+                    for target in (head_state._states_to_backward_prefetch if item is head_state else [item])
+                )
+                state._states_to_backward_prefetch = list(dict.fromkeys(targets))
+
+
 @contextmanager
-def _torch_fsdp2_dense_forward_prefetch():
-    """Prefetch the next decoder layer's FSDP2 all-gather during forward compute."""
+def _torch_fsdp2_dense_schedule(
+    *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
+    defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
+    copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
+):
+    """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.utils import unwrap_model
 
     init = native.TorchFullyShardedDataParallel.__init__
 
-    def init_with_forward_prefetch(wrapper, config, ddp_config, module, *args, **kwargs):
-        init(wrapper, config, ddp_config, module, *args, **kwargs)
-        _torch_fsdp2_prefetch_decoder(list(unwrap_model(module).language_model.decoder.layers))
+    def init_with_schedule(wrapper, config, ddp_config, module, *args, **kwargs):
+        if vision_stack:
+            decoder = unwrap_model(module).vision_model.decoder
+            _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs)
+        else:
+            init(wrapper, config, ddp_config, module, *args, **kwargs)
+        model = unwrap_model(module)
+        if copy_engine_all_gather:
+            from .copy_engine import install_copy_engine_all_gather
 
-    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_forward_prefetch):
+            install_copy_engine_all_gather(model, wrapper.process_group)
+        if single_weight_all_gather:
+            from .fsdp_single_all_gather import single_parameter_all_gather
+
+            language = model.language_model
+            if language.share_embeddings_and_output_weights:
+                raise ValueError("Direct single-weight all-gather requires untied language weights")
+            schedule.enter_context(single_parameter_all_gather((language.embedding, language.output_layer)))
+        layers = list(model.language_model.decoder.layers)
+        if skip_masked_head_backward_unshard:
+            from torch.distributed.fsdp import FSDPModule
+
+            language = model.language_model
+            head = language.output_layer
+            if (not isinstance(head, FSDPModule) or language.share_embeddings_and_output_weights
+                    or not getattr(head.forward, "_action58_masked_head", False)):
+                raise ValueError("Backward unshard suppression requires the separately wrapped untied Action58 masked head")
+            head.set_unshard_in_backward(False)
+            head.register_forward_pre_hook(_preserve_native_logits_backward, with_kwargs=True)
+        if defer_output_prefetch:
+            head = model.language_model.output_layer
+            # Megatron orders explicit prefetch by registered FSDP units. Fail
+            # closed if its schedule or the model hierarchy changes.
+            if head._get_fsdp_state()._states_to_backward_prefetch != [layers[-1]._get_fsdp_state()]:
+                raise RuntimeError("Expected output_layer backward prefetch target to be the final decoder unit")
+            # In pinned torch, [] enables implicit reverse-order prefetch. The
+            # head finishes its own unshard before explicit prefetch runs, so
+            # this public API self-target is already resident and issues no AG.
+            head.set_modules_to_backward_prefetch([head])
+        if accumulate_layers > len(layers):
+            raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
+        resident = layers[-accumulate_layers:] if accumulate_layers else []
+        if accumulate_output:
+            from torch.distributed.fsdp import FSDPModule
+
+            head = model.language_model.output_layer
+            if model.language_model.share_embeddings_and_output_weights or not isinstance(head, FSDPModule):
+                raise ValueError("Output layer accumulation requires an untied, separately wrapped FSDP2 head")
+            resident.append(head)
+        if accumulate_vision:
+            resident.extend([model.vision_model.decoder] if vision_stack else model.vision_model.decoder.layers)
+        if resident:
+            for layer in resident:
+                layer.set_reshard_after_forward(False, recurse=False)
+            _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident)
+        if forward_prefetch:
+            _torch_fsdp2_prefetch_decoder(layers)
+        if dp_vocabulary_head:
+            _exclude_dp_vocabulary_head_from_prefetch(model)
+
+    with ExitStack() as schedule:
+        schedule.enter_context(patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_schedule))
         yield
 
 

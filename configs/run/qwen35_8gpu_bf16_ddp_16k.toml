@@ -1,0 +1,10 @@
+include = ["qwen35_8gpu_bf16_supervised_output.toml"]
+
+[parallel]
+torch_fsdp2 = false
+
+[sft]
+pack_token_budget = 16384
+
+[train]
+ddp_bf16_grad_buffer = true

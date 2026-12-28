@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_fsdp2_c_b32k_gb16_fuse.toml"]
+
+[train]
+# Recompute the first 60 of 64 Bridge mixer/FFN positions. Keep the last four.
+decoder_recompute_layers = 60

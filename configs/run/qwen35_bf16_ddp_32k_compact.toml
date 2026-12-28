@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_bf16_ddp_16k.toml"]
+
+[sft]
+pack_token_budget = 32768

@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_ddp_32k_compact.toml"]
+
+[train]
+decoder_recompute_group_size = 2

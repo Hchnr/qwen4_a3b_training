@@ -1,0 +1,6 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_slots3_validate24.toml"]
+
+[train]
+masked_head_chunk_rows = 4096
+recompute_retained_ffn_norm = true
+decoder_retain_mixer_positions = [52, 54, 56, 58, 60, 62]

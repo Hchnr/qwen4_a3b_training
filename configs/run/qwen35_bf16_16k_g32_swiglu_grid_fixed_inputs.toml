@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16k_g32_swiglu_host_grid.toml"]
+
+[data]
+fixed_device_inputs = true

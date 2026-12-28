@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_ffn_norm.toml"]
+
+[train]
+gdn_core_recompute_positions = [2, 4, 18, 20, 26, 28]

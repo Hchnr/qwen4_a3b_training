@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_grid_te_gdn.toml"]
+
+[train]
+fused_gdn_input = true

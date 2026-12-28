@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_8k_compact_no_recompute.toml"]
+
+[train]
+prewarm_fsdp2_scalar_collectives = true

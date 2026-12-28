@@ -171,19 +171,14 @@ def dense_geometry(rows, *, merge_unit: int = 1) -> dict[str, float]:
     return counts
 
 
-def dense_useful_flops(coefficients: dict[str, float], rows) -> float:
+def dense_useful_flops(coefficients: dict[str, float], rows, *, supervised_output=False) -> float:
     """Compute useful dense SFT FLOPs for trace rows using compare_performance rules."""
     geometry = dense_geometry(rows, merge_unit=coefficients["merge_unit"])
-    return (
-        coefficients["linear_per_token"] * geometry["tokens"]
-        + coefficients["causal_per_pair"] * geometry["causal_pairs"]
-        + coefficients["vision_per_patch"] * geometry["vision_patch_count"]
-        + coefficients["vision_per_merge"] * geometry["vision_merge_tokens"]
-        + coefficients["vision_quadratic"] * geometry["vision_square_sum"]
-    )
+    return sum(dense_flop_breakdown(coefficients, geometry, supervised_output=supervised_output).values())
 
 
-def dense_flop_breakdown(coefficients: dict[str, float], geometry: dict[str, float]) -> dict[str, float]:
+def dense_flop_breakdown(coefficients: dict[str, float], geometry: dict[str, float], *,
+                         supervised_output=False) -> dict[str, float]:
     """Break useful FLOPs into the exact groups used by compare_performance."""
     tokens = geometry["tokens"]
     merge_tokens = geometry.get(
@@ -196,7 +191,7 @@ def dense_flop_breakdown(coefficients: dict[str, float], geometry: dict[str, flo
             coefficients["language_attention_per_token"] * tokens
             + coefficients["causal_per_pair"] * geometry["causal_pairs"]
         ),
-        "lm_head": coefficients["lm_head_per_token"] * tokens,
+        "lm_head": coefficients["lm_head_per_token"] * (geometry["supervised_tokens"] if supervised_output else tokens),
         "vision": (
             coefficients["vision_per_patch"] * geometry["vision_patch_count"]
             + coefficients["vision_per_merge"] * merge_tokens
@@ -214,7 +209,8 @@ class DenseFlopCounter:
         "causal_pairs", "vision_patch_count", "vision_merge_tokens", "vision_square_sum",
     )
 
-    def __init__(self, model) -> None:
+    def __init__(self, model, *, supervised_output=False) -> None:
+        self.supervised_output = supervised_output
         hf_path, revision, trainable = _dense_fields(model)
         if revision not in DENSE_HF_REVISIONS or trainable != "all":
             raise ValueError("Dense MFU accounting requires a pinned dense Qwen3.5/Qwen3.8 full SFT model")
@@ -228,7 +224,7 @@ class DenseFlopCounter:
         self.coefficients = dense_coefficients(cfg, weights)
 
     def __call__(self, rows) -> float:
-        return dense_useful_flops(self.coefficients, rows)
+        return dense_useful_flops(self.coefficients, rows, supervised_output=self.supervised_output)
 
     def counts(self, rows) -> dict[str, float]:
         geometry = dense_geometry(rows, merge_unit=self.coefficients["merge_unit"])
@@ -239,7 +235,7 @@ class DenseFlopCounter:
         geometry["vision_merge_tokens"] = geometry["vision_patch_count"] // max(
             1, int(self.coefficients["merge_unit"])
         )
-        breakdown = dense_flop_breakdown(self.coefficients, geometry)
+        breakdown = dense_flop_breakdown(self.coefficients, geometry, supervised_output=self.supervised_output)
         return sum(breakdown.values()), breakdown
 
 
@@ -577,7 +573,8 @@ class TrainingTelemetry:
                 dense_model = False
             if dense_model:
                 try:
-                    self._flop_counter = DenseFlopCounter(model)
+                    train = self.snapshot.get("settings", {}).get("train", {})
+                    self._flop_counter = DenseFlopCounter(model, supervised_output=train.get("supervised_output", False))
                 except Exception as exc:
                     if rank == 0:
                         warnings.warn(f"Dense MFU telemetry disabled ({exc})", RuntimeWarning)

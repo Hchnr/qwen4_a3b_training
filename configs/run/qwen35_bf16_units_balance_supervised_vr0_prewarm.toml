@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_units_balance_supervised_vr0.toml"]
+
+[train]
+prewarm_fsdp2_scalar_collectives = true

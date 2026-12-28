@@ -1,0 +1,7 @@
+include = ["qwen35_bf16_gva_static_vision_units.toml"]
+
+[sft]
+pack_token_budget = 16384
+
+[train]
+global_batch_size = 32

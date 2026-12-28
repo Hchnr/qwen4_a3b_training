@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_8192_g64_swiglu_balance_mixers.toml"]
+
+[train]
+vision_recompute_layers = 15

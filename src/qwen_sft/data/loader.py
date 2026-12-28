@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -97,6 +99,33 @@ class _Slot:
         return self.source, self.worker
 
 
+@dataclass
+class _LoaderStats:
+    """Consumer wall times per update. Result timing covers only futures unfinished on arrival."""
+    future_ready: int = 0
+    future_not_ready: int = 0
+    future_wait_seconds: float = 0.0
+    collate_calls: int = 0
+    collate_seconds: float = 0.0
+
+    def result(self, future):
+        if future.done():
+            self.future_ready += 1
+            return future.result()
+        self.future_not_ready += 1
+        start = perf_counter()
+        result = future.result()
+        self.future_wait_seconds += perf_counter() - start
+        return result
+
+    def collate(self, fn, samples):
+        start = perf_counter()
+        result = fn(samples)
+        self.collate_seconds += perf_counter() - start
+        self.collate_calls += 1
+        return result
+
+
 def _json_copy(value):
     return json.loads(json.dumps(value, sort_keys=True, allow_nan=False))
 
@@ -127,6 +156,7 @@ class TransactionalLoader:
         wall_clock_replacement: bool = False,
         samples_per_microbatch: int = 1,
         pack_token_budget: int | None = None,
+        pack_segment_alignment: int = 1,
         collate: Callable[[tuple[Fetched, ...]], tuple[Any, Mapping[str, Any]]] | None = None,
     ) -> None:
         if type(dp_size) is not int or type(dp_rank) is not int or not 0 <= dp_rank < dp_size:
@@ -141,6 +171,9 @@ class TransactionalLoader:
             or samples_per_microbatch != 1 or schedule.mode == "coverage"
         ):
             raise ValueError("Variable packing requires a positive token budget, a collator and a repeating schedule")
+        if (type(pack_segment_alignment) is not int or pack_segment_alignment not in (1, 4)
+                or pack_segment_alignment > 1 and (pack_token_budget is None or pack_token_budget % pack_segment_alignment)):
+            raise ValueError("pack_segment_alignment requires an aligned variable packing budget")
         for value in (max_candidate_skips, physical_workers, prefetch_limit):
             if type(value) is not int or value < 0:
                 raise ValueError("skip budget, physical workers and prefetch limit must be nonnegative integers")
@@ -158,6 +191,7 @@ class TransactionalLoader:
         self.collate = collate
         self.samples_per_microbatch = samples_per_microbatch
         self.pack_token_budget = pack_token_budget
+        self.pack_segment_alignment = pack_segment_alignment
         self.max_candidate_skips = max_candidate_skips
         self.physical_workers = physical_workers
         self.prefetch_limit = prefetch_limit
@@ -199,6 +233,8 @@ class TransactionalLoader:
             self._execution["samples_per_microbatch"] = samples_per_microbatch
         if pack_token_budget is not None:
             self._execution["pack_token_budget"] = pack_token_budget
+        if pack_segment_alignment != 1:
+            self._execution["pack_segment_alignment"] = pack_segment_alignment
         self._initial_cursors = {
             (source, worker): (0, -1)
             for source in active_sources
@@ -214,7 +250,9 @@ class TransactionalLoader:
         self._iteration = 0
         self._skip_watermark = 0
         self._pending: list[Delivered] = []
+        self.pack_layout = None
         self._slots: deque[_Slot] = deque()
+        self._stats = _LoaderStats() if os.getenv("QWEN_SFT_LOADER_STATS") == "1" else None
         self._pool: ThreadPoolExecutor | None = None
         self._started = False
         self._exhausted = False
@@ -307,8 +345,10 @@ class TransactionalLoader:
             try:
                 if slot.future is None:
                     slot.prepared = self._resolve(slot, self._delivered_cursors[slot.stream])
-                else:
+                elif self._stats is None:
                     slot.prepared = slot.future.result()
+                else:
+                    slot.prepared = self._stats.result(slot.future)
             except BaseException:
                 self.abort()
                 raise
@@ -322,15 +362,14 @@ class TransactionalLoader:
         self._fill()
         return result, delivered
 
-    @staticmethod
-    def _token_count(result: Fetched, sample: Delivered) -> int:
+    def _packed_width(self, result: Fetched, sample: Delivered) -> int:
         count = result.token_count
         if type(count) is not int or count < 1:
             raise ValueError(f"Source {sample.candidate.source}, window {sample.key}: missing positive sample token count")
-        return count
+        return count + (-count % self.pack_segment_alignment)
 
     def _add_fitting_samples(self, fetched: list[Fetched], samples: list[Delivered], budget: int) -> None:
-        tokens = self._token_count(fetched[0], samples[0])
+        tokens = self._packed_width(fetched[0], samples[0])
         if tokens > budget:
             sample = samples[0]
             raise ValueError(
@@ -339,7 +378,7 @@ class TransactionalLoader:
             )
         while tokens < budget:
             result, sample = self._peek_sample()
-            count = self._token_count(result, sample)
+            count = self._packed_width(result, sample)
             if tokens + count > budget:
                 break
             self._take_sample()
@@ -348,6 +387,13 @@ class TransactionalLoader:
             tokens += count
 
     def __next__(self):
+        if self.pack_layout is not None:
+            if self._closed:
+                raise RuntimeError("loader is closed")
+            return self.pack_layout.next_batch(self)
+        return self._next_canonical_batch()
+
+    def _next_canonical_batch(self):
         if self._closed:
             raise RuntimeError("loader is closed")
         if len(self._pending) == self.grad_accumulation:
@@ -368,7 +414,10 @@ class TransactionalLoader:
                     result, sample = self._take_sample()
                     fetched.append(result)
                     samples.append(sample)
-            batch, trace = self.collate(tuple(fetched))
+            if self._stats is None:
+                batch, trace = self.collate(tuple(fetched))
+            else:
+                batch, trace = self._stats.collate(self.collate, tuple(fetched))
             trace = _json_copy(dict(trace))
         except StopIteration as exc:
             self.abort()
@@ -399,10 +448,18 @@ class TransactionalLoader:
         """Called by the trainer after a successful optimizer update."""
         if self._closed or type(iteration) is not int or iteration != self._iteration + 1:
             raise RuntimeError(f"invalid optimizer iteration commit {iteration!r}, last was {self._iteration}")
+        if self.pack_layout is not None:
+            self.pack_layout.check_delivered(self.grad_accumulation)
         start = self._committed_global_id + 1
         expected = list(range(start, start + self.grad_accumulation))
         if [record.global_id for record in self._pending] != expected:
             raise RuntimeError(f"optimizer update requires exactly {self.grad_accumulation} consecutive delivered slots")
+        if self._stats is not None:
+            # Peeked lookahead belongs to the update that actually paid for it.
+            # Attach once to the final pack, outside its per-sample trace.
+            last = self._pending[-1]
+            self._pending[-1] = replace(last, trace={**last.trace, "loader_stats": asdict(self._stats)})
+            self._stats = _LoaderStats()
         committed = tuple(self._pending)
         for microbatch in committed:
             for record in microbatch.samples or (microbatch,):
@@ -512,6 +569,7 @@ class TransactionalLoader:
 
     def _shutdown(self, *, wait: bool) -> None:
         self._closed = True
+        self._stats = None
         if self._pool is not None:
             self._pool.shutdown(wait=wait, cancel_futures=True)
         self._slots.clear()

@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18.toml"]
+
+[train]
+fla_grouped_value_heads = false
+gdn_kernel_backend = "transformer_engine"

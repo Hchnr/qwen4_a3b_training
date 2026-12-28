@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_units_balance_supervised.toml"]
+
+[train]
+vision_recompute_layers = 0

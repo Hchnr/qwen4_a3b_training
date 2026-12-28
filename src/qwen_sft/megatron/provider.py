@@ -1,5 +1,6 @@
 """Expose the shared Action58 loader as a native Megatron dataset provider."""
 
+import os
 from dataclasses import dataclass, field
 
 import torch.distributed as dist
@@ -38,6 +39,17 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
 
         return build_text_loader(dataset.settings, dataset._runtime, group), None, None
     loader = build_action58_loader(dataset.settings, dataset._runtime, dp_group=group)
+    if dataset.settings.data.balance_fixed_packs:
+        from megatron.core import parallel_state
+        from qwen_sft.data.pack_layout import FixedPackLayout
+
+        if (os.environ.get("LOCAL_WORLD_SIZE") != "8" or dist.get_world_size() != 8
+                or loader.dp_size != 8 or loader.grad_accumulation != 4):
+            raise ValueError("Whole-pack balancing requires DP8 and GA4")
+        cpu_group = parallel_state.get_data_parallel_group_gloo()
+        if dist.get_process_group_ranks(cpu_group) != dist.get_process_group_ranks(group):
+            raise ValueError("Whole-pack balancing requires matching DP CPU and GPU group ranks")
+        loader.pack_layout = FixedPackLayout(cpu_group, len(dataset.settings.data.fixed_sources))
     if dataset.settings.data.tp_batch_broadcast and dataset.settings.parallel.tp > 1:
         from .batch_broadcast import TensorParallelBatchIterator
 

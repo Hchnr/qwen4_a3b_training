@@ -107,9 +107,36 @@ class _EngramRowsProbe:
         }
 
 
+@torch.no_grad()
+def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
+    """Initialize the NCCL communicators used by native token normalization and clipping."""
+    from megatron.core.pipeline_parallel.utils import get_pp_last_rank
+
+    groups = model.pg_collection
+    dp_tokens = getattr(groups, "dp_cp_gtp_remat", None) or groups.dp_cp
+    device = next(model.parameters()).device
+    tokens = torch.zeros((), dtype=torch.int32, device=device)
+    dist.broadcast(tokens, src=get_pp_last_rank(groups.pp), group=groups.pp)
+    dist.all_reduce(tokens, group=dp_tokens)
+
+    # get_grad_norm_fp32 first reduces the FP32 scalar over its DTensor's
+    # shard group, then over the optimizer's grad-stats group (including PP/TP=1).
+    norm = torch.zeros(1, dtype=torch.float32, device=device)
+    dist.all_reduce(norm, group=mesh.get_group())
+    optimizers = getattr(optimizer, "chained_optimizers", (optimizer,))
+    for group in dict.fromkeys(opt.get_grad_stats_parallel_group() for opt in optimizers):
+        dist.all_reduce(norm, group=group)
+        # Megatron also checks registered gradient norm groups using an int32 flag.
+        dist.all_reduce(tokens.view(1), op=dist.ReduceOp.MAX, group=group)
+    if device.type == "cuda":
+        torch.cuda.current_stream(device).synchronize()
+
+
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
-                 router_metrics_interval: int = 0, text_only: bool = False, telemetry=None):
+                 router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
+                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1):
+        self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
         self.text_only = text_only
@@ -130,9 +157,14 @@ class ActionTrainCallback(Callback):
         self._engram = None
         self._tp_rank = 0
         self._tp_size = 1
+        self._cp_size = context_parallel_size
+        self._cp_group = None
+        self._cp_rank = 0
 
     def _trace_directory(self, name: str) -> Path:
         directory = self.out / name
+        if self._cp_rank:
+            directory /= f"cp_rank_{self._cp_rank:05d}"
         if self._tp_rank:
             # TP0 owns the DP-level record. Other lanes still cover distinct EP owners.
             directory /= f"tp_rank_{self._tp_rank:05d}"
@@ -146,11 +178,20 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Model and loader disagree on the starting iteration")
         wrapped_model = context.model[0]
         model = unwrap_model(wrapped_model)
+        if self.prewarm_fsdp2_scalar_collectives:
+            _prewarm_fsdp2_scalar_collectives(model, context.optimizer, wrapped_model.device_mesh)
+            if dist.get_rank() == 0:
+                print("Completed FSDP2 token-count and gradient-norm collective prewarm", flush=True)
         if isinstance(wrapped_model, FullyShardedDataParallelV1):
             # V1's adapter wraps the inner MegatronFSDP engine, whose .module
             # can still be a Float16Module. Observe the actual VL stage.
             model = unwrap_model(model.module)
         tp_group = getattr(getattr(model, "pg_collection", None), "tp", None)
+        if self._cp_size > 1:
+            self._cp_group = getattr(getattr(model, "pg_collection", None), "cp", None)
+            if self._cp_group is None or self._cp_group.size() != self._cp_size:
+                raise RuntimeError("Expected the configured Bridge context-parallel group for Action58 traces")
+            self._cp_rank = self._cp_group.rank()
         if tp_group is not None:
             self._tp_rank = tp_group.rank()
             self._tp_size = tp_group.size()
@@ -170,6 +211,8 @@ class ActionTrainCallback(Callback):
         selected = {name: parameter.numel() for name, parameter in model_params if parameter.requires_grad}
         frozen = {name: parameter.numel() for name, parameter in model_params if not parameter.requires_grad}
         name = f"parameters_dp_rank_{loader.dp_rank:05d}"
+        if self._cp_rank:
+            name += f"_cp_rank_{self._cp_rank:05d}"
         if self._tp_rank:
             name += f"_tp_rank_{self._tp_rank:05d}"
         audit = self.out / f"{name}.json"
@@ -342,22 +385,52 @@ class ActionTrainCallback(Callback):
                 "Vision forward count differs from the delivered multimodal microbatches "
                 f"(observed {self.vision_forwards}, expected {expected_vision})"
             )
+        reduced_counts = None
         local_loss = [{} for _ in loader.pending]
         if self.loss_reports is not None:
             if len(self.loss_reports) != len(loader.pending):
                 loader.abort()
                 raise RuntimeError("Native loss reports differ from the delivered microbatch count")
-            values = torch.stack(self.loss_reports).cpu().tolist()
+            reports = torch.stack(self.loss_reports)
+            if self._cp_group is not None:
+                # The pack belongs to one DP owner. Combine its lane-local detached
+                # statistics once per update, leaving native loss and gradient reductions intact.
+                reports = reports.detach()
+                dist.all_reduce(reports, group=self._cp_group)
+            values = reports.cpu().tolist()
+            if getattr(loader, "pack_layout", None) is not None:
+                counts = (self.telemetry.local_counts([record.to_record() for record in loader.pending])
+                          if self.telemetry is not None and self.telemetry.enabled else None)
+                values, reduced_counts = loader.pack_layout.route_loss(values, self.telemetry, counts)
             for report, record, (loss_sum, tokens) in zip(local_loss, loader.pending, values, strict=True):
                 if int(tokens) != record.trace["supervised_tokens"] or not math.isfinite(loss_sum):
                     loader.abort()
                     raise RuntimeError("Native microbatch loss disagrees with the supervised batch")
                 report.update(local_loss_sum=loss_sum, local_loss_tokens=int(tokens))
+        if getattr(loader, "pack_layout", None) is not None:
+            for report, (rank, slot) in zip(local_loss, loader.pack_layout.execution_for_owner(), strict=True):
+                report.update(execution_rank=rank, execution_microbatch=slot)
         router_record = self._router_record(loader, iteration) if self._observe_routers else None
         self._observe_routers = False
         self._router_counts.clear()
         records = loader.commit_update(iteration)
         telemetry_rows = []
+        compile_metrics = {}
+        if os.getenv("QWEN_SFT_COMPILE_STATS") == "1":
+            from torch._dynamo.utils import counters
+
+            # Snapshots are cumulative for this rank. Step differences reveal new
+            # Dynamo graphs during steady training without synchronizing the GPU.
+            compile_metrics["dynamo_counters"] = {
+                "frames_total": counters["frames"]["total"],
+                "frames_ok": counters["frames"]["ok"],
+                "calls_captured": counters["stats"]["calls_captured"],
+                "unique_graphs": counters["stats"]["unique_graphs"],
+                "graph_breaks": sum(counters["graph_break"].values()),
+            }
+            memory = torch.cuda.memory_stats()
+            compile_metrics["cuda_alloc_retries"] = memory.get("num_alloc_retries")
+            compile_metrics["cuda_ooms"] = memory.get("num_ooms")
         with self.trace.open("a") as stream:
             for record, report in zip(records, local_loss, strict=True):
                 metadata = record.to_record()
@@ -366,7 +439,7 @@ class ActionTrainCallback(Callback):
                                 optimizer_step=iteration, grad_norm=grad_norm,
                                 vision_forwards=self.vision_forwards, parameter_probes=observations,
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
-                                cuda_peak_reserved=torch.cuda.max_memory_reserved())
+                                cuda_peak_reserved=torch.cuda.max_memory_reserved(), **compile_metrics)
                 if self.telemetry is not None and self.telemetry.enabled:
                     telemetry_rows.append(metadata)
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
@@ -374,19 +447,20 @@ class ActionTrainCallback(Callback):
             with self.router_trace.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(router_record, allow_nan=False) + "\n")
         if self.telemetry is not None and self.telemetry.enabled:
-            self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows)
+            self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows, reduced_counts)
 
-    def _record_telemetry(self, loader, iteration, loss, grad_norm, rows):
+    def _record_telemetry(self, loader, iteration, loss, grad_norm, rows, counts=None):
         telemetry = self.telemetry
-        local_counts = telemetry.local_counts(rows) or {}
-        keys = sorted(local_counts)
-        try:
-            world = dist.get_world_size()
-        except Exception:
-            world = 1
-        replica = max(1, world // max(1, loader.dp_size))
-        reduced = telemetry.reduce_stats([local_counts[key] for key in keys], replica)
-        counts = {key: value for key, value in zip(keys, reduced, strict=True)}
+        if counts is None:
+            local_counts = telemetry.local_counts(rows) or {}
+            keys = sorted(local_counts)
+            try:
+                world = dist.get_world_size()
+            except Exception:
+                world = 1
+            replica = max(1, world // max(1, loader.dp_size))
+            reduced = telemetry.reduce_stats([local_counts[key] for key in keys], replica)
+            counts = {key: value for key, value in zip(keys, reduced, strict=True)}
         flops, breakdown = telemetry.flop_breakdown(counts)
         if telemetry.mfu_coefficients is not None:
             counts["vision_merge_tokens"] = counts.get("vision_patch_count", 0.0) // max(

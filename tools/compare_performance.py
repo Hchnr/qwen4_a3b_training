@@ -11,6 +11,9 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
+from qwen_sft.data.reference_packs import validate_pack_coordinates
+from qwen_sft.sft.pack_geometry import validate_packed_segments
+
 
 _TRACE_NAME = re.compile(r"dp_rank_(\d{5,})\.jsonl\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -41,17 +44,23 @@ _TIMING_NOTES = {
 _HASH_FIELDS = ("key", "input_ids_hash", "labels_hash", "mask_hash", "pixels_hash")
 _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker", "chunk", "grid",
                   "sequence_length", "supervised_tokens", "vision_tokens")
-_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
+_PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens",
+                "segment_lengths", "logical_segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
-_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope", "balance_fixed_packs", "fixed_device_inputs", "fixed_device_input_slots", "host_vision_grid", "host_vision_frame_offsets"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
-    "compile", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
-    "decoder_recompute_group_size",
-    "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
-    "packed_gdn_metadata", "fused_gdn_input",
+    "compile", "dynamo_recompile_limit", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
+    "decoder_recompute_group_size", "decoder_recompute_gdn_only", "decoder_retain_mlp_layers", "decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions", "gdn_core_recompute_positions", "reuse_terminal_mixer_output", "recompute_retained_swiglu", "recompute_retained_ffn_norm",
+    "ddp_bf16_grad_buffer", "ddp_overlap_communication", "vision_dp_when_cp",
+    "cache_mlp_fc2_replay", "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
+    "packed_gdn_metadata", "packed_gdn_cuda_conv", "fused_gdn_input", "fused_language_absolute_rope", "gdn_flashqla", "reuse_gdn_state",
+    "vision_flash_attention", "vision_fa3", "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows",
+    "skip_masked_head_backward_unshard", "dp_vocabulary_head", "defer_masked_loss_validation",
+    "torch_fsdp2_single_weight_all_gather", "attention_core_recompute_positions",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
     "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
-    "torch_fsdp2_forward_prefetch", "torch_fsdp2_engram_count_prefetch",
+    "torch_fsdp2_forward_prefetch", "defer_output_backward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
+    "torch_fsdp2_accumulate_output_layer", "torch_fsdp2_accumulate_vision_layers", "torch_fsdp2_vision_stack", "prewarm_fsdp2_scalar_collectives",
 })
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
@@ -59,16 +68,24 @@ _BACKEND_SPECIFIC_FIELDS = {
 }
 _LEGACY_DEFAULTS = {
     "parallel": {"megatron_fsdp_version": 2, "torch_fsdp2": False},
-    "data": {"tp_batch_broadcast": False, "precompute_mrope": False},
+    "data": {"tp_batch_broadcast": False, "precompute_mrope": False, "balance_fixed_packs": False,
+             "fixed_device_inputs": False, "fixed_device_input_slots": 2, "host_vision_grid": False, "host_vision_frame_offsets": False},
     "train": {
-        "compile_hyper_connections": False, "decoder_recompute_layers": None, "decoder_recompute_group_size": None,
-        "supervised_output": False, "fused_wgrad": False, "host_engram": False,
+        "compile_hyper_connections": False, "dynamo_recompile_limit": None, "decoder_recompute_layers": None, "decoder_recompute_group_size": None, "decoder_recompute_gdn_only": False,
+        "decoder_retain_mlp_layers": 0, "decoder_retain_mlp_positions": [], "decoder_retain_mixer_positions": [], "gdn_input_replay_positions": [], "gdn_core_recompute_positions": [], "reuse_terminal_mixer_output": False, "recompute_retained_swiglu": False, "recompute_retained_ffn_norm": False,
+        "ddp_bf16_grad_buffer": False, "ddp_overlap_communication": False, "cut_cross_entropy": False, "head_ce_chunk_rows": 0, "masked_head_chunk_rows": 0, "skip_masked_head_backward_unshard": False,
+        "dp_vocabulary_head": False, "defer_masked_loss_validation": False,
+        "cache_mlp_fc2_replay": False, "supervised_output": False, "fused_wgrad": False, "host_engram": False,
         "moe_ncclep": False, "moe_flex_dispatcher": None,
         "overlap_expert_wgrad": False, "packed_gdn_metadata": False, "fused_gdn_input": False,
+        "gdn_flashqla": False, "reuse_gdn_state": False, "vision_flash_attention": False,
         "optimizer_offload_fraction": 1.0, "optimizer_release_cache": True,
         "overlap_shared_expert": False, "torch_fsdp2_bf16_adam_moments": False,
         "torch_fsdp2_adam_master_remainders": False,
-        "torch_fsdp2_forward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
+        "torch_fsdp2_forward_prefetch": False, "defer_output_backward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
+        "torch_fsdp2_accumulate_dense_layers": 0, "torch_fsdp2_accumulate_vision_layers": False,
+        "torch_fsdp2_accumulate_output_layer": False, "torch_fsdp2_vision_stack": False,
+        "prewarm_fsdp2_scalar_collectives": False,
     },
 }
 
@@ -154,10 +171,13 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None, tp_rank=0, text_only=False):
+def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None,
+                tp_rank=0, cp_rank=0, text_only=False, segment_alignment=1, reference_dp=None):
     directory = run / "trace"
     if tp_rank:
         directory /= f"tp_rank_{tp_rank:05d}"
+    if cp_rank:
+        directory /= f"cp_rank_{cp_rank:05d}"
     rank_paths = {}
     for path in directory.glob("dp_rank_*.jsonl"):
         match = _TRACE_NAME.fullmatch(path.name)
@@ -169,7 +189,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
 
     rows = {}
     for rank, path in sorted(rank_paths.items()):
-        first_sample = 0
+        next_samples = Counter()
         with path.open(encoding="utf-8") as stream:
             for slot, line in enumerate(stream):
                 sample = json.loads(line)
@@ -198,25 +218,26 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                     raise ValueError(f"inconsistent packed sample or padding counts at {path}:{slot + 1}")
                 if pack_token_budget is not None and physical != pack_token_budget:
                     raise ValueError(f"packed batch differs from the token budget at {path}:{slot + 1}")
+                sample_rank, _ = validate_pack_coordinates(sample, rank, slot, dp, reference_dp)
                 if samples_per_microbatch != 1:
+                    first_sample = next_samples[sample_rank]
                     samples = sample.get("samples")
                     if not isinstance(samples, list) or len(samples) != questions or any(
-                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (rank, first_sample + index)
+                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (sample_rank, first_sample + index)
                         for index, row in enumerate(samples)
                     ):
                         raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
                     lengths = [_integer(row["sequence_length"], "packed sample length", 1) for row in samples]
-                    segments = sample.get("segment_lengths")
-                    if (not isinstance(segments, list) or segments[:questions] != lengths
-                            or sum(_integer(length, "padding segment length", 1)
-                                   for length in segments[questions:]) != padding
-                            or sum(lengths) != sequence
-                            or any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
-                                   for field in ("supervised_tokens", "vision_tokens"))):
-                        raise ValueError(f"inconsistent packed lengths or labels at {path}:{slot + 1}")
+                    try:
+                        validate_packed_segments(sample, lengths, segment_alignment)
+                    except ValueError as exc:
+                        raise ValueError(f"{exc} at {path}:{slot + 1}") from exc
+                    if any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
+                           for field in ("supervised_tokens", "vision_tokens")):
+                        raise ValueError(f"inconsistent packed labels at {path}:{slot + 1}")
                 elif sample.get("samples") is not None:
                     raise ValueError(f"unexpected packed samples at {path}:{slot + 1}")
-                first_sample += questions
+                next_samples[sample_rank] += questions
                 allocated = _integer(sample["cuda_peak_allocated"], "cuda_peak_allocated", 1)
                 reserved = _integer(sample["cuda_peak_reserved"], "cuda_peak_reserved", 1)
                 if allocated > reserved:
@@ -303,17 +324,32 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
-    rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions, pack_token_budget=pack_budget,
-                       text_only=settings.get("model", {}).get("text_only", False))
+    reference_dp = settings["data"].get("fixed_pack_reference_dp")
+    if reference_dp is not None and (
+        _integer(reference_dp, "fixed_pack_reference_dp", 1) != 8 or batch % reference_dp
+        or settings["data"].get("mode") != "fixed" or settings["data"].get("pack_segment_alignment") != 4
+        or pack_budget is None
+    ):
+        raise ValueError("invalid fixed pack reference topology or packing settings")
+    trace_settings = {
+        "reference_dp": reference_dp,
+        "samples_per_microbatch": questions,
+        "pack_token_budget": pack_budget,
+        "text_only": settings.get("model", {}).get("text_only", False),
+        "segment_alignment": _integer(settings["data"].get("pack_segment_alignment", 1), "pack_segment_alignment", 1),
+    }
+    rows = _trace_rows(run, dp, ga, len(steps), **trace_settings)
     device_rows = list(rows.values())
-    tp = settings["parallel"]["tp"]
-    for tp_rank in range(1, tp):
-        peer_rows = _trace_rows(run, dp, ga, len(steps), samples_per_microbatch=questions,
-                                pack_token_budget=pack_budget, tp_rank=tp_rank)
-        for slot, row in rows.items():
-            if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
-                raise ValueError(f"TP rank {tp_rank} has a different microbatch at DP rank and slot {slot}")
-        device_rows.extend(peer_rows.values())
+    for tp_rank in range(settings["parallel"]["tp"]):
+        for cp_rank in range(settings["parallel"]["cp"]):
+            if tp_rank == cp_rank == 0:
+                continue
+            peer_rows = _trace_rows(run, dp, ga, len(steps), tp_rank=tp_rank, cp_rank=cp_rank, **trace_settings)
+            for slot, row in rows.items():
+                if any(row.get(field) != peer_rows[slot].get(field) for field in (*_SAMPLE_FIELDS, *_PACK_FIELDS)):
+                    lane = f"TP rank {tp_rank}, CP rank {cp_rank}" if cp_rank else f"TP rank {tp_rank}"
+                    raise ValueError(f"{lane} has a different microbatch at DP rank and slot {slot}")
+            device_rows.extend(peer_rows.values())
     steady = [row for row in rows.values() if row["iteration"] > warmup]
     durations = [seconds for step, seconds in steps.items() if step > warmup]
     timings = _throughput(steady, math.fsum(durations))
@@ -376,6 +412,8 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
     steady_rows = [row for row in rows.values() if row["iteration"] > warmup]
     tokens = sum(row["sequence_length"] for row in steady_rows)
     samples = [sample for row in steady_rows for sample in row.get("samples", [row])]
+    compact_head = snapshot["settings"]["train"].get("supervised_output", False)
+    projected_rows = sum(row["supervised_tokens"] for row in steady_rows) if compact_head else tokens
     causal_pairs = sum(sample["sequence_length"] * (sample["sequence_length"] + 1) // 2 for sample in samples)
     patch_counts = [math.prod(grid) for sample in samples for grid in sample["grid"]]
     merge_tokens = sum(patch_counts) // vision["spatial_merge_size"]**2
@@ -383,7 +421,7 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
         "dense_mlp": 6 * sizes["mlp"] * tokens,
         "gdn": (6 * sizes["linear_attn"] + 21 * linear_attention * gdn_state_size) * tokens,
         "language_attention": 6 * sizes["self_attn"] * tokens + 12 * full_attention * query_channels * causal_pairs,
-        "lm_head": 6 * weights["lm_head.weight"] * tokens,
+        "lm_head": 6 * weights["lm_head.weight"] * projected_rows,
         "vision": (6 * (sizes["vision_patches"] * sum(patch_counts) + sizes["vision_merger"] * merge_tokens)
                    + 12 * vision["depth"] * vision["hidden_size"] * sum(n**2 for n in patch_counts)),
     }
@@ -395,6 +433,8 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
         "peak_bf16_tflops_per_gpu": peak_bf16_tflops,
         "useful_flops_share_percent": {name: 100 * count / total for name, count in useful.items()},
         "timed_seconds_sum": seconds,
+        "lm_head_rows": "supervised" if compact_head else "nonpadding",
+        "lm_head_tokens": projected_rows,
         "method": "6 FLOPs per dense weight application, 12 per attention pair and query channel, "
                   "21 per recurrent GDN state element per token. Includes real vision grids. "
                   "Excludes text padding, replay, normalization and elementwise kernels.",
@@ -405,8 +445,16 @@ def _compare_inputs(left, right):
     left_info, left_snapshot, left_rows = left
     right_info, right_snapshot, right_rows = right
     same_backend = left_info["backend"] == right_info["backend"]
-    differences = [name for name in ("world_size", "ordinary_dp", "gradient_accumulation", "global_batch_size", "steps")
-                   if left_info[name] != right_info[name]]
+    left_ref = left_snapshot["settings"].get("data", {}).get("fixed_pack_reference_dp")
+    shared_reference = left_ref is not None and left_ref == right_snapshot["settings"].get("data", {}).get("fixed_pack_reference_dp")
+    layout_fields = ("world_size", "global_batch_size", "steps")
+    if shared_reference:
+        # Both traces were validated against this mapping, including all document identities.
+        left_rows = {(r["reference_dp_rank"], r["reference_global_id"]): r for r in left_rows.values()}
+        right_rows = {(r["reference_dp_rank"], r["reference_global_id"]): r for r in right_rows.values()}
+    else:
+        layout_fields += ("ordinary_dp", "gradient_accumulation")
+    differences = [name for name in layout_fields if left_info[name] != right_info[name]]
     runtime_differences = [name for name in ("megatron_revision", "packages", "code_sha256")
                            if left_info[name] != right_info[name]]
     backend_differences = []
@@ -419,7 +467,7 @@ def _compare_inputs(left, right):
             defaults = _LEGACY_DEFAULTS.get(group, {})
             for key in sorted(first.keys() | second.keys()):
                 if (first.get(key, defaults.get(key)) == second.get(key, defaults.get(key))
-                        or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS)):
+                        or (group == "parallel" and (key in _PARALLEL_STRATEGY_FIELDS or shared_reference and key == "cp"))):
                     continue
                 field = f"settings.{group}.{key}"
                 if group == "data" and key in _PREFETCH_FIELDS:

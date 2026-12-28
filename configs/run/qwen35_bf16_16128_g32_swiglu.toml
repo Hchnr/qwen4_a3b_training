@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml"]
+
+[sft]
+pack_token_budget = 16128
