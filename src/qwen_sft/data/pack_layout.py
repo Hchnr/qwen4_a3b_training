@@ -164,4 +164,7 @@ class FixedPackLayout:
         else:
             tensor = torch.tensor(packet, dtype=torch.float64)
             dist.all_reduce(tensor, group=self.group)
- 
+            packet = tensor.tolist()
+        start = 2 * self.rank * ga
+        local = [(packet[i], packet[i + 1]) for i in range(start, start + 2 * ga, 2)]
+        return local, counts
