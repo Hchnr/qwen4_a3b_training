@@ -292,6 +292,11 @@ def main() -> None:
                 from qwen_sft.megatron.vision_rope import fused_vision_absolute_rope
 
                 vision_rope = fused_vision_absolute_rope()
+            language_rope = nullcontext()
+            if settings.train.fused_language_absolute_rope:
+                from qwen_sft.megatron.language_rope import fused_language_absolute_rope
+
+                language_rope = fused_language_absolute_rope()
             grouped_replay = nullcontext()
             if settings.model.is_qwen35 and (
                 settings.train.decoder_retain_mlp_layers or settings.train.decoder_retain_mlp_positions
@@ -305,7 +310,7 @@ def main() -> None:
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
                 gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
-                vision_rope,
+                vision_rope, language_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
