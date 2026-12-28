@@ -162,6 +162,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
             tuple(sample.batch for sample in samples), padding_length=padding_length,
             max_segment_length=sft.max_sequence_length if sft.pack_token_budget is not None else None,
             precompute_mrope=data.precompute_mrope, pack_segment_alignment=data.pack_segment_alignment,
+            compact_pack_padding=data.compact_pack_padding,
         )
         trace = dict(samples[0].trace)
         trace.update(_batch_trace(batch), num_questions=len(samples), padding_tokens=batch.padding_tokens,

@@ -68,16 +68,48 @@ def test_variable_pack_keeps_one_document_and_padding_in_bounded_segments():
         collate_microbatch((first,), padding_length=32, max_segment_length=physical - 1)
 
 
+@pytest.mark.parametrize("alignment", [1, 4])
+def test_compact_padding_preserves_real_documents_and_physical_rows(alignment):
+    docs = [sample(rows, 40 + index) for index, rows in enumerate((124, 126, 128, 130))]
+    raw = tuple(doc.lengths.physical for doc in docs)
+    widths = tuple(length + (-length % alignment) for length in raw)
+    options = dict(padding_length=sum(widths) + 132, max_segment_length=128, pack_segment_alignment=alignment)
+    baseline = collate_microbatch(docs, **options)
+    packed = collate_microbatch(docs, compact_pack_padding=True, **options)
+
+    assert packed.segment_lengths == (*widths, 64, 64, 4)
+    assert baseline.segment_lengths[:len(docs)] == widths
+    assert max(packed.segment_lengths) == max(baseline.segment_lengths)
+    assert packed.logical_segment_lengths == ((*raw, 64, 64, 4) if alignment == 4 else ())
+    assert packed.lengths == baseline.lengths and packed.padding_tokens == baseline.padding_tokens
+    assert sum(packed.segment_lengths) == packed.input_ids.shape[-1] == options["padding_length"]
+    for name, tensor in baseline.as_dict().items():
+        assert torch.equal(packed.as_dict()[name], tensor)
+    assert not packed.loss_mask[:, sum(widths):].any()
+
+
+@pytest.mark.parametrize("tail,suffix", [(0, ()), (13, (7, 6)), (64, (16, 16, 16, 16))])
+def test_compact_padding_respects_short_documents_and_legacy_shorter_splits(tail, suffix):
+    docs = [sample(2, 40 + index) for index in range(4)]
+    width = docs[0].lengths.physical
+    packed = collate_microbatch(
+        docs, padding_length=4 * width + tail, max_segment_length=128, compact_pack_padding=True,
+    )
+    assert packed.segment_lengths == (width,) * 4 + suffix
+
+
 @pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
-@pytest.mark.parametrize("image_rows,padding", [((2, 4), 5), ((4,), 0)])
-def test_qwen4_cpu_mrope_matches_the_native_inputs(image_rows, padding):
+@pytest.mark.parametrize("image_rows,padding,compact", [
+    ((2, 4), 5, False), ((4,), 0, False), ((124, 126, 128, 130), 132, True),
+])
+def test_qwen_cpu_mrope_matches_the_native_inputs(image_rows, padding, compact):
     from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
 
-    batches = tuple(sample(rows, answer) for rows, answer in zip(image_rows, (40, 50)))
+    batches = tuple(sample(rows, 40 + index) for index, rows in enumerate(image_rows))
     physical = sum(batch.lengths.physical for batch in batches)
     packed = collate_microbatch(
-        batches, padding_length=physical + padding,
+        batches, padding_length=physical + padding, compact_pack_padding=compact,
         max_segment_length=max(batch.lengths.physical for batch in batches), precompute_mrope=True,
     )
     expected = [
