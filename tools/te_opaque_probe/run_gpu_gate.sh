@@ -2,6 +2,7 @@
 # Experimental correctness gate. Never modifies or installs into the shared
 # environment. The caller must reserve the whole target node first.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
 repo=$(cd "$(dirname "$0")/../.." && pwd -P)
 base=${QWEN35_BENCH_BASE:-/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe}
@@ -50,7 +51,7 @@ for lane in baseline overlay; do
       CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=2 PYTHONPATH="$path" \
       QWEN35_TE_OPAQUE_GDN_GATE=1 QWEN35_EXPECT_TE_OP_CAPTURE="$expect" \
       timeout --kill-after=15s 900s "$python" -m torch.distributed.run \
-      --standalone --nnodes=1 --node-rank=0 --nproc-per-node=2 -m pytest -qs \
+      --standalone --nnodes=1 --node-rank=0 --nproc-per-node=2 -m pytest -p no:cacheprovider -qs \
       "$repo/tests/contract/test_te_opaque_gdn_gpu.py"
 done
 CUDA_VISIBLE_DEVICES='' "$python" "$repo/tools/te_opaque_probe/compare_gpu.py" "$out"
