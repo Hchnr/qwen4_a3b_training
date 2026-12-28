@@ -319,11 +319,11 @@ def _torch_fsdp2_dense_schedule(
             _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs)
         else:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
+        model = unwrap_model(module)
         if copy_engine_all_gather:
             from .copy_engine import install_copy_engine_all_gather
 
-            install_copy_engine_all_gather(module, wrapper.process_group)
-        model = unwrap_model(module)
+            install_copy_engine_all_gather(model, wrapper.process_group)
         layers = list(model.language_model.decoder.layers)
         if skip_masked_head_backward_unshard:
             from torch.distributed.fsdp import FSDPModule

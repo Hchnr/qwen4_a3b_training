@@ -46,7 +46,7 @@ def test_single_recipe_switch_and_launch_guards(monkeypatch):
     assert ce.os.environ["NCCL_CTA_POLICY"] == "2"
 
 
-def test_one_eager_communicator_and_pool_for_all_units(monkeypatch):
+def test_one_eager_communicator_and_pool_for_language_decoder_only(monkeypatch):
     group = Mock(group_name="fsdp")
     group.size.return_value = 8
     group.rank.return_value = 3
@@ -58,9 +58,10 @@ def test_one_eager_communicator_and_pool_for_all_units(monkeypatch):
     owner._get_fsdp_state.return_value._fsdp_param_groups = [SimpleNamespace(mesh_info=SimpleNamespace(shard_process_group=group))]
     second = Mock()
     second._get_fsdp_state.return_value = owner._get_fsdp_state.return_value
-    empty = Mock()
-    empty._get_fsdp_state.return_value._fsdp_param_groups = []
-    model = SimpleNamespace(modules=lambda: (owner, second, empty))
+    model = Mock()
+    model.language_model.decoder.layers = [owner, second]
+    native_units = (model, model.language_model.output_layer, model.vision_model.decoder, model.language_model.embedding)
+    model.modules.return_value = (owner, second, *native_units)
     with (patch.object(ce, "FSDPModule", Mock), patch.object(dist, "get_world_size", return_value=8),
           patch.object(dist, "ProcessGroupNCCL", SimpleNamespace), patch.object(torch.cuda, "current_device", return_value=3),
           patch.object(dist, "barrier") as barrier, patch.object(ce.symm_mem, "set_backend") as set_backend,
@@ -71,7 +72,8 @@ def test_one_eager_communicator_and_pool_for_all_units(monkeypatch):
     get_pool.assert_called_once_with(device)
     comm, = owner.set_custom_all_gather.call_args.args
     second.set_custom_all_gather.assert_called_once_with(comm)
-    empty.set_custom_all_gather.assert_not_called()
+    for unit in native_units:
+        unit.set_custom_all_gather.assert_not_called()
     owner.set_custom_reduce_scatter.assert_not_called()
     with (patch.object(torch.cuda, "use_mem_pool", return_value=nullcontext()) as pool_context,
           patch.object(torch, "empty", return_value=object()) as alloc):
@@ -103,11 +105,30 @@ def _gloo_compare(rank, rendezvous):
         group = dist.group.WORLD
         mesh = DeviceMesh.from_group(group, "cpu")
 
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.root_bias = nn.Parameter(torch.randn(8))
+                self.vision_model = nn.Linear(12, 12)
+                self.language_model = nn.Module()
+                self.language_model.decoder = nn.Module()
+                self.language_model.decoder.layers = nn.ModuleList((nn.Linear(12, 16), nn.Linear(16, 8)))
+                self.language_model.output_layer = nn.Linear(8, 8)
+
+            def forward(self, x):
+                x = self.vision_model(x)
+                for layer in self.language_model.decoder.layers:
+                    x = torch.nn.functional.silu(layer(x))
+                return self.language_model.output_layer(x) + self.root_bias
+
         def run(enabled):
             torch.manual_seed(99)
-            model = nn.Sequential(nn.Linear(12, 16), nn.SiLU(), nn.Linear(16, 8)).bfloat16()
-            for unit in (model[0], model[2], model):
+            model = Model().bfloat16()
+            native_units = (model.vision_model, model.language_model.output_layer, model)
+            for unit in (*model.language_model.decoder.layers, *native_units):
                 fully_shard(unit, mesh=mesh)
+            all_units = tuple(u for u in model.modules() if isinstance(u, ce.FSDPModule))
+            native_comms = {u: u._get_fsdp_state()._fsdp_param_groups[0]._all_gather_comm for u in all_units}
             if enabled:
                 def gloo_init(comm, group, device):
                     comm.rank, comm.group, comm.device, comm.pool = rank, group, torch.device("cpu"), None
@@ -115,6 +136,12 @@ def _gloo_compare(rank, rendezvous):
                 with (patch.object(torch.cuda, "current_device", return_value=0),
                       patch.object(ce.CopyEngineAllGather, "__init__", gloo_init)):
                     ce.install_copy_engine_all_gather(model, group)
+                for unit in all_units:
+                    current = unit._get_fsdp_state()._fsdp_param_groups[0]._all_gather_comm
+                    if unit in model.language_model.decoder.layers:
+                        assert isinstance(current, ce.CopyEngineAllGather)
+                    else:
+                        assert current is native_comms[unit]
             torch.manual_seed(126 + rank)
             observations = []
             optimizer = torch.optim.SGD(model.parameters(), lr=0.125)
@@ -135,7 +162,7 @@ def _gloo_compare(rank, rendezvous):
 
         reference, ag, rs, registered = run(False)
         result, test_ag, test_rs, test_registered = run(True)
-        assert ag == test_ag == test_registered > 0 and rs == test_rs > 0 and registered == 0
+        assert ag == test_ag > test_registered > 0 and rs == test_rs > 0 and registered == 0
         for actual, expected in zip(result, reference, strict=True):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     finally:
