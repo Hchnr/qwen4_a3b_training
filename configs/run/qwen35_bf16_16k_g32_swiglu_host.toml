@@ -1,0 +1,7 @@
+include = ["qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml"]
+
+[data]
+precompute_mrope = true
+
+[train]
+packed_gdn_metadata = true
