@@ -710,8 +710,10 @@ class RunSettings:
         if train.fla_grouped_value_heads or (train.fused_gdn_input and model.is_dense):
             if (not model.is_qwen35 or train.fp8 is not None or train.precision != "bf16"
                     or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
-                    or train.gdn_kernel_backend not in (None, "fla")):
-                raise ValueError("Dense GDN input optimization requires BF16 Qwen3.5 TP1/PP1/CP1 with FLA")
+                    or train.gdn_kernel_backend not in (None, "fla", "transformer_engine")):
+                raise ValueError("Dense GDN input optimization requires BF16 Qwen3.5 TP1/PP1/CP1 with FLA or TE")
+        if train.fla_grouped_value_heads and train.gdn_kernel_backend == "transformer_engine":
+            raise ValueError("Grouped FLA value heads require the FLA backend")
         if train.fla_grouped_value_heads and train.fused_gdn_input:
             raise ValueError("Choose grouped FLA heads or fused GDN input preparation")
         if train.gdn_kernel_backend is not None and (
