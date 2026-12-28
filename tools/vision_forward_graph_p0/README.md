@@ -93,3 +93,31 @@ coordinate each GPU run separately. The CPU-only random-layer test runs two
 baselines and a simulated extra-warmup candidate over GA4 and three AdamW
 updates, checking outputs, input/parameter gradients, state restoration and
 optimizer moments; it does not implement or validate a CUDA graph.
+
+## Independent frame and stale-graph diagnostics
+
+`real_te_frame_lifetime_diagnostic.py` is a separate disposable probe based on
+the three-lane RNG diagnostic. For each lane/layer/microbatch it perturbs each
+real THD frame independently with the same captured starting RNG state. It
+records whether all other frame outputs are bitwise identical, whether the
+altered frame changes, and whether the RNG transition matches the unperturbed
+forward. Any failure stops the probe. The graph candidate copies only its
+explicitly specified full-layer output into a fresh owned buffer before the
+extra perturbation replays; it never copies unknown partition outputs or
+disables lifecycle checks. Extra diagnostic forwards can affect opaque TE
+state, which is not fully observable and limits interpretation.
+
+The probe retains each graph handle only to test its invalidation: it advances
+an explicitly controlled optimizer-generation clock before updating weights,
+then calls the guarded replay entry with invalid arguments both before and
+after the update. Both attempts must be rejected before any CUDA launch; the
+handle is then discarded. This is a diagnostic ownership protocol, not proof
+that arbitrary external optimizers, FSDP storage reuse, graph pools, or streams
+are safe in a training process. No caller may bypass the generation clock.
+CPU negative tests cover ordinary parameter-version updates, `.data` storage
+rebinding, an update that bypasses the Tensor version, and stale replay
+rejection before launch. CPU-only frame tests cover independent and coupled
+frames; they do not replace the real TE/CUDA perturbation experiment.
+
+Run only after separate GPU coordination, using the same immutable snapshot,
+single-layer-first invocation and fresh output directories described above.
