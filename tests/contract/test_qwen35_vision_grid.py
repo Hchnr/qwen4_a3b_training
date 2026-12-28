@@ -1,0 +1,55 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from qwen_sft.megatron.vision_grid import copy_vision_grid, enable_host_vision_grid
+
+
+def test_vision_positions_and_live_embedding_gradients_match_native_on_dynamic_grids():
+    native = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.vision_model")
+    from megatron.bridge.models.qwen.qwen3.modeling.utils import reorganize_inputs
+
+    vision = native.Qwen3VLVisionModel.__new__(native.Qwen3VLVisionModel)
+    torch.nn.Module.__init__(vision)
+    vision.config = SimpleNamespace(spatial_merge_size=2)
+    vision.spatial_merge_size = 2
+    vision.num_grid_per_side = 48
+    vision.pos_embed = torch.nn.Embedding(48**2, 8, dtype=torch.bfloat16)
+    vision.rotary_pos_emb = native.Qwen3VLVisionRotaryEmbedding(8)
+    vision.rotary_pos_emb.register_buffer("inv_freq", 10000. ** (-torch.arange(0, 8, 2) / 8))
+    native_interpolate = vision.fast_pos_embed_interpolate
+    native_rotary = vision.rot_pos_emb
+    observed = []
+
+    def interpolate(grid_thw):
+        observed.append(grid_thw)
+        return native_interpolate(grid_thw)
+
+    def rotary(grid_thw):
+        observed.append(grid_thw)
+        return native_rotary(grid_thw)
+
+    vision.fast_pos_embed_interpolate = interpolate
+    vision.rot_pos_emb = rotary
+    enable_host_vision_grid([SimpleNamespace(vision_model=vision)])
+
+    # Shapes observed in the 32K Action58 pack, plus one multi-frame grid.
+    host = torch.tensor([[1, 28, 34], [1, 32, 30], [1, 24, 42], [2, 6, 8]])
+    copied = copy_vision_grid(host, device="cpu")
+    _, grid, _ = reorganize_inputs(torch.zeros(1, 1, dtype=torch.long),
+                                   pixel_values=torch.ones(1), image_grid_thw=copied)
+    assert grid is copied and copied is not host
+    for expected_source in (host, grid):
+        got = vision.fast_pos_embed_interpolate(grid)
+        expected = native_interpolate(grid)
+        assert torch.equal(got, expected)
+        # A nonuniform gradient checks patch order and all four interpolation weights.
+        dy = torch.randn_like(got)
+        assert torch.equal(torch.autograd.grad(got, vision.pos_embed.weight, dy)[0],
+                           torch.autograd.grad(expected, vision.pos_embed.weight, dy)[0])
+        assert torch.equal(vision.rot_pos_emb(grid), native_rotary(grid))
+        assert all(source is expected_source for source in observed)
+        observed.clear()
+        # A modified grid no longer aliases the original geometry.
+        grid[0, 1] += 2

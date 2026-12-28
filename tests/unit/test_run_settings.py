@@ -98,7 +98,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     legacy_params = asdict(full)
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
-    del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["fetch_cache"]
+    del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
     del legacy_params["parallel"]["megatron_fsdp_version"]
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
@@ -316,6 +316,13 @@ def test_qwen35_host_mrope_only_changes_position_transport():
     base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_cacheoff.toml")
     host = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_host_mrope.toml")
     assert host == replace(base, data=replace(base.data, precompute_mrope=True))
+    assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
+
+
+def test_qwen35_host_vision_grid_changes_only_geometry_transport():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_cacheoff.toml")
+    host = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_host_vision_grid.toml")
+    assert host == replace(base, data=replace(base.data, host_vision_grid=True))
     assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
 
 

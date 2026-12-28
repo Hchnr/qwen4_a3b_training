@@ -7,7 +7,7 @@ import torch
 
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
-    packed_gdn_metadata=False,
+    packed_gdn_metadata=False, host_vision_grid=False,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
@@ -35,11 +35,19 @@ def action_vl_forward_step(
         model_kwargs["packed_seq_params"].supervised_output = prepare_supervised_output(
             batch.loss_mask, tp_size=supervised_output_tp, device=device,
         )
+    image_grid = None
+    if batch.image_grid_thw.numel():
+        if host_vision_grid:
+            from .vision_grid import copy_vision_grid
+
+            image_grid = copy_vision_grid(batch.image_grid_thw, device)
+        else:
+            image_grid = batch.image_grid_thw.to(device)
     output = model(
         input_ids=input_ids,
         labels=labels,
         pixel_values=batch.pixel_values.to(device=device, dtype=torch.bfloat16) if batch.pixel_values.numel() else None,
-        image_grid_thw=batch.image_grid_thw.to(device) if batch.image_grid_thw.numel() else None,
+        image_grid_thw=image_grid,
         **model_kwargs,
     )
     if output.shape != labels.shape:

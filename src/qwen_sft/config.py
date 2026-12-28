@@ -26,6 +26,7 @@ class DataSettings:
     max_candidate_skips: int = 0
     tp_batch_broadcast: bool = False
     precompute_mrope: bool = False
+    host_vision_grid: bool = False
     fetch_cache: bool = True
     text_path: str | None = None
     text_sha256: str | None = None
@@ -184,7 +185,7 @@ class RunSettings:
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
         del settings["data"]["tp_batch_broadcast"]
-        del settings["data"]["precompute_mrope"]
+        del settings["data"]["precompute_mrope"], settings["data"]["host_vision_grid"]
         if self.data.fetch_cache:
             del settings["data"]["fetch_cache"]
         if self.parallel.megatron_fsdp_version == 2:
@@ -354,6 +355,13 @@ class RunSettings:
             raise ValueError("tp_batch_broadcast must be a boolean")
         if type(data.precompute_mrope) is not bool:
             raise ValueError("precompute_mrope must be a boolean")
+        if type(data.host_vision_grid) is not bool:
+            raise ValueError("host_vision_grid must be a boolean")
+        if data.host_vision_grid and (
+            not model.is_qwen35 or model.text_only or train.compile_vision or train.fp8 is not None
+            or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
+        ):
+            raise ValueError("host_vision_grid requires Qwen3.5 BF16 with TP=PP=CP=1 and eager vision")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
         if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):

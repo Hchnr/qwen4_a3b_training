@@ -80,6 +80,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             elif replay_positions is not None:
                 transformer.recompute_method = "block"
                 transformer.recompute_num_layers = replay_positions
+        if settings.data.host_vision_grid:
+            from .vision_grid import enable_host_vision_grid
+
+            model.pre_wrap_hooks.append(enable_host_vision_grid)
         if settings.train.cache_mlp_fc2_replay:
             from .fc2_replay import configure_fc2_replay
 
