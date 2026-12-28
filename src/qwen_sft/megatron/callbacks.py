@@ -389,6 +389,22 @@ class ActionTrainCallback(Callback):
         self._router_counts.clear()
         records = loader.commit_update(iteration)
         telemetry_rows = []
+        compile_metrics = {}
+        if os.getenv("QWEN_SFT_COMPILE_STATS") == "1":
+            from torch._dynamo.utils import counters
+
+            # Snapshots are cumulative for this rank. Step differences reveal new
+            # Dynamo graphs during steady training without synchronizing the GPU.
+            compile_metrics["dynamo_counters"] = {
+                "frames_total": counters["frames"]["total"],
+                "frames_ok": counters["frames"]["ok"],
+                "calls_captured": counters["stats"]["calls_captured"],
+                "unique_graphs": counters["stats"]["unique_graphs"],
+                "graph_breaks": sum(counters["graph_break"].values()),
+            }
+            memory = torch.cuda.memory_stats()
+            compile_metrics["cuda_alloc_retries"] = memory.get("num_alloc_retries")
+            compile_metrics["cuda_ooms"] = memory.get("num_ooms")
         with self.trace.open("a") as stream:
             for record, report in zip(records, local_loss, strict=True):
                 metadata = record.to_record()
@@ -397,7 +413,7 @@ class ActionTrainCallback(Callback):
                                 optimizer_step=iteration, grad_norm=grad_norm,
                                 vision_forwards=self.vision_forwards, parameter_probes=observations,
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
-                                cuda_peak_reserved=torch.cuda.max_memory_reserved())
+                                cuda_peak_reserved=torch.cuda.max_memory_reserved(), **compile_metrics)
                 if self.telemetry is not None and self.telemetry.enabled:
                     telemetry_rows.append(metadata)
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
