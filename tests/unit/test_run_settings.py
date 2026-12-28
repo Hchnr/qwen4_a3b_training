@@ -1052,3 +1052,23 @@ def test_segment_alignment_only_changes_opted_in_fixed_budget_snapshot():
             replace(baseline, data=replace(baseline.data, pack_segment_alignment=opt)).validate()
     with pytest.raises(ValueError, match="pack_segment_alignment"):
         replace(aligned, sft=replace(aligned.sft, pack_token_budget=16127)).validate()
+
+
+def test_qwen35_native_cp_pilot_varies_only_context_parallel_size():
+    cp1, cp2 = [load_run_settings(RUN_CONFIGS / f"qwen35_bf16_16128_g32_aligned_cp{cp}.toml")
+                for cp in (1, 2)]
+    assert cp2 == replace(cp1, parallel=replace(cp1.parallel, cp=2))
+    for cfg, dp, ga in ((cp1, 8, 4), (cp2, 4, 8)):
+        assert cfg.ordinary_dp_size(8) == dp and cfg.gradient_accumulation(dp) == ga
+        assert cfg.sft.sequence_length == 16128 and cfg.sft.fixed_length_padding
+        assert cfg.train.precision == "bf16" and cfg.train.fp8 is None and not cfg.train.optimizer_cpu_offload
+        assert cfg.data.pack_segment_alignment == 4 and cfg.train.global_batch_size == 32
+        assert cfg.parallel.torch_fsdp2 and not cfg.model.text_only and cfg.model.trainable == "all"
+        assert not cfg.train.fused_gdn_input and cfg.train.gdn_kernel_backend == "transformer_engine"
+        assert not any((cfg.data.balance_fixed_packs, cfg.train.vision_balance, cfg.data.host_vision_grid,
+                        cfg.train.fla_grouped_value_heads, cfg.train.masked_head_chunk_rows,
+                        cfg.train.gdn_core_recompute_positions, cfg.train.supervised_output))
+    with pytest.raises(ValueError, match="CP2 requires"):
+        replace(cp2, data=replace(cp2.data, pack_segment_alignment=1)).validate()
+    with pytest.raises(ValueError, match="CP2 requires"):
+        replace(cp2, train=replace(cp2.train, gdn_kernel_backend="fla")).validate()

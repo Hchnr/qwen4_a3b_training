@@ -550,10 +550,19 @@ class RunSettings:
             raise ValueError("Unsupported model variant or revision")
         if (
             type(parallel.tp) is not int or parallel.tp not in (1, 2, 4, 8)
-            or (parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1)
+            or (parallel.pp, parallel.etp) != (1, 1) or type(parallel.cp) is not int or parallel.cp not in (1, 2)
             or type(parallel.ep) is not int or parallel.ep < 1
         ):
-            raise ValueError("The VL recipe requires TP in {1, 2, 4, 8}, PP=CP=ETP=1 and positive EP")
+            raise ValueError("The VL recipe requires TP in {1, 2, 4, 8}, PP=ETP=1, CP in {1, 2} and positive EP")
+        if parallel.cp == 2 and not (
+            model.is_qwen35 and not model.text_only and parallel.tp == 1 and parallel.torch_fsdp2
+            and train.precision == "bf16" and train.fp8 is None and not train.optimizer_cpu_offload
+            and data.pack_segment_alignment == 4 and train.gdn_kernel_backend == "transformer_engine"
+            and not (train.fused_gdn_input or train.supervised_output or train.head_ce_chunk_rows
+                     or train.cut_cross_entropy or train.masked_head_chunk_rows)
+        ):
+            raise ValueError("CP2 requires aligned Qwen3.5 BF16 TP1 Torch FSDP2 Action58 packs, a GPU optimizer, "
+                             "unfused native TE GDN and the native per-token head")
         if model.is_dense and (parallel.ep != 1 or model.trainable != "all" or train.router_metrics_interval):
             raise ValueError("Dense Qwen3.5/Qwen3.8 training requires full SFT with EP=1 and no router metrics")
         if parallel.tp > 1 and (not sft.fixed_length_padding or sft.sequence_length % parallel.tp):
