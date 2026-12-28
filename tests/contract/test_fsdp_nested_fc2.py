@@ -116,3 +116,25 @@ def _rank(rank, root):
 @pytest.mark.skipif(not torch.__version__.startswith("2.12.0a0+0291f960b6"), reason="requires pinned FSDP2")
 def test_nested_fc2_direct_gather_matches_native(tmp_path):
     torch.multiprocessing.start_processes(_rank, args=(str(tmp_path),), nprocs=2, start_method="fork")
+
+
+def test_native_te_fc2_selection_accepts_real_meta_module(monkeypatch):
+    from megatron.core.extensions.transformer_engine import TERowParallelLinear
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from qwen_sft.megatron.fsdp_fc2 import select_qwen35_fc2
+
+    cfg = TransformerConfig(num_layers=64, hidden_size=4096, num_attention_heads=16,
+                            ffn_hidden_size=12288, bf16=True, params_dtype=torch.bfloat16,
+                            init_model_with_meta_device=True, perform_initialization=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    fc2 = TERowParallelLinear(12288, 4096, config=cfg, init_method=lambda _: None,
+                               input_is_parallel=True, skip_bias_add=True, bias=False,
+                               is_expert=False, pg_collection=ProcessGroupCollection())
+    layers = nn.ModuleList(nn.Module() for _ in range(64))
+    layers[1].mlp = nn.Module()
+    layers[1].mlp.linear_fc2 = fc2
+    model = SimpleNamespace(language_model=SimpleNamespace(decoder=SimpleNamespace(layers=layers)))
+    assert select_qwen35_fc2(model, (1,)) == ((layers[1], fc2),)
+    assert fc2.bias.numel() == 0 and not fc2.bias.requires_grad
+    assert tuple(dict(fc2.named_parameters())) == ("weight",)
