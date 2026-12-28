@@ -17,7 +17,7 @@ import sys
 
 import numpy as np
 
-from qwen_sft.assets import QWEN35_HF_REVISION, QWEN38_HF_REVISION, model_revision
+from qwen_sft.assets import MODEL_SPECS, model_revision
 from qwen_sft.data.catalogs import load_manifest
 from qwen_sft.data.windows import Drop, WindowReader
 from qwen_sft.sft.action_text import (
@@ -384,14 +384,15 @@ def main():
             row.update(_length_summary(metrics[name], name))
         weighted_summaries.append(row)
     _write_csv(args.out / "length_weighted.csv", weighted_summaries)
+    model_info = MODEL_SPECS.get(model_revision(args.hf))
     protocol = {
         "format": FORMAT,
         "numeric_scale": 1000,
         "vision_token_budget": args.vision_token_budget,
         "real_images": args.real_images,
-        "chat_template": {
-            QWEN38_HF_REVISION: "Qwen3.8 Jinja", QWEN35_HF_REVISION: "Qwen3.5 Jinja",
-        }.get(model_revision(args.hf), "native Qwen4 Python"),
+        "chat_template": (
+            model_info.chat_template if model_info and model_info.chat_template else "native Qwen4 Python"
+        ),
         "python": platform.python_version(),
         "transformers": version("transformers"),
         "torch": version("torch"),

@@ -10,7 +10,6 @@ from pathlib import Path
 QWEN4_HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 QWEN38_HF_REVISION = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
 QWEN35_HF_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
-DENSE_HF_REVISIONS = frozenset({QWEN35_HF_REVISION, QWEN38_HF_REVISION})
 MEGATRON_REVISION = "5c5da125f91bad5503894347972bfd876f38e60d"
 MEGATRON_TREE = "6cf503fb073ec55dc85d2c85de68d776628cb6ed"
 QWEN4_MODEL_HASHES = {
@@ -44,11 +43,48 @@ QWEN35_MODEL_HASHES = {
     "preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
     "video_preprocessor_config.json": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
 }
-PINNED_MODEL_HASHES = {
-    QWEN4_HF_REVISION: QWEN4_MODEL_HASHES,
-    QWEN38_HF_REVISION: QWEN38_MODEL_HASHES,
-    QWEN35_HF_REVISION: QWEN35_MODEL_HASHES,
+@dataclass(frozen=True)
+class ModelSpec:
+    key: str
+    name: str
+    revision: str
+    hashes: dict[str, str]
+    dense: bool
+    inventory: tuple[int, int, int]
+    megatron_layers: int | None = None
+    hidden_size: int | None = None
+    attention_heads: int | None = None
+    query_groups: int | None = None
+    chat_template: str | None = None
+
+
+MODEL_SPECS = {
+    QWEN4_HF_REVISION: ModelSpec(
+        key="qwen4", name="Qwen4-35B-A3B", revision=QWEN4_HF_REVISION,
+        hashes=QWEN4_MODEL_HASHES, dense=False, inventory=(1466, 33, 31),
+    ),
+    QWEN38_HF_REVISION: ModelSpec(
+        key="qwen38", name="Qwen3.8-27B", revision=QWEN38_HF_REVISION,
+        hashes=QWEN38_MODEL_HASHES, dense=True, inventory=(1199, 18, 15),
+        megatron_layers=128, hidden_size=5120, attention_heads=24, query_groups=4,
+        chat_template="Qwen3.8 Jinja",
+    ),
+    QWEN35_HF_REVISION: ModelSpec(
+        key="qwen35", name="Qwen3.5-9B", revision=QWEN35_HF_REVISION,
+        hashes=QWEN35_MODEL_HASHES, dense=True, inventory=(775, 4, 15),
+        megatron_layers=64, hidden_size=4096, attention_heads=16, query_groups=4,
+        chat_template="Qwen3.5 Jinja",
+    ),
 }
+PINNED_MODEL_HASHES = {revision: spec.hashes for revision, spec in MODEL_SPECS.items()}
+DENSE_HF_REVISIONS = frozenset(revision for revision, spec in MODEL_SPECS.items() if spec.dense)
+
+
+def model_spec(revision: str) -> ModelSpec:
+    try:
+        return MODEL_SPECS[revision]
+    except KeyError:
+        raise ValueError("Unexpected model snapshot revision") from None
 
 
 def sha256_file(path: Path) -> str:
@@ -65,9 +101,9 @@ def model_revision(path: Path) -> str:
 def verify_model_assets(path: Path | str, revision: str | None = None) -> dict[str, str]:
     root = Path(path).resolve(strict=True)
     local_revision = model_revision(root)
-    if local_revision not in PINNED_MODEL_HASHES or (revision is not None and local_revision != revision):
+    if local_revision not in MODEL_SPECS or (revision is not None and local_revision != revision):
         raise ValueError("Unexpected model snapshot revision")
-    hashes = PINNED_MODEL_HASHES[local_revision]
+    hashes = MODEL_SPECS[local_revision].hashes
     for name, expected in hashes.items():
         if sha256_file(root / name) != expected:
             raise ValueError(f"Pinned model asset differs: {name}")

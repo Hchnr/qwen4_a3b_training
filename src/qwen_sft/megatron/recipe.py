@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from qwen_sft.assets import verify_model_assets
+from qwen_sft.assets import model_spec, verify_model_assets
 from qwen_sft.config import RunSettings
 
 
@@ -41,14 +41,12 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     if not model.vision_config or model.vocab_size != 248_320 or not transformer.mrope_section:
         raise ValueError("Bridge did not select the pinned multimodal architecture")
     if settings.model.is_dense:
-        name, layers, hidden, heads, groups = (
-            ("Qwen3.5-9B", 64, 4096, 16, 4) if settings.model.is_qwen35
-            else ("Qwen3.8-27B", 128, 5120, 24, 4)
-        )
+        spec = model_spec(settings.model.hf_revision)
         if (builder != "Qwen35VLModelBuilder" or transformer.num_moe_experts is not None
-                or transformer.num_layers != layers or transformer.hidden_size != hidden
-                or (transformer.num_attention_heads, transformer.num_query_groups) != (heads, groups)):
-            raise ValueError(f"Bridge did not select the pinned {name} architecture")
+                or transformer.num_layers != spec.megatron_layers or transformer.hidden_size != spec.hidden_size
+                or (transformer.num_attention_heads, transformer.num_query_groups)
+                != (spec.attention_heads, spec.query_groups)):
+            raise ValueError(f"Bridge did not select the pinned {spec.name} architecture")
         # Bridge counts each HF block as a mixer followed by a feed-forward
         # position. Drop the auxiliary prediction stack for Action58 SFT.
         model.hybrid_layer_pattern = model.hybrid_layer_pattern.partition("/")[0]
