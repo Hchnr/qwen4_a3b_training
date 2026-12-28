@@ -40,6 +40,7 @@ def single_parameter_all_gather(modules):
             raise ValueError("Single-weight all-gather requires exactly one managed parameter")
         selected.add(param_groups[0].fsdp_params[0])
     native_gather, native_copy_out = groups.foreach_all_gather, groups.foreach_all_gather_copy_out
+    direct_copies = 0
 
     def is_selected(params):
         return len(params) == 1 and params[0] in selected
@@ -72,9 +73,11 @@ def single_parameter_all_gather(modules):
 
     @torch.no_grad()
     def copy_out(result, params, group):
+        nonlocal direct_copies
         if not (is_selected(params) and params[0].all_gather_outputs
                 and result.all_gather_output is params[0].all_gather_outputs[0]):
             return native_copy_out(result, params, group)
+        direct_copies += 1
         output = result.all_gather_output
         device_handle = collectives._get_device_handle(output.device.type)
         current = device_handle.current_stream()
@@ -91,3 +94,5 @@ def single_parameter_all_gather(modules):
         groups, "foreach_all_gather_copy_out", copy_out,
     ):
         yield
+    if dist.is_initialized() and dist.get_rank() == 0:
+        print(f"[fsdp-single-gather] direct_copy_outs={direct_copies}", flush=True)

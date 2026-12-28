@@ -102,6 +102,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
             or settings.train.skip_masked_head_backward_unshard or settings.train.torch_fsdp2_copy_engine_all_gather
+            or settings.train.torch_fsdp2_single_weight_all_gather
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
@@ -112,6 +113,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
                 skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
                 copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
+                single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
             ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -305,7 +307,7 @@ def _preserve_native_logits_backward(head, _args, kwargs):
 def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
-    copy_engine_all_gather=False,
+    copy_engine_all_gather=False, single_weight_all_gather=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -324,6 +326,13 @@ def _torch_fsdp2_dense_schedule(
             from .copy_engine import install_copy_engine_all_gather
 
             install_copy_engine_all_gather(model, wrapper.process_group)
+        if single_weight_all_gather:
+            from .fsdp_single_all_gather import single_parameter_all_gather
+
+            language = model.language_model
+            if language.share_embeddings_and_output_weights:
+                raise ValueError("Direct single-weight all-gather requires untied language weights")
+            schedule.enter_context(single_parameter_all_gather((language.embedding, language.output_layer)))
         layers = list(model.language_model.decoder.layers)
         if skip_masked_head_backward_unshard:
             from torch.distributed.fsdp import FSDPModule
@@ -364,7 +373,8 @@ def _torch_fsdp2_dense_schedule(
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
 
-    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_schedule):
+    with ExitStack() as schedule:
+        schedule.enter_context(patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_schedule))
         yield
 
 

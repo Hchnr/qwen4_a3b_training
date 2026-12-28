@@ -196,6 +196,7 @@ class TrainingSettings:
     torch_fsdp2_adam_master_remainders: bool = False
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_copy_engine_all_gather: bool = False
+    torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_forward_prefetch: bool = False
     defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
@@ -212,6 +213,8 @@ class TrainingSettings:
             omit |= {"vision_balance_spill_all_gather"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
+        if not self.torch_fsdp2_single_weight_all_gather:
+            omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.vision_layer_cudagraphs:
             omit |= {"vision_layer_cudagraphs"}
         if not self.fused_language_absolute_rope:
@@ -249,6 +252,8 @@ class RunSettings:
             del settings["train"]["vision_balance_spill_all_gather"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
+        if not self.train.torch_fsdp2_single_weight_all_gather:
+            del settings["train"]["torch_fsdp2_single_weight_all_gather"]
         if self.train.dynamo_recompile_limit is None:
             del settings["train"]["dynamo_recompile_limit"]
         if not self.train.vision_layer_cudagraphs:
@@ -834,6 +839,13 @@ class RunSettings:
             raise ValueError("Torch FSDP2 uses its native optimizer shards")
         reshard_size = train.torch_fsdp2_forward_reshard_size
         copy_engine = train.torch_fsdp2_copy_engine_all_gather
+        single_weight = train.torch_fsdp2_single_weight_all_gather
+        if type(single_weight) is not bool or single_weight and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+            and train.fp8 is None and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1)
+            and reshard_size is None and not copy_engine
+        ):
+            raise ValueError("Direct single-weight all-gather requires Qwen3.5 BF16 FSDP2 TP=PP=CP=1 and native collectives")
         if type(copy_engine) is not bool or (copy_engine and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
             or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
