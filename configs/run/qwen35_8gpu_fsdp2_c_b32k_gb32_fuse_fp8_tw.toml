@@ -1,0 +1,7 @@
+include = ["qwen35_8gpu_fsdp2_c_b32k_gb32.toml"]
+
+[train]
+gdn_norm_fusion = true
+fused_residual_rmsnorm = true
+fp8 = "e4m3"
+fp8_recipe = "tensorwise"

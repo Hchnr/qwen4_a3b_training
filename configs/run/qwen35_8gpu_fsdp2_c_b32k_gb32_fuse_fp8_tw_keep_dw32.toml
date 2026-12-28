@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_fsdp2_c_b32k_gb32_fuse_fp8_tw_keep.toml"]
+
+[data]
+physical_workers = 32
+prefetch_limit = 512

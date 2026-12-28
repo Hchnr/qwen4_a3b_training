@@ -1,0 +1,9 @@
+include = ["qwen35_8gpu_zero3.toml"]
+
+[parallel]
+megatron_fsdp_version = 1
+
+[train]
+optimizer_cpu_offload = false
+compile = true
+activation_recompute = false

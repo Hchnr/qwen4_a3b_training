@@ -1,0 +1,7 @@
+include = ["qwen35_8gpu_torch_fsdp2.toml"]
+
+[train]
+compile = true
+
+[sft]
+pack_token_budget = 32768

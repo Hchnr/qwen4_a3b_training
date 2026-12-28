@@ -1,0 +1,8 @@
+include = ["qwen35_8gpu_tp4_gpuopt.toml"]
+
+[sft]
+pack_token_budget = 16384
+
+[train]
+compile = true
+activation_recompute = false

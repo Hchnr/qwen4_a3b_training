@@ -1,0 +1,5 @@
+include = ["qwen35_8gpu_torch_fsdp2.toml"]
+
+[train]
+compile = true
+global_batch_size = 16

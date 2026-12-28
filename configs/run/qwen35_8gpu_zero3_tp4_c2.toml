@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_zero3_tp4.toml"]
+
+[train]
+compile = true

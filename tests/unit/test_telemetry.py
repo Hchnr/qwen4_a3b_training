@@ -10,6 +10,8 @@ from qwen_sft.telemetry import (
     SwanLabSession,
     TrainingTelemetry,
     dense_coefficients,
+    dense_flop_breakdown,
+    dense_geometry,
     dense_useful_flops,
     step_metrics,
     telemetry_enabled,
@@ -117,7 +119,8 @@ def test_dense_coefficients_and_flops_match_reference_formula():
     assert coefficients["vision_quadratic"] == 12 * 2 * 8
     assert coefficients["merge_unit"] == 4
 
-    rows = [{"sequence_length": 10, "samples": [{"sequence_length": 10, "grid": [[1, 2, 2]]}]}]
+    rows = [{"sequence_length": 10, "supervised_tokens": 4,
+             "samples": [{"sequence_length": 10, "grid": [[1, 2, 2]]}]}]
     expected = (
         coefficients["linear_per_token"] * 10
         + coefficients["causal_per_pair"] * 55
@@ -126,6 +129,12 @@ def test_dense_coefficients_and_flops_match_reference_formula():
         + coefficients["vision_quadratic"] * 16
     )
     assert dense_useful_flops(coefficients, rows) == expected
+    geometry = dense_geometry(rows, merge_unit=coefficients["merge_unit"])
+    assert geometry["tokens"] == 10 and geometry["causal_pairs"] == 55
+    assert geometry["vision_patch_count"] == 4 and geometry["vision_merge_tokens"] == 1
+    breakdown = dense_flop_breakdown(coefficients, geometry)
+    assert sum(breakdown.values()) == expected
+    assert set(breakdown) == {"dense_mlp", "gdn", "language_attention", "lm_head", "vision"}
 
 
 def test_megatron_phase_timing_records_train_step_phases(monkeypatch):
@@ -165,17 +174,40 @@ def test_megatron_phase_timing_records_train_step_phases(monkeypatch):
 
 
 def test_step_metrics_computes_throughput_and_mfu():
+    geometry = {
+        "tokens": 1600, "nonpadding_tokens": 1600, "padding_tokens": 400, "physical_tokens": 2000,
+        "supervised_tokens": 800, "samples": 16, "images": 4, "questions": 16,
+        "sequence_length_sum": 1600, "sequence_length_count": 16, "causal_pairs": 8000,
+        "vision_patch_count": 64, "vision_merge_tokens": 16, "vision_square_sum": 128,
+    }
+    breakdown = {"dense_mlp": 100.0, "gdn": 50.0, "language_attention": 25.0, "lm_head": 25.0, "vision": 10.0}
     metrics = step_metrics(
         loss=1.5, grad_norm=0.25, learning_rate=1e-5, elapsed_seconds=2.0,
         physical_tokens=2000, nonpadding_tokens=1600, supervised_tokens=800,
         useful_flops=989.4e12 * 8 * 2, world_size=8, peak_bf16_tflops=989.4,
         memory_allocated=60, memory_reserved=64, questions=16, consumed_samples=64,
+        geometry=geometry, flop_breakdown=breakdown,
+        mfu_coefficients={"linear_per_token": 123.0, "merge_unit": 4},
+        megatron_tflops_per_gpu=100.0,
+        memory_current_allocated=50, memory_current_reserved=56, memory_free=8, memory_total=80,
     )
     assert metrics["physical_tokens_per_second"] == 1000
     assert metrics["nonpadding_tokens_per_second"] == 800
     assert metrics["supervised_tokens_per_second"] == 400
     assert metrics["questions_per_second"] == 8
     assert metrics["mfu_percent"] == pytest.approx(100.0)
+    assert metrics["mfu/useful_percent"] == pytest.approx(100.0)
+    assert metrics["mfu/model_percent"] == pytest.approx(100 * 100.0 / 989.4)
+    assert metrics["train/loss"] == 1.5 and metrics["throughput/nonpadding_tokens_per_second"] == 800
+    assert metrics["tokens/padding"] == 400 and metrics["tokens/padding_fraction"] == 0.2
+    assert metrics["geometry/sequence_length_mean"] == 100
+    assert metrics["geometry/samples"] == 16 and metrics["throughput/samples_per_second"] == 8
+    assert metrics["flops/dense_mlp"] == 100.0
+    assert metrics["flops/useful_share_percent/dense_mlp"] == pytest.approx(100 * 100 / 210)
+    assert metrics["mfu/coefficient/linear_per_token"] == 123.0
+    assert metrics["mfu/peak_bf16_tflops_per_gpu"] == 989.4 and metrics["mfu/world_size"] == 8
+    assert metrics["memory/allocated_gib"] == 50 and metrics["memory/peak_allocated_gib"] == 60
+    assert metrics["memory/cache_gib"] == 6 and metrics["memory/used_ratio"] == 0.9
     assert metrics["consumed_samples"] == 64
 
 
@@ -242,9 +274,13 @@ def test_training_telemetry_writes_local_jsonl_and_swanlab(tmp_path, monkeypatch
     rows = [json.loads(line) for line in (tmp_path / "telemetry" / "steps.jsonl").read_text().splitlines()]
     assert len(rows) == 1 and rows[0]["iteration"] == 1
     assert rows[0]["mfu_percent"] == pytest.approx(100.0)
+    assert rows[0]["mfu/useful_percent"] == pytest.approx(100.0)
     assert rows[0]["physical_tokens_per_second"] == 50
     assert rows[0]["phase_forward_backward_seconds"] >= 0
+    assert rows[0]["phase/forward_backward_seconds"] >= 0
     assert "phase_forward_backward_fraction" in rows[0]
+    assert "phase/forward_backward_fraction" in rows[0]
+    assert rows[0]["phase/forward_backward_calls"] == 1
     logs = [call for call in fake.calls if call[0] == "log"]
     assert len(logs) == 1 and logs[0][2] == 1 and logs[0][1]["loss"] == 1.25
     assert any(call[0] == "finish" for call in fake.calls)
