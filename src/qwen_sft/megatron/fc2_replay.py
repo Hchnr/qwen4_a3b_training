@@ -45,12 +45,24 @@ def _fc2_forward(module, native, x):
 
 def configure_fc2_replay(models):
     model, = models
-    projections = [
-        module for name, module in model.language_model.decoder.named_modules() if name.endswith(".mlp.linear_fc2")
-    ]
-    if len(projections) != 32 or any(p.bias is not None or p.weight.shape != (4096, 12288) for p in projections):
-        raise ValueError("FC2 replay requires the Qwen3.5-9B decoder with 32 bias-free TP1 down projections")
-    for module in projections:
+    projections = {
+        name: module for name, module in model.language_model.decoder.named_modules() if name.endswith(".mlp.linear_fc2")
+    }
+    if len(projections) != 32:
+        raise ValueError(f"FC2 replay expected 32 Qwen3.5-9B down projections, found {len(projections)}")
+    for name, module in projections.items():
+        if module.weight.shape != (4096, 12288):
+            raise ValueError(f"FC2 replay expected a TP1 (4096, 12288) weight at {name}, got {module.weight.shape}")
+        # TE sets an ordinary empty tensor on bias=False. A vector bias, even
+        # if frozen, changes the projection and is outside the replay contract.
+        bias = module.bias
+        te_placeholder = (
+            getattr(module, "use_bias", None) is False and type(bias) is torch.Tensor
+            and bias.numel() == 0 and not bias.requires_grad
+        )
+        if bias is not None and not te_placeholder:
+            raise ValueError(f"FC2 replay requires a bias-free down projection at {name}")
+    for module in projections.values():
         module.forward = partial(_fc2_forward, module, module.forward)
     return models
 
