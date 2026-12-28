@@ -38,7 +38,7 @@ def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_si
     return models
 
 
-def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, retain_positions=()):
+def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, retain_positions=(), recompute_swiglu=False):
     """Partition only the native replay loop, never the registered FSDP modules."""
     model, = models
     decoder = model.language_model.decoder
@@ -74,6 +74,10 @@ def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, reta
             tail_config.recompute_num_layers = 1
             spans = [(decoder.config, layers[:prefix])]
             spans.extend((tail_config, layers[i:i+2]) for i in range(prefix, len(layers), 2))
+        if recompute_swiglu:
+            from .swiglu_recompute import configure_retained_swiglu
+
+            configure_retained_swiglu(layers[i] for i in (retain_positions or positions[-retain_mlps:]))
     else:
         tail_config.recompute_num_layers = 0
         spans = [(decoder.config, layers[:prefix]), (tail_config, layers[prefix:])]
