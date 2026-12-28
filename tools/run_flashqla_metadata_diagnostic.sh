@@ -54,7 +54,11 @@ for ((i=0;i<8;i++)); do
   "$py" -u -m qwen_sft.train --config "$cfg" --init "$b/init-recovered" --out "$local_run/run" --no-checkpoint >"$local_run/rank-$i.log" 2>&1 &
  pids+=("$!")
 done
-for pid in "${pids[@]}"; do wait "$pid"; done
+remaining=8
+while (( remaining > 0 )); do
+    wait -n
+    remaining=$((remaining - 1))
+done
 pids=()
 "$py" tools/analyze_flashqla_metadata_probe.py "$local_run/probe" >"$local_run/summary.json"
 printf 'end_utc=%s\n' "$(date -uIs)"
