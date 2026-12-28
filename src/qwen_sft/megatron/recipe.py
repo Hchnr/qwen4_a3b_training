@@ -72,6 +72,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
                     retain_positions=settings.train.decoder_retain_mlp_positions,
                     retain_mixers=settings.train.decoder_retain_mixer_positions,
                     recompute_swiglu=settings.train.recompute_retained_swiglu,
+                    recompute_ffn_norm=settings.train.recompute_retained_ffn_norm,
                 ))
             elif settings.train.decoder_recompute_gdn_only:
                 transformer.recompute_granularity = "selective"
