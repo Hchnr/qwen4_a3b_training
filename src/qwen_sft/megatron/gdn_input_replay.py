@@ -47,7 +47,9 @@ def _gemm(native, *args, **kwargs):
     if len(args) != 2:
         raise RuntimeError("Unexpected TE input GEMM argument list")
     weight, x = args
-    if (call.seen_gemm or weight.ndim != 2 or x.ndim != 2 or x.shape[1] != weight.shape[1]
+    # TE's LayerNormLinear is allowed to preserve the singleton batch axis.
+    if (call.seen_gemm or weight.ndim != 2 or x.ndim not in (2, 3)
+            or (x.ndim == 3 and x.shape[1] != 1) or x.shape[-1] != weight.shape[1]
             or weight.dtype != torch.bfloat16 or x.dtype != torch.bfloat16
             or kwargs.get("out_dtype") != torch.bfloat16 or kwargs.get("layout", "TN") != "TN"
             or any(kwargs.get(k) is not None for k in ("bias", "out", "quantization_params", "ub", "ub_type", "extra_output"))
@@ -60,11 +62,11 @@ def _gemm(native, *args, **kwargs):
         saved = call.values[call.module]
         if saved is None:  # A second backward through a retained graph can replay normally.
             return native(weight, x, **kwargs)
-        output, version = saved
+        output, version, input_shape, weight_shape = saved
         if output._version != version:
             raise RuntimeError("Cached GDN input projection was modified in place")
         call.values[call.module] = None
-        if output.shape != (x.shape[0], weight.shape[0]) or output.device != x.device:
+        if x.shape != input_shape or weight.shape != weight_shape or output.device != x.device:
             raise RuntimeError("GDN checkpoint GEMM geometry changed")
         return output, None, None, None
     if call.module in call.values:
@@ -74,7 +76,7 @@ def _gemm(native, *args, **kwargs):
     if output.dtype != torch.bfloat16 or any(t is not None and t.numel() for t in (bias_grad, gelu_input, extra)):
         raise RuntimeError("Unexpected GDN checkpoint GEMM outputs")
     saved = output.detach()
-    call.values[call.module] = (saved, saved._version)
+    call.values[call.module] = (saved, saved._version, x.shape, weight.shape)
     return result
 
 

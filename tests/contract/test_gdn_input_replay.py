@@ -32,7 +32,8 @@ def run_two_packs(module, inputs, *, scoped):
     return [*(o.detach().clone() for o in outputs), *grads]
 
 
-def test_replay_cache_lifetime_and_gradient_on_cpu():
+@pytest.mark.parametrize("packed_axis", [False, True])
+def test_replay_cache_lifetime_and_gradient_on_cpu(packed_axis):
     # The test Function parallels TE's no-grad forward and native dgrad/wgrad.
     calls = []
     def native(w, x, **kwargs):
@@ -47,7 +48,7 @@ def test_replay_cache_lifetime_and_gradient_on_cpu():
         @staticmethod
         def backward(ctx, dy):
             x, w = ctx.saved_tensors
-            return dy @ w, dy.T @ x
+            return dy @ w, dy.reshape(-1, dy.shape[-1]).T @ x.reshape(-1, x.shape[-1])
 
     class Layer(torch.nn.Module):
         def __init__(self):
@@ -59,7 +60,8 @@ def test_replay_cache_lifetime_and_gradient_on_cpu():
 
     torch.manual_seed(27)
     layer = Layer()
-    inputs = [torch.randn(n, 16, dtype=torch.bfloat16).requires_grad_() for n in (17, 23)]
+    shape = (1, 16) if packed_axis else (16,)
+    inputs = [torch.randn(n, *shape, dtype=torch.bfloat16).requires_grad_() for n in (17, 23)]
     ref = run_two_packs(layer, inputs, scoped=False)
     assert len(calls) == 4
     calls.clear()
