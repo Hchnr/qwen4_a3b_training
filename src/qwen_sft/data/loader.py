@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -95,6 +97,33 @@ class _Slot:
     @property
     def stream(self) -> tuple[int, int]:
         return self.source, self.worker
+
+
+@dataclass
+class _LoaderStats:
+    """Consumer wall times per update. Result timing covers only futures unfinished on arrival."""
+    future_ready: int = 0
+    future_not_ready: int = 0
+    future_wait_seconds: float = 0.0
+    collate_calls: int = 0
+    collate_seconds: float = 0.0
+
+    def result(self, future):
+        if future.done():
+            self.future_ready += 1
+            return future.result()
+        self.future_not_ready += 1
+        start = perf_counter()
+        result = future.result()
+        self.future_wait_seconds += perf_counter() - start
+        return result
+
+    def collate(self, fn, samples):
+        start = perf_counter()
+        result = fn(samples)
+        self.collate_seconds += perf_counter() - start
+        self.collate_calls += 1
+        return result
 
 
 def _json_copy(value):
@@ -215,6 +244,7 @@ class TransactionalLoader:
         self._skip_watermark = 0
         self._pending: list[Delivered] = []
         self._slots: deque[_Slot] = deque()
+        self._stats = _LoaderStats() if os.getenv("QWEN_SFT_LOADER_STATS") == "1" else None
         self._pool: ThreadPoolExecutor | None = None
         self._started = False
         self._exhausted = False
@@ -307,8 +337,10 @@ class TransactionalLoader:
             try:
                 if slot.future is None:
                     slot.prepared = self._resolve(slot, self._delivered_cursors[slot.stream])
-                else:
+                elif self._stats is None:
                     slot.prepared = slot.future.result()
+                else:
+                    slot.prepared = self._stats.result(slot.future)
             except BaseException:
                 self.abort()
                 raise
@@ -368,7 +400,10 @@ class TransactionalLoader:
                     result, sample = self._take_sample()
                     fetched.append(result)
                     samples.append(sample)
-            batch, trace = self.collate(tuple(fetched))
+            if self._stats is None:
+                batch, trace = self.collate(tuple(fetched))
+            else:
+                batch, trace = self._stats.collate(self.collate, tuple(fetched))
             trace = _json_copy(dict(trace))
         except StopIteration as exc:
             self.abort()
@@ -403,6 +438,12 @@ class TransactionalLoader:
         expected = list(range(start, start + self.grad_accumulation))
         if [record.global_id for record in self._pending] != expected:
             raise RuntimeError(f"optimizer update requires exactly {self.grad_accumulation} consecutive delivered slots")
+        if self._stats is not None:
+            # Peeked lookahead belongs to the update that actually paid for it.
+            # Attach once to the final pack, outside its per-sample trace.
+            last = self._pending[-1]
+            self._pending[-1] = replace(last, trace={**last.trace, "loader_stats": asdict(self._stats)})
+            self._stats = _LoaderStats()
         committed = tuple(self._pending)
         for microbatch in committed:
             for record in microbatch.samples or (microbatch,):
@@ -512,6 +553,7 @@ class TransactionalLoader:
 
     def _shutdown(self, *, wait: bool) -> None:
         self._closed = True
+        self._stats = None
         if self._pool is not None:
             self._pool.shutdown(wait=wait, cancel_futures=True)
         self._slots.clear()

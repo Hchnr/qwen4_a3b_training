@@ -352,3 +352,60 @@ def test_fixed_lookahead_prepares_multiple_slots_of_the_same_stream():
         assert len({record["index"] for record in records}) == 1
     finally:
         instance.close()
+
+
+def test_consumer_stats_ready_and_not_ready_futures():
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from threading import Event
+    from qwen_sft.data.loader import _LoaderStats
+
+    observed = Event()
+
+    class ObservedFuture(Future):
+        def done(self):
+            readiness = super().done()
+            observed.set()
+            return readiness
+
+    stats = _LoaderStats()
+    ready = Future()
+    ready.set_result("immediate")
+    assert stats.result(ready) == "immediate" and stats.future_wait_seconds == 0
+    pending = ObservedFuture()
+    with ThreadPoolExecutor(1) as consumer:
+        waiting = consumer.submit(stats.result, pending)
+        try:
+            assert observed.wait(5)
+        finally:
+            pending.set_result("released")
+        assert waiting.result() == "released"
+    assert (stats.future_ready, stats.future_not_ready) == (1, 1) and stats.future_wait_seconds > 0
+
+
+@pytest.mark.parametrize("setting", ["0", "1"])
+def test_loader_stats_only_on_final_pack_and_reset(monkeypatch, setting):
+    from qwen_sft.data import loader as module
+
+    monkeypatch.setenv("QWEN_SFT_LOADER_STATS", setting)
+    if setting == "0":
+        monkeypatch.setattr(module, "perf_counter", lambda: pytest.fail("unexpected timing with disabled stats"))
+    source = loader(
+        grad_accumulation=2, samples_per_microbatch=2, physical_workers=2, prefetch_limit=4,
+        fetch=lambda c: Fetched(c.index, str(c.index), 0, {}),
+        collate=lambda samples: (tuple(s.batch for s in samples), {}),
+    )
+    for step in (1, 2):
+        next(source)
+        next(source)
+        first, last = (rec.to_record() for rec in source.commit_update(step))
+        assert "loader_stats" not in first
+        if setting == "0":
+            assert "loader_stats" not in last
+        else:
+            counts = last["loader_stats"]
+            assert counts["future_ready"] + counts["future_not_ready"] == 4
+            assert counts["collate_calls"] == 2 and counts["collate_seconds"] > 0
+            assert all("loader_stats" not in sample for sample in last["samples"])
+    next(source)
+    source.abort()
+    assert source._stats is None
