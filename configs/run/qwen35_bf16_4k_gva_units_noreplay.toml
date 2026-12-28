@@ -1,0 +1,7 @@
+include = ["qwen35_bf16_32k_gva_units_noreplay.toml"]
+
+[sft]
+pack_token_budget = 4096
+
+[train]
+global_batch_size = 128
