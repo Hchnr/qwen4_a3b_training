@@ -34,7 +34,8 @@ def test_gdn_output(center):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_prepare_keeps_gate_view_and_matches_native():
+@pytest.mark.parametrize("fused_layout", [False, True])
+def test_prepare_keeps_gate_view_and_matches_native(fused_layout):
     from types import SimpleNamespace
 
     pytest.importorskip("megatron.core.ssm.gated_delta_net.common")
@@ -59,7 +60,7 @@ def test_prepare_keeps_gate_view_and_matches_native():
     gate = x[..., 8192:12288].view(1, 31, 32, 128)
     args = (
         model,
-        x[..., :8192].contiguous(),
+        x[..., :8192].contiguous().requires_grad_(),
         gate,
         x[..., -32:],
         x[..., -64:-32],
@@ -68,6 +69,14 @@ def test_prepare_keeps_gate_view_and_matches_native():
     )
     native = Qwen4ExpGatedDeltaNet._prepare_input_for_gated_delta_rule
     expected = native(*args, cp_size_headwise=1)
-    actual = _strided_prepare(native)(*args, cp_size_headwise=1)
+    actual = _strided_prepare(native, fused_layout=fused_layout)(
+        *args, cp_size_headwise=1
+    )
     assert actual["gate"] is gate and not gate.is_contiguous()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    ref = tuple(expected[k] for k in ("q", "k", "v"))
+    out = tuple(actual[k] for k in ("q", "k", "v"))
+    grads = tuple(torch.randn_like(t) for t in ref)
+    (dx,) = torch.autograd.grad(out, args[1], grads)
+    (expected_dx,) = torch.autograd.grad(ref, args[1], grads)
+    torch.testing.assert_close(dx, expected_dx, rtol=0, atol=0)

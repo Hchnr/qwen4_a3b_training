@@ -1,0 +1,4 @@
+include = ["qwen4_16gpu_tulu_12k_stride.toml"]
+
+[train]
+fused_gdn_layout = true
