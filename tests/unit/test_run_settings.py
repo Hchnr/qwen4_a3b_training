@@ -75,6 +75,19 @@ def test_qwen4_grouped_accumulation_only_changes_global_batch_size(ga):
     assert larger.fingerprint == replace(base, train=replace(base.train, global_batch_size=16 * ga)).fingerprint
 
 
+@pytest.mark.parametrize("name,ga", [
+    ("qwen35_bf16_8192_g64_swiglu_grid_mixers", 8),
+    ("qwen35_bf16_16128_g32_balance_grid_resident", 4),
+])
+def test_qwen35_resident_head_only_changes_output_layer_accumulation(name, ga):
+    base = load_run_settings(RUN_CONFIGS / f"{name}.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{name}_head.toml")
+    assert candidate == replace(base, train=replace(base.train, torch_fsdp2_accumulate_output_layer=True))
+    assert candidate.gradient_accumulation(8) == ga and base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Output layer accumulation"):
+        replace(base, train=replace(base.train, torch_fsdp2_accumulate_output_layer=1)).validate()
+
+
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
     local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
@@ -116,7 +129,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
-    del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"]
+    del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"], legacy_params["train"]["torch_fsdp2_accumulate_output_layer"]
     del legacy_params["train"]["torch_fsdp2_vision_stack"]
     del legacy_params["train"]["torch_fsdp2_accumulate_vision_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
