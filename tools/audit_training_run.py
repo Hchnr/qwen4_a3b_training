@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from qwen_sft.config import SFTSettings
+from qwen_sft.data.reference_packs import validate_pack_coordinates
 from qwen_sft.data.schedule import SourceSchedule
 from qwen_sft.sft.pack_geometry import validate_packed_segments
 
@@ -85,7 +86,7 @@ def _validate_sample(record, rank, slot, source, text_only=False):
 
 
 def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft, text_only=False, *,
-                    segment_alignment=1):
+                    segment_alignment=1, sample_rank=None):
     _validate_sample(record, rank, slot, sources[0], text_only)
     iteration = slot // ga + 1
     for field, expected in (("iteration", iteration), ("optimizer_step", iteration), ("vision_forwards", 0 if text_only else ga)):
@@ -112,7 +113,7 @@ def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft
         if not isinstance(samples, list) or len(samples) != len(sources) or record["num_questions"] != len(sources):
             raise ValueError("sample count differs from the configured packing")
         for sample_slot, (sample, source) in enumerate(zip(samples, sources, strict=True), start=first_sample):
-            _validate_sample(sample, rank, sample_slot, source, text_only)
+            _validate_sample(sample, rank if sample_rank is None else sample_rank, sample_slot, source, text_only)
         for field in ("sequence_length", "supervised_tokens", "vision_tokens", "action_rows", "action_scalars",
                       "state_dims"):
             if record[field] != sum(sample[field] for sample in samples):
@@ -134,7 +135,7 @@ def _validate_batch(record, rank, slot, first_sample, sources, ga, coverage, sft
     return (samples if samples is not None else [record]), occupied
 
 
-def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=False, *, segment_alignment=1):
+def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=False, *, segment_alignment=1, reference_dp=None):
     traces = {}
     for path in sorted((run / "trace").glob("dp_rank_*.jsonl")):
         match = _TRACE.fullmatch(path.name)
@@ -149,8 +150,8 @@ def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=
     per_rank = []
     for rank, path in sorted(traces.items()):
         records = []
-        first_sample = 0
-        previous_occupied = None
+        next_samples = Counter()
+        last_occupied = {}
         with path.open(encoding="utf-8") as stream:
             for slot, line in enumerate(stream):
                 if slot >= batches:
@@ -162,19 +163,22 @@ def _read_batches(run, schedule, batches, dp_size, ga, coverage, sft, text_only=
                         count = _int(record["num_questions"], "num_questions", 1)
                         if count > sft.sequence_length:
                             raise ValueError("sample count exceeds the token budget")
+                    sample_rank, _ = validate_pack_coordinates(record, rank, slot, dp_size, reference_dp)
+                    first_sample = next_samples[sample_rank]
                     sources = [schedule.source_at(position) for position in range(first_sample, first_sample + count)]
                     samples, occupied = _validate_batch(record, rank, slot, first_sample, sources, ga, coverage,
-                                                        sft, text_only, segment_alignment=segment_alignment)
+                                                        sft, text_only, segment_alignment=segment_alignment, sample_rank=sample_rank)
+                    previous_occupied = last_occupied.get(sample_rank)
                     if samples_per_pack is None and previous_occupied is not None:
                         if previous_occupied + record["segment_lengths"][0] <= sft.sequence_length:
                             raise ValueError("first sample of this batch fits in the preceding token budget")
-                    previous_occupied = occupied
+                    last_occupied[sample_rank] = occupied
                     for sample_slot, sample in enumerate(samples, start=first_sample):
                         key = sample["key"]
                         if key in window_keys[sample_slot]:
                             raise ValueError("duplicate window key across ranks in the same slot")
                         window_keys[sample_slot].add(key)
-                    first_sample += len(samples)
+                    next_samples[sample_rank] += len(samples)
                 except (KeyError, ValueError) as exc:
                     raise ValueError(f"{path}:{slot + 1}: {exc}") from exc
                 records.append(record)
@@ -244,10 +248,22 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     if mode == "coverage" and (ga != 1 or steps != len(schedule.ratios) or samples_per_pack != 1):
         raise ValueError("coverage requires one optimizer update per source with GA=1")
     alignment = _int(data.get("pack_segment_alignment", 1), "pack_segment_alignment", 1)
+    reference_dp = data.get("fixed_pack_reference_dp")
+    if reference_dp is not None and (
+        _int(reference_dp, "fixed_pack_reference_dp", 1) != 8 or mode != "fixed" or alignment != 4 or
+        samples_per_pack is not None or dp_size * ga % reference_dp
+    ):
+        raise ValueError("invalid fixed pack reference topology or packing settings")
     per_rank = _read_batches(run, schedule, steps * ga, dp_size, ga, mode == "coverage", sft, text_only,
-                             segment_alignment=alignment)
+                             segment_alignment=alignment, reference_dp=reference_dp)
     slots_per_rank = [sum(row.get("num_questions", 1) for row in rows) for rows in per_rank]
-    sources = [schedule.source_at(slot) for slot in range(max(slots_per_rank))]
+    reference_counts = Counter()
+    if reference_dp:
+        for rows in per_rank:
+            for row in rows:
+                reference_counts[row["reference_dp_rank"]] += row["num_questions"]
+    source_slots = max(reference_counts.values()) if reference_dp else max(slots_per_rank)
+    sources = [schedule.source_at(slot) for slot in range(source_slots)]
     records = [record for rank_records in per_rank for record in rank_records]
     if len({"local_loss_sum" in record for record in records}) != 1:
         raise ValueError("rank-local CE fields are present for only part of the run")
@@ -289,6 +305,8 @@ def audit_training_run(run: Path, *, manifest: Path | None = None):
     if text_only:
         del report["manifest_toml_sha256"], report["ordered_pairs_sha256"]
         report["text_sha256"] = data["text_sha256"]
+    if reference_dp:
+        report["sample_slots_per_reference_rank"] = [reference_counts[i] for i in range(reference_dp)]
     if samples_per_pack is None:
         report["pack_token_budget"] = sft.sequence_length
         report["sample_slots_per_rank"] = slots_per_rank

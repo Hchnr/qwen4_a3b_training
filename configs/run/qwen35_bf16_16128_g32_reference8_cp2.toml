@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_reference8_cp1.toml"]
+
+[parallel]
+cp = 2

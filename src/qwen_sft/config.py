@@ -33,6 +33,7 @@ class DataSettings:
     fetch_cache: bool = True
     balance_fixed_packs: bool = False
     pack_segment_alignment: int = 1
+    fixed_pack_reference_dp: int | None = None
     text_path: str | None = None
     text_sha256: str | None = None
 
@@ -231,6 +232,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if self.data.fixed_pack_reference_dp is None:
+            del settings["data"]["fixed_pack_reference_dp"]
         if self.data.pack_segment_alignment == 1:
             del settings["data"]["pack_segment_alignment"]
         if not self.train.vision_balance_spill_all_gather:
@@ -533,6 +536,13 @@ class RunSettings:
             and sft.pack_token_budget % alignment == 0 and sft.max_sequence_length % alignment == 0
         ):
             raise ValueError("pack_segment_alignment=4 requires Qwen3.5 Action58 with aligned pack and segment limits")
+        if data.fixed_pack_reference_dp is not None and not (
+            type(data.fixed_pack_reference_dp) is int and data.fixed_pack_reference_dp == 8
+            and model.is_qwen35 and not model.text_only and data.mode == "fixed" and data.fetch_cache
+            and data.pack_segment_alignment == 4 and not data.balance_fixed_packs and not data.tp_batch_broadcast
+            and parallel.tp == 1 and train.global_batch_size == 32 and train.micro_batch_size == 1
+        ):
+            raise ValueError("fixed_pack_reference_dp=8 requires aligned fixed cached Action58 packs, TP1 and GBS32")
         if data.mode == "coverage" and sft.packing:
             raise ValueError("Coverage requires an unpacked sample per source and optimizer update")
         if model.text_only:

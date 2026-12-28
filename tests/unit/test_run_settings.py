@@ -170,6 +170,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["balance_fixed_packs"], legacy_params["data"]["pack_segment_alignment"]
+    del legacy_params["data"]["fixed_pack_reference_dp"]
     del legacy_params["data"]["host_vision_frame_offsets"]
     del legacy_params["data"]["fixed_device_inputs"], legacy_params["data"]["fixed_device_input_slots"]
     del legacy_params["data"]["tp_batch_broadcast"]
@@ -1072,3 +1073,17 @@ def test_qwen35_native_cp_pilot_varies_only_context_parallel_size():
         replace(cp2, data=replace(cp2.data, pack_segment_alignment=1)).validate()
     with pytest.raises(ValueError, match="CP2 requires"):
         replace(cp2, train=replace(cp2.train, gdn_kernel_backend="fla")).validate()
+
+
+def test_fixed_reference_pack_input_is_opt_in_and_identical_in_cp_pilots():
+    ordinary = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp1.toml")
+    ref1, ref2 = [load_run_settings(RUN_CONFIGS / f"qwen35_bf16_16128_g32_reference8_cp{cp}.toml")
+                  for cp in (1, 2)]
+    assert "fixed_pack_reference_dp" not in ordinary.snapshot_dict()["data"]
+    assert ref1 == replace(ordinary, data=replace(ordinary.data, fixed_pack_reference_dp=8))
+    assert ref2 == replace(ref1, parallel=replace(ref1.parallel, cp=2))
+    assert ref1.fingerprint != ordinary.fingerprint
+    with pytest.raises(ValueError, match="fixed_pack_reference_dp"):
+        replace(ref1, data=replace(ref1.data, balance_fixed_packs=True)).validate()
+    with pytest.raises(ValueError, match="fixed_pack_reference_dp"):
+        replace(ref1, data=replace(ref1.data, mode="weighted", fixed_sources=())).validate()

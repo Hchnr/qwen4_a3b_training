@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
+from qwen_sft.data.reference_packs import validate_pack_coordinates
 from qwen_sft.sft.pack_geometry import validate_packed_segments
 
 
@@ -166,7 +167,7 @@ def _read_steps(log, plan_steps, batch, warmup):
 
 
 def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None,
-                tp_rank=0, cp_rank=0, text_only=False, segment_alignment=1):
+                tp_rank=0, cp_rank=0, text_only=False, segment_alignment=1, reference_dp=None):
     directory = run / "trace"
     if tp_rank:
         directory /= f"tp_rank_{tp_rank:05d}"
@@ -183,7 +184,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
 
     rows = {}
     for rank, path in sorted(rank_paths.items()):
-        first_sample = 0
+        next_samples = Counter()
         with path.open(encoding="utf-8") as stream:
             for slot, line in enumerate(stream):
                 sample = json.loads(line)
@@ -212,10 +213,12 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                     raise ValueError(f"inconsistent packed sample or padding counts at {path}:{slot + 1}")
                 if pack_token_budget is not None and physical != pack_token_budget:
                     raise ValueError(f"packed batch differs from the token budget at {path}:{slot + 1}")
+                sample_rank, _ = validate_pack_coordinates(sample, rank, slot, dp, reference_dp)
                 if samples_per_microbatch != 1:
+                    first_sample = next_samples[sample_rank]
                     samples = sample.get("samples")
                     if not isinstance(samples, list) or len(samples) != questions or any(
-                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (rank, first_sample + index)
+                        not isinstance(row, dict) or (row.get("rank"), row.get("global_id")) != (sample_rank, first_sample + index)
                         for index, row in enumerate(samples)
                     ):
                         raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
@@ -229,7 +232,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                         raise ValueError(f"inconsistent packed labels at {path}:{slot + 1}")
                 elif sample.get("samples") is not None:
                     raise ValueError(f"unexpected packed samples at {path}:{slot + 1}")
-                first_sample += questions
+                next_samples[sample_rank] += questions
                 allocated = _integer(sample["cuda_peak_allocated"], "cuda_peak_allocated", 1)
                 reserved = _integer(sample["cuda_peak_reserved"], "cuda_peak_reserved", 1)
                 if allocated > reserved:
@@ -316,7 +319,15 @@ def _run_result(run, native_log, warmup, wall_seconds, gpu_csv):
         raise ValueError("need a finished training log or a complete checkpoint for the final measured step")
     if warmup >= len(steps):
         raise ValueError(f"require at least one measured step after {warmup} warmup steps")
+    reference_dp = settings["data"].get("fixed_pack_reference_dp")
+    if reference_dp is not None and (
+        _integer(reference_dp, "fixed_pack_reference_dp", 1) != 8 or batch % reference_dp
+        or settings["data"].get("mode") != "fixed" or settings["data"].get("pack_segment_alignment") != 4
+        or pack_budget is None
+    ):
+        raise ValueError("invalid fixed pack reference topology or packing settings")
     trace_settings = {
+        "reference_dp": reference_dp,
         "samples_per_microbatch": questions,
         "pack_token_budget": pack_budget,
         "text_only": settings.get("model", {}).get("text_only", False),
@@ -429,8 +440,16 @@ def _compare_inputs(left, right):
     left_info, left_snapshot, left_rows = left
     right_info, right_snapshot, right_rows = right
     same_backend = left_info["backend"] == right_info["backend"]
-    differences = [name for name in ("world_size", "ordinary_dp", "gradient_accumulation", "global_batch_size", "steps")
-                   if left_info[name] != right_info[name]]
+    left_ref = left_snapshot["settings"].get("data", {}).get("fixed_pack_reference_dp")
+    shared_reference = left_ref is not None and left_ref == right_snapshot["settings"].get("data", {}).get("fixed_pack_reference_dp")
+    layout_fields = ("world_size", "global_batch_size", "steps")
+    if shared_reference:
+        # Both traces were validated against this mapping, including all document identities.
+        left_rows = {(r["reference_dp_rank"], r["reference_global_id"]): r for r in left_rows.values()}
+        right_rows = {(r["reference_dp_rank"], r["reference_global_id"]): r for r in right_rows.values()}
+    else:
+        layout_fields += ("ordinary_dp", "gradient_accumulation")
+    differences = [name for name in layout_fields if left_info[name] != right_info[name]]
     runtime_differences = [name for name in ("megatron_revision", "packages", "code_sha256")
                            if left_info[name] != right_info[name]]
     backend_differences = []
@@ -443,7 +462,7 @@ def _compare_inputs(left, right):
             defaults = _LEGACY_DEFAULTS.get(group, {})
             for key in sorted(first.keys() | second.keys()):
                 if (first.get(key, defaults.get(key)) == second.get(key, defaults.get(key))
-                        or (group == "parallel" and key in _PARALLEL_STRATEGY_FIELDS)):
+                        or (group == "parallel" and (key in _PARALLEL_STRATEGY_FIELDS or shared_reference and key == "cp"))):
                     continue
                 field = f"settings.{group}.{key}"
                 if group == "data" and key in _PREFETCH_FIELDS:

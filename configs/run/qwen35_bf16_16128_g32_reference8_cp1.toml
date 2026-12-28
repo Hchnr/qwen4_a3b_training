@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_aligned_cp1.toml"]
+
+[data]
+fixed_pack_reference_dp = 8
