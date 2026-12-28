@@ -1,0 +1,7 @@
+include = ["qwen38_bf16_16128_g32_fast.toml"]
+
+[train]
+gdn_core_recompute_positions = []
+decoder_retain_mlp_layers = 16
+recompute_retained_ffn_norm = true
+recompute_retained_swiglu = true

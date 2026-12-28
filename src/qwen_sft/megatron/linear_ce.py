@@ -1,4 +1,4 @@
-"""Full-vocabulary BF16 projection and loss for the Qwen3.5 TP1 output head."""
+"""Full-vocabulary BF16 projection and loss for the dense Qwen3.5/Qwen3.8 and Qwen4 output heads."""
 
 from functools import partial
 
@@ -56,8 +56,9 @@ def _enable_linear_ce(models, kernel, *, masked_processor=None):
     model, = models
     language = model.language_model
     head = language.output_layer
-    if (language.config.use_mup or language.config.mtp_num_layers or language.share_embeddings_and_output_weights
-            or head.bias is not None or head.weight is None):
+    if (getattr(language.config, "use_mup", False) or getattr(language.config, "mtp_num_layers", 0)
+            or getattr(language, "share_embeddings_and_output_weights", False)
+            or getattr(head, "bias", None) is not None or getattr(head, "weight", None) is None):
         raise ValueError("Linear cross entropy requires an untied, unscaled, bias-free head without MTP")
     if kernel is not None:
         head.forward = partial(_head_forward, head, head.forward, kernel)

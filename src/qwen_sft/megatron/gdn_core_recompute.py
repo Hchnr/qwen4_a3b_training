@@ -107,10 +107,10 @@ def configure_gdn_core_recompute(models, *, positions, recompute_input_norm=Fals
 
     (model,) = models
     layers = model.language_model.decoder.layers
-    if len(layers) != 64:
-        raise ValueError("Expected the complete native Qwen3.5-9B decoder")
+    if len(layers) not in (64, 128):
+        raise ValueError(f"Expected the complete native dense Qwen decoder, found {len(layers)} positions")
     for pos in positions:
-        if pos not in range(0, 64, 2) or pos % 8 == 6:
+        if pos not in range(0, len(layers), 2) or pos % 8 == 6:
             raise ValueError(f"Expected a native GDN decoder position, got {pos}")
         mixer = layers[pos].self_attention
         if (
@@ -119,8 +119,8 @@ def configure_gdn_core_recompute(models, *, positions, recompute_input_norm=Fals
             or (mixer.gdn_backend == "transformer_engine" and (
                 type(mixer.gated_delta_rule) is not TEGatedDeltaNetAttention
                 or mixer.gated_delta_rule is not mixer.core_attention
-                or (mixer.num_key_heads, mixer.num_value_heads, mixer.key_head_dim, mixer.value_head_dim)
-                != (16, 32, 128, 128)
+                or mixer.num_key_heads != 16 or mixer.num_value_heads not in (32, 48)
+                or (mixer.key_head_dim, mixer.value_head_dim) != (128, 128)
             ))
             or mixer.gdn_pre_gated_delta_rule_fusion
             or not mixer.use_qk_l2norm
@@ -135,10 +135,11 @@ def configure_gdn_core_recompute(models, *, positions, recompute_input_norm=Fals
             or mixer.in_proj.use_bias
             or mixer.out_proj.use_bias
             or mixer.in_proj.normalization != "RMSNorm"
-            or mixer.in_proj.weight.shape != (12352, 4096)
-            or mixer.out_proj.weight.shape != (4096, 4096)
+            or mixer.in_proj.weight.shape != (mixer.in_proj_dim, layers[pos].config.hidden_size)
+            or mixer.out_proj.weight.shape != (layers[pos].config.hidden_size,
+                                                mixer.num_value_heads * mixer.value_head_dim)
         ):
-            raise ValueError(f"Expected a native BF16 TP1 packed Qwen3.5 GDN at decoder position {pos}")
+            raise ValueError(f"Expected a native BF16 TP1 packed dense Qwen GDN at decoder position {pos}")
         if recompute_input_norm:
             configure_projection_norm_replay(mixer.in_proj)
         mixer.forward = partial(_forward, mixer)

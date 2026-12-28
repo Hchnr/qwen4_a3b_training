@@ -1,0 +1,13 @@
+include = ["qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc_grouped.toml"]
+
+[data]
+host_vision_grid = true
+host_vision_frame_offsets = true
+fixed_device_inputs = true
+fixed_device_input_slots = 3
+
+[train]
+vision_flash_attention = true
+vision_recompute_layers = 27
+fused_vision_absolute_rope = true
+prewarm_fsdp2_scalar_collectives = true
