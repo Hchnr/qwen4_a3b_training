@@ -4,7 +4,7 @@ import torch
 
 pytest.importorskip("megatron.core")
 
-from qwen_sft.megatron.packed_gdn import _fla_with_host_offsets, _resolve_packed_offsets
+from qwen_sft.megatron.packed_gdn import _equal_with_identity, _fla_with_host_offsets, _resolve_packed_offsets
 from qwen_sft.megatron.packing import action58_cpu_offsets, action58_packed_seq_params
 
 
@@ -66,3 +66,8 @@ def test_fla_keeps_existing_chunk_layout_or_cpu_offsets(alternative):
     assert result[alternative] is overrides[alternative]
     if alternative != "cu_seqlens_cpu":
         assert "cu_seqlens_cpu" not in result
+
+
+def test_offset_identity_fast_path_preserves_nan_inequality():
+    value = torch.tensor([float("nan")])
+    assert not _equal_with_identity(value, value)
