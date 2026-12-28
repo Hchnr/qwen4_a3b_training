@@ -64,18 +64,16 @@ class CopyEngineAllGather(AllGather):
 
 
 def install_copy_engine_all_gather(model, group) -> None:
-    units = []
-    for unit in model.modules():
+    """Share the symmetric pool only between the direct language decoder FSDP owners."""
+    units = tuple(model.language_model.decoder.layers)
+    if not units:
+        raise RuntimeError("Copy-engine all-gather requires language decoder layers")
+    for unit in units:
         if not isinstance(unit, FSDPModule):
-            continue
+            raise RuntimeError("Copy-engine all-gather requires separately sharded language decoder layers")
         param_groups = unit._get_fsdp_state()._fsdp_param_groups
-        if not param_groups:
-            continue
         if len(param_groups) != 1 or param_groups[0].mesh_info.shard_process_group is not group:
             raise RuntimeError("Copy-engine all-gather requires a common FSDP shard process group")
-        units.append(unit)
-    if not units:
-        raise RuntimeError("Copy-engine all-gather requires FSDP parameter owners")
     comm = CopyEngineAllGather(group, torch.device("cuda", torch.cuda.current_device()))
     for unit in units:
         unit.set_custom_all_gather(comm)
