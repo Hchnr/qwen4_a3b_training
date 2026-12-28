@@ -12,6 +12,7 @@ import os
 from copy import copy
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -19,7 +20,7 @@ from torch import distributed as dist, nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
 
-from test_qwen35_gdn_core_recompute import FLASHQLA_RECIPE, build_spec, cpu_group, packed
+from test_qwen35_gdn_core_recompute import FLASHQLA_RECIPE, build_spec, cpu_group
 
 
 REAL_POSITIONS = (0, 1, 60, 61)
@@ -78,6 +79,7 @@ def _make_language(tmp_path, tp, mesh, device, *, candidate, meta_only=False):
     from qwen_sft.megatron.gdn_core_recompute import _forward, configure_gdn_core_recompute
     from qwen_sft.megatron.gdn_flashqla import FlashQLAGatedDeltaNetAttention
     from qwen_sft.megatron.gdn_gva import _prepare_grouped_inputs
+    from qwen_sft.megatron.packed_gdn import _resolve_packed_offsets
     from qwen_sft.megatron.recompute import configure_qwen35_replay_segments
 
     if meta_only:
@@ -175,6 +177,7 @@ def _make_language(tmp_path, tp, mesh, device, *, candidate, meta_only=False):
         mixer = model.decoder.layers[position].self_attention
         mixer.core_attention = mixer.gated_delta_rule = FlashQLAGatedDeltaNetAttention()
         mixer._prepare_input_for_gated_delta_rule = partial(jit_fuser(_prepare_grouped_inputs), mixer, l2norm)
+        mixer._resolve_cu_seqlens = partial(_resolve_packed_offsets, mixer._resolve_cu_seqlens)
 
     if not meta_only:
         # Use the production static compiler options before FSDP installs hooks.
@@ -192,6 +195,7 @@ def test_native_mixed_model_meta_wiring(cpu_group, tmp_path, monkeypatch):
     from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention  # noqa: F401
     from qwen_sft.megatron.gdn_core_recompute import _forward
     from qwen_sft.megatron.gdn_flashqla import FlashQLAGatedDeltaNetAttention
+    from qwen_sft.megatron.packed_gdn import _resolve_packed_offsets
     from qwen_sft.megatron.swiglu_recompute import _retained_swiglu_forward
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -204,6 +208,7 @@ def test_native_mixed_model_meta_wiring(cpu_group, tmp_path, monkeypatch):
         assert mixer.in_proj.weight.shape == (12352, 4096)
         assert mixer.out_proj.weight.shape == (4096, 4096)
         assert getattr(mixer.forward, "func", None) is _forward
+        assert getattr(mixer._resolve_cu_seqlens, "func", None) is _resolve_packed_offsets
         assert type(mixer.gated_delta_rule) is FlashQLAGatedDeltaNetAttention
     assert getattr(model.decoder.layers[61].mlp.forward, "func", None) is _retained_swiglu_forward
     assert getattr(model.decoder.layers[1].mlp.forward, "func", None) is not _retained_swiglu_forward
@@ -224,12 +229,38 @@ def _local_grads(parameters):
     return result
 
 
+def _metadata(offsets, device):
+    from qwen_sft.megatron.packing import action58_packed_seq_params
+
+    ids = torch.zeros((1, offsets[-1]), dtype=torch.long, device=device)
+    lengths = tuple(end - start for start, end in zip(offsets, offsets[1:]))
+    return action58_packed_seq_params(ids, lengths, retain_host_offsets=True)
+
+
+def test_metadata_gate_uses_checked_host_offsets():
+    from qwen_sft.megatron.packed_gdn import _resolve_packed_offsets
+    from qwen_sft.megatron.packing import action58_cpu_offsets
+
+    metadata = _metadata(OFFSETS[0], torch.device("cpu"))
+    q = metadata.cu_seqlens_q
+    assert q is metadata.cu_seqlens_kv
+    assert tuple(q.tolist()) == OFFSETS[0]
+    assert tuple(action58_cpu_offsets(q).cpu.tolist()) == OFFSETS[0]
+    sentinel = object()
+    native = lambda *_args, **_kwargs: sentinel
+    assert _resolve_packed_offsets(native, None, q, OFFSETS[0][-1], "q") is q
+    q[1] += 1  # Mutation invalidates the retained host copy and must fall back.
+    assert action58_cpu_offsets(q) is None
+    assert _resolve_packed_offsets(native, None, q, OFFSETS[0][-1], "q") is sentinel
+
+
 @pytest.mark.skipif(os.environ.get("QWEN35_MIXED_GDN_FFN_CUDA_GATE") != "1",
                     reason="explicit two-H100 mixed-replay correctness gate")
 def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path):
     from qwen_sft.megatron.compile import megatron_compiler_boundaries
     from qwen_sft.megatron.ffn_norm_replay import ffn_norm_replay
     from qwen_sft.megatron.gdn_conv import packed_gdn_cuda_convolution
+    from qwen_sft.megatron.packed_gdn import _equal_with_identity
     from qwen_sft.megatron.recompute import qwen35_grouped_replay
 
     assert torch.__version__.startswith("2.12.0a0+0291f960b6"), torch.__version__
@@ -270,7 +301,8 @@ def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path):
             _exact(params["candidate"][key].to_local(), params["reference"][key].to_local(), key)
 
         with (megatron_compiler_boundaries(qwen4=False, qwen35_bf16=True, torch_fsdp2=True),
-              ffn_norm_replay(), packed_gdn_cuda_convolution(), qwen35_grouped_replay()):
+              ffn_norm_replay(), packed_gdn_cuda_convolution(), qwen35_grouped_replay(),
+              patch.object(torch, "equal", _equal_with_identity)):
             for step in range(3):
                 for model in models.values():
                     model.zero_grad(set_to_none=True)
@@ -278,7 +310,7 @@ def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path):
                     generator = torch.Generator(device=device).manual_seed(6000 + rank * 100 + step * 3 + micro)
                     seed = torch.randn((128, 1, 4096), generator=generator, device=device, dtype=torch.bfloat16)
                     upstream = torch.randn(seed.shape, generator=generator, device=device, dtype=torch.bfloat16)
-                    metadata = packed(offsets, device)
+                    metadata = _metadata(offsets, device)
                     outputs, input_grads, param_grads = {}, {}, {}
                     for name, model in models.items():
                         before = {key: len(value) for key, value in replay_events.items()}
@@ -321,7 +353,7 @@ def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path):
             # Packed documents must stay independent in both schedules. Change
             # surrounding documents, supervise only the middle one, and compare
             # its outputs, the entire input gradient, and every parameter grad.
-            metadata = packed(OFFSETS[1], device)
+            metadata = _metadata(OFFSETS[1], device)
             start, end = OFFSETS[1][1:3]
             generator = torch.Generator(device=device).manual_seed(7200 + rank)
             source = torch.randn((128, 1, 4096), generator=generator, device=device, dtype=torch.bfloat16)
