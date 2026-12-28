@@ -18,6 +18,11 @@ def test_grouped_and_fused_input_are_distinct_recipes():
     assert replace(gva.train, fla_grouped_value_heads=False) == baseline.train
     assert replace(fused.train, fused_gdn_input=False) == baseline.train
     assert len({baseline.fingerprint, gva.fingerprint, fused.fingerprint}) == 3
+    engine = load_run_settings(runs / "qwen35_bf16_16128_g32_balance_grid_te_gdn.toml")
+    engine_fused = load_run_settings(runs / "qwen35_bf16_16128_g32_balance_grid_te_gdn_fused_input.toml")
+    assert engine_fused == replace(engine, train=replace(engine.train, fused_gdn_input=True))
+    with pytest.raises(ValueError, match="Grouped FLA"):
+        replace(engine, train=replace(engine.train, fla_grouped_value_heads=True)).validate()
     with pytest.raises(ValueError, match="Choose grouped FLA"):
         replace(gva, train=replace(gva.train, fused_gdn_input=True)).validate()
 
@@ -108,13 +113,9 @@ def test_grouped_gdn_inputs_and_gradients(monkeypatch, device):
             assert relative < 0.02
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="streamed pre-GDN fusion requires a CUDA device")
-def test_packed_qwen35_streamed_input_fusion():
-    gdn = pytest.importorskip("megatron.core.ssm.gated_delta_net")
-    from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
+def _packed_fusion_inputs():
+    from megatron.core.ssm import gated_delta_net as gdn
 
-    if causal_conv1d_bwd_function is None:
-        pytest.skip("requires the paired causal-conv1d extension")
     torch.manual_seed(61)
     cls = gdn.GatedDeltaNet
     m = cls.__new__(cls)
@@ -137,6 +138,17 @@ def test_packed_qwen35_streamed_input_fusion():
     width = conv_dim + m.v_dim_local_tp + 2 * m.num_value_heads
     proj = torch.randn(seq_len, 1, width, dtype=torch.bfloat16, device="cuda", requires_grad=True)
 
+    return m, proj, cu, seq_idx
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="streamed pre-GDN fusion requires a CUDA device")
+def test_packed_qwen35_streamed_input_fusion():
+    from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
+
+    if causal_conv1d_bwd_function is None:
+        pytest.skip("requires the paired causal-conv1d extension")
+    m, proj, cu, seq_idx = _packed_fusion_inputs()
+    seq_len = proj.shape[0]
     native = m.pre_gated_delta_rule(proj, 1, seq_len, 1, None, cu_seqlens_q=cu)
     fused = m._fused_streamed_pre_gated_delta_rule(proj, cu_seqlens_q=cu, seq_idx=seq_idx)
     inputs = (proj, m.conv1d.weight, m.A_log, m.dt_bias)
@@ -147,3 +159,49 @@ def test_packed_qwen35_streamed_input_fusion():
         assert actual.shape == expected.shape
         relative = (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)
         assert relative < 0.02
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires Hopper TE GDN and native causal-conv1d")
+def test_hopper_te_with_fused_packed_input_and_segment_gradients():
+    from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
+    from transformer_engine.pytorch import RMSNorm
+    from megatron.core.fusions.fused_pre_gated_delta_rule import causal_conv1d_bwd_function
+
+    assert causal_conv1d_bwd_function is not None, "Hopper fusion contract requires the paired causal-conv1d"
+    m, proj, cu, seq_idx = _packed_fusion_inputs()
+    engine = TEGatedDeltaNetAttention(32, 128, 128, 1).cuda()
+    # The 9B recipe uses fused post-core normalization with Qwen's shifted gamma.
+    m.config.gdn_gated_output_norm_fusion = True
+    m.out_norm = RMSNorm(128, eps=1e-6, device="cuda", params_dtype=torch.bfloat16, zero_centered_gamma=True)
+
+    def forward(x, *, fused, ids=None):
+        if fused:
+            q, k, v, z, beta, g = m._fused_streamed_pre_gated_delta_rule(x, cu_seqlens_q=cu, seq_idx=ids)
+        else:
+            q, k, v, z, beta, g = m.pre_gated_delta_rule(x, 1, x.shape[0], 1, None, cu_seqlens_q=cu)
+        assert q.shape == k.shape == v.shape == (1, x.shape[0], 32, 128)
+        y, _ = engine(q, k, v, g, beta, use_qk_l2norm_in_kernel=False, cu_seqlens=cu)
+        return m._apply_gated_norm(y, z)
+
+    native = forward(proj, fused=False)
+    fused = forward(proj, fused=True, ids=seq_idx)
+    # Only the middle packed sample contributes to this backward.
+    dy = torch.zeros_like(native)
+    dy[:, 2:67].normal_()
+    inputs = (proj, m.conv1d.weight, m.A_log, m.dt_bias, m.out_norm.weight)
+    ref_grads = torch.autograd.grad(native, inputs, dy)
+    grads = torch.autograd.grad(fused, inputs, dy)
+    for name, got, ref in zip(("output", "projected", "conv", "A_log", "dt_bias", "norm"),
+                              (fused, *grads), (native, *ref_grads), strict=True):
+        difference = (got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-8)
+        assert torch.isfinite(difference) and difference < .02, f"{name} relative L2 {difference}"
+    assert torch.count_nonzero(grads[0][:2]) == torch.count_nonzero(grads[0][67:]) == 0
+
+    with torch.no_grad():
+        generated_ids = forward(proj, fused=True)
+        torch.testing.assert_close(generated_ids, fused, atol=0, rtol=0)
+        changed = proj.detach().clone()
+        changed[:2].neg_()
+        changed[67:].neg_()
+        isolated = forward(changed, fused=True, ids=seq_idx)
+        torch.testing.assert_close(isolated[:, 2:67], fused[:, 2:67], atol=0, rtol=0)
