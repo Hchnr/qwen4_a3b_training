@@ -35,7 +35,7 @@ class TensorParallelBatchIterator:
                     for name, tensor in batch.as_dict().items()
                 }
                 header[0] = (
-                    self.loader.pending[-1], batch.lengths, batch.segment_lengths,
+                    self.loader.pending[-1], batch.lengths, batch.segment_lengths, batch.logical_segment_lengths,
                     {name: (tensor.shape, tensor.dtype) for name, tensor in tensors.items()},
                 )
             except StopIteration:
@@ -52,7 +52,7 @@ class TensorParallelBatchIterator:
                 raise error
             raise RuntimeError(f"Tensor-parallel batch owner failed: {header[0]}")
 
-        record, lengths, segments, specs = header[0]
+        record, lengths, segments, logical_segments, specs = header[0]
         if not self.is_owner:
             tensors = {
                 name: torch.empty(shape, dtype=dtype, device=self.device)
@@ -63,7 +63,7 @@ class TensorParallelBatchIterator:
                 dist.broadcast(tensor, src=self.source, group=self.group)
         if not self.is_owner:
             self.loader.stage_replica(record)
-        return TokenBatch(**tensors, lengths=lengths, segment_lengths=segments)
+        return TokenBatch(**tensors, lengths=lengths, segment_lengths=segments, logical_segment_lengths=logical_segments)
 
     def save_state(self) -> dict:
         return self.loader.save_state()

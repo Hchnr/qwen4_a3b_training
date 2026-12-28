@@ -169,7 +169,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
-    del legacy_params["data"]["balance_fixed_packs"]
+    del legacy_params["data"]["balance_fixed_packs"], legacy_params["data"]["pack_segment_alignment"]
     del legacy_params["data"]["host_vision_frame_offsets"]
     del legacy_params["data"]["fixed_device_inputs"], legacy_params["data"]["fixed_device_input_slots"]
     del legacy_params["data"]["tp_batch_broadcast"]
@@ -1038,3 +1038,17 @@ def test_qwen35_alternate_input_cache_depth_preserves_pack_identity():
     assert three.fingerprint == base.fingerprint
     with pytest.raises(ValueError, match="fixed_device_input_slots"):
         replace(three, data=replace(three.data, fixed_device_inputs=False)).validate()
+
+
+def test_segment_alignment_only_changes_opted_in_fixed_budget_snapshot():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18.toml")
+    aligned = replace(baseline, data=replace(baseline.data, pack_segment_alignment=4))
+    aligned.validate()
+    assert "pack_segment_alignment" not in baseline.snapshot_dict()["data"]
+    assert aligned.snapshot_dict()["data"]["pack_segment_alignment"] == 4
+    assert aligned.fingerprint != baseline.fingerprint
+    for opt in [2, True, 0]:
+        with pytest.raises(ValueError, match="pack_segment_alignment"):
+            replace(baseline, data=replace(baseline.data, pack_segment_alignment=opt)).validate()
+    with pytest.raises(ValueError, match="pack_segment_alignment"):
+        replace(aligned, sft=replace(aligned.sft, pack_token_budget=16127)).validate()
