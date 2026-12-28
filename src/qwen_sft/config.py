@@ -149,6 +149,7 @@ class TrainingSettings:
     gdn_kernel_backend: str | None = None
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
+    decoder_recompute_gdn_only: bool = False
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
@@ -267,6 +268,8 @@ class RunSettings:
             del settings["train"]["fp8_recipe"]
         if not self.train.fp8_param:
             del settings["train"]["fp8_param"]
+        if not self.train.decoder_recompute_gdn_only:
+            del settings["train"]["decoder_recompute_gdn_only"]
         if self.train.decoder_recompute_layers is None:
             del settings["train"]["decoder_recompute_layers"]
         if self.train.decoder_recompute_group_size is None:
@@ -610,6 +613,13 @@ class RunSettings:
             raise ValueError("Engram count prefetch requires packed Qwen4 Torch FSDP2 with PP=CP=1")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
+        if type(train.decoder_recompute_gdn_only) is not bool or (train.decoder_recompute_gdn_only and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
+            or not train.activation_recompute or train.decoder_recompute_layers is not None
+            or train.decoder_recompute_group_size is not None or train.cache_mlp_fc2_replay
+        )):
+            raise ValueError("decoder_recompute_gdn_only requires Qwen3.5 BF16 FSDP2 activation recomputation "
+                             "without a decoder replay prefix, group size or cached MLP replay")
         layers = train.decoder_recompute_layers
         if layers is not None:
             max_layers = 64 if model.is_qwen35 else 40

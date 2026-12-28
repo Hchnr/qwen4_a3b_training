@@ -150,6 +150,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
@@ -344,6 +345,14 @@ def test_qwen35_architecture_gating_rejects_wrong_shapes():
     for invalid in (65, True):
         with pytest.raises(ValueError, match="decoder_recompute_layers"):
             replace(partial, train=replace(partial.train, decoder_recompute_layers=invalid)).validate()
+    selective = replace(settings, train=replace(settings.train, decoder_recompute_gdn_only=True),
+                        parallel=replace(settings.parallel, tp=1, torch_fsdp2=True))
+    _configure_architecture(model, selective)
+    assert model.transformer.recompute_granularity == "selective" and model.transformer.recompute_modules == ["gdn"]
+    assert model.transformer.recompute_method is None and model.transformer.recompute_num_layers is None
+    assert (model.vision_recompute_granularity, model.vision_recompute_method, model.vision_recompute_num_layers) == (
+        "full", "uniform", 1,
+    )
     wrong = SimpleNamespace(
         **{**vars(model), "transformer": SimpleNamespace(
             **{**vars(model.transformer), "hidden_size": 5120}
@@ -713,3 +722,17 @@ def test_vision_gradient_accumulation_recipe():
     assert base.fingerprint != resident.fingerprint
     with pytest.raises(ValueError, match="Vision gradient accumulation"):
         replace(resident, train=replace(resident.train, torch_fsdp2_vision_units=False)).validate()
+
+
+@pytest.mark.parametrize("pack, gbs", [(16384, 32), (8192, 64)])
+def test_selective_gdn_recompute_presets(pack, gbs):
+    s = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_{pack // 1024}k_gdn_recompute.toml")
+    assert s.sft.pack_token_budget == pack and s.train.global_batch_size == gbs
+    assert pack * gbs == 524288 and s.gradient_accumulation(8) == gbs // 8
+    assert s.parallel.torch_fsdp2 and s.train.fp8 is None and s.train.supervised_output
+    assert s.train.decoder_recompute_gdn_only and s.train.activation_recompute
+    assert s.fingerprint != replace(s, train=replace(s.train, decoder_recompute_gdn_only=False)).fingerprint
+    for conflict in ({"decoder_recompute_layers": 0}, {"decoder_recompute_group_size": 4},
+                     {"cache_mlp_fc2_replay": True}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match="decoder_recompute_gdn_only"):
+            replace(s, train=replace(s.train, **conflict)).validate()

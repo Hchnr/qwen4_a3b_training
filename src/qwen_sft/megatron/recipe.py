@@ -63,7 +63,11 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             # Core's HybridBlock counts mixer and FFN positions separately.
             replay_positions = settings.train.decoder_recompute_layers
             group_size = settings.train.decoder_recompute_group_size
-            if group_size is not None:
+            if settings.train.decoder_recompute_gdn_only:
+                transformer.recompute_granularity = "selective"
+                transformer.recompute_modules = ["gdn"]
+                transformer.recompute_method = transformer.recompute_num_layers = None
+            elif group_size is not None:
                 transformer.recompute_num_layers = group_size
                 if replay_positions is not None and replay_positions < layers:
                     from .recompute import configure_qwen35_replay_prefix
