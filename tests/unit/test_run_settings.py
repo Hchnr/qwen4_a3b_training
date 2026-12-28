@@ -1229,3 +1229,20 @@ def test_checkpoint_only_native_gated_attention_between_its_projections():
         with pytest.raises(ValueError, match="attention_core_recompute_positions|gdn_core_recompute_positions"):
             replace(candidate, train=replace(candidate.train, **updates)).validate()
     replace(candidate, train=replace(candidate.train, fused_language_absolute_rope=True)).validate()
+
+
+def test_qwen35_visionstack_direct_head_four_gdn_preset_is_single_variable():
+    stem = "qwen35_bf16_16128_g32_flashqla_core"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}21_compact_lrope_visionstack_headag_validate24.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{stem}20_compact_lrope_visionstack_headag_validate24.toml")
+    assert base.train.torch_fsdp2_vision_stack
+    assert base.train.torch_fsdp2_single_weight_all_gather
+    assert base.train.defer_output_backward_prefetch
+    assert base.train.gdn_flashqla and base.train.fused_language_absolute_rope
+    assert candidate == replace(base, train=replace(
+        base.train,
+        gdn_core_recompute_positions=tuple(x for x in base.train.gdn_core_recompute_positions if x != 52),
+        decoder_retain_mixer_positions=(52, 56, 58, 60),
+    ))
+    assert base.gradient_accumulation(8) == candidate.gradient_accumulation(8) == 4
+    assert base.sft.sequence_length == candidate.sft.sequence_length == 16128
