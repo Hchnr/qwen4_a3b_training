@@ -247,6 +247,11 @@ def main() -> None:
                 from qwen_sft.megatron.telemetry import megatron_phase_timing
 
                 phase_timing = megatron_phase_timing(telemetry.phase)
+            terminal_cache = nullcontext()
+            if settings.train.reuse_terminal_mixer_output:
+                from qwen_sft.megatron.terminal_replay import terminal_checkpoint_replay
+
+                terminal_cache = terminal_checkpoint_replay()
             projection_cache = nullcontext()
             if settings.train.gdn_input_replay_positions:
                 from qwen_sft.megatron.gdn_input_replay import gdn_input_checkpoint_cache
@@ -273,7 +278,7 @@ def main() -> None:
                 grouped_replay = qwen35_grouped_replay()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
-                gdn, state, handle, phase_timing, grouped_replay, projection_cache, vision_rope,
+                gdn, state, handle, phase_timing, grouped_replay, projection_cache, terminal_cache, vision_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
