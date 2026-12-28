@@ -163,7 +163,7 @@ extern "C" void *lt_create(int64_t m,int64_t n,int64_t k,int64_t lrs,int64_t lcs
       std::vector<uint32_t> tiles,stages; int32_t custom_max=0,swizzling=0;
       if(!query_vector(base,CUBLASLT_ALGO_CAP_TILE_IDS,&tiles) || !query_vector(base,CUBLASLT_ALGO_CAP_STAGES_IDS,&stages) ||
          !query_int(base,CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX,&custom_max) || !query_int(base,CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT,&swizzling)) return fail("algorithm capability metadata unavailable");
-      if(custom_max<0 || custom_max>32 || swizzling<0 || swizzling>1) {
+      if(custom_max<0 || custom_max>256 || swizzling<0 || swizzling>1) {
         char detail[256]; std::snprintf(detail,sizeof(detail),"unrecognized algorithm capability: ID=%d custom_max=%d swizzling=%d",ids[index],custom_max,swizzling);
         return fail(detail);
       }
