@@ -34,6 +34,11 @@ set +o noclobber
 exec >&8 2>&1
 printf 'DIAGNOSTIC ONLY host=%s utc=%s source=%s config=%s\n' "$(hostname)" "$(date -uIs)" "$revision" "$config"
 cd "$repo"
+export PYTHONDONTWRITEBYTECODE=1
+if [[ "$config" == qwen35_bf16_16128_pair_parity3_* ]]; then
+    : "${QWEN35_GATE_GIT_REPO:?Set to a local repository containing the requested committed revision}"
+    "$python" "$repo/tools/verify_revision_snapshot.py" "$repo" "$QWEN35_GATE_GIT_REPO" "$revision"
+fi
 export PYTHONPATH="$b/causalconv-v170-torch212-sm90/site:$b/flashqla-source:/tmp/qwen4-kickoff-tilelang.RXWLxo:/tmp/qwen4-kickoff-megatron:$repo/src"
 export QWEN35_PARITY_DIR="$root/parity"
 export PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -73,6 +78,9 @@ for ((i=0; i<8; i++)); do
         test -s "$root/parity/pack-rank-$rank/complete.txt"
     fi
 done
+if [[ "$config" == qwen35_bf16_16128_pair_parity3_* ]]; then
+    "$python" "$repo/tools/verify_revision_snapshot.py" "$repo" "$QWEN35_GATE_GIT_REPO" "$revision"
+fi
 if [[ ${QWEN35_PAIR_ISOLATION:-0} == 1 ]]; then
     echo 'PERTURBED ISOLATION DIAGNOSTIC: trace inputs were altered; never audit as training or performance.'
     exit 0

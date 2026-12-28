@@ -57,3 +57,19 @@ Use independently justified tolerance variables `AUDIT_ATOL`, `AUDIT_RTOL`, `LOS
 ```
 
 All results and run exits must pass before the 8-step performance screen. The full gate remains unrun: CPU tests of the observer and comparator do not prove that the pinned native GPU hook, allocator budget, grouped reductions, captured vision routing, or container stack work at 32,256 physical THD rows. A failed/OOM diagnostic must be retained and diagnosed before any further attempt.
+
+For a pair gate, set `QWEN35_GATE_GIT_REPO` to the isolated Git worktree containing `rev`. Export a fresh snapshot before scheduling; never reuse or overwrite an existing directory. Both the sequential baseline launcher and each individual lane verify every tracked file's content, executable mode, symlink target and complete file inventory against the committed Git archive. Each lane re-verifies after training; Python bytecode writes are disabled. Example:
+
+```bash
+export QWEN35_GATE_GIT_REPO=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-pairpack-1229
+rev=REPLACE_WITH_COMMITTED_SOURCE_REVISION
+repo="$b/src-$rev"
+test ! -e "$repo" && mkdir "$repo"
+git -C "$QWEN35_GATE_GIT_REPO" archive --format=tar "$rev" | tar -xf - -C "$repo"
+"$BF16_PY" "$repo/tools/verify_revision_snapshot.py" "$repo" "$QWEN35_GATE_GIT_REPO" "$rev"
+chmod -R a-w "$repo"
+# On the chosen idle worker only, after coordinating other GPU users:
+bash "$repo/tools/run_pair_baselines.sh" "$rev" worker-pair-baseline-UNIQUE
+```
+
+The sequential launcher reserves no GPU while waiting: each baseline acquires the existing node lock independently and refuses to run if another CUDA compute process exists. A failed lock, run, integrity audit, snapshot verification or existing attempt label stops the sequence before the next lane. It does not run the candidate or isolation lane. Retain both attempts and analyze baseline reproducibility before deciding whether a candidate is meaningful.
