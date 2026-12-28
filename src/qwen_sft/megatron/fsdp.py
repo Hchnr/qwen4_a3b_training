@@ -97,12 +97,13 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         elif settings.parallel.torch_fsdp2 and (
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
-            or settings.train.torch_fsdp2_accumulate_vision_layers
+            or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.defer_output_backward_prefetch
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
                 accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
                 accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
+                defer_output_prefetch=settings.train.defer_output_backward_prefetch,
             ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -237,7 +238,7 @@ def _torch_fsdp2_prefetch_decoder(layers):
 
 
 @contextmanager
-def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumulate_vision):
+def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumulate_vision, defer_output_prefetch=False):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.utils import unwrap_model
@@ -248,6 +249,16 @@ def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumula
         init(wrapper, config, ddp_config, module, *args, **kwargs)
         model = unwrap_model(module)
         layers = list(model.language_model.decoder.layers)
+        if defer_output_prefetch:
+            head = model.language_model.output_layer
+            # Megatron orders explicit prefetch by registered FSDP units. Fail
+            # closed if its schedule or the model hierarchy changes.
+            if head._get_fsdp_state()._states_to_backward_prefetch != [layers[-1]._get_fsdp_state()]:
+                raise RuntimeError("Expected output_layer backward prefetch target to be the final decoder unit")
+            # In pinned torch, [] enables implicit reverse-order prefetch. The
+            # head finishes its own unshard before explicit prefetch runs, so
+            # this public API self-target is already resident and issues no AG.
+            head.set_modules_to_backward_prefetch([head])
         if accumulate_layers > len(layers):
             raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
         resident = layers[-accumulate_layers:] if accumulate_layers else []

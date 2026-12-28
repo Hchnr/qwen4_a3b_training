@@ -52,7 +52,7 @@ _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "packed_gdn_metadata", "fused_gdn_input", "cut_cross_entropy",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
     "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
-    "torch_fsdp2_forward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
+    "torch_fsdp2_forward_prefetch", "defer_output_backward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
     "torch_fsdp2_accumulate_vision_layers", "prewarm_fsdp2_scalar_collectives",
 })
 _BACKEND_SPECIFIC_FIELDS = {
@@ -72,7 +72,7 @@ _LEGACY_DEFAULTS = {
         "optimizer_offload_fraction": 1.0, "optimizer_release_cache": True,
         "overlap_shared_expert": False, "torch_fsdp2_bf16_adam_moments": False,
         "torch_fsdp2_adam_master_remainders": False,
-        "torch_fsdp2_forward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
+        "torch_fsdp2_forward_prefetch": False, "defer_output_backward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
         "torch_fsdp2_accumulate_dense_layers": 0, "torch_fsdp2_accumulate_vision_layers": False,
         "prewarm_fsdp2_scalar_collectives": False,
     },

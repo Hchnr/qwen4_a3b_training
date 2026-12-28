@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_units_retain_ffn4.toml"]
+
+[train]
+defer_output_backward_prefetch = true
