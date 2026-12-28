@@ -37,7 +37,7 @@ def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_si
     return models
 
 
-def configure_qwen35_replay_prefix(models, *, count):
+def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0):
     """Partition only the native replay loop, never the registered FSDP modules."""
     model, = models
     decoder = model.language_model.decoder
@@ -49,11 +49,25 @@ def configure_qwen35_replay_prefix(models, *, count):
     # layer numbers, initialized parameters and checkpoint names are unchanged.
     tail_config = copy(decoder.config)
     tail_config.recompute_method = "block"
-    tail_config.recompute_num_layers = 0
+    if retain_mlps:
+        from megatron.core.ssm.mlp_layer import MLPLayer
+
+        positions = [i for i, layer in enumerate(layers) if isinstance(layer, MLPLayer)]
+        if positions != list(range(1, 64, 2)):
+            raise ValueError(f"Unexpected Qwen3.5 MLPLayer positions: {positions}")
+        # Each tail segment contains a mixer and its FFN. Native block/1
+        # checkpoints the mixer alone, retaining the FFN's activations.
+        prefix = positions[-retain_mlps] - 1
+        tail_config.recompute_num_layers = 1
+        tail = [layers[i:i+2] for i in range(prefix, len(layers), 2)]
+    else:
+        tail_config.recompute_num_layers = 0
+        tail = [layers[prefix:]]
     decoder._qwen35_replay_segments = tuple(
         SimpleNamespace(config=config, layers=segment, num_layers_per_pipeline_rank=len(segment),
                         pg_collection=decoder.pg_collection)
-        for config, segment in ((decoder.config, layers[:count]), (tail_config, layers[count:]))
+        for config, segments in ((decoder.config, [layers[:prefix]]), (tail_config, tail))
+        for segment in segments if segment
     )
     return models
 

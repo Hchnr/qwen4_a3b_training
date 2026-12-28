@@ -153,6 +153,7 @@ class TrainingSettings:
     gdn_kernel_backend: str | None = None
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
+    decoder_retain_mlp_layers: int = 0
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
     decoder_recompute_layers: int | None = None
@@ -280,6 +281,8 @@ class RunSettings:
             del settings["train"]["fp8_recipe"]
         if not self.train.fp8_param:
             del settings["train"]["fp8_param"]
+        if not self.train.decoder_retain_mlp_layers:
+            del settings["train"]["decoder_retain_mlp_layers"]
         if not self.train.decoder_recompute_gdn_only:
             del settings["train"]["decoder_recompute_gdn_only"]
         if self.train.vision_recompute_layers is None:
@@ -652,6 +655,14 @@ class RunSettings:
             raise ValueError("Engram count prefetch requires packed Qwen4 Torch FSDP2 with PP=CP=1")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
+        retain_mlps = train.decoder_retain_mlp_layers
+        if type(retain_mlps) is not int or not 0 <= retain_mlps <= 32 or (retain_mlps and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or not train.activation_recompute
+            or train.decoder_recompute_gdn_only or train.cache_mlp_fc2_replay
+            or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
+        )):
+            raise ValueError("decoder_retain_mlp_layers requires 0 to 32 FFNs and Qwen3.5 BF16 FSDP2 with "
+                             "per-layer activation recompute and no other language replay policy")
         if type(train.decoder_recompute_gdn_only) is not bool or (train.decoder_recompute_gdn_only and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
             or not train.activation_recompute or train.decoder_recompute_layers is not None

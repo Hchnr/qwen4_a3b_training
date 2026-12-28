@@ -151,6 +151,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["decoder_retain_mlp_layers"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -758,3 +759,14 @@ def test_scalar_prewarm_8k_presets():
     assert warm == replace(base, train=replace(base.train, prewarm_fsdp2_scalar_collectives=True))
     assert vision == replace(warm, train=replace(warm.train, activation_recompute=True, decoder_recompute_layers=0))
     assert len({base.fingerprint, warm.fingerprint, vision.fingerprint}) == 3
+
+@pytest.mark.parametrize("retained", [4, 6])
+def test_gva_retained_ffn_preset(retained):
+    base = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_fsdp2_c_b32k_gb16_fuse_gva.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_gva_retain_ffn{retained}.toml")
+    assert trial == replace(base, train=replace(base.train, decoder_retain_mlp_layers=retained))
+    assert trial.fingerprint != base.fingerprint
+    for conflict in ({"decoder_recompute_layers": 62}, {"decoder_recompute_gdn_only": True},
+                     {"decoder_recompute_group_size": 1}, {"cache_mlp_fc2_replay": True}):
+        with pytest.raises(ValueError, match="decoder_retain_mlp_layers"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()

@@ -2,15 +2,18 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from qwen_sft.megatron.recompute import configure_qwen35_replay_prefix, qwen35_grouped_replay
+from qwen_sft.megatron.recompute import configure_qwen35_replay_segments, qwen35_grouped_replay
 
 
-def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch):
+@pytest.mark.parametrize("retain", [0, 4, 6])
+def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, retain):
     from megatron.core.activation_policy.recompute import recompute
     from megatron.core.models.hybrid import hybrid_block
+    from megatron.core.ssm.mlp_layer import MLPLayer
 
     class Layer(torch.nn.Module):
         def __init__(self):
@@ -23,6 +26,16 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch):
             self.calls += 1
             return x + (x * self.weight).tanh()
 
+    class FFN(MLPLayer):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.config = SimpleNamespace(cuda_graph_impl="none")
+            self.weight = torch.nn.Parameter(torch.randn(4) / 50)
+            self.calls = 0
+
+        def forward(self, x, **kwargs):
+            return Layer.forward(self, x, **kwargs), None
+
     # Only substitute the distributed CUDA RNG-checkpoint primitive. The installed
     # Core implementation chooses the groups and executes each layer and its replay.
     checkpoint_calls = []
@@ -32,24 +45,27 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch):
         return checkpoint(fn, *args, use_reentrant=True)
 
     monkeypatch.setattr(recompute, "precision_aware_checkpoint", cpu_checkpoint)
-    layers = torch.nn.ModuleList(Layer() for _ in range(64))
+    dtype = torch.bfloat16 if retain else torch.float32
+    layers = torch.nn.ModuleList(FFN() if i % 2 else Layer() for i in range(64)).to(dtype)
     native_config = SimpleNamespace(
-        recompute_method="uniform", recompute_num_layers=4, fp8=None, fp4=None,
+        recompute_method="uniform", recompute_num_layers=1 if retain else 4, fp8=None, fp4=None,
         enable_mhc_connections=False, distribute_saved_activations=False,
     )
     decoder = SimpleNamespace(layers=layers, config=native_config, num_layers_per_pipeline_rank=64,
                               pg_collection=SimpleNamespace(tp=None))
     model = SimpleNamespace(language_model=SimpleNamespace(decoder=decoder))
     packed = object()
-    x = torch.arange(4, dtype=torch.float32).requires_grad_()
+    x = torch.arange(4, dtype=dtype).requires_grad_()
     baseline = x
     for layer in layers:
         baseline = layer(baseline, packed_seq_params=packed)
+        if isinstance(layer, FFN):
+            baseline, _ = baseline
     reference = torch.autograd.grad(baseline.sum(), (x, *layers.parameters()))
     for layer in layers:
         layer.calls = 0
 
-    configure_qwen35_replay_prefix([model], count=56)
+    configure_qwen35_replay_segments([model], retain_mlps=retain, prefix=None if retain else 56)
     with qwen35_grouped_replay():
         y = hybrid_block.checkpointed_forward(
             decoder, hidden_states=x, attention_mask=None, context=None, context_mask=None,
@@ -57,8 +73,16 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch):
             use_inner_quantization_context=False,
         )
         y.sum().backward()
-    torch.testing.assert_close(y, baseline)
+    torch.testing.assert_close(y, baseline, atol=0, rtol=0)
     for grad, ref in zip((x.grad, *(p.grad for p in layers.parameters())), reference, strict=True):
-        torch.testing.assert_close(grad, ref)
-    assert [layer.calls for layer in layers] == [2] * 56 + [1] * 8
-    assert len(checkpoint_calls) == 14
+        torch.testing.assert_close(grad, ref, atol=0, rtol=0)
+    if retain:
+        expected = [1 if i % 2 and i >= 64 - 2 * retain else 2 for i in range(64)]
+        assert [layer.calls for layer in layers] == expected
+        assert len(checkpoint_calls) == 64 - retain
+        layers[1] = Layer()
+        with pytest.raises(ValueError, match="Unexpected Qwen3.5 MLPLayer positions"):
+            configure_qwen35_replay_segments([model], retain_mlps=retain)
+    else:
+        assert [layer.calls for layer in layers] == [2] * 56 + [1] * 8
+        assert len(checkpoint_calls) == 14

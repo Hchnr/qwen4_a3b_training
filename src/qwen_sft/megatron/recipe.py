@@ -63,16 +63,22 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             # Core's HybridBlock counts mixer and FFN positions separately.
             replay_positions = settings.train.decoder_recompute_layers
             group_size = settings.train.decoder_recompute_group_size
-            if settings.train.decoder_recompute_gdn_only:
+            if settings.train.decoder_retain_mlp_layers:
+                from .recompute import configure_qwen35_replay_segments
+
+                model.pre_wrap_hooks.append(partial(
+                    configure_qwen35_replay_segments, retain_mlps=settings.train.decoder_retain_mlp_layers,
+                ))
+            elif settings.train.decoder_recompute_gdn_only:
                 transformer.recompute_granularity = "selective"
                 transformer.recompute_modules = ["gdn"]
                 transformer.recompute_method = transformer.recompute_num_layers = None
             elif group_size is not None:
                 transformer.recompute_num_layers = group_size
                 if replay_positions is not None and replay_positions < layers:
-                    from .recompute import configure_qwen35_replay_prefix
+                    from .recompute import configure_qwen35_replay_segments
 
-                    model.pre_wrap_hooks.append(partial(configure_qwen35_replay_prefix, count=replay_positions))
+                    model.pre_wrap_hooks.append(partial(configure_qwen35_replay_segments, prefix=replay_positions))
             elif replay_positions == 0:
                 transformer.recompute_granularity = None
                 transformer.recompute_method = None
