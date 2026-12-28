@@ -1,0 +1,6 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core21_compact_validate24.toml"]
+
+[train]
+dp_vocabulary_head = true
+skip_masked_head_backward_unshard = false
+attention_core_recompute_positions = [38, 46, 54, 62]
