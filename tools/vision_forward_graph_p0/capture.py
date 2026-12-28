@@ -27,12 +27,36 @@ def _observe(layer, device):
             {name: rng_state(value) for name, value in get_cuda_rng_tracker().get_states().items()})
 
 
-def _same_observed(before, after):
-    return (torch.equal(before[0], after[0]) and torch.equal(before[1], after[1])
-            and before[2].keys() == after[2].keys()
-            and all(torch.equal(before[2][name], after[2][name]) for name in before[2])
-            and before[3].keys() == after[3].keys()
-            and all(torch.equal(before[3][name], after[3][name]) for name in before[3]))
+def _bitwise_equal(left, right):
+    # torch.equal treats equal NaN bit patterns as unequal. Compare exact
+    # representation instead; never turn a numerical tolerance into a pass.
+    if left.dtype != right.dtype or left.device != right.device or left.shape != right.shape:
+        return False
+    return torch.equal(left.contiguous().reshape(-1).view(torch.uint8),
+                       right.contiguous().reshape(-1).view(torch.uint8))
+
+
+def _observed_diff(before, after):
+    def changed(left, right):
+        return sorted(name for name in left.keys() | right.keys()
+                      if name not in left or name not in right or not _bitwise_equal(left[name], right[name]))
+    nonfinite = sorted(name for name in before[2].keys() | after[2].keys()
+                       if any(value is not None and (value.is_floating_point() or value.is_complex())
+                              and not bool(torch.isfinite(value).all())
+                              for value in (before[2].get(name), after[2].get(name))))
+    return {"torch_cpu_rng_changed": not _bitwise_equal(before[0], after[0]),
+            "torch_cuda_rng_changed": not _bitwise_equal(before[1], after[1]),
+            "named_buffers_changed": changed(before[2], after[2]),
+            "named_buffers_nonfinite": nonfinite,
+            "megatron_rng_tracker_changed": changed(before[3], after[3])}
+
+
+def _require_same_observed(before, after, stage):
+    import json
+
+    diff = _observed_diff(before, after)
+    if any(diff.values()):
+        raise RuntimeError(f"observable RNG or module buffer changed during {stage}: {json.dumps(diff, sort_keys=True)}")
 
 
 class CapturedLayer:
@@ -81,8 +105,7 @@ class CapturedLayer:
             if type(result) is not tuple or len(result) != 2 or result[1] is not None:
                 raise RuntimeError("unexpected native vision layer outputs")
         torch.cuda.synchronize(hidden.device)
-        if not _same_observed(before, _observe(layer, hidden.device)):
-            raise RuntimeError("observable RNG or module buffer changed during warmup")
+        _require_same_observed(before, _observe(layer, hidden.device), "warmup")
         self.parameters.verify(layer.named_parameters())
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
@@ -93,8 +116,7 @@ class CapturedLayer:
                 raise RuntimeError("unexpected captured output signature")
             self.output.copy_(result[0])
         torch.cuda.synchronize(hidden.device)
-        if not _same_observed(before, _observe(layer, hidden.device)):
-            raise RuntimeError("observable RNG or module buffer changed during capture")
+        _require_same_observed(before, _observe(layer, hidden.device), "capture")
         self.parameters.verify(layer.named_parameters())
 
     def _copy_inputs(self, hidden, rope, packed):
@@ -119,7 +141,6 @@ class CapturedLayer:
         before = _observe(self.layer, hidden.device)
         self.graph.replay()
         torch.cuda.synchronize(hidden.device)
-        if not _same_observed(before, _observe(self.layer, hidden.device)):
-            raise RuntimeError("observable RNG or module buffer changed during replay")
+        _require_same_observed(before, _observe(self.layer, hidden.device), "replay")
         self.parameters.verify(self.layer.named_parameters())
         return self.output, None

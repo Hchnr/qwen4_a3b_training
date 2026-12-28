@@ -141,9 +141,48 @@ def test_visible_rng_and_buffer_changes_are_detected(preflight, monkeypatch):
     spec.loader.exec_module(module)
     original = (torch.tensor([1]), torch.tensor([2]), {"buffer": torch.tensor([3])},
                 {"tracker": torch.tensor([4])})
-    assert module._same_observed(original, original)
-    for changed in ((torch.tensor([9]), *original[1:]),
-                    (*original[:2], {"buffer": torch.tensor([9])}, original[3]),
-                    (*original[:3], {"tracker": torch.tensor([9])}),
-                    (*original[:3], {})):
-        assert not module._same_observed(original, changed)
+    assert not any(module._observed_diff(original, original).values())
+    cases = [((torch.tensor([9]), *original[1:]), "torch_cpu_rng_changed"),
+             ((*original[:1], torch.tensor([9]), *original[2:]), "torch_cuda_rng_changed"),
+             ((*original[:2], {"buffer": torch.tensor([9])}, original[3]), "named_buffers_changed"),
+             ((*original[:3], {"tracker": torch.tensor([9])}), "megatron_rng_tracker_changed"),
+             ((*original[:3], {}), "megatron_rng_tracker_changed")]
+    for changed, kind in cases:
+        assert module._observed_diff(original, changed)[kind]
+        with pytest.raises(RuntimeError, match=kind):
+            module._require_same_observed(original, changed, "warmup")
+    nan = torch.tensor([float("nan")])
+    assert module._bitwise_equal(nan, nan.clone())
+    nonfinite = (*original[:2], {"bad": nan}, original[3])
+    assert module._observed_diff(nonfinite, nonfinite)["named_buffers_nonfinite"] == ["bad"]
+    with pytest.raises(RuntimeError, match="named_buffers_nonfinite"):
+        module._require_same_observed(nonfinite, nonfinite, "warmup")
+
+
+def test_uncaptured_cpu_forward_can_change_rng_and_buffer(preflight, monkeypatch):
+    directory = Path(__file__).resolve().parents[2] / "tools/vision_forward_graph_p0"
+    monkeypatch.syspath_prepend(str(directory))
+    spec = importlib.util.spec_from_file_location("vision_forward_p0_capture_cpu", directory / "capture.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class Stateful(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("counter", torch.zeros(1))
+
+        def forward(self, value):
+            self.counter.add_(1)
+            return value + torch.rand_like(value)
+
+    layer = Stateful()
+    with torch.random.fork_rng():
+        before = (torch.random.get_rng_state().clone(), torch.tensor([0]),
+                  {k: v.clone() for k, v in layer.named_buffers()}, {})
+        with torch.no_grad():
+            layer(torch.ones(2))
+        after = (torch.random.get_rng_state().clone(), torch.tensor([0]),
+                 {k: v.clone() for k, v in layer.named_buffers()}, {})
+    diff = module._observed_diff(before, after)
+    assert diff["torch_cpu_rng_changed"]
+    assert diff["named_buffers_changed"] == ["counter"]
