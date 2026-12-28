@@ -121,6 +121,7 @@ class TrainingSettings:
     optimizer_offload_fraction: float = 1.0
     optimizer_release_cache: bool = True
     ddp_bf16_grad_buffer: bool = False
+    ddp_overlap_communication: bool = False
     te_fused_cross_entropy: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
@@ -191,6 +192,8 @@ class RunSettings:
         if self.sft.pack_token_budget is None:
             # Preserve the fingerprint of existing fixed-count and unpacked runs.
             del settings["sft"]["pack_token_budget"]
+        if not self.train.ddp_overlap_communication:
+            del settings["train"]["ddp_overlap_communication"]
         if not self.train.ddp_bf16_grad_buffer:
             del settings["train"]["ddp_bf16_grad_buffer"]
         if not self.train.te_fused_cross_entropy:
@@ -426,6 +429,10 @@ class RunSettings:
             or train.fp8 is not None or train.optimizer_cpu_offload
         )):
             raise ValueError("ddp_bf16_grad_buffer requires Qwen3.5 BF16 native DDP, TP=1 and a GPU optimizer")
+        if type(train.ddp_overlap_communication) is not bool or (
+            train.ddp_overlap_communication and not train.ddp_bf16_grad_buffer
+        ):
+            raise ValueError("ddp_overlap_communication requires the native BF16 DDP gradient buffer")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
         if type(train.cache_mlp_fc2_replay) is not bool or (train.cache_mlp_fc2_replay and (

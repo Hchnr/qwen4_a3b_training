@@ -262,7 +262,7 @@ def build_recipe(
     cfg.optimizer.lr = train.lr
     cfg.optimizer.min_lr = train.min_lr
     cfg.optimizer.clip_grad = train.clip_grad
-    cfg.optimizer.overlap_param_gather = False
+    cfg.optimizer.overlap_param_gather = train.ddp_overlap_communication
     if train.optimizer_cpu_offload:
         cfg.optimizer.use_precision_aware_optimizer = True
         if not settings.parallel.megatron_fsdp:
@@ -277,7 +277,7 @@ def build_recipe(
         # while retaining the distributed optimizer's sharded FP32 master and Adam states.
         cfg.ddp.grad_reduce_in_fp32 = False
         cfg.optimizer.use_distributed_optimizer = True
-    cfg.ddp.overlap_grad_reduce = False
+    cfg.ddp.overlap_grad_reduce = train.ddp_overlap_communication
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
     cfg.scheduler.lr_decay_iters = train.train_iters
