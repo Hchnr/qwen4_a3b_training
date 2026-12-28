@@ -122,6 +122,7 @@ class TrainingSettings:
     optimizer_release_cache: bool = True
     ddp_bf16_grad_buffer: bool = False
     te_fused_cross_entropy: bool = False
+    cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
@@ -202,6 +203,8 @@ class RunSettings:
             del settings["train"]["compile_hyper_connections"]
         if self.train.optimizer_release_cache:
             del settings["train"]["optimizer_release_cache"]
+        if not self.train.cache_mlp_fc2_replay:
+            del settings["train"]["cache_mlp_fc2_replay"]
         if not self.train.cut_cross_entropy:
             del settings["train"]["cut_cross_entropy"]
         if not self.train.supervised_output:
@@ -419,6 +422,11 @@ class RunSettings:
             raise ValueError("ddp_bf16_grad_buffer requires Qwen3.5 BF16 native DDP, TP=1 and a GPU optimizer")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
+        if type(train.cache_mlp_fc2_replay) is not bool or (train.cache_mlp_fc2_replay and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
+            or not train.activation_recompute or train.fused_wgrad
+        )):
+            raise ValueError("cache_mlp_fc2_replay requires Qwen3.5 BF16 FSDP2 with checkpointed activations")
         if type(train.cut_cross_entropy) is not bool:
             raise ValueError("cut_cross_entropy must be a boolean")
         if train.cut_cross_entropy and (

@@ -76,6 +76,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             elif replay_positions is not None:
                 transformer.recompute_method = "block"
                 transformer.recompute_num_layers = replay_positions
+        if settings.train.cache_mlp_fc2_replay:
+            from .fc2_replay import configure_fc2_replay
+
+            model.pre_wrap_hooks.append(configure_fc2_replay)
         if settings.train.cut_cross_entropy:
             from .linear_ce import enable_cut_cross_entropy
 
