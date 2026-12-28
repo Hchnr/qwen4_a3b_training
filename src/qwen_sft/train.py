@@ -96,6 +96,11 @@ def main() -> None:
     if args.init and not args.init.is_dir():
         raise FileNotFoundError(args.init)
 
+    if settings.train.torch_fsdp2_copy_engine_all_gather and not args.validate_config:
+        from qwen_sft.megatron.copy_engine import configure_copy_engine_process
+
+        configure_copy_engine_process()
+
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
