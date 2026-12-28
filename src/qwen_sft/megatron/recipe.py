@@ -113,7 +113,8 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         if settings.train.vision_balance:
             from .vision_balance import enable_balanced_vision
 
-            model.pre_wrap_hooks.append(enable_balanced_vision)
+            model.pre_wrap_hooks.append(partial(enable_balanced_vision, spill_all_gather=True)
+                                        if settings.train.vision_balance_spill_all_gather else enable_balanced_vision)
         if settings.train.reuse_terminal_mixer_output:
             from .terminal_replay import configure_terminal_replay
 

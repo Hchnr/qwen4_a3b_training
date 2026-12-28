@@ -39,6 +39,50 @@ def _exchange(x, send, receive, group):
     return out
 
 
+def _spill_all_gather(x, counts, group, pieces_to_send=None):
+    """Route destination-ordered rows, gathering only rows leaving each source."""
+    rank = dist.get_rank(group)
+    capacity = max(sum(row) - row[source] for source, row in enumerate(counts))
+    if capacity == 0:
+        return x
+    if pieces_to_send is None:
+        pieces_to_send = enumerate(x.split(counts[rank], dim=0))
+    payload = x.new_empty((capacity, *x.shape[1:]))
+    kept = []
+    offset = 0
+    for dst, chunk in pieces_to_send:
+        if dst == rank:
+            kept.append(chunk)
+        elif chunk.shape[0]:
+            payload.narrow(0, offset, chunk.shape[0]).copy_(chunk)
+            offset += chunk.shape[0]
+    payload[offset:].zero_()
+    gathered = x.new_empty((len(counts) * capacity, *x.shape[1:]))
+    dist.all_gather_into_tensor(gathered, payload, group=group)
+    del payload
+    # Only the source's self rows are absent from its gathered payload.
+    # Reproduce all_to_all_single's source-rank ordering, including self.
+    pieces = []
+    for source, row in enumerate(counts):
+        if source == rank:
+            pieces.extend(kept)
+        elif row[rank]:
+            start = sum(row[:rank]) - (row[source] if source < rank else 0)
+            pieces.append(gathered.narrow(0, source * capacity + start, row[rank]))
+    return torch.cat(pieces, dim=0) if pieces else x[:0]
+
+
+class _ReturnSpillEmbeddings(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, counts, group):
+        ctx.counts, ctx.group = counts, group
+        return _spill_all_gather(x, counts, group)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _spill_all_gather(grad, tuple(zip(*ctx.counts)), ctx.group), None, None
+
+
 class _ReturnEmbeddings(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, send, receive, group):
@@ -50,7 +94,7 @@ class _ReturnEmbeddings(torch.autograd.Function):
         return _exchange(grad, ctx.receive, ctx.send, ctx.group), None, None, None
 
 
-def balanced_vision_forward(native, group, cpu_group, merge, hidden_states, grid_thw, **kwargs):
+def balanced_vision_forward(native, group, cpu_group, merge, hidden_states, grid_thw, *, spill_all_gather=False, **kwargs):
     from .vision_grid import copy_vision_grid, host_vision_grid
 
     world = dist.get_world_size(group)
@@ -75,7 +119,6 @@ def balanced_vision_forward(native, group, cpu_group, merge, hidden_states, grid
     local_sizes = [math.prod(shape) for shape in local]
     order = sorted(range(len(local)), key=destinations[rank].__getitem__)
     chunks = hidden_states.split(local_sizes)
-    outgoing = torch.cat([chunks[i] for i in order])
     send_sizes = [0] * world
     for i, target in enumerate(destinations[rank]):
         send_sizes[target] += local_sizes[i]
@@ -85,8 +128,21 @@ def balanced_vision_forward(native, group, cpu_group, merge, hidden_states, grid
         assigned = [shape for shape, target in zip(grid, destinations[source], strict=True) if target == rank]
         recv_sizes.append(sum(map(math.prod, assigned)))
         new_grid.extend(assigned)
-    incoming = _exchange(outgoing, send_sizes, recv_sizes, group)
-    del outgoing, chunks
+    if spill_all_gather:
+        # All ranks already have these grids for the unchanged image assignment.
+        patch_counts = [[0] * world for _ in range(world)]
+        for source, grid in enumerate(grids):
+            for shape, target in zip(grid, destinations[source], strict=True):
+                patch_counts[source][target] += math.prod(shape)
+        # Each image is already a contiguous slice. Avoid concatenating local
+        # images into a second full outgoing pixel buffer.
+        incoming = _spill_all_gather(hidden_states, patch_counts, group,
+                                    ((destinations[rank][i], chunks[i]) for i in order))
+    else:
+        outgoing = torch.cat([chunks[i] for i in order])
+        incoming = _exchange(outgoing, send_sizes, recv_sizes, group)
+        del outgoing
+    del chunks
     device_grid = copy_vision_grid(torch.tensor(new_grid, dtype=grid_thw.dtype, device="cpu"), grid_thw.device)
     merged, deepstack = native(hidden_states=incoming, grid_thw=device_grid, **kwargs)
 
@@ -96,9 +152,14 @@ def balanced_vision_forward(native, group, cpu_group, merge, hidden_states, grid
     shapes = [f.shape[1:] for f in features]
     flat = merged.flatten(1) if len(features) == 1 else torch.cat([f.flatten(1) for f in features], dim=1)
     unit = merge * merge
-    owner_embeddings = _ReturnEmbeddings.apply(
-        flat, [n // unit for n in recv_sizes], [n // unit for n in send_sizes], group,
-    )
+    if spill_all_gather:
+        # Each executor returns merged tokens to the original image owners.
+        embedding_counts = tuple(tuple(n // unit for n in row) for row in zip(*patch_counts))
+        owner_embeddings = _ReturnSpillEmbeddings.apply(flat, embedding_counts, group)
+    else:
+        owner_embeddings = _ReturnEmbeddings.apply(
+            flat, [n // unit for n in recv_sizes], [n // unit for n in send_sizes], group,
+        )
     sorted_sizes = [local_sizes[i] // unit for i in order]
     chunks = owner_embeddings.split(sorted_sizes)
     undo = sorted(range(len(order)), key=order.__getitem__)
@@ -108,7 +169,7 @@ def balanced_vision_forward(native, group, cpu_group, merge, hidden_states, grid
     return merged, deepstack
 
 
-def enable_balanced_vision(models):
+def enable_balanced_vision(models, *, spill_all_gather=False):
     from megatron.core import parallel_state
 
     model, = models
@@ -120,5 +181,6 @@ def enable_balanced_vision(models):
         raise ValueError("vision_balance requires one node with the same eight GPU and Gloo DP ranks")
     if vision.config.hidden_dropout or vision.config.attention_dropout:
         raise ValueError("vision_balance expects the deterministic native Qwen3.5 vision encoder")
-    vision.forward = partial(balanced_vision_forward, vision.forward, group, cpu_group, vision.spatial_merge_size)
+    vision.forward = partial(balanced_vision_forward, vision.forward, group, cpu_group, vision.spatial_merge_size,
+                             spill_all_gather=spill_all_gather)
     return models
