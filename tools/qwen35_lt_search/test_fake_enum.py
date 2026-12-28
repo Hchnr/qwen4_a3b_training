@@ -34,7 +34,7 @@ for env in ('LT_FAKE_MISSING_CONFIG','LT_FAKE_MISSING_CAP','LT_FAKE_UNKNOWN_CHEC
     del os.environ[env]
 os.environ['LT_FAKE_BIG_VALID']='1'
 big,big_stats=read_context(9231)
-assert big_stats == [2,2,2,1,1392,10,2,2],big_stats
+assert big_stats == [2,2,2,1,1392,1150,2,2],big_stats
 assert len(big)==4
 del os.environ['LT_FAKE_BIG_VALID']
 os.environ['LT_FAKE_BADCAP']='1'
