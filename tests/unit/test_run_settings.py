@@ -245,6 +245,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
     del legacy_params["train"]["vision_layer_cudagraphs"]
+    del legacy_params["train"]["vision_cudagraph_clone_outputs"]
     del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["vision_dp_when_cp"]
     del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]

@@ -189,13 +189,34 @@ def megatron_compiler_boundaries(
         yield
 
 
-def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm=False, vision_layer_cudagraphs=False):
+def _clone_cudagraph_layer_output(call):
+    """Clone the layer boundary outside its compiled call, retaining autograd edges."""
+    @wraps(call)
+    def eager_call(*args, **kwargs):
+        import torch
+
+        output = call(*args, **kwargs)
+        if isinstance(output, torch.Tensor):
+            return output.clone()
+        if not isinstance(output, tuple) or not output or not isinstance(output[0], torch.Tensor):
+            raise TypeError("vision layer must return a tensor or a tuple beginning with a tensor")
+        return (output[0].clone(), *output[1:])
+
+    return eager_call
+
+
+def compile_model(
+    models, *, dynamic=True, vision=False, vision_units=False, vlm=False,
+    vision_layer_cudagraphs=False, vision_cudagraph_clone_outputs=False,
+):
     """Compile in place so FSDP hooks, state dicts and native module types survive."""
     model, = models
     # Install exactly one level of compile entry points. Module.compile
     # preserves identity for the subsequent native FSDP2 wrapping pass.
     modules = [model] if vlm else [model.language_model]
     captured_layers = set()
+    if vision_cudagraph_clone_outputs and not vision_layer_cudagraphs:
+        raise ValueError("vision_cudagraph_clone_outputs requires vision_layer_cudagraphs")
     if vision_layer_cudagraphs and (dynamic or not vision or not vision_units or vlm or model.vision_model is None):
         raise ValueError("vision_layer_cudagraphs requires static native vision decoder layer compilation")
     if not vlm and vision and getattr(model, "vision_model", None) is not None:
@@ -220,4 +241,11 @@ def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm
             dynamic=dynamic,
             options=options,
         )
+        if capture and vision_cudagraph_clone_outputs:
+            # Module.compile compiles _call_impl (including registered hooks).
+            # Wrapping the compiled callable itself keeps this copy in eager,
+            # outside the graph pool, for both forward and checkpoint replay.
+            if module._compiled_call_impl is None:
+                raise RuntimeError("vision module did not install a compiled call")
+            module._compiled_call_impl = _clone_cudagraph_layer_output(module._compiled_call_impl)
     return models

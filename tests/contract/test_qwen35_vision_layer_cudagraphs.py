@@ -214,3 +214,65 @@ def test_compiler_scope_replay_kwargs_and_gradients(enabled, monkeypatch):
         for param, ref in zip(stage.parameters(), reference.parameters(), strict=True):
             assert param.grad is not None and param.grad.count_nonzero() > 0
             torch.testing.assert_close(param.grad, ref.grad, atol=0, rtol=0)
+
+
+
+def test_clone_boundary_preserves_gradients_and_non_tensor_context():
+    from qwen_sft.megatron.compile import _clone_cudagraph_layer_output
+
+    x = torch.randn(8, requires_grad=True)
+    context = object()
+    intermediate = x.square()
+    wrapped = _clone_cudagraph_layer_output(lambda: (intermediate, context))
+    hidden, result_context = wrapped()
+    assert hidden.data_ptr() != intermediate.data_ptr()
+    assert result_context is context
+    hidden.sum().backward()
+    torch.testing.assert_close(x.grad, 2 * x)
+
+    scalar = torch.randn(4, requires_grad=True)
+    old = scalar.square()
+    copied = _clone_cudagraph_layer_output(lambda: old)()
+    assert copied.data_ptr() != old.data_ptr()
+    torch.testing.assert_close(torch.autograd.grad(copied.sum(), scalar)[0], 2 * scalar)
+
+    with pytest.raises(TypeError, match="vision layer"):
+        _clone_cudagraph_layer_output(lambda: (None, context))()
+
+
+def test_clone_recipe_requires_graph_capture():
+    base = load_run_settings(_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_vision_cudagraph.toml")
+    trial = load_run_settings(_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_vision_cudagraph_clone.toml")
+    assert trial == replace(base, train=replace(base.train, vision_cudagraph_clone_outputs=True))
+    assert trial.fingerprint != base.fingerprint
+    for invalid in (
+        replace(base, train=replace(base.train, vision_cudagraph_clone_outputs=1)),
+        replace(base, train=replace(base.train, vision_layer_cudagraphs=False, vision_cudagraph_clone_outputs=True)),
+    ):
+        with pytest.raises(ValueError):
+            invalid.validate()
+
+
+def test_clone_installed_outside_compiled_call(monkeypatch):
+    calls = []
+    def compile_spy(module, **kwargs):
+        module._compiled_call_impl = module._call_impl
+    monkeypatch.setattr(nn.Module, "compile", compile_spy)
+    stage = _Stage().bfloat16()
+    reference = deepcopy(stage)
+    compile_model([stage], dynamic=False, vision=True, vision_units=True,
+                  vision_layer_cudagraphs=True, vision_cudagraph_clone_outputs=True)
+    for layer in stage.vision_model.decoder.layers:
+        assert layer._compiled_call_impl.__name__ == "_call_impl"
+    packed = SimpleNamespace(qkv_format="thd")
+    x = torch.randn(17, 4, dtype=torch.bfloat16).requires_grad_()
+    twin = x.detach().clone().requires_grad_()
+    rotary = torch.randn_like(x)
+    actual, expected = stage(x, rotary, packed), reference(twin, rotary, packed)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    upstream = torch.randn_like(actual)
+    actual.backward(upstream)
+    expected.backward(upstream)
+    torch.testing.assert_close(x.grad, twin.grad, rtol=0, atol=0)
+    for param, ref in zip(stage.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(param.grad, ref.grad, rtol=0, atol=0)
