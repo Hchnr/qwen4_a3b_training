@@ -1,4 +1,0 @@
-include = ["qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance.toml"]
-
-[train]
-gdn_norm_fusion = true
