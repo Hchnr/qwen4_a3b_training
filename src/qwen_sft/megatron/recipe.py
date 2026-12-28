@@ -54,16 +54,145 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         model.freeze_language_model = False
         model.freeze_vision_model = False
         model.freeze_vision_projection = False
+        if settings.train.vision_dp_when_cp:
+            transformer.vision_dp_when_cp = True
         if settings.train.activation_recompute:
             transformer.recompute_granularity = model.vision_recompute_granularity = "full"
             transformer.recompute_method = model.vision_recompute_method = "uniform"
             transformer.recompute_num_layers = model.vision_recompute_num_layers = 1
+            # Core's HybridBlock counts mixer and FFN positions separately.
+            replay_positions = settings.train.decoder_recompute_layers
+            group_size = settings.train.decoder_recompute_group_size
+            if (settings.train.decoder_retain_mlp_layers or settings.train.decoder_retain_mlp_positions
+                    or settings.train.decoder_retain_mixer_positions):
+                from .recompute import configure_qwen35_replay_segments
+
+                model.pre_wrap_hooks.append(partial(
+                    configure_qwen35_replay_segments, retain_mlps=settings.train.decoder_retain_mlp_layers,
+                    retain_positions=settings.train.decoder_retain_mlp_positions,
+                    retain_mixers=tuple(sorted(settings.train.decoder_retain_mixer_positions
+                                               + settings.train.gdn_core_recompute_positions
+                                               + settings.train.attention_core_recompute_positions)),
+                    recompute_swiglu=settings.train.recompute_retained_swiglu,
+                    recompute_ffn_norm=settings.train.recompute_retained_ffn_norm,
+                ))
+            elif settings.train.decoder_recompute_gdn_only:
+                transformer.recompute_granularity = "selective"
+                transformer.recompute_modules = ["gdn"]
+                transformer.recompute_method = transformer.recompute_num_layers = None
+            elif group_size is not None:
+                transformer.recompute_num_layers = group_size
+                if replay_positions is not None and replay_positions < layers:
+                    from .recompute import configure_qwen35_replay_segments
+
+                    model.pre_wrap_hooks.append(partial(configure_qwen35_replay_segments, prefix=replay_positions))
+            elif replay_positions == 0:
+                transformer.recompute_granularity = None
+                transformer.recompute_method = None
+                transformer.recompute_num_layers = None
+            elif replay_positions is not None:
+                transformer.recompute_method = "block"
+                transformer.recompute_num_layers = replay_positions
+        vision_layers = settings.train.vision_recompute_layers
+        if vision_layers is not None:
+            # None explicitly disables vision recomputation in Bridge. "inherit"
+            # instead copies the language decoder's recompute settings.
+            model.vision_recompute_granularity = "full" if vision_layers else None
+            model.vision_recompute_method = "block" if vision_layers else None
+            model.vision_recompute_num_layers = vision_layers or None
+            model.vision_recompute_modules = None
+        if settings.data.host_vision_grid:
+            from .vision_grid import enable_host_vision_grid
+
+            model.pre_wrap_hooks.append(partial(
+                enable_host_vision_grid, cache_geometry=settings.data.fetch_cache,
+                frame_offsets=settings.data.host_vision_frame_offsets,
+            ))
+        if settings.train.vision_flash_attention or settings.train.vision_fa3:
+            from .vision_attention import enable_vision_flash_attention
+
+            model.pre_wrap_hooks.append(partial(enable_vision_flash_attention, fa3=True)
+                                        if settings.train.vision_fa3 else enable_vision_flash_attention)
+        if settings.train.vision_balance:
+            from .vision_balance import enable_balanced_vision
+
+            model.pre_wrap_hooks.append(partial(enable_balanced_vision, spill_all_gather=True)
+                                        if settings.train.vision_balance_spill_all_gather else enable_balanced_vision)
+        if settings.train.reuse_terminal_mixer_output:
+            from .terminal_replay import configure_terminal_replay
+
+            model.pre_wrap_hooks.append(configure_terminal_replay)
+        if settings.train.gdn_core_recompute_positions:
+            from .gdn_core_recompute import configure_gdn_core_recompute
+
+            model.pre_wrap_hooks.append(partial(
+                configure_gdn_core_recompute, positions=settings.train.gdn_core_recompute_positions,
+                recompute_input_norm=settings.train.recompute_retained_ffn_norm,
+            ))
+        if settings.train.attention_core_recompute_positions:
+            from .attention_core_recompute import configure_attention_core_recompute
+
+            model.pre_wrap_hooks.append(partial(
+                configure_attention_core_recompute, positions=settings.train.attention_core_recompute_positions,
+                recompute_input_norm=settings.train.recompute_retained_ffn_norm,
+            ))
+        if settings.train.gdn_input_replay_positions:
+            from .gdn_input_replay import configure_gdn_input_replay
+
+            model.pre_wrap_hooks.append(partial(configure_gdn_input_replay, positions=settings.train.gdn_input_replay_positions))
+        if settings.train.cache_mlp_fc2_replay:
+            from .fc2_replay import configure_fc2_replay
+
+            model.pre_wrap_hooks.append(configure_fc2_replay)
+        if settings.train.dp_vocabulary_head:
+            from .linear_ce import enable_dp_vocabulary_head
+
+            model.pre_wrap_hooks.append(partial(
+                enable_dp_vocabulary_head, chunk_rows=settings.train.masked_head_chunk_rows,
+                expected_rows=settings.sft.sequence_length * settings.train.micro_batch_size,
+            ))
+        elif settings.train.masked_head_chunk_rows:
+            from .linear_ce import enable_masked_head
+
+            model.pre_wrap_hooks.append(partial(enable_masked_head, chunk_rows=settings.train.masked_head_chunk_rows))
+        if settings.train.head_ce_chunk_rows:
+            from .linear_ce import enable_chunked_head
+
+            model.pre_wrap_hooks.append(partial(enable_chunked_head, chunk_rows=settings.train.head_ce_chunk_rows))
+        if settings.train.cut_cross_entropy:
+            from .linear_ce import enable_cut_cross_entropy
+
+            model.pre_wrap_hooks.append(enable_cut_cross_entropy)
         if settings.train.gdn_kernel_backend is not None:
             transformer.gdn_kernel_backend = settings.train.gdn_kernel_backend
+        if settings.train.packed_gdn_metadata:
+            from .packed_gdn import enable_packed_gdn_metadata
+
+            model.pre_wrap_hooks.append(enable_packed_gdn_metadata)
+        if settings.train.fused_vision_absolute_rope:
+            from .vision_rope import mark_vision_absolute_rope
+
+            model.pre_wrap_hooks.append(mark_vision_absolute_rope)
+        if settings.train.fused_language_absolute_rope:
+            from .language_rope import mark_language_absolute_rope
+
+            model.pre_wrap_hooks.append(mark_language_absolute_rope)
+        if settings.train.fla_grouped_value_heads:
+            from .gdn_gva import enable_fla_grouped_value_heads
+
+            model.pre_wrap_hooks.append(enable_fla_grouped_value_heads)
+        if settings.train.gdn_flashqla:
+            from .gdn_flashqla import enable_gdn_flashqla
+
+            model.pre_wrap_hooks.append(enable_gdn_flashqla)
         if settings.train.gdn_norm_fusion:
             transformer.gdn_gated_output_norm_fusion = True
         if settings.train.fused_residual_rmsnorm:
             transformer.fused_residual_rmsnorm = True
+        if settings.train.supervised_output:
+            from .supervised_output import enable_supervised_output
+
+            model.pre_wrap_hooks.append(enable_supervised_output)
         return
 
     if (builder != "Qwen4ExpVLModelBuilder" or transformer.num_layers != 40
@@ -224,7 +353,7 @@ def build_recipe(
     cfg.optimizer.lr = train.lr
     cfg.optimizer.min_lr = train.min_lr
     cfg.optimizer.clip_grad = train.clip_grad
-    cfg.optimizer.overlap_param_gather = False
+    cfg.optimizer.overlap_param_gather = train.ddp_overlap_communication
     if train.optimizer_cpu_offload:
         cfg.optimizer.use_precision_aware_optimizer = True
         if not settings.parallel.megatron_fsdp:
@@ -234,7 +363,12 @@ def build_recipe(
         # Return unused activation-cache blocks before the CPU update, so
         # NCCL can allocate its device buffers outside PyTorch's allocator.
         cfg.train.empty_unused_memory_level = int(train.optimizer_release_cache)
-    cfg.ddp.overlap_grad_reduce = False
+    if train.ddp_bf16_grad_buffer:
+        # The model is replicated. Store and reduce gradients in the parameter dtype
+        # while retaining the distributed optimizer's sharded FP32 master and Adam states.
+        cfg.ddp.grad_reduce_in_fp32 = False
+        cfg.optimizer.use_distributed_optimizer = True
+    cfg.ddp.overlap_grad_reduce = train.ddp_overlap_communication
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
     cfg.scheduler.lr_decay_iters = train.train_iters
@@ -298,10 +432,12 @@ def build_recipe(
     if train.compile:
         from .compile import compile_model
 
-        compile_kwargs = {"vision": train.compile_vision}
-        if settings.parallel.torch_fsdp2 and not dense:
-            compiler = partial(compile_model, dynamic=False, **compile_kwargs)
-        else:
-            compiler = partial(compile_model, **compile_kwargs)
+        static = train.compile_static or (settings.parallel.torch_fsdp2 and not dense)
+        compiler = partial(
+            compile_model, dynamic=not static, vision=train.compile_vision,
+            vision_units=train.compile_vision_units, vlm=train.compile_vlm,
+        )
+        if train.vision_layer_cudagraphs:
+            compiler = partial(compiler, vision_layer_cudagraphs=True)
         cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

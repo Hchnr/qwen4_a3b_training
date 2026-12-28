@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_16k_g32_swiglu_balance_grid_resident_stack.toml"]
+
+[train]
+train_iters = 24
+save_interval = 24

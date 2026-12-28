@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_slots3.toml"]
+
+[train]
+recompute_retained_ffn_norm = true
+decoder_retain_mixer_positions = [56, 58, 60, 62]

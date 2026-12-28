@@ -11,7 +11,7 @@ _NATIVE_TORCH_EQUAL = torch.equal
 
 def _equal_with_identity(a, b):
     """Keep packed q/kv offset equality assert free of a device sync."""
-    if a is b:
+    if a is b and a.dtype == torch.int32 and a.layout == torch.strided:
         return True
     return _NATIVE_TORCH_EQUAL(a, b)
 

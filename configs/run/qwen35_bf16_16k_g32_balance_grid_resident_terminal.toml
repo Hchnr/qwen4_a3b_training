@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml"]
+
+[train]
+reuse_terminal_mixer_output = true

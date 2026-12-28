@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_units_12k_g40.toml"]
+
+[train]
+decoder_retain_mlp_layers = 32

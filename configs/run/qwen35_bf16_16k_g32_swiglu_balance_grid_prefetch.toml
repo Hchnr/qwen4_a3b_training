@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16k_g32_swiglu_balance_grid_frames.toml"]
+
+[train]
+torch_fsdp2_forward_prefetch = true

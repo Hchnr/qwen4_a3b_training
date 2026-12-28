@@ -1,0 +1,6 @@
+include = ["qwen35_bf16_8k_compact_no_recompute_prewarm.toml"]
+
+[train]
+activation_recompute = true
+decoder_recompute_layers = 16
+vision_recompute_layers = 0

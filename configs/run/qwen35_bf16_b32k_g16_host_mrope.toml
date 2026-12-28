@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_b32k_g16_cacheoff.toml"]
+
+[data]
+precompute_mrope = true

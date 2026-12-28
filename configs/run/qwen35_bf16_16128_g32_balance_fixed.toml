@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_grid_resident.toml"]
+
+[data]
+fixed_device_inputs = true

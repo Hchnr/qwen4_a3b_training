@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024.toml"]
+
+[train]
+vision_dp_when_cp = true

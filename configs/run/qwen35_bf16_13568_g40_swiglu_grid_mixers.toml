@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_13568_g40_swiglu_grid.toml"]
+
+[train]
+decoder_retain_mixer_positions = [44, 46, 48, 50, 52, 54, 56, 58, 60, 62]

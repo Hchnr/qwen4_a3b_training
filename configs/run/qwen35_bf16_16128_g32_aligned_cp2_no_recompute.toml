@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_aligned_cp2.toml"]
+
+[train]
+activation_recompute = false

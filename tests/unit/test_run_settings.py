@@ -11,6 +11,30 @@ from qwen_sft.config import load_run_settings
 RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
 
 
+def test_qwen35_compact_pack_padding_preset_and_scope():
+    stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}_validate24.toml")
+    compact = load_run_settings(RUN_CONFIGS / f"{stem}_compact_padding.toml")
+    assert compact == replace(base, data=replace(base.data, compact_pack_padding=True))
+    assert "compact_pack_padding" not in base.snapshot_dict()["data"]
+    assert compact.snapshot_dict()["data"]["compact_pack_padding"] is True
+    assert compact.fingerprint != base.fingerprint
+
+    compact = replace(compact, data=replace(
+        compact.data, balance_fixed_packs=False, host_vision_grid=False, host_vision_frame_offsets=False,
+        fixed_device_inputs=False, fixed_device_input_slots=2,
+    ))
+    for incompatible in (
+        replace(compact, data=replace(compact.data, compact_pack_padding=1)),
+        replace(compact, parallel=replace(compact.parallel, cp=2)),
+        replace(compact, parallel=replace(compact.parallel, torch_fsdp2=False)),
+        replace(compact, train=replace(compact.train, precision="fp16")),
+        replace(compact, sft=replace(compact.sft, pack_token_budget=None, fixed_length_padding=False)),
+    ):
+        with pytest.raises(ValueError, match="compact_pack_padding"):
+            incompatible.validate()
+
+
 def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
     debug, coverage, weighted = [load_run_settings(RUN_CONFIGS / name) for name in (
         "debug8.toml", "coverage8.toml", "weighted8.toml",
@@ -75,6 +99,109 @@ def test_qwen4_grouped_accumulation_only_changes_global_batch_size(ga):
     assert larger.fingerprint == replace(base, train=replace(base.train, global_batch_size=16 * ga)).fingerprint
 
 
+@pytest.mark.parametrize("name,ga", [
+    ("qwen35_bf16_8192_g64_swiglu_grid_mixers", 8),
+    ("qwen35_bf16_16128_g32_balance_grid_resident", 4),
+])
+def test_qwen35_resident_head_only_changes_output_layer_accumulation(name, ga):
+    base = load_run_settings(RUN_CONFIGS / f"{name}.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{name}_head.toml")
+    assert candidate == replace(base, train=replace(base.train, torch_fsdp2_accumulate_output_layer=True))
+    assert candidate.gradient_accumulation(8) == ga and base.fingerprint != candidate.fingerprint
+    with pytest.raises(ValueError, match="Output layer accumulation"):
+        replace(base, train=replace(base.train, torch_fsdp2_accumulate_output_layer=1)).validate()
+
+
+def test_masked_head_fsdp_skips_only_backward_weight_gather():
+    recipe = "qwen35_bf16_16128_g32_balance_masked_head4096"
+    base = load_run_settings(RUN_CONFIGS / f"{recipe}.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"{recipe}_skipag.toml")
+    assert trial == replace(base, train=replace(base.train, skip_masked_head_backward_unshard=True))
+    assert base.fingerprint != trial.fingerprint and trial.gradient_accumulation(8) == 4
+    for conflict in ({"masked_head_chunk_rows": 0}, {"skip_masked_head_backward_unshard": 1}):
+        with pytest.raises(ValueError, match="skip_masked_head_backward_unshard"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_dp_vocabulary_head_uses_the_same_fixed_pack_recipe():
+    base = load_run_settings(
+        RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance_validate24.toml"
+    )
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_dp_vocabulary_head.toml")
+    assert trial == replace(base, train=replace(base.train, dp_vocabulary_head=True,
+                                               skip_masked_head_backward_unshard=False))
+    assert trial.fingerprint != base.fingerprint and trial.gradient_accumulation(8) == 4
+    for conflict in ({"dp_vocabulary_head": 1}, {"masked_head_chunk_rows": 0},
+                     {"torch_fsdp2_accumulate_output_layer": True}, {"torch_fsdp2_single_weight_all_gather": True},
+                     {"skip_masked_head_backward_unshard": True}):
+        with pytest.raises(ValueError, match="dp_vocabulary_head"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_deferred_loss_keeps_the_measured_qwen35_recipe():
+    stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"{stem}_deferred_loss.toml")
+    assert trial == replace(base, train=replace(base.train, defer_masked_loss_validation=True))
+    assert base.snapshot_dict()["train"]["defer_masked_loss_validation"] is False
+    assert trial.snapshot_dict()["train"]["defer_masked_loss_validation"] is True
+    assert base.fingerprint != trial.fingerprint
+    for conflict in ({"defer_masked_loss_validation": 1},
+                     {"masked_head_chunk_rows": 0, "skip_masked_head_backward_unshard": False}):
+        with pytest.raises(ValueError, match="defer_masked_loss_validation"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_flashqla_changes_only_the_recurrence_of_the_measured_qwen35_recipe():
+    stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}_te_gdn_pack_balance_cuda_conv_remainders_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"{stem}_flashqla_validate24.toml")
+    assert trial == replace(base, train=replace(base.train, gdn_flashqla=True))
+    assert not base.train.gdn_flashqla
+    assert trial.snapshot_dict()["train"]["gdn_flashqla"] is True
+    assert base.fingerprint != trial.fingerprint
+    for conflict in ({"gdn_flashqla": 1}, {"gdn_kernel_backend": "torch"}):
+        with pytest.raises(ValueError, match="gdn_flashqla"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_masked_action58_head_matches_baseline_recipe_and_keeps_full_rows():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_masked_head4096.toml")
+    assert trial == replace(base, train=replace(base.train, masked_head_chunk_rows=4096))
+    assert trial.fingerprint != base.fingerprint and trial.gradient_accumulation(8) == 4
+    mix = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_masked_head4096_mix8.toml")
+    assert mix == replace(trial, train=replace(trial.train, decoder_retain_mixer_positions=tuple(range(48, 64, 2))))
+    for conflict in ({"masked_head_chunk_rows": True}, {"head_ce_chunk_rows": 2048},
+                     {"cut_cross_entropy": True}, {"supervised_output": True}):
+        with pytest.raises(ValueError, match="masked_head_chunk_rows"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_chunked_full_vocab_head_changes_only_projection_workspace():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    chunked = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_chunk_ce2048.toml")
+    assert chunked == replace(base, train=replace(base.train, head_ce_chunk_rows=2048))
+    assert chunked.fingerprint != base.fingerprint and chunked.gradient_accumulation(8) == 4
+    mixers = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_chunk_ce2048_mix8.toml")
+    assert mixers == replace(chunked, train=replace(chunked.train, decoder_retain_mixer_positions=tuple(range(48, 64, 2))))
+    for unsupported in ({"head_ce_chunk_rows": True}, {"head_ce_chunk_rows": -1}, {"supervised_output": True},
+                        {"cut_cross_entropy": True}):
+        with pytest.raises(ValueError, match="head_ce_chunk_rows"):
+            replace(chunked, train=replace(chunked.train, **unsupported)).validate()
+
+
+def test_qwen35_retained_ffn_norm_only_changes_replay_of_normalized_fc1_input():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_ffn_norm.toml")
+    assert trial == replace(base, train=replace(base.train, recompute_retained_ffn_norm=True))
+    assert trial.fingerprint != base.fingerprint and trial.train.head_ce_chunk_rows == 0
+    mix = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_ffn_norm_mix4.toml")
+    assert mix == replace(trial, train=replace(trial.train, decoder_retain_mixer_positions=(56, 58, 60, 62)))
+    with pytest.raises(ValueError, match="recompute_retained_ffn_norm"):
+        replace(trial, train=replace(trial.train, decoder_retain_mlp_layers=0)).validate()
+
+
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
     local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
@@ -82,39 +209,65 @@ def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     assert local.fingerprint == expected.fingerprint
 
 
-def test_fsdp2_master_remainders_require_bf16_adam_moments():
+def test_fsdp2_master_remainders_can_keep_fp32_adam_moments():
     settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k.toml")
     enabled = replace(settings, train=replace(settings.train, torch_fsdp2_adam_master_remainders=True))
     enabled.validate()
     assert enabled.fingerprint != settings.fingerprint
 
-    unsupported = replace(enabled, train=replace(enabled.train, torch_fsdp2_bf16_adam_moments=False))
-    with pytest.raises(ValueError, match="master remainders require"):
-        unsupported.validate()
+    enabled_fp32 = replace(enabled, train=replace(enabled.train, torch_fsdp2_bf16_adam_moments=False))
+    enabled_fp32.validate()
+    assert enabled_fp32.fingerprint != enabled.fingerprint
+    core = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_master_remainders.toml")
+    assert trial == replace(core, train=replace(core.train, torch_fsdp2_adam_master_remainders=True))
+    assert not trial.train.torch_fsdp2_bf16_adam_moments
+    assert trial.fingerprint != core.fingerprint
 
 
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["vision_layer_cudagraphs"]
+    del legacy_params["train"]["vision_balance_spill_all_gather"]
+    del legacy_params["train"]["vision_dp_when_cp"]
+    del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]
+    del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
+    del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
+    del legacy_params["train"]["gdn_core_recompute_positions"]
+    del legacy_params["train"]["attention_core_recompute_positions"]
+    del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
+    del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
+    del legacy_params["data"]["balance_fixed_packs"], legacy_params["data"]["pack_segment_alignment"]
+    del legacy_params["data"]["compact_pack_padding"]
+    del legacy_params["data"]["fixed_pack_reference_dp"]
+    del legacy_params["data"]["host_vision_frame_offsets"]
+    del legacy_params["data"]["fixed_device_inputs"], legacy_params["data"]["fixed_device_input_slots"]
     del legacy_params["data"]["tp_batch_broadcast"]
-    del legacy_params["data"]["precompute_mrope"]
-    del legacy_params["data"]["fetch_cache"]
+    del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
     del legacy_params["parallel"]["megatron_fsdp_version"]
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
+    del legacy_params["train"]["ddp_bf16_grad_buffer"]
+    del legacy_params["train"]["ddp_overlap_communication"]
+    del legacy_params["train"]["vision_flash_attention"]
+    del legacy_params["train"]["vision_fa3"]
+    del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
     del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
+    del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"], legacy_params["train"]["torch_fsdp2_accumulate_output_layer"]
+    del legacy_params["train"]["torch_fsdp2_vision_stack"]
+    del legacy_params["train"]["torch_fsdp2_accumulate_vision_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
     del legacy_params["train"]["torch_fsdp2_adam_master_remainders"]
-    del legacy_params["train"]["torch_fsdp2_forward_prefetch"]
-    del legacy_params["train"]["torch_fsdp2_keep_params"]
-    del legacy_params["train"]["torch_fsdp2_vision_units"]
+    del legacy_params["train"]["torch_fsdp2_forward_prefetch"], legacy_params["train"]["defer_output_backward_prefetch"]
+    del legacy_params["train"]["prewarm_fsdp2_scalar_collectives"]
     del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
     del legacy_params["train"]["optimizer_offload_fraction"]
     del legacy_params["train"]["optimizer_release_cache"]
@@ -122,6 +275,13 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["triton_hc_write"]
     del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["fused_hc_grad"]
+    for key in (
+        "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows", "dp_vocabulary_head",
+        "defer_masked_loss_validation", "skip_masked_head_backward_unshard", "fused_vision_absolute_rope",
+        "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_flashqla", "gdn_norm_fusion", "fused_residual_rmsnorm",
+        "compile_vision", "compile_static", "compile_vlm", "compile_vision_units", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
+    ):
+        del legacy_params["train"][key]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]
@@ -142,14 +302,10 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["overlap_expert_wgrad"]
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
-    del legacy_params["train"]["fp8"]
-    del legacy_params["train"]["fp8_recipe"]
-    del legacy_params["train"]["fp8_param"]
-    del legacy_params["train"]["compile_vision"]
-    del legacy_params["train"]["gdn_kernel_backend"]
-    del legacy_params["train"]["gdn_norm_fusion"]
-    del legacy_params["train"]["fused_residual_rmsnorm"]
-    del legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["decoder_retain_mlp_layers"], legacy_params["train"]["decoder_retain_mlp_positions"]
+    del legacy_params["train"]["recompute_retained_swiglu"], legacy_params["train"]["recompute_retained_ffn_norm"]
+    del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert full.fingerprint == legacy_hash
@@ -302,14 +458,58 @@ def test_qwen35_performance_candidates(name, tp, budget, offload, overlap, gbs, 
 def test_qwen35_rejects_qwen4_only_training_features():
     settings = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_zero3_tp2.toml")
     for changes, match in (
-        ({"precompute_mrope": True}, "packed Qwen4"),
         ({"torch_fsdp2_hybrid_shard": True}, "Hybrid sharding"),
         ({"moe_use_grouped_tensor": True}, "moe_use_grouped_tensor"),
     ):
-        section = "data" if "precompute_mrope" in changes else "train"
-        invalid = replace(settings, **{section: replace(getattr(settings, section), **changes)})
+        invalid = replace(settings, train=replace(settings.train, **changes))
         with pytest.raises(ValueError, match=match):
             invalid.validate()
+
+
+def test_qwen35_host_mrope_only_changes_position_transport():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_cacheoff.toml")
+    host = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_host_mrope.toml")
+    assert host == replace(base, data=replace(base.data, precompute_mrope=True))
+    assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
+
+
+def test_qwen35_static_vision_balance_keeps_collectives_outside_compile():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_vision_units.toml")
+    balance = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_units_balance.toml")
+    retain = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_units_balance_vr0.toml")
+    assert balance == replace(base, train=replace(base.train, vision_balance=True))
+    assert retain == replace(balance, train=replace(balance.train, vision_recompute_layers=0))
+    for name in ("qwen35_bf16_gva_static_vision.toml", "qwen35_bf16_gva_static_vlm.toml"):
+        cfg = load_run_settings(RUN_CONFIGS / name)
+        with pytest.raises(ValueError, match="vision_balance"):
+            replace(cfg, train=replace(cfg.train, vision_balance=True)).validate()
+
+
+def test_qwen35_spill_all_gather_reuses_balanced_core18_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18_spill_ag.toml")
+    assert trial == replace(base, train=replace(base.train, vision_balance_spill_all_gather=True))
+    assert trial.train.vision_balance and trial.gradient_accumulation(8) == 4
+    assert "vision_balance_spill_all_gather" not in base.snapshot_dict()["train"]
+    for invalid in (replace(trial.train, vision_balance=False), replace(trial.train, vision_balance_spill_all_gather=1)):
+        with pytest.raises(ValueError, match="vision_balance_spill_all_gather"):
+            replace(trial, train=invalid).validate()
+
+
+def test_qwen35_host_vision_grid_changes_only_geometry_transport():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_cacheoff.toml")
+    host = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_host_vision_grid.toml")
+    assert host == replace(base, data=replace(base.data, host_vision_grid=True))
+    assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
+
+
+def test_host_geometry_with_compiled_vision_blocks():
+    cfg = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_host_grid.toml")
+    assert cfg.train.compile_vision_units and cfg.data.host_vision_grid
+    for name in ("qwen35_bf16_gva_static_vision.toml", "qwen35_bf16_gva_static_vlm.toml"):
+        whole = load_run_settings(RUN_CONFIGS / name)
+        with pytest.raises(ValueError, match="host_vision_grid"):
+            replace(whole, data=replace(whole.data, host_vision_grid=True)).validate()
 
 
 def test_qwen35_architecture_gating_rejects_wrong_shapes():
@@ -332,6 +532,26 @@ def test_qwen35_architecture_gating_rejects_wrong_shapes():
     _configure_architecture(model, settings)
     assert model.hybrid_layer_pattern == "G-G-G-*-" and model.transformer.mtp_num_layers is None
     assert model.transformer.recompute_granularity == "full"
+    assert (model.transformer.recompute_method, model.transformer.recompute_num_layers) == ("uniform", 1)
+    partial = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_fsdp2_c_b32k_gb16_fuse_rc60.toml")
+    _configure_architecture(model, partial)
+    assert (model.transformer.recompute_method, model.transformer.recompute_num_layers) == ("block", 60)
+    assert (model.vision_recompute_method, model.vision_recompute_num_layers) == ("uniform", 1)
+    no_decoder_replay = replace(partial, train=replace(partial.train, decoder_recompute_layers=0))
+    no_decoder_replay.validate()
+    _configure_architecture(model, no_decoder_replay)
+    assert model.transformer.recompute_granularity is None and model.vision_recompute_granularity == "full"
+    for invalid in (65, True):
+        with pytest.raises(ValueError, match="decoder_recompute_layers"):
+            replace(partial, train=replace(partial.train, decoder_recompute_layers=invalid)).validate()
+    selective = replace(settings, train=replace(settings.train, decoder_recompute_gdn_only=True),
+                        parallel=replace(settings.parallel, tp=1, torch_fsdp2=True))
+    _configure_architecture(model, selective)
+    assert model.transformer.recompute_granularity == "selective" and model.transformer.recompute_modules == ["gdn"]
+    assert model.transformer.recompute_method is None and model.transformer.recompute_num_layers is None
+    assert (model.vision_recompute_granularity, model.vision_recompute_method, model.vision_recompute_num_layers) == (
+        "full", "uniform", 1,
+    )
     wrong = SimpleNamespace(
         **{**vars(model), "transformer": SimpleNamespace(
             **{**vars(model.transformer), "hidden_size": 5120}
@@ -411,8 +631,24 @@ def test_qwen4_supervised_output_requires_packing():
     compact = replace(preset, train=replace(preset.train, supervised_output=True))
     compact.validate()
     assert compact.fingerprint != preset.fingerprint
-    with pytest.raises(ValueError, match="packed Qwen4 training"):
+    with pytest.raises(ValueError, match="requires packed training"):
         replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
+
+
+def test_ddp_bf16_grad_buffer_requires_native_dp():
+    preset = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_ddp_16k.toml")
+    assert preset.train.ddp_bf16_grad_buffer and not preset.train.optimizer_cpu_offload
+    assert preset.parallel.tp == 1 and not preset.parallel.torch_fsdp2
+    with pytest.raises(ValueError, match="ddp_bf16_grad_buffer"):
+        replace(preset, parallel=replace(preset.parallel, torch_fsdp2=True)).validate()
+
+
+def test_dense_supervised_output_preset():
+    preset = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_supervised_output.toml")
+    assert preset.model.is_qwen35 and preset.train.supervised_output
+    assert preset.parallel.tp == 1 and preset.train.fp8 is None
+    with pytest.raises(ValueError, match="Dense supervised_output"):
+        replace(preset, train=replace(preset.train, fp8="e4m3")).validate()
 
 
 @pytest.mark.parametrize("backend", ["ncclep", "deepep", "hybridep"])
@@ -666,3 +902,313 @@ def test_fused_gdn_layout_requires_strided_gate():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Fused GDN layout"):
         replace(candidate, train=replace(candidate.train, strided_gdn_gate=False)).validate()
+
+
+def test_dense_gradient_accumulation_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_supervised_output.toml")
+    resident = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_resident48.toml")
+    assert replace(base, train=replace(base.train, torch_fsdp2_accumulate_dense_layers=48)) == resident
+    assert base.fingerprint != resident.fingerprint
+    for count in (True, -1, 65):
+        with pytest.raises(ValueError, match="Dense gradient accumulation"):
+            replace(base, train=replace(base.train, torch_fsdp2_accumulate_dense_layers=count)).validate()
+
+
+def test_vision_gradient_accumulation_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_fsdp2_c_b32k_gb16_fuse.toml")
+    resident = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_resident_vision.toml")
+    assert replace(base, train=replace(base.train, torch_fsdp2_accumulate_vision_layers=True)) == resident
+    assert base.fingerprint != resident.fingerprint
+    with pytest.raises(ValueError, match="Vision gradient accumulation"):
+        replace(resident, train=replace(resident.train, torch_fsdp2_vision_units=False)).validate()
+
+
+@pytest.mark.parametrize("pack, gbs", [(16384, 32), (8192, 64)])
+def test_selective_gdn_recompute_presets(pack, gbs):
+    s = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_{pack // 1024}k_gdn_recompute.toml")
+    assert s.sft.pack_token_budget == pack and s.train.global_batch_size == gbs
+    assert pack * gbs == 524288 and s.gradient_accumulation(8) == gbs // 8
+    assert s.parallel.torch_fsdp2 and s.train.fp8 is None and s.train.supervised_output
+    assert s.train.decoder_recompute_gdn_only and s.train.activation_recompute
+    assert s.fingerprint != replace(s, train=replace(s.train, decoder_recompute_gdn_only=False)).fingerprint
+    for conflict in ({"decoder_recompute_layers": 0}, {"decoder_recompute_group_size": 4},
+                     {"cache_mlp_fc2_replay": True}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match="decoder_recompute_gdn_only"):
+            replace(s, train=replace(s.train, **conflict)).validate()
+
+
+def test_scalar_prewarm_8k_presets():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_8k_compact_no_recompute.toml")
+    warm = load_run_settings(RUN_CONFIGS / "qwen35_bf16_8k_compact_no_recompute_prewarm.toml")
+    vision = load_run_settings(RUN_CONFIGS / "qwen35_bf16_8k_compact_vision_recompute_prewarm.toml")
+    assert warm == replace(base, train=replace(base.train, prewarm_fsdp2_scalar_collectives=True))
+    assert vision == replace(warm, train=replace(warm.train, activation_recompute=True, decoder_recompute_layers=0))
+    assert len({base.fingerprint, warm.fingerprint, vision.fingerprint}) == 3
+
+@pytest.mark.parametrize("retained", [4, 6])
+def test_gva_retained_ffn_preset(retained):
+    base = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_fsdp2_c_b32k_gb16_fuse_gva.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_gva_retain_ffn{retained}.toml")
+    assert trial == replace(base, train=replace(base.train, decoder_retain_mlp_layers=retained))
+    assert trial.fingerprint != base.fingerprint
+    for conflict in ({"decoder_recompute_layers": 62}, {"decoder_recompute_gdn_only": True},
+                     {"decoder_recompute_group_size": 1}, {"cache_mlp_fc2_replay": True}):
+        with pytest.raises(ValueError, match="decoder_retain_mlp_layers"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_profiled_retained_ffns_preset():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_vision_units.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_units_profiled_ffn3.toml")
+    assert trial == replace(base, train=replace(base.train, decoder_retain_mlp_positions=(19, 21, 25)))
+    assert trial.fingerprint != base.fingerprint
+    for positions in ((0,), (2,), (65,), (True,), (21, 19), (19, 19)):
+        with pytest.raises(ValueError, match="decoder_retain_mlp_positions"):
+            replace(base, train=replace(base.train, decoder_retain_mlp_positions=positions)).validate()
+    for conflict in ({"decoder_retain_mlp_layers": 4}, {"cache_mlp_fc2_replay": True},
+                     {"decoder_recompute_group_size": 2}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match="decoder_retain_mlp_positions"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+@pytest.mark.parametrize("ffns", [4, 6])
+def test_deferring_output_prefetch_only_changes_one_fsdp_schedule(ffns):
+    base = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_units_retain_ffn{ffns}.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_units_ffn{ffns}_defer_head.toml")
+    assert trial == replace(base, train=replace(base.train, defer_output_backward_prefetch=True))
+    assert trial.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match="defer_output_backward_prefetch"):
+        replace(trial, train=replace(trial.train, defer_output_backward_prefetch="true")).validate()
+
+
+def test_16k_retained_swiglu_recipes():
+    keep24 = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24.toml")
+    gate24 = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24_swiglu.toml")
+    gate32 = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    assert gate24 == replace(keep24, train=replace(keep24.train, recompute_retained_swiglu=True))
+    assert gate32 == replace(gate24, train=replace(gate24.train, decoder_retain_mlp_layers=32))
+    assert len({keep24.fingerprint, gate24.fingerprint, gate32.fingerprint}) == 3
+    with pytest.raises(ValueError, match="recompute_retained_swiglu"):
+        replace(gate24, train=replace(gate24.train, decoder_retain_mlp_layers=0)).validate()
+
+
+def test_keep24_long_static_recompile_limit_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24_validate24_dynamo32.toml")
+    assert trial == replace(base, train=replace(base.train, dynamo_recompile_limit=32))
+    assert trial.train.train_iters == 24 and trial.fingerprint != base.fingerprint
+    assert "dynamo_recompile_limit" not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"]["dynamo_recompile_limit"] == 32
+    for limit in (False, 0, -1, "32", 2.5):
+        with pytest.raises(ValueError, match="dynamo_recompile_limit"):
+            replace(base, train=replace(base.train, dynamo_recompile_limit=limit)).validate()
+
+
+@pytest.mark.parametrize("suffix,positions", [("gdn2", (58, 60)), ("attn8", tuple(range(6, 64, 8)))])
+def test_16k_retained_mixer_presets(suffix, positions):
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_16k_g32_keep32_swiglu_{suffix}.toml")
+    assert trial == replace(base, train=replace(base.train, decoder_retain_mixer_positions=positions))
+    assert "decoder_retain_mixer_positions" not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"]["decoder_retain_mixer_positions"] == positions
+    assert base.fingerprint != trial.fingerprint
+    for invalid in ((True,), (-2,), (7,), (64,), (58, 58), (60, 58)):
+        with pytest.raises(ValueError, match="decoder_retain_mixer_positions"):
+            replace(trial, train=replace(trial.train, decoder_retain_mixer_positions=invalid)).validate()
+    with pytest.raises(ValueError, match="decoder_retain_mixer_positions"):
+        replace(trial, train=replace(trial.train, decoder_recompute_group_size=2)).validate()
+
+
+def test_16k_gva_state_reuse_is_one_recipe_change():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_keep32_swiglu_gdn_state.toml")
+    assert trial == replace(base, train=replace(base.train, reuse_gdn_state=True))
+    assert base.fingerprint != trial.fingerprint
+    for change in ({"fla_grouped_value_heads": False}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match="GDN state reuse"):
+            replace(trial, train=replace(trial.train, **change)).validate()
+
+
+def test_vision_fa3_only_changes_the_native_vision_attention_backend():
+    cfg = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_core18_vision_fa3.toml")
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18_te_gdn.toml")
+    assert cfg == replace(base, train=replace(base.train, vision_fa3=True))
+    assert cfg.data.host_vision_frame_offsets and cfg.gradient_accumulation(8) == 4
+    for invalid in (
+        replace(cfg, train=replace(cfg.train, vision_flash_attention=True)),
+        replace(cfg, data=replace(cfg.data, host_vision_frame_offsets=False)),
+    ):
+        with pytest.raises(ValueError, match="vision_fa3"):
+            invalid.validate()
+
+
+def test_vision_flash_attention_is_opt_in_for_native_qwen35_tower():
+    cfg = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_fa2.toml")
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    assert cfg == replace(base, train=replace(base.train, vision_flash_attention=True))
+    assert cfg.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match="vision_flash_attention"):
+        replace(cfg, train=replace(cfg.train, vision_flash_attention=1)).validate()
+
+
+@pytest.mark.parametrize("budget,ga,mixers", [(8192, 8, 32), (10752, 6, 20), (13568, 5, 10)])
+def test_qwen35_spends_freed_activation_space_on_mixers(budget, ga, mixers):
+    stem = f"qwen35_bf16_{budget}_g{8 * ga}_swiglu_grid"
+    ctrl = load_run_settings(RUN_CONFIGS / (stem + ".toml"))
+    test = load_run_settings(RUN_CONFIGS / (stem + "_mixers.toml"))
+    assert test == replace(ctrl, train=replace(ctrl.train, decoder_retain_mixer_positions=tuple(range(64-2*mixers, 64, 2))))
+    assert test.train.decoder_retain_mlp_layers == 32 and test.train.recompute_retained_swiglu
+    assert test.sft.sequence_length == budget and test.sft.fixed_length_padding
+    assert test.train.fp8 is None and test.train.precision == "bf16" and not test.train.optimizer_cpu_offload
+    assert test.gradient_accumulation(8) == ga
+
+
+def test_qwen35_resident_visual_stack_changes_one_sharding_option():
+    folder = "qwen35_bf16_16k_g32_swiglu_balance_grid_resident"
+    control = load_run_settings(RUN_CONFIGS / (folder + ".toml"))
+    grouped = load_run_settings(RUN_CONFIGS / (folder + "_stack.toml"))
+    assert grouped == replace(control, train=replace(control.train, torch_fsdp2_vision_stack=True))
+    assert grouped.train.compile_static and grouped.train.compile_vision_units
+    assert grouped.train.torch_fsdp2_accumulate_vision_layers and grouped.gradient_accumulation(8) == 4
+    replace(grouped, train=replace(grouped.train, torch_fsdp2_accumulate_vision_layers=False)).validate()
+    with pytest.raises(ValueError, match="vision stack"):
+        replace(grouped, train=replace(grouped.train, torch_fsdp2_accumulate_vision_layers=False,
+                                       torch_fsdp2_vision_units=False)).validate()
+
+
+def test_qwen35_balanced_prefetch_only_moves_decoder_gather():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_frames.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_prefetch.toml")
+    assert candidate == replace(base, train=replace(base.train, torch_fsdp2_forward_prefetch=True))
+    assert candidate.train.torch_fsdp2_accumulate_vision_layers and candidate.train.compile_static
+
+
+def test_vision_frame_offsets_are_optional_and_require_host_metadata():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml")
+    frames = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_frames.toml")
+    assert frames == replace(base, data=replace(base.data, host_vision_frame_offsets=True))
+    assert frames.fingerprint == base.fingerprint
+    with pytest.raises(ValueError, match="host_vision_frame_offsets"):
+        replace(frames, data=replace(frames.data, host_vision_grid=False)).validate()
+    stack = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_stack_validate24.toml")
+    assert stack == replace(base, train=replace(base.train, train_iters=24, save_interval=24, torch_fsdp2_vision_stack=True))
+
+
+def test_selective_gdn_input_replay_recipe():
+    name = "gdn_input_replay_positions"
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_swiglu_balance_grid_resident.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_balance_grid_resident_gdn_input12.toml")
+    positions = (2, 4, 8, 10, 12, 16, 20, 24, 26, 28, 32, 56)
+    assert trial == replace(base, train=replace(base.train, gdn_input_replay_positions=positions))
+    assert name not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"][name] == positions
+    assert base.fingerprint != trial.fingerprint
+    for changes in ({name: (6,)}, {name: (1,)}, {name: (4, 4)}, {name: (4, 2)}, {name: (False,)},
+                    {"decoder_retain_mixer_positions": (4,)}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match=name):
+            replace(trial, train=replace(trial.train, **changes)).validate()
+
+
+def test_qwen35_low_memory_adam_preserves_training_precision_and_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    moments = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_adam_moments.toml")
+    remainders = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_adam_remainders.toml")
+    assert moments == replace(base, train=replace(base.train, torch_fsdp2_bf16_adam_moments=True))
+    assert remainders == replace(moments, train=replace(moments.train, torch_fsdp2_adam_master_remainders=True))
+    assert moments.train.precision == "bf16" and moments.train.fp8 is None
+    assert remainders.train.precision == "bf16" and remainders.train.fp8 is None
+
+
+def test_qwen35_alternate_input_cache_depth_preserves_pack_identity():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_validate24.toml")
+    three = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_slots3_validate24.toml")
+    assert three == replace(base, data=replace(base.data, fixed_device_input_slots=3))
+    assert three.fingerprint == base.fingerprint
+    with pytest.raises(ValueError, match="fixed_device_input_slots"):
+        replace(three, data=replace(three.data, fixed_device_inputs=False)).validate()
+
+
+def test_segment_alignment_only_changes_opted_in_fixed_budget_snapshot():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core18.toml")
+    aligned = replace(baseline, data=replace(baseline.data, pack_segment_alignment=4))
+    aligned.validate()
+    assert "pack_segment_alignment" not in baseline.snapshot_dict()["data"]
+    assert aligned.snapshot_dict()["data"]["pack_segment_alignment"] == 4
+    assert aligned.fingerprint != baseline.fingerprint
+    for opt in [2, True, 0]:
+        with pytest.raises(ValueError, match="pack_segment_alignment"):
+            replace(baseline, data=replace(baseline.data, pack_segment_alignment=opt)).validate()
+    with pytest.raises(ValueError, match="pack_segment_alignment"):
+        replace(aligned, sft=replace(aligned.sft, pack_token_budget=16127)).validate()
+
+
+def test_qwen35_native_cp_pilot_varies_only_context_parallel_size():
+    cp1, cp2 = [load_run_settings(RUN_CONFIGS / f"qwen35_bf16_16128_g32_aligned_cp{cp}.toml")
+                for cp in (1, 2)]
+    assert cp2 == replace(cp1, parallel=replace(cp1.parallel, cp=2))
+    for cfg, dp, ga in ((cp1, 8, 4), (cp2, 4, 8)):
+        assert cfg.ordinary_dp_size(8) == dp and cfg.gradient_accumulation(dp) == ga
+        assert cfg.sft.sequence_length == 16128 and cfg.sft.fixed_length_padding
+        assert cfg.train.precision == "bf16" and cfg.train.fp8 is None and not cfg.train.optimizer_cpu_offload
+        assert cfg.data.pack_segment_alignment == 4 and cfg.train.global_batch_size == 32
+        assert cfg.parallel.torch_fsdp2 and not cfg.model.text_only and cfg.model.trainable == "all"
+        assert not cfg.train.fused_gdn_input and cfg.train.gdn_kernel_backend == "transformer_engine"
+        assert not any((cfg.data.balance_fixed_packs, cfg.train.vision_balance, cfg.data.host_vision_grid,
+                        cfg.train.fla_grouped_value_heads, cfg.train.masked_head_chunk_rows,
+                        cfg.train.gdn_core_recompute_positions, cfg.train.supervised_output))
+    with pytest.raises(ValueError, match="CP2 requires"):
+        replace(cp2, data=replace(cp2.data, pack_segment_alignment=1)).validate()
+    with pytest.raises(ValueError, match="CP2 requires"):
+        replace(cp2, train=replace(cp2.train, gdn_kernel_backend="fla")).validate()
+
+
+def test_fixed_reference_pack_input_is_opt_in_and_identical_in_cp_pilots():
+    ordinary = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp1.toml")
+    ref1, ref2 = [load_run_settings(RUN_CONFIGS / f"qwen35_bf16_16128_g32_reference8_cp{cp}.toml")
+                  for cp in (1, 2)]
+    assert "fixed_pack_reference_dp" not in ordinary.snapshot_dict()["data"]
+    assert ref1 == replace(ordinary, data=replace(ordinary.data, fixed_pack_reference_dp=8))
+    assert ref2 == replace(ref1, parallel=replace(ref1.parallel, cp=2))
+    assert ref1.fingerprint != ordinary.fingerprint
+    with pytest.raises(ValueError, match="fixed_pack_reference_dp"):
+        replace(ref1, data=replace(ref1.data, balance_fixed_packs=True)).validate()
+    with pytest.raises(ValueError, match="fixed_pack_reference_dp"):
+        replace(ref1, data=replace(ref1.data, mode="weighted", fixed_sources=())).validate()
+
+
+def test_cp2_full_row_chunked_head_changes_only_head_storage_strategy():
+    baseline = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024.toml")
+    assert candidate == replace(baseline, train=replace(baseline.train, head_ce_chunk_rows=1024))
+    assert candidate.data.pack_segment_alignment == 4 and candidate.parallel.cp == 2
+    for unsupported in ({"cut_cross_entropy": True}, {"supervised_output": True}, {"masked_head_chunk_rows": 1024}):
+        with pytest.raises(ValueError):
+            replace(candidate, train=replace(candidate.train, **unsupported)).validate()
+
+
+def test_cp2_vision_frames_preserve_pack_and_head_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024_vision_frames.toml")
+    assert trial == replace(base, train=replace(base.train, vision_dp_when_cp=True))
+    assert trial.gradient_accumulation(4) == 8 and trial.sft.sequence_length == 16128
+    assert "vision_dp_when_cp" not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"]["vision_dp_when_cp"] and base.fingerprint != trial.fingerprint
+    with pytest.raises(ValueError, match="vision_dp_when_cp"):
+        replace(trial, parallel=replace(trial.parallel, cp=1)).validate()
+    with pytest.raises(ValueError, match="vision_dp_when_cp"):
+        replace(trial, train=replace(trial.train, vision_dp_when_cp=1)).validate()
+
+
+def test_checkpoint_only_native_gated_attention_between_its_projections():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance_master_remainders.toml")
+    candidate = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance_master_remainders_attn4.toml")
+    positions = (38, 46, 54, 62)
+    assert candidate == replace(base, train=replace(base.train, attention_core_recompute_positions=positions))
+    assert "attention_core_recompute_positions" not in base.snapshot_dict()["train"]
+    assert candidate.fingerprint != base.fingerprint
+    for updates in ({"attention_core_recompute_positions": (4,)}, {"attention_core_recompute_positions": (6, 6)},
+                    {"attention_core_recompute_positions": (14, 6)}, {"decoder_retain_mixer_positions": (46,)},
+                    {"decoder_retain_mlp_layers": 24}):
+        with pytest.raises(ValueError, match="attention_core_recompute_positions|gdn_core_recompute_positions"):
+            replace(candidate, train=replace(candidate.train, **updates)).validate()
+    replace(candidate, train=replace(candidate.train, fused_language_absolute_rope=True)).validate()

@@ -77,7 +77,7 @@ def _forward_with_supervised_output(native, tp_rank, *args, packed_seq_params=No
 
 
 def enable_supervised_output(models):
-    """Use the native Qwen4 HybridModel output processor for compact packed rows."""
+    """Use the native HybridModel output processor for compact packed rows."""
     from megatron.core.utils import get_pg_rank
 
     model, = models

@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_gva_static_vision_units.toml"]
+
+[train]
+activation_recompute = false
+prewarm_fsdp2_scalar_collectives = true

@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_bf16_ddp_16k.toml"]
+
+[train]
+ddp_overlap_communication = true
