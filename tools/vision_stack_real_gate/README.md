@@ -9,6 +9,12 @@ gate. Both lanes have the actual Qwen3.5 TE vision implementation, full
 hidden size and real checkpoint weights for each of the first three decoder
 layers; other vision parameters are identically seeded. The visual stage uses
 native patch embedding, rotary layout, checkpointed decoder and patch merger.
+Before FSDP wraps either lane, it resets Megatron's model-parallel CUDA RNG
+tracker and checks every parameter and buffer against the reference lane
+byte-for-byte. Each lane also checks the complete initial-state fingerprint
+across the two data-parallel ranks. Initial-state mismatches are failures, not
+silently repaired or accepted as FSDP differences. Both the original and the
+compact recorded packing layouts are independently reconstructed and verified.
 
 Each rank compares both image outputs and pixel input gradients for every
 microbatch, all local vision parameter gradients before two optimizer steps,
@@ -49,6 +55,8 @@ a node with the restored pinned Megatron checkout at /tmp/qwen4-kickoff-megatron
         --scratch /tmp/qwen35-bf16-PXjBhe/vision-stack-real-gate
     ) 9>/tmp/qwen35-bf16-PXjBhe/benchmark.lock
 
-The exclusive GPU test has not yet been run; its runtime and peak memory are
-unknown. Treat any failure as evidence to investigate, not as permission to
-relax the comparison. Use unique log files when scheduling.
+The original gate failed its first forward-output comparison by relative L2
+about 1.388; it reset the torch RNG but not Megatron's separate RNG tracker.
+The corrected gate has not yet been run on GPU. This tracker issue is a likely
+cause, not proof that the FSDP implementations are equivalent. Runtime and
+peak memory are unknown. Keep the stated tolerance and use unique log files.

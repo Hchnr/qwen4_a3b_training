@@ -27,6 +27,11 @@ def _trace_record(path):
     raise AssertionError("no fixed 16128-row traced pack with sufficient padding")
 
 
+def _assert_trace_segments(recorded, original, compact):
+    """A trace must match one complete independently reconstructed layout."""
+    assert tuple(recorded) in (tuple(original), tuple(compact)), "traced segment layout differs"
+
+
 def _load_real_pack(settings, record):
     from qwen_sft.data.action58 import _batch_trace
     from qwen_sft.data.catalogs import build_registry, load_manifest
@@ -67,7 +72,10 @@ def _load_real_pack(settings, record):
                 precompute_mrope=data.precompute_mrope, pack_segment_alignment=data.pack_segment_alignment)
     original = collate_microbatch(samples, **args)
     compact = collate_microbatch(samples, compact_pack_padding=True, **args)
-    assert original.segment_lengths == tuple(record["segment_lengths"])
+    # The input trace can have been recorded by either packing policy.  Both
+    # collations are reconstructed from the individually hash-checked samples;
+    # accept only an exact match to one of those two layouts.
+    _assert_trace_segments(record["segment_lengths"], original.segment_lengths, compact.segment_lengths)
     assert compact.segment_lengths != original.segment_lengths
     assert original.padding_tokens == compact.padding_tokens == record["padding_tokens"]
     assert original.lengths == compact.lengths

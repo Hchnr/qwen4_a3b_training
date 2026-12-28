@@ -4,6 +4,7 @@ Run on an exclusive node with torchrun --standalone --nproc-per-node=2; no FP8.
 This is a three-layer visual-subgraph test, not full-model or convergence proof.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -51,6 +52,42 @@ def _check(name, actual, expected, rel_l2=0.015, abs_floor=1e-8):
     return ratio
 
 
+def _snapshot_initial_state(model):
+    """Capture every parameter and buffer before any FSDP wrapping/update."""
+    items = [(f"parameter/{name}", value) for name, value in model.named_parameters()]
+    items.extend((f"buffer/{name}", value) for name, value in model.named_buffers())
+    if not items:
+        raise ValueError("initial model has no parameters or buffers")
+    result = {}
+    for name, value in items:
+        snapshot = value.detach().cpu().clone()
+        if snapshot.is_floating_point() and not torch.isfinite(snapshot).all():
+            raise AssertionError(f"nonfinite initial state: {name}")
+        result[name] = snapshot
+    return result
+
+
+def _initial_fingerprint(state):
+    digest = hashlib.sha256()
+    for name, value in sorted(state.items()):
+        digest.update(f"{name}\0{value.dtype}\0{tuple(value.shape)}\0".encode())
+        digest.update(value.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _assert_identical_initial_state(actual, expected):
+    if actual.keys() != expected.keys():
+        raise AssertionError(f"initial state keys differ: {actual.keys() ^ expected.keys()}")
+    for name, reference in expected.items():
+        value = actual[name]
+        if value.dtype != reference.dtype or value.shape != reference.shape:
+            raise AssertionError(f"initial state mismatch: {name}")
+        value_bytes = value.contiguous().reshape(-1).view(torch.uint8)
+        reference_bytes = reference.contiguous().reshape(-1).view(torch.uint8)
+        if not torch.equal(value_bytes, reference_bytes):
+            raise AssertionError(f"initial state mismatch: {name}")
+
+
 def _build_vision(provider, weights):
     from megatron.bridge.models.qwen.qwen3.modeling import model as bridge
     cfg = bridge.get_vision_model_config(provider.vision_config, megatron_config=provider)
@@ -95,15 +132,29 @@ def _make_model(provider, weights):
     return Stage().train()
 
 
-def _run(rank, provider, weights, images, use_stack, updates):
+def _run(rank, provider, weights, images, use_stack, updates, expected_initial=None):
     import torch.distributed as dist
+    from megatron.core import tensor_parallel
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from torch.distributed.fsdp import FSDPModule
     from qwen_sft.megatron.fsdp import _torch_fsdp2_dense_schedule
 
     torch.manual_seed(3201)
-    torch.cuda.manual_seed(3201)
+    # TE initializes some weights using Megatron's separate model-parallel RNG
+    # tracker.  Reset it for each lane; manual_seed alone does not rewind it.
+    # Per Megatron's contract, do not call torch.cuda.manual_seed afterwards.
+    tensor_parallel.model_parallel_cuda_manual_seed(3201)
     stage = _make_model(provider, weights)
+    initial_state = _snapshot_initial_state(stage)
+    fingerprint = _initial_fingerprint(initial_state)
+    fingerprints = [None] * dist.get_world_size()
+    dist.all_gather_object(fingerprints, fingerprint)
+    if len(set(fingerprints)) != 1:
+        raise AssertionError(f"initial state differs between DP ranks: {fingerprints}")
+    if expected_initial is not None:
+        _assert_identical_initial_state(initial_state, expected_initial)
+    print(json.dumps({"rank": rank, "stack": use_stack, "initial_tensors": len(initial_state),
+                      "initial_sha256": fingerprint}), flush=True)
     ddp = SimpleNamespace(reshard_after_forward=True, finalize=lambda: None)
     cfg = SimpleNamespace(transformer_impl="transformer_engine", recompute_granularity="full")
     with _torch_fsdp2_dense_schedule(forward_prefetch=False, accumulate_layers=0,
@@ -141,7 +192,7 @@ def _run(rank, provider, weights, images, use_stack, updates):
     del optimizer, wrapper, stage
     torch.cuda.synchronize()
     dist.barrier()
-    return outcomes
+    return outcomes, initial_state
 
 
 def run(args):
@@ -165,8 +216,8 @@ def run(args):
         pack = _load_pack(settings, args.trace, args.contract_file)
         images = _extract_images(pack.pixel_values, pack.image_grid_thw)
         weights = [load_layer_weights(args.checkpoint, i) for i in range(args.layers)]
-        ref = _run(rank, provider, weights, images, False, args.updates)
-        actual = _run(rank, provider, weights, images, True, args.updates)
+        ref, initial = _run(rank, provider, weights, images, False, args.updates)
+        actual, _ = _run(rank, provider, weights, images, True, args.updates, expected_initial=initial)
         if actual.keys() != ref.keys():
             raise AssertionError("result keys differ")
         errors = {name: _check(name, actual[name], value) for name, value in ref.items()}
