@@ -55,14 +55,16 @@ def snapshot_partition_inputs(inputs, constants=()):
 def isolate_partition_outputs(outputs, input_storages):
     """Copy fresh outputs; reject cases where copying could alter alias semantics.
 
-    The pinned boxed Inductor ABI returns a list of tensors, ints, and None.
+    The pinned boxed Inductor ABI can return a tuple during warmup and a list
+    during graph replay, containing tensors, ints, and None. Preserve the
+    exact built-in container type; reject container subclasses and nesting.
     Views, output-input aliases, output-output aliases, tensor subclasses and
     overlapping outputs must be handled explicitly before broadening this gate.
     """
     import torch
 
-    if type(outputs) is not list:
-        raise RuntimeError("unexpected vision graph partition output container")
+    if type(outputs) not in (list, tuple):
+        raise RuntimeError(f"unexpected vision graph partition output container: {type(outputs).__qualname__}")
     storages = []
     for value in outputs:
         if value is None or type(value) is int:
@@ -93,4 +95,4 @@ def isolate_partition_outputs(outputs, input_storages):
         copy = torch.as_strided(base, value.shape, value.stride(), offset)
         copy.copy_(value)
         copies.append(copy)
-    return copies
+    return tuple(copies) if type(outputs) is tuple else copies

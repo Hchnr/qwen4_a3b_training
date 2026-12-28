@@ -24,8 +24,9 @@ def test_copy_preserves_values_shape_stride_offset_and_gradients():
     torch.testing.assert_close(source.grad, expected, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("container", [list, tuple])
 @pytest.mark.parametrize("case", ["input_alias", "constant_alias", "output_alias", "duplicate", "overlap", "unknown"])
-def test_unsafe_aliases_and_unknown_outputs_fail_closed(case):
+def test_unsafe_aliases_and_unknown_outputs_fail_closed(case, container):
     x = torch.arange(12.0)
     storage = snapshot_partition_inputs([x] if case == "input_alias" else [],
                                         [x] if case == "constant_alias" else [])
@@ -39,7 +40,27 @@ def test_unsafe_aliases_and_unknown_outputs_fail_closed(case):
     else:
         outputs = [output]
     with pytest.raises(RuntimeError):
-        isolate_partition_outputs(outputs, storage)
+        isolate_partition_outputs(container(outputs), storage)
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_inductor_warmup_and_replay_preserve_container_and_gradients(container):
+    x = torch.randn(3, 5, requires_grad=True)
+    a, b = x.sin(), x.cos()
+    outputs = container([a, b, 5, None])
+    isolated = isolate_partition_outputs(outputs, snapshot_partition_inputs([x]))
+    assert type(isolated) is container
+    assert isolated[2:] == container([5, None])
+    assert not torch._C._is_alias_of(isolated[0], a)
+    assert not torch._C._is_alias_of(isolated[1], b)
+    (isolated[0] + isolated[1]).sum().backward()
+    torch.testing.assert_close(x.grad, x.cos() - x.sin())
+
+
+@pytest.mark.parametrize("outputs", [{"out": torch.tensor(1)}, (v for v in [torch.tensor(1)]), [[torch.tensor(1)]]])
+def test_unsupported_containers_and_nested_outputs_fail_closed(outputs):
+    with pytest.raises(RuntimeError, match="unsupported vision graph partition output|unexpected vision graph partition output container"):
+        isolate_partition_outputs(outputs, ())
 
 
 def test_boxed_inputs_can_be_cleared_without_losing_alias_guard():
@@ -89,7 +110,8 @@ def test_reused_partition_buffer_isolated_across_four_saved_microbatches():
         torch.testing.assert_close(weight, reference_weight, atol=0, rtol=0)
 
 
-def test_inductor_partition_wrapper_copies_boxed_results_and_preserves_errors(monkeypatch):
+@pytest.mark.parametrize("container", [list, tuple])
+def test_inductor_partition_wrapper_copies_boxed_results_and_preserves_errors(monkeypatch, container):
     from torch._inductor import compile_fx, config
     from qwen_sft.megatron.compile import _vision_cudagraph_rerecord_limit
 
@@ -102,13 +124,14 @@ def test_inductor_partition_wrapper_copies_boxed_results_and_preserves_errors(mo
         def graph(boxed):
             output = boxed[0] * 3
             boxed.clear()
-            return [output, None, 4]
+            return container([output, None, 4])
 
         compiled = compile_fx.cudagraphify(graph, mutated_input_idxs=())
         x = torch.arange(4.0, requires_grad=True)
         result = compiled([x])
+        assert type(result) is container
         torch.testing.assert_close(result[0], x * 3)
-        assert result[1:] == [None, 4]
+        assert result[1:] == container([None, 4])
         result[0].sum().backward()
         torch.testing.assert_close(x.grad, torch.full_like(x, 3))
 
