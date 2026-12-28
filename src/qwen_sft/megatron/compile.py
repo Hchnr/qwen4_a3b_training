@@ -7,7 +7,7 @@ from unittest.mock import patch
 @contextmanager
 def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
-    overlap_shared_expert: bool = False, flex_dispatcher: bool = False,
+    overlap_shared_expert: bool = False, flex_dispatcher: bool = False, qwen35_bf16: bool = False,
 ):
     import torch
     from megatron.core import utils
@@ -75,6 +75,15 @@ def megatron_compiler_boundaries(
             model_boundaries.enter_context(patch.object(
                 GatedDeltaNet, "_apply_gated_norm", torch.compiler.disable(apply_gated_norm),
             ))
+            if qwen35_bf16 and torch.__version__.split(".")[:2] == ["2", "16"]:
+                from transformer_engine.pytorch import Linear
+
+                # TE packs linear metadata into a value-opaque constant. Torch
+                # 2.16 cannot construct that object from Dynamo's symbolic ints.
+                # Use TE's native autograd path, then resume compiling the caller.
+                model_boundaries.enter_context(patch.object(
+                    Linear, "forward", torch.compiler.disable(Linear.forward),
+                ))
         yield
 
 

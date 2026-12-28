@@ -170,6 +170,9 @@ def main() -> None:
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_dense,
                 torch_fsdp2=parallel.torch_fsdp2,
+                qwen35_bf16=(
+                    settings.model.is_qwen35 and settings.train.precision == "bf16" and settings.train.fp8 is None
+                ),
                 overlap_shared_expert=settings.train.overlap_shared_expert,
                 flex_dispatcher=cfg.model.transformer.moe_token_dispatcher_type == "flex",
             )

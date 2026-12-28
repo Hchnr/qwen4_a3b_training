@@ -163,6 +163,65 @@ def test_compiled_qwen38_keeps_gated_norm_bound_outside_dynamo(monkeypatch):
 
 @pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned Megatron checkout")
+def test_qwen35_bf16_te_linear_with_symbolic_metadata(monkeypatch):
+    from dataclasses import dataclass
+
+    import torch
+    from torch._dynamo.testing import CompileCounter
+
+    if torch.__version__.split(".")[:2] != ["2", "16"]:
+        pytest.skip("requires the Torch 2.16 Transformer Engine stack")
+    from transformer_engine.pytorch import Linear
+    from transformer_engine.pytorch.dynamo.custom_op import _parse_arg_type
+
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
+
+    # Use TE's real argument packing and opaque object. Stand in for its CUDA
+    # GEMM with a CPU BF16 linear so both gradients can be checked off-device.
+    @dataclass
+    class Args:
+        inp: torch.Tensor
+        rows: int
+
+    plan = _parse_arg_type(Args)
+    observed = []
+
+    def cpu_projection(module, value):
+        observed.append(torch.compiler.is_compiling())
+        args = plan.unpack(plan.pack(Args(value, value.shape[0])))
+        return torch.nn.functional.linear(args.inp, module.weight) / args.rows
+
+    projection = Linear.__new__(Linear)
+    torch.nn.Module.__init__(projection)
+    projection.weight = torch.nn.Parameter(torch.randn((5, 4), dtype=torch.bfloat16))
+    monkeypatch.setattr(Linear, "forward", cpu_projection)
+
+    def forward(value):
+        return projection(value.sin()).square()
+
+    counter = CompileCounter()
+    compiled = torch.compile(forward, backend=counter, dynamic=True)
+    with megatron_compiler_boundaries(qwen4=False):
+        assert Linear.forward is cpu_projection
+    with megatron_compiler_boundaries(qwen4=False, qwen35_bf16=True):
+        for rows in (3, 7):
+            value = torch.randn(rows, 4, dtype=torch.bfloat16, requires_grad=True)
+            expected = forward(value)
+            observed.clear()
+            actual = compiled(value)
+            assert observed == [False]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            for left, right in zip(
+                torch.autograd.grad(actual.sum(), (value, projection.weight)),
+                torch.autograd.grad(expected.sum(), (value, projection.weight)), strict=True,
+            ):
+                torch.testing.assert_close(left, right, rtol=0, atol=0)
+    assert counter.frame_count >= 2
+    assert Linear.forward is cpu_projection
+
+
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
 def test_compiled_qwen4_position_index_keeps_token_walk_eager(monkeypatch):
     import torch
     from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
