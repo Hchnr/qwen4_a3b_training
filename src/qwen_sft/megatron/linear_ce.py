@@ -1,0 +1,51 @@
+"""Full-vocabulary BF16 projection and loss for the Qwen3.5 TP1 output head."""
+
+from functools import partial
+
+import torch
+
+
+@torch.compiler.disable
+def _linear_ce(head, hidden_states, labels):
+    from cut_cross_entropy import linear_cross_entropy
+
+    # Megatron presents activations as [S,B,H] and its shifted labels as [B,S].
+    # Compute every row. The caller applies Action58's mask to the returned losses.
+    return linear_cross_entropy(
+        hidden_states.transpose(0, 1).contiguous(), head.weight, labels,
+        shift=0, reduction="none", impl="cce_exact",
+    )
+
+
+def _head_forward(head, native, hidden_states, *args, ce_labels=None, **kwargs):
+    if ce_labels is None:
+        return native(hidden_states, *args, **kwargs)
+    return _linear_ce(head, hidden_states, ce_labels)
+
+
+def _project_and_compute_loss(*, output_layer, hidden_states, labels, **_):
+    # Enter the sharded module normally so FSDP2 gathers weight before forward
+    # and installs its reduction hooks on backward.
+    return output_layer(hidden_states, ce_labels=labels)
+
+
+def _language_forward(native, *args, **kwargs):
+    if (kwargs.get("labels") is not None and kwargs.get("inference_context") is None
+            and kwargs.get("inference_params") is None):
+        if kwargs.get("output_processor") is not None:
+            raise ValueError("Cut cross entropy cannot replace another output processor")
+        kwargs["output_processor"] = _project_and_compute_loss
+    return native(*args, **kwargs)
+
+
+def enable_cut_cross_entropy(models):
+    """Set up the hybrid decoder's labeled output path before FSDP2 wrapping."""
+    model, = models
+    language = model.language_model
+    head = language.output_layer
+    if (language.config.use_mup or language.config.mtp_num_layers or language.share_embeddings_and_output_weights
+            or head.bias is not None or head.weight is None):
+        raise ValueError("Cut cross entropy requires an untied, unscaled, bias-free head without MTP")
+    head.forward = partial(_head_forward, head, head.forward)
+    language.forward = partial(_language_forward, language.forward)
+    return models

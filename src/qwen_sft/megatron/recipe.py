@@ -76,6 +76,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             elif replay_positions is not None:
                 transformer.recompute_method = "block"
                 transformer.recompute_num_layers = replay_positions
+        if settings.train.cut_cross_entropy:
+            from .linear_ce import enable_cut_cross_entropy
+
+            model.pre_wrap_hooks.append(enable_cut_cross_entropy)
         if settings.train.gdn_kernel_backend is not None:
             transformer.gdn_kernel_backend = settings.train.gdn_kernel_backend
         if settings.train.gdn_norm_fusion:

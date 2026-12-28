@@ -98,7 +98,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     legacy_params = asdict(full)
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
-    del legacy_params["data"]["precompute_mrope"]
+    del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["fetch_cache"]
     del legacy_params["parallel"]["megatron_fsdp_version"]
     del legacy_params["parallel"]["torch_fsdp2"]
     del legacy_params["sft"]["pack_token_budget"]
@@ -119,6 +119,11 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["triton_hc_write"]
     del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["fused_hc_grad"]
+    for key in (
+        "cut_cross_entropy", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
+        "compile_vision", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
+    ):
+        del legacy_params["train"][key]
     del legacy_params["train"]["supervised_output"]
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]

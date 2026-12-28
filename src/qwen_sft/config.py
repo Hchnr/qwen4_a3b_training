@@ -121,6 +121,7 @@ class TrainingSettings:
     optimizer_offload_fraction: float = 1.0
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
+    cut_cross_entropy: bool = False
     supervised_output: bool = False
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
@@ -197,6 +198,8 @@ class RunSettings:
             del settings["train"]["compile_hyper_connections"]
         if self.train.optimizer_release_cache:
             del settings["train"]["optimizer_release_cache"]
+        if not self.train.cut_cross_entropy:
+            del settings["train"]["cut_cross_entropy"]
         if not self.train.supervised_output:
             del settings["train"]["supervised_output"]
         if not self.train.fused_wgrad:
@@ -405,6 +408,12 @@ class RunSettings:
             raise ValueError("A partial optimizer_offload_fraction requires the native hybrid optimizer")
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
+        if type(train.cut_cross_entropy) is not bool:
+            raise ValueError("cut_cross_entropy must be a boolean")
+        if train.cut_cross_entropy and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.precision != "bf16"
+        ):
+            raise ValueError("Cut cross entropy requires BF16 Qwen3.5 with Torch FSDP2")
         if type(train.supervised_output) is not bool:
             raise ValueError("supervised_output must be a boolean")
         if train.supervised_output and (model.is_dense or not sft.packing):

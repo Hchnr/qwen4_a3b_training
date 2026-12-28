@@ -49,6 +49,10 @@ def _run_snapshot(settings, world_size: int) -> dict:
             packages[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             packages[name] = None
+    if settings.train.cut_cross_entropy:
+        from cut_cross_entropy import __version__ as cce_version
+
+        packages["cut-cross-entropy"] = cce_version
     # Normalize TOML lists and tuples before comparing with the saved JSON snapshot.
     return {
         "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
