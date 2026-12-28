@@ -29,6 +29,48 @@ def finite(tensor):
     return local(tensor)
 
 
+def validate_capture(lane, counts):
+    # The unmodified TE has no custom op and may run entirely eagerly even
+    # though Module.compile was requested. That is the intended control.
+    if lane not in ("baseline", "overlay"):
+        raise ValueError("unknown GPU lane")
+    if lane == "overlay" and (counts["graphs"] == 0 or counts["te_linear_nodes"] == 0):
+        raise AssertionError("overlay did not capture an actual TE Linear custom-op node")
+
+
+def fullgraph_probe(linear_class):
+    """Measure actual TE Linear fullgraph/static capability, without FSDP."""
+    op_nodes = []
+
+    def backend(gm, examples):
+        op_nodes.extend(
+            str(node.target) for node in gm.graph.nodes
+            if node.op == "call_function" and "transformer_engine_compile" in str(node.target)
+        )
+        return torch._inductor.compile(gm, examples)
+
+    torch.manual_seed(20261228)
+    torch.cuda.manual_seed(20261228)
+    module = linear_class(64, 64, bias=False, params_dtype=torch.bfloat16, device="cuda")
+    source = torch.randn((32, 64), generator=torch.Generator(device="cpu").manual_seed(1029)).to("cuda", torch.bfloat16)
+    x = source.clone().requires_grad_()
+    reference = module(x)
+    reference.float().square().mean().backward()
+    expected_y, expected_x, expected_w = reference.detach().clone(), x.grad.clone(), module.weight.grad.clone()
+    module.zero_grad(set_to_none=True)
+    x = source.clone().requires_grad_()
+    compiled = torch.compile(module, backend=backend, dynamic=False, fullgraph=True)
+    try:
+        actual = compiled(x)
+        actual.float().square().mean().backward()
+    except torch._dynamo.exc.Unsupported as e:
+        return {"status": "GRAPH_BREAK", "reason": str(e)[:600], "te_nodes": op_nodes}
+    torch.testing.assert_close(actual, expected_y, rtol=0.015, atol=1e-5)
+    torch.testing.assert_close(x.grad, expected_x, rtol=0.015, atol=1e-5)
+    torch.testing.assert_close(module.weight.grad, expected_w, rtol=0.015, atol=1e-5)
+    return {"status": "PASS", "te_nodes": op_nodes}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--lane", choices=("baseline", "overlay"), required=True)
@@ -61,9 +103,12 @@ def main():
         raise RuntimeError("gate requires H100-class CUDA capability 9.0")
     dist.init_process_group("nccl")
     try:
+        fullgraph = fullgraph_probe(Linear)
+        # Keep the fullgraph experiment independent of the FSDP graph count.
+        torch._dynamo.reset()
         # Keep graph recording local to each lane and actually inspect operator
         # nodes; successful import or the absence of a warning is insufficient.
-        counts = {"graphs": 0, "te_linear_nodes": 0, "node_names": []}
+        counts = {"graphs": 0, "te_linear_nodes": 0, "node_names": [], "fullgraph_probe": fullgraph}
 
         def backend(gm, example_inputs):
             counts["graphs"] += 1
@@ -136,10 +181,7 @@ def main():
                     state = optim.state[masters[name]]
                     results[f"step{step}/exp_avg/{name}"] = finite(state["exp_avg"])
                     results[f"step{step}/exp_avg_sq/{name}"] = finite(state["exp_avg_sq"])
-        if args.lane == "overlay" and counts["te_linear_nodes"] == 0:
-            raise AssertionError("no actual TE Linear custom-op node was captured")
-        if counts["graphs"] == 0:
-            raise AssertionError("no graph was captured")
+        validate_capture(args.lane, counts)
         args.out.mkdir(parents=True, exist_ok=True)
         torch.save(results, args.out / f"{args.lane}-rank{rank}.pt")
         (args.out / f"{args.lane}-rank{rank}-graphs.json").write_text(json.dumps(counts, indent=2))

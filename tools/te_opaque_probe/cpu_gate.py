@@ -86,6 +86,17 @@ def main():
     assert linear._linear_op is not None, "actual TE Linear custom-op registration is missing"
     assert not torch.cuda.is_available(), "this gate must not reserve a GPU"
     _reject_bad_metadata()
+    from gpu_lane import validate_capture
+
+    validate_capture("baseline", {"graphs": 0, "te_linear_nodes": 0})
+    validate_capture("overlay", {"graphs": 1, "te_linear_nodes": 1})
+    for invalid in ({"graphs": 0, "te_linear_nodes": 0}, {"graphs": 1, "te_linear_nodes": 0}):
+        try:
+            validate_capture("overlay", invalid)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("overlay was allowed to run without a captured TE custom op")
     op = _op()
 
     def fn(x, scale):

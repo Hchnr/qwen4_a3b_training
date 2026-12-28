@@ -36,8 +36,13 @@ run in each lane with static TE projection compilation; it is an **intra-lane**
 comparison, not cross-lane GDN parity. The SwiGLU FFN is a reduced subgraph,
 and the gate does not verify the full 9B model, original input, convergence or
 MFU. Failure must be investigated; no guard or tolerance may be disabled.
+The baseline is allowed to have zero captured graphs because the unmodified
+TE is expected to fall back to eager. The overlay must capture TE Linear.
 
-The CPU gate uses `fullgraph=True` on a toy TE-framework custom op. The GPU
-model gate uses the recipe's `fullgraph=False` for TE modules, and reports the
-actual captured graphs and TE node count; it does **not** claim a whole model
-full graph. Fullgraph support and performance must be evaluated separately.
+The CPU gate uses `fullgraph=True` on a toy TE-framework custom op. Each GPU
+lane separately probes real TE Linear with `fullgraph=True`, records either
+PASS or the actual graph break, and checks output, input and weight gradients
+if capture succeeds. The FSDP model gate uses the recipe's `fullgraph=False`
+for TE modules and requires an actual TE custom-op node in the overlay graph;
+it does **not** claim a whole model full graph. Performance must be evaluated
+separately.
