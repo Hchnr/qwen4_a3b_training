@@ -60,6 +60,8 @@ def _enable_linear_ce(models, kernel, *, action58_masked=False):
             or head.bias is not None or head.weight is None):
         raise ValueError("Linear cross entropy requires an untied, unscaled, bias-free head without MTP")
     head.forward = partial(_head_forward, head, head.forward, kernel)
+    if action58_masked:
+        head.forward._action58_masked_head = True
     language.forward = partial(_language_forward, language.forward, action58_masked=action58_masked)
     return models
 

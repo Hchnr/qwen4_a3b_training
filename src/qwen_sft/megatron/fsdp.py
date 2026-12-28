@@ -100,6 +100,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
+            or settings.train.skip_masked_head_backward_unshard
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
@@ -108,6 +109,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
                 vision_stack=settings.train.torch_fsdp2_vision_stack,
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
+                skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
             ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -280,10 +282,18 @@ def _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, 
         raise RuntimeError("Expected a single FSDP2 owner for the complete Qwen3.5 vision decoder")
 
 
+def _preserve_native_logits_backward(head, _args, kwargs):
+    if torch.is_grad_enabled() and (kwargs.get("ce_labels") is None or kwargs.get("ce_mask") is None):
+        # Ordinary logits need the weight for dX. An arbitrary caller can keep
+        # that graph alive across later forwards, so leave native unsharding
+        # enabled for this wrapper after such a call. no_grad inference is safe.
+        head.set_unshard_in_backward(True)
+
+
 @contextmanager
 def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
-    defer_output_prefetch=False, vision_stack=False,
+    defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -299,6 +309,16 @@ def _torch_fsdp2_dense_schedule(
             init(wrapper, config, ddp_config, module, *args, **kwargs)
         model = unwrap_model(module)
         layers = list(model.language_model.decoder.layers)
+        if skip_masked_head_backward_unshard:
+            from torch.distributed.fsdp import FSDPModule
+
+            language = model.language_model
+            head = language.output_layer
+            if (not isinstance(head, FSDPModule) or language.share_embeddings_and_output_weights
+                    or not getattr(head.forward, "_action58_masked_head", False)):
+                raise ValueError("Backward unshard suppression requires the separately wrapped untied Action58 masked head")
+            head.set_unshard_in_backward(False)
+            head.register_forward_pre_hook(_preserve_native_logits_backward, with_kwargs=True)
         if defer_output_prefetch:
             head = model.language_model.output_layer
             # Megatron orders explicit prefetch by registered FSDP units. Fail
