@@ -5,7 +5,8 @@ set -euo pipefail
 B=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe
 PY="$B/runtime-recovery-1741/venv/bin/python"
 OUT="/tmp/qwen35-bf16-PXjBhe/$LABEL"
-mkdir -p "$OUT"
+mkdir -p /tmp/qwen35-bf16-PXjBhe
+mkdir "$OUT" || { echo 'label already exists; refusing to overwrite'; exit 73; }
 exec 9>/tmp/qwen35-bf16-PXjBhe/benchmark.lock
 flock -n 9 || { echo 'benchmark lock unavailable'; exit 75; }
 if [[ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits)" ]]; then

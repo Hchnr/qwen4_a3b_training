@@ -208,9 +208,17 @@ def main(args):
         for update in range(args.updates):
             values, rngs = [], []
             for i, lane in enumerate(lanes):
-                value, rng_trace, lane_rng[i] = lane_step(lane, update, images, tracker, rank, lane_rng[i], rngs[0] if i else None)
+                log.write(json.dumps({'event':'lane_begin', 'update':update, 'lane':i,
+                                      'dynamo_counters_process_cumulative':str(torch._dynamo.utils.counters)})+'\n')
+                try:
+                    value, rng_trace, lane_rng[i] = lane_step(lane, update, images, tracker, rank, lane_rng[i], rngs[0] if i else None)
+                except AssertionError as exc:
+                    label = ('native baseline' if i < 2 else 'candidate')
+                    raise AssertionError(f'{label} lane {i}, update {update}: {exc}') from exc
                 if i and rng_trace != rngs[0]: raise AssertionError(f'RNG mismatch lane {i}, update {update}')
                 values.append(value); rngs.append(rng_trace)
+                log.write(json.dumps({'event':'lane_done', 'update':update, 'lane':i,
+                                      'dynamo_counters_process_cumulative':str(torch._dynamo.utils.counters)})+'\n')
             if any(v.keys() != values[0].keys() for v in values): raise AssertionError('output key mismatch')
             for key in values[0]:
                 for a,b in ((0,1),(0,2),(1,2)):
