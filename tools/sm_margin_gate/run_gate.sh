@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+source "$repo/tools/sm_margin_gate/clean_env.sh"
+make_torchrun_unset_args
 python=${BF16_PY:?Set BF16_PY to the pinned runtime venv python}
 out=${1:?Provide a new absolute output directory under /tmp}
 [[ "$out" == /tmp/* && ! -e "$out" ]] || { echo 'output must be a nonexistent directory under /tmp' >&2; exit 2; }
@@ -18,9 +20,9 @@ git -C "$repo" rev-parse HEAD
 for lane in baseline_a baseline_b margin8; do
   echo "$(date -u +%FT%TZ) starting $lane"
   if [[ "$lane" == margin8 ]]; then margin=(NVTE_EXT_MARGIN_SM=8); else margin=(); fi
-  env -u NVTE_EXT_MARGIN_SM -u RANK -u LOCAL_RANK -u WORLD_SIZE -u MASTER_ADDR -u MASTER_PORT \
+  env "${torchrun_unset_args[@]}" \
       CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=2 LD_PRELOAD="$out/trace.so" "${margin[@]}" \
-      timeout 3600 "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 \
+      timeout 3600 "$python" -m torch.distributed.run --standalone --nnodes=1 --node-rank=0 --nproc-per-node=2 \
       "$repo/tools/sm_margin_gate/lane.py" --lane "$lane" --out "$out" > "$out/$lane.log" 2>&1
   echo "$(date -u +%FT%TZ) finished $lane"
 done
