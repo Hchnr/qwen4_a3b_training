@@ -108,7 +108,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
             or settings.train.skip_masked_head_backward_unshard or settings.train.dp_vocabulary_head
             or settings.train.torch_fsdp2_copy_engine_all_gather
-            or settings.train.torch_fsdp2_single_weight_all_gather
+            or settings.train.torch_fsdp2_single_weight_all_gather or settings.train.torch_fsdp2_direct_fc2_positions
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
@@ -121,6 +121,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 dp_vocabulary_head=settings.train.dp_vocabulary_head,
                 copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
                 single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
+                direct_fc2_positions=settings.train.torch_fsdp2_direct_fc2_positions,
             ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -339,6 +340,7 @@ def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
     copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
+    direct_fc2_positions=(),
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -347,12 +349,24 @@ def _torch_fsdp2_dense_schedule(
     init = native.TorchFullyShardedDataParallel.__init__
 
     def init_with_schedule(wrapper, config, ddp_config, module, *args, **kwargs):
-        if vision_stack:
-            decoder = unwrap_model(module).vision_model.decoder
+        model = unwrap_model(module)
+        selected_fc2 = ()
+        if direct_fc2_positions:
+            from .fsdp_fc2 import select_qwen35_fc2, shard_fc2_before_parent
+
+            pairs = select_qwen35_fc2(model, direct_fc2_positions)
+            with shard_fc2_before_parent(native, pairs):
+                init(wrapper, config, ddp_config, module, *args, **kwargs)
+            selected_fc2 = tuple(child for _, child in pairs)
+        elif vision_stack:
+            decoder = model.vision_model.decoder
             _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs)
         else:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
-        model = unwrap_model(module)
+        if selected_fc2:
+            from .fsdp_single_all_gather import single_parameter_all_gather
+
+            schedule.enter_context(single_parameter_all_gather(selected_fc2))
         if copy_engine_all_gather:
             from .copy_engine import install_copy_engine_all_gather
 

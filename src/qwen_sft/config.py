@@ -203,6 +203,7 @@ class TrainingSettings:
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_copy_engine_all_gather: bool = False
     torch_fsdp2_single_weight_all_gather: bool = False
+    torch_fsdp2_direct_fc2_positions: tuple[int, ...] = ()
     torch_fsdp2_forward_prefetch: bool = False
     defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
@@ -223,6 +224,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
+        if not self.torch_fsdp2_direct_fc2_positions:
+            omit |= {"torch_fsdp2_direct_fc2_positions"}
         if not self.vision_layer_cudagraphs:
             omit |= {"vision_layer_cudagraphs"}
         if not self.fused_language_absolute_rope:
@@ -270,6 +273,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
             del settings["train"]["torch_fsdp2_single_weight_all_gather"]
+        if not self.train.torch_fsdp2_direct_fc2_positions:
+            del settings["train"]["torch_fsdp2_direct_fc2_positions"]
         if self.train.dynamo_recompile_limit is None:
             del settings["train"]["dynamo_recompile_limit"]
         if not self.train.vision_layer_cudagraphs:
@@ -898,6 +903,16 @@ class RunSettings:
             and reshard_size is None and not copy_engine
         ):
             raise ValueError("Direct single-weight all-gather requires Qwen3.5 BF16 FSDP2 TP=PP=CP=1 and native collectives")
+        direct_fc2 = train.torch_fsdp2_direct_fc2_positions
+        if (type(direct_fc2) is not tuple or any(type(i) is not int or i not in range(1, 64, 2) for i in direct_fc2)
+                or tuple(sorted(set(direct_fc2))) != direct_fc2 or direct_fc2 and not (
+                    model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+                    and train.fp8 is None and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+                    and reshard_size is None and not (copy_engine or single_weight or train.torch_fsdp2_vision_stack
+                        or train.torch_fsdp2_accumulate_dense_layers or train.torch_fsdp2_forward_prefetch
+                        or train.defer_output_backward_prefetch or train.torch_fsdp2_keep_params)
+                )):
+            raise ValueError("Direct FC2 requires increasing odd Qwen3.5 decoder positions and ordinary BF16 DP FSDP2")
         if type(copy_engine) is not bool or (copy_engine and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
             or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
@@ -1140,7 +1155,7 @@ def load_run_settings(path: Path | str) -> RunSettings:
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
     train = sections["train"]
     for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions",
-                "gdn_core_recompute_positions", "attention_core_recompute_positions"):
+                "gdn_core_recompute_positions", "attention_core_recompute_positions", "torch_fsdp2_direct_fc2_positions"):
         if key in train:
             if not isinstance(train[key], list):
                 raise ValueError(f"{key} must be an array")
