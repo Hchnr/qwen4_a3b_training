@@ -453,6 +453,14 @@ def _compare_inputs(left, right):
     left_info, left_snapshot, left_rows = left
     right_info, right_snapshot, right_rows = right
     same_backend = left_info["backend"] == right_info["backend"]
+    pair_flags = (left_snapshot["settings"]["train"].get("pair_fixed_packs", False),
+                  right_snapshot["settings"]["train"].get("pair_fixed_packs", False))
+    paired_layout = (set(pair_flags) == {False, True} and
+                     all(info.get("world_size") == 8 and info.get("ordinary_dp") == 8
+                         and info.get("global_batch_size") == 32 and info.get("logical_pack_slots_per_rank") == 4
+                         for info in (left_info, right_info)) and
+                     all(snap["settings"].get("sft", {}).get("pack_token_budget") == 16128
+                         for snap in (left_snapshot, right_snapshot)))
     left_ref = left_snapshot["settings"].get("data", {}).get("fixed_pack_reference_dp")
     shared_reference = left_ref is not None and left_ref == right_snapshot["settings"].get("data", {}).get("fixed_pack_reference_dp")
     layout_fields = ("world_size", "global_batch_size", "steps")
@@ -460,6 +468,8 @@ def _compare_inputs(left, right):
         # Both traces were validated against this mapping, including all document identities.
         left_rows = {(r["reference_dp_rank"], r["reference_global_id"]): r for r in left_rows.values()}
         right_rows = {(r["reference_dp_rank"], r["reference_global_id"]): r for r in right_rows.values()}
+    elif paired_layout:
+        layout_fields += ("ordinary_dp", "logical_pack_slots_per_rank")
     else:
         layout_fields += ("ordinary_dp", "gradient_accumulation")
     differences = [name for name in layout_fields if left_info[name] != right_info[name]]
@@ -480,7 +490,8 @@ def _compare_inputs(left, right):
                 field = f"settings.{group}.{key}"
                 if group == "data" and key in _PREFETCH_FIELDS:
                     prefetch_differences.append(field)
-                elif group == "train" and key in _PERFORMANCE_TRAIN_FIELDS:
+                elif group == "train" and (key in _PERFORMANCE_TRAIN_FIELDS or
+                                           paired_layout and key in ("micro_batch_size", "pair_fixed_packs")):
                     performance_differences.append(field)
                 elif not same_backend and key in _BACKEND_SPECIFIC_FIELDS.get(group, ()):
                     backend_differences.append(field)

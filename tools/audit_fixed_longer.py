@@ -13,11 +13,17 @@ import statistics
 BASE = Path(os.environ.get("QWEN35_AUDIT_BASE", "/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe")).resolve()
 sys.path.insert(0, str(BASE))
 import report_loader_stats as loader
-REPO = BASE / "src-73ec4da"
 NODES = Path(os.environ.get("QWEN35_AUDIT_NODES", "/tmp/qwen35-bf16-PXjBhe"))
-SPEC = importlib.util.spec_from_file_location("original_perf", REPO / "tools/compare_performance.py")
-perf = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(perf)
+
+
+def load_performance_analyzer(paired, *, current=False):
+    # Paired traces must be interpreted by this revision's GA2-aware analyzer.
+    path = (Path(__file__).resolve().with_name("compare_performance.py") if paired or current
+            else BASE / "src-73ec4da" / "tools/compare_performance.py")
+    spec = importlib.util.spec_from_file_location("pair_perf" if paired else "original_perf", path)
+    analyzer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyzer)
+    return analyzer
 
 
 def same(a, b, epsilon=1e-9):
@@ -76,11 +82,7 @@ def audit(label):
     validate_window(n, warm)
     raw_config = json.loads((p/'run'/'run_config.json').read_text())
     requested_pair = raw_config['settings']['train'].get('pair_fixed_packs', False)
-    analyzer = perf
-    if requested_pair:
-        current_spec = importlib.util.spec_from_file_location("pair_perf", Path(__file__).resolve().with_name("compare_performance.py"))
-        analyzer = importlib.util.module_from_spec(current_spec)
-        current_spec.loader.exec_module(analyzer)
+    analyzer = load_performance_analyzer(requested_pair, current=os.environ.get("QWEN35_AUDIT_CURRENT_ANALYZER") == "1")
     native, config, rows = analyzer._run_result(p/'run',p/'train.log',warm,None,None)
     cfg = config['settings']
     budget = cfg['sft']['pack_token_budget']
@@ -146,6 +148,8 @@ def audit(label):
     for name, steps in [('first',[1]),('after_first',list(range(2,n+1))),('formal',ids)]:
         blocks={r:{i:loaders[r][i] for i in steps} for r in range(8)}
         a=loader.summarize(blocks);next_seconds=[tele[i-1]['phase_seconds']['dataloader_next'] for i in steps]
+        # Telemetry hooks TransactionalLoader.__next__, which is called once
+        # per logical pack even when two are combined in one model forward.
         assert all(tele[i-1]['phase/dataloader_next_calls']==ga for i in steps)
         seconds=sum(native['step_seconds'][i] for i in steps)
         a['rank0_native_next_seconds']=summary(next_seconds);a['rank0_native_next_pct_of_timed_seconds']=100*sum(next_seconds)/seconds
@@ -154,7 +158,9 @@ def audit(label):
     allpacks=list(rows.values()); allocated=[v['peak_allocated_gib'] for v in memory.values()]
     assert same(max(allocated),cached['max_trace_allocated_gib'])
     result=dict(label=label,node=str(NODES),run=str(p/'run'),code_sha256=config['code_sha256'],config_sha256=config['config_sha256'],package_versions=config['packages'],
-                megatron_revision=config['megatron_revision'],config_settings=cfg,train_iters=n,ga=ga,dp=8,gbs=8*ga,pack=budget,timed_steps=ids,
+                megatron_revision=config['megatron_revision'],config_settings=cfg,train_iters=n,
+                ga=config['gradient_accumulation'],physical_ga=config['gradient_accumulation'],logical_pack_slots_per_rank=ga,
+                packs_per_model_call=cfg['train']['micro_batch_size'],dp=8,gbs=8*ga,pack=budget,timed_steps=ids,
                 input_fp_sha256=digest(hashes),per_rank_input_sha256=hashes,pack_fingerprints=pack_fingerprints,all_packs=totals(allpacks),timed_packs=totals(target),
                 useful=official,native_step_seconds=native['step_seconds'],steady=native['steady'],
                 max_rank_local_reconstructed_loss_abs_error=max(reconstructed),loss=with_lrs('loss'),grad_norm=with_lrs('grad_norm'),lr=with_lrs('learning_rate'),native_updates=n,skipped=0,nonfinite=0,

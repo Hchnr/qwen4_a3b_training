@@ -263,3 +263,29 @@ def test_device_memory_splits_setup_steady_and_saves_using_native_timestamps(tmp
         "steady": {"max_used_mib": 30300, "by_gpu_mib": {0: 30200, 1: 30300}, "sample_count": 2},
         "checkpoint": {"max_used_mib": 45000, "by_gpu_mib": {0: 45000, 1: 44000}, "sample_count": 2},
     }
+
+
+def test_paired_layout_compares_original_pack_identity_not_physical_ga(tmp_path):
+    baseline = _benchmark(tmp_path / 'base-pair', ep=1, step_ms=(10000, 2000, 4000))
+    candidate = _benchmark(tmp_path / 'candidate-pair', ep=1, step_ms=(10000, 1000, 2000))
+    for info, snapshot, _ in (baseline, candidate):
+        info.update(world_size=8, ordinary_dp=8, global_batch_size=32, logical_pack_slots_per_rank=4)
+        snapshot['settings']['sft']['pack_token_budget'] = 16128
+    baseline[0]['gradient_accumulation'] = 4
+    candidate[0]['gradient_accumulation'] = 2
+    baseline[1]['settings']['train'].update(micro_batch_size=1, pair_fixed_packs=False)
+    candidate[1]['settings']['train'].update(micro_batch_size=2, pair_fixed_packs=True)
+    result = _compare_inputs(baseline, candidate)
+    assert result['same_workload'] and result['steady_supervised_speedup'] == 2
+    assert result['performance_setting_differences'] == ['settings.train.micro_batch_size', 'settings.train.pair_fixed_packs']
+    candidate[2][(0,0)]['pixels_hash'] = 'f' * 64
+    mismatch = _compare_inputs(baseline, candidate)
+    assert not mismatch['same_workload'] and mismatch['steady_supervised_speedup'] is None
+
+
+def test_unvalidated_paired_layout_does_not_hide_ga_difference(tmp_path):
+    baseline = _benchmark(tmp_path / 'base-wrong', ep=1, step_ms=(10000, 2000, 4000))
+    candidate = _benchmark(tmp_path / 'candidate-wrong', ep=1, step_ms=(10000, 1000, 2000))
+    candidate[1]['settings']['train']['pair_fixed_packs'] = True
+    candidate[0]['gradient_accumulation'] = 1
+    assert not _compare_inputs(baseline, candidate)['same_workload']

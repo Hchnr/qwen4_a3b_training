@@ -30,3 +30,17 @@ def test_supported_timing_windows(steps, warmup):
 def test_reject_unexpected_timing_window(steps, warmup):
     with pytest.raises(ValueError, match="Unexpected timing window"):
         audit.validate_window(steps, warmup)
+
+
+def test_paired_uses_physical_ga2_and_four_original_packs():
+    assert audit.validated_longer_ga(16128, 2, paired=True) == 4
+    with pytest.raises(ValueError):
+        audit.validated_longer_ga(16128, 4, paired=True)
+    with pytest.raises(ValueError):
+        audit.validated_longer_ga(32256, 2, paired=True)
+
+
+def test_paired_and_explicit_current_analyzers_load_from_checkout(monkeypatch):
+    current = PATH.parent / 'compare_performance.py'
+    assert Path(audit.load_performance_analyzer(True).__file__).resolve() == current
+    assert Path(audit.load_performance_analyzer(False, current=True).__file__).resolve() == current
