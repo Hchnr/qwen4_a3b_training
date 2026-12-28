@@ -182,6 +182,7 @@ class TrainingSettings:
     defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
     torch_fsdp2_vision_units: bool = True
+    torch_fsdp2_vision_stack: bool = False
     torch_fsdp2_engram_count_prefetch: bool = False
 
     def to_cfg_dict(self) -> dict:
@@ -359,6 +360,8 @@ class RunSettings:
             del settings["train"]["defer_output_backward_prefetch"]
         if not self.train.torch_fsdp2_keep_params:
             del settings["train"]["torch_fsdp2_keep_params"]
+        if not self.train.torch_fsdp2_vision_stack:
+            del settings["train"]["torch_fsdp2_vision_stack"]
         if self.train.torch_fsdp2_vision_units:
             del settings["train"]["torch_fsdp2_vision_units"]
         if not self.train.torch_fsdp2_engram_count_prefetch:
@@ -739,6 +742,11 @@ class RunSettings:
         vision_units = train.torch_fsdp2_vision_units
         if type(vision_units) is not bool or (not vision_units and not parallel.torch_fsdp2):
             raise ValueError("Vision FSDP2 units switch requires Torch FSDP2")
+        if type(train.torch_fsdp2_vision_stack) is not bool or (train.torch_fsdp2_vision_stack and (
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or not vision_units
+            or train.precision != "bf16" or train.fp8 is not None
+        )):
+            raise ValueError("Whole vision stack sharding requires Qwen3.5 VL BF16 Torch FSDP2 vision units")
         engram_prefetch = train.torch_fsdp2_engram_count_prefetch
         if type(engram_prefetch) is not bool or (engram_prefetch and (
             not parallel.torch_fsdp2 or model.is_dense or parallel.pp != 1 or parallel.cp != 1 or not sft.packing

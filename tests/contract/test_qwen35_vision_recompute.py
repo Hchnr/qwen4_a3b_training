@@ -74,3 +74,24 @@ def test_qwen35_bridge_applies_explicit_vision_policy_and_preserves_decoder(coun
     assert (decoder.recompute_granularity, decoder.recompute_method, decoder.recompute_num_layers) == (
         "full", "uniform", 1,
     )
+
+
+def test_whole_vision_fsdp_stack_keeps_native_layer_compile_and_recompute(tmp_path):
+    tc = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.transformer_config")
+    from qwen_sft.megatron.compile import compile_model
+    from qwen_sft.megatron.recipe import build_recipe
+
+    configs = Path(__file__).resolve().parents[2] / "configs/run"
+    name = "qwen35_bf16_16k_g32_swiglu_balance_grid_resident"
+    for suffix in ("", "_stack"):
+        settings = load_run_settings(configs / f"{name}{suffix}.toml")
+        if not Path(settings.model.hf_path).is_dir():
+            pytest.skip("requires the pinned Qwen3.5 snapshot")
+        model = build_recipe(settings, tmp_path, init=None).model
+        vision = tc.get_vision_model_config(model.vision_config, megatron_config=model)
+        assert vision.num_layers == 27
+        assert (vision.recompute_granularity, vision.recompute_method, vision.recompute_num_layers) == (
+            "full", "uniform", 1,
+        )
+        compile_hook, = (hook for hook in model.pre_wrap_hooks if getattr(hook, "func", None) is compile_model)
+        assert compile_hook.keywords == {"dynamic": False, "vision": True, "vision_units": True, "vlm": False}
