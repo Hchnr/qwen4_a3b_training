@@ -416,8 +416,11 @@ class RunSettings:
             raise ValueError("Cut cross entropy requires BF16 Qwen3.5 with Torch FSDP2")
         if type(train.supervised_output) is not bool:
             raise ValueError("supervised_output must be a boolean")
-        if train.supervised_output and (model.is_dense or not sft.packing):
-            raise ValueError("supervised_output requires packed Qwen4 training")
+        if train.supervised_output:
+            if not sft.packing:
+                raise ValueError("supervised_output requires packed training")
+            if model.is_dense and (not model.is_qwen35 or parallel.tp != 1 or train.fp8 is not None):
+                raise ValueError("Dense supervised_output requires Qwen3.5 BF16 with TP=1")
         if type(train.fused_wgrad) is not bool:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_dense or parallel.megatron_fsdp or parallel.torch_fsdp2):

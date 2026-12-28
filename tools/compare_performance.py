@@ -376,6 +376,8 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
     steady_rows = [row for row in rows.values() if row["iteration"] > warmup]
     tokens = sum(row["sequence_length"] for row in steady_rows)
     samples = [sample for row in steady_rows for sample in row.get("samples", [row])]
+    compact_head = snapshot["settings"]["train"].get("supervised_output", False)
+    projected_rows = sum(row["supervised_tokens"] for row in steady_rows) if compact_head else tokens
     causal_pairs = sum(sample["sequence_length"] * (sample["sequence_length"] + 1) // 2 for sample in samples)
     patch_counts = [math.prod(grid) for sample in samples for grid in sample["grid"]]
     merge_tokens = sum(patch_counts) // vision["spatial_merge_size"]**2
@@ -383,7 +385,7 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
         "dense_mlp": 6 * sizes["mlp"] * tokens,
         "gdn": (6 * sizes["linear_attn"] + 21 * linear_attention * gdn_state_size) * tokens,
         "language_attention": 6 * sizes["self_attn"] * tokens + 12 * full_attention * query_channels * causal_pairs,
-        "lm_head": 6 * weights["lm_head.weight"] * tokens,
+        "lm_head": 6 * weights["lm_head.weight"] * projected_rows,
         "vision": (6 * (sizes["vision_patches"] * sum(patch_counts) + sizes["vision_merger"] * merge_tokens)
                    + 12 * vision["depth"] * vision["hidden_size"] * sum(n**2 for n in patch_counts)),
     }
@@ -395,6 +397,8 @@ def _qwen38_mfu(report, snapshot, rows, peak_bf16_tflops):
         "peak_bf16_tflops_per_gpu": peak_bf16_tflops,
         "useful_flops_share_percent": {name: 100 * count / total for name, count in useful.items()},
         "timed_seconds_sum": seconds,
+        "lm_head_rows": "supervised" if compact_head else "nonpadding",
+        "lm_head_tokens": projected_rows,
         "method": "6 FLOPs per dense weight application, 12 per attention pair and query channel, "
                   "21 per recurrent GDN state element per token. Includes real vision grids. "
                   "Excludes text padding, replay, normalization and elementwise kernels.",

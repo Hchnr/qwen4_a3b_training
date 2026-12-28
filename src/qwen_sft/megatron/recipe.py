@@ -86,6 +86,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             transformer.gdn_gated_output_norm_fusion = True
         if settings.train.fused_residual_rmsnorm:
             transformer.fused_residual_rmsnorm = True
+        if settings.train.supervised_output:
+            from .supervised_output import enable_supervised_output
+
+            model.pre_wrap_hooks.append(enable_supervised_output)
         return
 
     if (builder != "Qwen4ExpVLModelBuilder" or transformer.num_layers != 40

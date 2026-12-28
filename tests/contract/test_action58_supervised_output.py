@@ -7,8 +7,12 @@ from torch.nn import functional as F
 from qwen_sft.megatron.supervised_output import enable_supervised_output, prepare_supervised_output
 
 
-def test_qwen4_hybrid_forward_projects_only_supervised_rows():
-    modeling = pytest.importorskip("megatron.bridge.models.qwen.qwen4_exp.modeling.model")
+@pytest.mark.parametrize(("module", "cls"), [
+    ("megatron.bridge.models.qwen.qwen4_exp.modeling.model", "Qwen4ExpHybridModel"),
+    ("megatron.bridge.models.qwen.qwen35.modeling.hybrid_model", "Qwen35VLHybridLanguageModel"),
+])
+def test_hybrid_forward_projects_only_supervised_rows(module, cls):
+    model_type = getattr(pytest.importorskip(module), cls)
     from qwen_sft.megatron.packing import action58_packed_seq_params
 
     class Decoder(torch.nn.Module):
@@ -27,9 +31,9 @@ def test_qwen4_hybrid_forward_projects_only_supervised_rows():
             self.row_counts.append(hidden_states.shape[0])
             return super().forward(hidden_states), None
 
-    # Bypass parameter construction while exercising Qwen4's real forward and
+    # Bypass parameter construction while exercising each model's real forward and
     # the inherited HybridModel projection and cross-entropy control flow.
-    language = modeling.Qwen4ExpHybridModel.__new__(modeling.Qwen4ExpHybridModel)
+    language = model_type.__new__(model_type)
     torch.nn.Module.__init__(language)
     language.config = SimpleNamespace(
         mtp_num_layers=None, context_parallel_size=1, ple_layer_ids=(),

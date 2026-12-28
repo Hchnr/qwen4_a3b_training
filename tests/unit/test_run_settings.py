@@ -418,8 +418,16 @@ def test_qwen4_supervised_output_requires_packing():
     compact = replace(preset, train=replace(preset.train, supervised_output=True))
     compact.validate()
     assert compact.fingerprint != preset.fingerprint
-    with pytest.raises(ValueError, match="packed Qwen4 training"):
+    with pytest.raises(ValueError, match="requires packed training"):
         replace(compact, sft=replace(compact.sft, packing=False, pack_token_budget=None)).validate()
+
+
+def test_dense_supervised_output_preset():
+    preset = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_supervised_output.toml")
+    assert preset.model.is_qwen35 and preset.train.supervised_output
+    assert preset.parallel.tp == 1 and preset.train.fp8 is None
+    with pytest.raises(ValueError, match="Dense supervised_output"):
+        replace(preset, train=replace(preset.train, fp8="e4m3")).validate()
 
 
 @pytest.mark.parametrize("backend", ["ncclep", "deepep", "hybridep"])
