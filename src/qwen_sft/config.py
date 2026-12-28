@@ -126,6 +126,7 @@ class TrainingSettings:
     compile_vlm: bool = False
     compile_vision_units: bool = False
     vision_layer_cudagraphs: bool = False
+    vision_bda_cudagraphs: bool = False
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
@@ -228,6 +229,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_direct_fc2_positions"}
         if not self.vision_layer_cudagraphs:
             omit |= {"vision_layer_cudagraphs"}
+        if not self.vision_bda_cudagraphs:
+            omit |= {"vision_bda_cudagraphs"}
         if not self.fused_language_absolute_rope:
             omit |= {"fused_language_absolute_rope"}
         if not self.vision_fa3:
@@ -279,6 +282,8 @@ class RunSettings:
             del settings["train"]["dynamo_recompile_limit"]
         if not self.train.vision_layer_cudagraphs:
             del settings["train"]["vision_layer_cudagraphs"]
+        if not self.train.vision_bda_cudagraphs:
+            del settings["train"]["vision_bda_cudagraphs"]
         if not self.train.decoder_retain_mixer_positions:
             del settings["train"]["decoder_retain_mixer_positions"]
         if not self.train.attention_core_recompute_positions:
@@ -882,6 +887,13 @@ class RunSettings:
             and train.torch_fsdp2_vision_units and not train.torch_fsdp2_vision_stack and not train.compile_vlm
         ):
             raise ValueError("vision_layer_cudagraphs requires fixed BF16 Qwen3.5 with PP1 and static per-layer vision FSDP2 units")
+        if type(train.vision_bda_cudagraphs) is not bool or train.vision_bda_cudagraphs and not (
+            model.is_qwen35 and not model.text_only and train.precision == "bf16" and train.fp8 is None
+            and data.mode == "fixed" and parallel.torch_fsdp2 and parallel.pp == 1 and parallel.tp == 1
+            and parallel.cp == 1 and train.compile_vision_units and train.torch_fsdp2_vision_units
+            and not train.vision_layer_cudagraphs and not train.compile_vlm
+        ):
+            raise ValueError("vision_bda_cudagraphs requires fixed BF16 Qwen3.5, PP/TP/CP1 and static vision FSDP2")
         if type(train.compile_vision) is not bool or (train.compile_vision and not train.compile):
             raise ValueError("compile_vision requires compile")
         if type(train.gdn_norm_fusion) is not bool or (train.gdn_norm_fusion and not model.is_dense):
