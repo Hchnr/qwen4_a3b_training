@@ -34,6 +34,8 @@ CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 
 该 CPU 合约覆盖一包、六次独立读取与索引的数学关系，**不验证实际 mRoPE、27 层视觉网络、optimizer 或模型梯度**。2026-12-28 23:23:55–23:26:05 UTC 一次执行退出 0、结果 PASS：三个来源各读两次，独立存储的 input/label/mask/pixel/grid 字节均一致，原 pack 的上述哈希和 grid 与 trace 一致，展开后的完整像素字节一致，CPU FP32 索引 Jacobian 与 `index_add` 精确相同。该时段与另一节点两卡诊断存在共享 NFS 重叠，不作为性能结果。结果文件 `real-pixels-cpu-contract.json` SHA256 为 `8f2b57e4a76959d508001d8521ebbf0d8d355825cca821b2614834294d04ce80`；`summary.json` SHA256 为 `c75c9ba3e61f0871080d732b65d40df3a735a9fe433543cfb68d7a5154269eb0`。若下次依赖或数据不可访问，应如实记录。
 
+为后续真实权重 GPU 门槛，第二次独立重读于 **2026-12-28 23:28:14–23:29:51 UTC** 完成，合约再次 PASS。通过上述 CPU 命令追加 `--out /share-mixed/project/eai_pwm/home/hcr/tmp/q35-vision-dedup-analysis-1229/real-pixels-cpu-fixture-reread.json --save-fixture /share-mixed/project/eai_pwm/home/hcr/tmp/q35-vision-dedup-analysis-1229/real-r0-step5-mb0.pt` 生成 fixture，文件为 120 MiB、SHA256 **`02d61ed41764b13f8f40dfa9620c8ce40bf43b07ccec9b4aa625adae82a12634`**；这份重读 JSON 的 SHA256 为 `18df8b14f7b3a986eca01d8a2371e61103cf076d7de12c7b749b1730bec68e8f`。文件位于共享 tmp，未提交 Git；fixture 含一包原/唯一 pixel、grid 和展开索引，不含语言位置编码，也不能替代完整模型门槛。
+
 ## GPU 门槛草案（尚未执行）
 
 在独占节点的两卡上，用真实 checkpoint 视觉模型和真实独立重读的图片，FSDP2、BF16、GA4、三次 GPU AdamW 更新，分别运行原生 A/B 重复及候选 C。初始化模型、参数、输入、模型配置、RNG 和 optimizer 状态必须逐项核验；四个微批包含实际不同 grid/重复模式。对所有原始占位比较视觉输出及分帧位置、输入梯度、每个视觉参数梯度及 FP32 主权重/Adam 矩，并检查 RNG、frame 隔离、缓存生命周期、FSDP hook 次序、无跨微批复用。先独立分析 A/B 自身的误差分布，再预先确定候选比较和长程策略；不能因原生浮点波动大而事后放宽门限。随后完整多模态门槛需比较原样本 tokens、mRoPE、每 token CE、全参数梯度与多步更新。只有通过后才用 24 步原生配对训练，按候选实际视觉计算量重算有效 MFU、审计显存及所有 rank 重试。
