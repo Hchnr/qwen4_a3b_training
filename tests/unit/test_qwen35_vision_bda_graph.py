@@ -122,10 +122,37 @@ def test_unsupported_paths_fail_closed():
 
 
 def test_captured_result_aliasing_input_is_rejected():
-    capture = VisionBDACapture(compiler=lambda fn, **kwargs: lambda x, bias, residual: x)(True, False)
+    capture = VisionBDACapture(compiler=lambda fn, **kwargs: lambda x, residual: x)(True, False)
     x = torch.ones(2, 1, 4, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="aliases"):
         capture((x, None), x, 0.0)
+    with pytest.raises(RuntimeError, match="aliases"):
+        capture((x, torch.ones(4, dtype=x.dtype)), x, 0.0)
+
+
+@pytest.mark.parametrize("residual_dtype", [torch.bfloat16, torch.float32])
+def test_bias_is_prepared_eagerly_before_two_input_graph(residual_dtype):
+    seen = []
+
+    def compiler(fn, **kwargs):
+        def run(*args):
+            assert len(args) == 2
+            seen.append(args)
+            return fn(*args)
+        return run
+
+    bda = VisionBDACapture(compiler=compiler)(True, False)
+    x = torch.arange(8, dtype=torch.bfloat16).view(2, 1, 4).requires_grad_()
+    bias = nn.Parameter(torch.arange(4, dtype=torch.bfloat16) / 8)
+    residual = torch.ones(x.shape, dtype=residual_dtype, requires_grad=True)
+    result = bda((x, bias), residual, 0.0)
+    prepared, graph_residual = seen[0]
+    assert graph_residual is residual and prepared.dtype == residual_dtype
+    assert not torch._C._is_alias_of(prepared, x) and not torch._C._is_alias_of(prepared, bias)
+    expected_prepared = x.to(residual_dtype) + bias.to(residual_dtype)
+    torch.testing.assert_close(prepared, expected_prepared, rtol=0, atol=0)
+    result.sum().backward()
+    torch.testing.assert_close(bias.grad, torch.full_like(bias, 2), rtol=0, atol=0)
 
 
 def test_fresh_bda_clone_survives_native_graph_output_invalidation():
