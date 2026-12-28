@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_vision_cudagraph.toml"]
+
+[train]
+vision_graph_partition_copy = true

@@ -41,6 +41,19 @@ def test_fixed_16128_recipe_only_changes_vision_layer_capture():
             invalid.validate()
 
 
+def test_partition_copy_is_opt_in_and_requires_vision_graphs():
+    base = load_run_settings(_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_vision_cudagraph.toml")
+    trial = load_run_settings(_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_vision_cudagraph_partition_copy.toml")
+    assert trial == replace(base, train=replace(base.train, vision_graph_partition_copy=True))
+    assert trial.fingerprint != base.fingerprint
+    for invalid in (
+        replace(trial, train=replace(trial.train, vision_graph_partition_copy=1)),
+        replace(trial, train=replace(trial.train, vision_layer_cudagraphs=False)),
+    ):
+        with pytest.raises(ValueError, match="vision_graph_partition_copy"):
+            invalid.validate()
+
+
 @pytest.mark.parametrize("override", [
     {"pipeline_model_parallel_size": 2}, {"virtual_pipeline_model_parallel_size": 2},
     {"overlap_moe_expert_parallel_comm": True},

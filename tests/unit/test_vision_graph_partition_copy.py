@@ -1,0 +1,129 @@
+"""CPU guards for experimental graph-output isolation; not a CUDA correctness gate."""
+
+import pytest
+import torch
+
+from qwen_sft.megatron.vision_graph_partition_copy import (
+    isolate_partition_outputs,
+    snapshot_partition_inputs,
+)
+
+
+def test_copy_preserves_values_shape_stride_offset_and_gradients():
+    source = torch.arange(40, dtype=torch.float32, requires_grad=True)
+    output = source[3:15].reshape(3, 4).t()
+    isolated, sentinel, none = isolate_partition_outputs([output, 9, None], ())
+    assert (sentinel, none) == (9, None)
+    assert isolated.shape == output.shape and isolated.stride() == output.stride()
+    assert isolated.storage_offset() == output.storage_offset()
+    assert not torch._C._is_alias_of(isolated, output)
+    torch.testing.assert_close(isolated, output, atol=0, rtol=0)
+    isolated.sum().backward()
+    expected = torch.zeros_like(source)
+    expected[3:15] = 1
+    torch.testing.assert_close(source.grad, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("case", ["input_alias", "constant_alias", "output_alias", "duplicate", "overlap", "unknown"])
+def test_unsafe_aliases_and_unknown_outputs_fail_closed(case):
+    x = torch.arange(12.0)
+    storage = snapshot_partition_inputs([x] if case == "input_alias" else [],
+                                        [x] if case == "constant_alias" else [])
+    output = x.view(3, 4)
+    if case in ("output_alias", "duplicate"):
+        outputs = [output, output if case == "duplicate" else output.view(2, 6)]
+    elif case == "overlap":
+        outputs = [x.as_strided((3, 3), (1, 1))]
+    elif case == "unknown":
+        outputs = [object()]
+    else:
+        outputs = [output]
+    with pytest.raises(RuntimeError):
+        isolate_partition_outputs(outputs, storage)
+
+
+def test_boxed_inputs_can_be_cleared_without_losing_alias_guard():
+    x = torch.arange(8.0)
+    boxed = [x]
+    storage = snapshot_partition_inputs(boxed)
+    boxed.clear()
+    with pytest.raises(RuntimeError, match="aliased"):
+        isolate_partition_outputs([x.view(2, 4)], storage)
+    with pytest.raises(RuntimeError, match="unsupported vision graph partition input"):
+        snapshot_partition_inputs([[x]])
+
+
+def test_reused_partition_buffer_isolated_across_four_saved_microbatches():
+    class ReusingAOTPartition(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, weight, scratch):
+            scratch.copy_((x * weight).square())
+            output, = isolate_partition_outputs([scratch], snapshot_partition_inputs([x, weight]))
+            ctx.save_for_backward(x, weight, output)
+            return output
+
+        @staticmethod
+        def backward(ctx, grad):
+            x, weight, output = ctx.saved_tensors
+            root = output.sqrt()  # Inputs/weights in this test are strictly positive.
+            return grad * 2 * root * weight, (grad * 2 * root * x).sum().reshape_as(weight), None
+
+    scratch = torch.empty(4)
+    weight = torch.tensor(0.5, requires_grad=True)
+    reference_weight = weight.detach().clone().requires_grad_()
+    for step in range(3):
+        weight.grad = None
+        reference_weight.grad = None
+        inputs = [torch.arange(1, 5.0).add(step + slot).requires_grad_() for slot in range(4)]
+        twins = [x.detach().clone().requires_grad_() for x in inputs]
+        losses = [ReusingAOTPartition.apply(x, weight, scratch).sum() for x in inputs]
+        references = [(x * reference_weight).square().sum() for x in twins]
+        torch.stack(losses).sum().backward()
+        torch.stack(references).sum().backward()
+        torch.testing.assert_close(weight.grad, reference_weight.grad, atol=0, rtol=0)
+        for x, twin in zip(inputs, twins, strict=True):
+            torch.testing.assert_close(x.grad, twin.grad, atol=0, rtol=0)
+        with torch.no_grad():
+            weight.sub_(weight.grad / 100_000)
+            reference_weight.sub_(reference_weight.grad / 100_000)
+        torch.testing.assert_close(weight, reference_weight, atol=0, rtol=0)
+
+
+def test_inductor_partition_wrapper_copies_boxed_results_and_preserves_errors(monkeypatch):
+    from torch._inductor import compile_fx, config
+    from qwen_sft.megatron.compile import _vision_cudagraph_rerecord_limit
+
+    def native(model, *args, **kwargs):
+        return model
+
+    monkeypatch.setattr(compile_fx, "cudagraphify", native)
+    options = {"triton.cudagraphs": True, "triton.cudagraph_unexpected_rerecord_limit": 2}
+    with config.patch(options), _vision_cudagraph_rerecord_limit(copy_partition_outputs=True):
+        def graph(boxed):
+            output = boxed[0] * 3
+            boxed.clear()
+            return [output, None, 4]
+
+        compiled = compile_fx.cudagraphify(graph, mutated_input_idxs=())
+        x = torch.arange(4.0, requires_grad=True)
+        result = compiled([x])
+        torch.testing.assert_close(result[0], x * 3)
+        assert result[1:] == [None, 4]
+        result[0].sum().backward()
+        torch.testing.assert_close(x.grad, torch.full_like(x, 3))
+
+        def alias(boxed):
+            output = boxed[0].view(2, 2)
+            boxed.clear()
+            return [output]
+
+        with pytest.raises(RuntimeError, match="aliased"):
+            compile_fx.cudagraphify(alias)([x])
+        with pytest.raises(RuntimeError, match="mutated inputs"):
+            compile_fx.cudagraphify(graph, mutated_input_idxs=(0,))
+
+        def overwritten(boxed):
+            raise RuntimeError("native lifetime check")
+
+        with pytest.raises(RuntimeError, match="native lifetime check"):
+            compile_fx.cudagraphify(overwritten)([x])

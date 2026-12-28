@@ -1,0 +1,96 @@
+"""Fail-closed output isolation for experimental vision Inductor graph partitions.
+
+This code is an experimental correctness gate, not a performance optimization
+until a real CUDA multi-microbatch forward/backward test passes.  In particular,
+it must never disable the CUDA Graph Tree lifetime checks.
+"""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class _Storage:
+    device: object
+    identity: int
+    start: int
+    end: int
+
+    def aliases(self, other):
+        if self.device != other.device:
+            return False
+        return self.identity == other.identity or (
+            self.start < other.end and other.start < self.end
+        )
+
+
+def _storage(tensor):
+    import torch
+
+    # A subclass may expose a synthetic or non-owning storage and needs its own
+    # copy semantics; silently treating it as a regular Tensor is unsafe.
+    if type(tensor) is not torch.Tensor or tensor.layout != torch.strided:
+        raise RuntimeError("vision graph partition copy requires ordinary strided tensors")
+    if tensor.device.type not in ("cpu", "cuda"):
+        raise RuntimeError("vision graph partition copy requires real CPU/CUDA storage")
+    storage = tensor.untyped_storage()
+    start = storage.data_ptr()
+    return _Storage(tensor.device, storage._cdata, start, start + storage.nbytes())
+
+
+def snapshot_partition_inputs(inputs, constants=()):
+    """Record address ranges without retaining inputs that Trees may clear."""
+    import torch
+
+    storages = []
+    for value in (*inputs, *constants):
+        if isinstance(value, torch.Tensor):
+            storages.append(_storage(value))
+        elif value is not None and not isinstance(value, (int, torch.SymInt)):
+            # The pinned ABI contains tensors, integer/symbolic sizes and None.
+            # In particular, do not skip a nested container hiding a tensor.
+            raise RuntimeError("unsupported vision graph partition input")
+    return tuple(storages)
+
+
+def isolate_partition_outputs(outputs, input_storages):
+    """Copy fresh outputs; reject cases where copying could alter alias semantics.
+
+    The pinned boxed Inductor ABI returns a list of tensors, ints, and None.
+    Views, output-input aliases, output-output aliases, tensor subclasses and
+    overlapping outputs must be handled explicitly before broadening this gate.
+    """
+    import torch
+
+    if type(outputs) is not list:
+        raise RuntimeError("unexpected vision graph partition output container")
+    storages = []
+    for value in outputs:
+        if value is None or type(value) is int:
+            continue
+        if type(value) is not torch.Tensor:
+            raise RuntimeError("unsupported vision graph partition output")
+        if value.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("vision graph partition output cannot be copied during capture")
+        if value.is_conj() or value.is_neg() or torch._debug_has_internal_overlap(value) != 0:
+            raise RuntimeError("unsupported vision graph partition output view")
+        info = _storage(value)
+        if any(info.aliases(previous) for previous in (*input_storages, *storages)):
+            raise RuntimeError("aliased vision graph partition output requires explicit semantics")
+        storages.append(info)
+
+    copies = []
+    for value in outputs:
+        if not isinstance(value, torch.Tensor):
+            copies.append(value)
+            continue
+        # empty_strided alone drops storage_offset. Preserve the exact shape,
+        # stride and offset, but fail rather than allocate an unbounded prefix.
+        offset = value.storage_offset()
+        if offset > max(value.numel(), 1024):
+            raise RuntimeError("vision graph output storage offset is too large to isolate")
+        span = 0 if value.numel() == 0 else 1 + sum((size - 1) * stride for size, stride in zip(value.shape, value.stride()))
+        base = torch.empty(offset + span, device=value.device, dtype=value.dtype)
+        copy = torch.as_strided(base, value.shape, value.stride(), offset)
+        copy.copy_(value)
+        copies.append(copy)
+    return copies

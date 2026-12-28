@@ -176,6 +176,7 @@ def main() -> None:
                 recompile_limit=settings.train.dynamo_recompile_limit,
                 fused_gdn_input=settings.train.fused_gdn_input,
                 vision_layer_cudagraphs=settings.train.vision_layer_cudagraphs,
+                vision_graph_partition_copy=settings.train.vision_graph_partition_copy,
                 torch_fsdp2=parallel.torch_fsdp2,
                 qwen35_bf16=(
                     settings.model.is_qwen35 and settings.train.precision == "bf16" and settings.train.fp8 is None

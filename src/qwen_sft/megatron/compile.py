@@ -32,7 +32,7 @@ def vision_cudagraph_microbatches(forward_step, transformer):
 
 
 @contextmanager
-def _vision_cudagraph_rerecord_limit():
+def _vision_cudagraph_rerecord_limit(*, copy_partition_outputs=False):
     import os
 
     import torch
@@ -48,7 +48,7 @@ def _vision_cudagraph_rerecord_limit():
     native_wrap = compile_fx.cudagraphify
     native_limit = CUDAGraphTreeManager.exceed_rerecord_limit
     inside_vision = ContextVar("inside_vision_cudagraph", default=False)
-    registrations = fallback_calls = 0
+    registrations = fallback_calls = copy_calls = copy_bytes = 0
     skips_before = counters["inductor"]["cudagraph_skips"]
 
     @wraps(native_wrap)
@@ -57,13 +57,25 @@ def _vision_cudagraph_rerecord_limit():
         run = native_wrap(*args, **kwargs)
         if not config.triton.cudagraphs or config.triton.cudagraph_unexpected_rerecord_limit != _VISION_RERECORD_LIMIT:
             return run
+        if copy_partition_outputs and kwargs.get("mutated_input_idxs", ()):
+            raise RuntimeError("vision graph partition copy does not support mutated inputs")
         registrations += 1
 
         @wraps(run)
         def run_vision(inputs):
+            nonlocal copy_calls, copy_bytes
             token = inside_vision.set(True)
             try:
-                return run(inputs)
+                if not copy_partition_outputs:
+                    return run(inputs)
+                from .vision_graph_partition_copy import isolate_partition_outputs, snapshot_partition_inputs
+
+                input_storages = snapshot_partition_inputs(inputs, kwargs.get("constants", ()))
+                outputs = run(inputs)
+                isolated = isolate_partition_outputs(outputs, input_storages)
+                copy_calls += 1
+                copy_bytes += sum(t.numel() * t.element_size() for t in isolated if isinstance(t, torch.Tensor))
+                return isolated
             finally:
                 inside_vision.reset(token)
 
@@ -91,7 +103,8 @@ def _vision_cudagraph_rerecord_limit():
         skips = counters["inductor"]["cudagraph_skips"] - skips_before
         print(f"[vision-cudagraph] rank={os.getenv('RANK', '0')} partitions={registrations} "
               f"rerecord_limit={_VISION_RERECORD_LIMIT} limit_fallback_calls={fallback_calls} "
-              f"process_cudagraph_skip_events={skips}", flush=True)
+              f"process_cudagraph_skip_events={skips} partition_copy_calls={copy_calls} "
+              f"partition_copy_bytes={copy_bytes}", flush=True)
 
 
 @contextmanager
@@ -99,12 +112,16 @@ def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
     overlap_shared_expert: bool = False, flex_dispatcher: bool = False, qwen35_bf16: bool = False,
     recompile_limit: int | None = None, vision_layer_cudagraphs: bool = False, fused_gdn_input: bool = False,
+    vision_graph_partition_copy: bool = False,
 ):
     import torch
     from megatron.core import utils
     from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
     from megatron.core.tensor_parallel import random as tp_random
     from torch._inductor import lowering
+
+    if vision_graph_partition_copy and not vision_layer_cudagraphs:
+        raise ValueError("vision_graph_partition_copy requires vision_layer_cudagraphs")
 
     # Megatron creates a rank-1 temporary, then rebinds .data to the input view.
     # Inductor guards against the rebound shape before that mutation has run.
@@ -131,7 +148,9 @@ def megatron_compiler_boundaries(
         rng_boundary,
     ):
         if vision_layer_cudagraphs:
-            model_boundaries.enter_context(_vision_cudagraph_rerecord_limit())
+            model_boundaries.enter_context(_vision_cudagraph_rerecord_limit(
+                copy_partition_outputs=vision_graph_partition_copy,
+            ))
         if recompile_limit is not None:
             model_boundaries.enter_context(torch._dynamo.config.patch(recompile_limit=recompile_limit))
         if qwen4:
