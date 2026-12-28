@@ -38,7 +38,9 @@ def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_si
     return models
 
 
-def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, retain_positions=(), recompute_swiglu=False):
+def configure_qwen35_replay_segments(
+    models, *, prefix=None, retain_mlps=0, retain_positions=(), retain_mixers=(), recompute_swiglu=False,
+):
     """Partition only the native replay loop, never the registered FSDP modules."""
     model, = models
     decoder = model.language_model.decoder
@@ -50,22 +52,46 @@ def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, reta
     # layer numbers, initialized parameters and checkpoint names are unchanged.
     tail_config = copy(decoder.config)
     tail_config.recompute_method = "block"
-    if retain_mlps or retain_positions:
+    if retain_mlps or retain_positions or retain_mixers:
         from megatron.core.ssm.mlp_layer import MLPLayer
 
         positions = [i for i, layer in enumerate(layers) if isinstance(layer, MLPLayer)]
         if positions != list(range(1, 64, 2)):
             raise ValueError(f"Unexpected Qwen3.5 MLPLayer positions: {positions}")
-        if retain_positions:
-            selected = set(retain_positions)
-            if retain_mlps or not selected.issubset(positions):
-                raise ValueError("Only explicit Qwen3.5 MLPLayer positions can be retained")
+        selected_ffns = set(retain_positions or (positions[-retain_mlps:] if retain_mlps else ()))
+        if (retain_mlps and retain_positions) or not selected_ffns.issubset(positions):
+            raise ValueError("Only explicit Qwen3.5 MLPLayer positions can be retained")
+        if retain_mixers:
+            from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
+            from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+
+            keep_mixers = set(retain_mixers)
+            if not keep_mixers.issubset(range(0, 64, 2)):
+                raise ValueError("Only even Qwen3.5 Hybrid positions are mixers")
+            # Keep one native checkpointed_forward call per mixer/FFN pair for
+            # both 16K all-FFN trials. block/0 saves both; block/1 keeps only the FFN.
+            direct = copy(tail_config)
+            direct.recompute_num_layers = 0
+            tail_config.recompute_num_layers = 1
+            spans = []
+            for i in range(0, 64, 2):
+                expected = Qwen3VLSelfAttention if i % 8 == 6 else GatedDeltaNet
+                if not isinstance(getattr(layers[i], "self_attention", None), expected):
+                    raise ValueError(f"Expected {expected.__name__} at Qwen3.5 decoder position {i}")
+                if i in keep_mixers and i + 1 not in selected_ffns:
+                    # The native block policy replays a prefix. Split this pair
+                    # to keep the mixer but replay its FFN.
+                    spans.extend(((direct, layers[i:i+1]), (decoder.config, layers[i+1:i+2])))
+                else:
+                    replay_mixer = tail_config if i + 1 in selected_ffns else decoder.config
+                    spans.append((direct if i in keep_mixers else replay_mixer, layers[i:i+2]))
+        elif retain_positions:
             tail_config.recompute_num_layers = 0
             # Every replayed span uses the original uniform/1 policy. A
             # native block/0 span saves the selected FFN activations for backward.
             spans = [
                 (tail_config if keep else decoder.config, tuple(layer for _, layer in group))
-                for keep, group in groupby(enumerate(layers), key=lambda item: item[0] in selected)
+                for keep, group in groupby(enumerate(layers), key=lambda item: item[0] in selected_ffns)
             ]
         else:
             # Each tail segment contains a mixer and its FFN. Native block/1
@@ -77,7 +103,7 @@ def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, reta
         if recompute_swiglu:
             from .swiglu_recompute import configure_retained_swiglu
 
-            configure_retained_swiglu(layers[i] for i in (retain_positions or positions[-retain_mlps:]))
+            configure_retained_swiglu(layers[i] for i in sorted(selected_ffns))
     else:
         tail_config.recompute_num_layers = 0
         spans = [(decoder.config, layers[:prefix]), (tail_config, layers[prefix:])]
