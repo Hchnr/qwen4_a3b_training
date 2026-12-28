@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed.toml"]
+
+[train]
+vision_layer_cudagraphs = true

@@ -1,14 +1,82 @@
 """Compile the native language model inside the eager vision-language stage."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
+from functools import wraps
 from unittest.mock import patch
+
+
+_VISION_RERECORD_LIMIT = 2
+
+
+@contextmanager
+def _vision_cudagraph_rerecord_limit():
+    import os
+
+    import torch
+    from torch._dynamo.utils import counters
+    from torch._inductor import compile_fx, config
+    from torch._inductor.cudagraph_trees import CUDAGraphTreeManager
+
+    # This pinned build ignores the native cap when Dynamo inlines nn modules.
+    # Limit only the runnable partitions compiled with our vision options,
+    # including lazy backward. Keep native address/liveness checks and fallback.
+    if not torch.__version__.startswith("2.12.0a0+0291f960b6"):
+        raise RuntimeError("vision_layer_cudagraphs requires the pinned PyTorch 2.12.0a0+0291f960b6 Trees implementation")
+    native_wrap = compile_fx.cudagraphify
+    native_limit = CUDAGraphTreeManager.exceed_rerecord_limit
+    inside_vision = ContextVar("inside_vision_cudagraph", default=False)
+    registrations = fallback_calls = 0
+    skips_before = counters["inductor"]["cudagraph_skips"]
+
+    @wraps(native_wrap)
+    def wrap_partition(*args, **kwargs):
+        nonlocal registrations
+        run = native_wrap(*args, **kwargs)
+        if not config.triton.cudagraphs or config.triton.cudagraph_unexpected_rerecord_limit != _VISION_RERECORD_LIMIT:
+            return run
+        registrations += 1
+
+        @wraps(run)
+        def run_vision(inputs):
+            token = inside_vision.set(True)
+            try:
+                return run(inputs)
+            finally:
+                inside_vision.reset(token)
+
+        return run_vision
+
+    def capped(manager, node_id, function_id):
+        nonlocal fallback_calls
+        if not inside_vision.get():
+            return native_limit(manager, node_id, function_id)
+        if manager.num_rerecord[node_id][function_id] <= _VISION_RERECORD_LIMIT:
+            return False
+        fallback_calls += 1
+        if fallback_calls == 1:
+            print(f"[vision-cudagraph] rank={os.getenv('RANK', '0')} first limit fallback "
+                  f"node={node_id} function={function_id} rerecord_limit={_VISION_RERECORD_LIMIT}", flush=True)
+        return True
+
+    try:
+        with (
+            patch.object(compile_fx, "cudagraphify", wrap_partition),
+            patch.object(CUDAGraphTreeManager, "exceed_rerecord_limit", capped),
+        ):
+            yield
+    finally:
+        skips = counters["inductor"]["cudagraph_skips"] - skips_before
+        print(f"[vision-cudagraph] rank={os.getenv('RANK', '0')} partitions={registrations} "
+              f"rerecord_limit={_VISION_RERECORD_LIMIT} limit_fallback_calls={fallback_calls} "
+              f"process_cudagraph_skip_events={skips}", flush=True)
 
 
 @contextmanager
 def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
     overlap_shared_expert: bool = False, flex_dispatcher: bool = False, qwen35_bf16: bool = False,
-    recompile_limit: int | None = None,
+    recompile_limit: int | None = None, vision_layer_cudagraphs: bool = False,
 ):
     import torch
     from megatron.core import utils
@@ -40,6 +108,8 @@ def megatron_compiler_boundaries(
                      torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
         rng_boundary,
     ):
+        if vision_layer_cudagraphs:
+            model_boundaries.enter_context(_vision_cudagraph_rerecord_limit())
         if recompile_limit is not None:
             model_boundaries.enter_context(torch._dynamo.config.patch(recompile_limit=recompile_limit))
         if qwen4:
@@ -90,12 +160,15 @@ def megatron_compiler_boundaries(
         yield
 
 
-def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm=False):
+def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm=False, vision_layer_cudagraphs=False):
     """Compile in place so FSDP hooks, state dicts and native module types survive."""
     model, = models
     # Install exactly one level of compile entry points. Module.compile
     # preserves identity for the subsequent native FSDP2 wrapping pass.
     modules = [model] if vlm else [model.language_model]
+    captured_layers = set()
+    if vision_layer_cudagraphs and (dynamic or not vision or not vision_units or vlm or model.vision_model is None):
+        raise ValueError("vision_layer_cudagraphs requires static native vision decoder layer compilation")
     if not vlm and vision and getattr(model, "vision_model", None) is not None:
         encoder = model.vision_model
         if vision_units:
@@ -103,13 +176,19 @@ def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm
             # in both forward and replay. Leave grid-dependent Python and the
             # checkpoint scheduler eager; specialize each tensor region by shape.
             modules.extend((encoder.patch_embed, *encoder.decoder.layers, encoder.merger))
+            if vision_layer_cudagraphs:
+                captured_layers = set(encoder.decoder.layers)
         else:
             modules.append(encoder)
     for module in modules:
+        capture = bool(captured_layers) and module in captured_layers
+        options = {"triton.cudagraphs": capture, "emulate_precision_casts": True}
+        if capture:
+            options["triton.cudagraph_unexpected_rerecord_limit"] = _VISION_RERECORD_LIMIT
         module.compile(
             backend="inductor",
             fullgraph=False,
             dynamic=dynamic,
-            options={"triton.cudagraphs": False, "emulate_precision_casts": True},
+            options=options,
         )
     return models
