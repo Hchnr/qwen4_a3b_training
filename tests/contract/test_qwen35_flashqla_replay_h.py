@@ -105,7 +105,8 @@ def test_sm90_thd_numerics_and_isolation(monkeypatch, case):
         h_original, _, _ = c.fused_gdr_h(k=k, v=v, a=a, g=gs, b=beta, initial_state=None,
             output_final_state=False, output_h=True, cu_seqlens=offsets, state_v_first=False)
         assert torch.isfinite(h).all() and torch.isfinite(h_original).all()
-        torch.testing.assert_close(h, h_original, rtol=0, atol=0, msg="forward h versus native backward h")
+        torch.testing.assert_close(h, h_original, rtol=0, atol=0,
+                                   msg=lambda msg: "forward h versus native backward h: " + msg)
 
         return
 
@@ -124,10 +125,20 @@ def test_sm90_thd_numerics_and_isolation(monkeypatch, case):
         torch.testing.assert_close(y, r, rtol=0, atol=0)
         (r.float() * upstream.float()).sum().backward()
         (y.float() * upstream.float()).sum().backward()
+        failures = []
         for name, t, u in zip(("q", "k", "v", "g", "beta"), ref, opt):
             assert t.grad is not None and u.grad is not None
             assert torch.isfinite(t.grad).all() and torch.isfinite(u.grad).all()
-            torch.testing.assert_close(u.grad, t.grad, rtol=0, atol=0, msg=f"gradient {name}")
+            delta = (u.grad.float() - t.grad.float())
+            ref_norm = torch.linalg.vector_norm(t.grad.float()).item()
+            err_norm = torch.linalg.vector_norm(delta).item()
+            print(f"gradient {name}: mismatched={(u.grad != t.grad).sum().item()}/{t.grad.numel()} "
+                  f"max_abs={delta.abs().max().item():.8g} rel_l2={err_norm/max(ref_norm, 1e-30):.8g}", flush=True)
+            try:
+                torch.testing.assert_close(u.grad, t.grad, rtol=0, atol=0)
+            except AssertionError:
+                failures.append(name)
+        assert not failures, f"strict gradient mismatch: {failures}"
 
         return
 
