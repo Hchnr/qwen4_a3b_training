@@ -807,15 +807,16 @@ class RunSettings:
         if type(accumulate_experts) is not bool or (accumulate_experts and not retain_experts):
             raise ValueError("Deferred expert gradient synchronization requires retained Torch FSDP2 expert layers")
         bf16_moments = train.torch_fsdp2_bf16_adam_moments
-        if type(bf16_moments) is not bool or (bf16_moments and (
+        remainders = train.torch_fsdp2_adam_master_remainders
+        if type(bf16_moments) is not bool or type(remainders) is not bool:
+            raise ValueError("BF16 Adam moments and Adam master remainders must be booleans")
+        if (bf16_moments or remainders) and (
             not parallel.torch_fsdp2 or (model.is_dense and (
                 not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
             ))
-        )):
-            raise ValueError("BF16 Adam moments require Qwen4 or BF16 Qwen3.5 Torch FSDP2 with GPU optimizer shards")
-        remainders = train.torch_fsdp2_adam_master_remainders
-        if type(remainders) is not bool or (remainders and not bf16_moments):
-            raise ValueError("Adam master remainders require Torch FSDP2 with BF16 Adam moments")
+        ):
+            raise ValueError("BF16 Adam moments and master remainders require Qwen4 or BF16 Qwen3.5 Torch FSDP2 "
+                             "with GPU optimizer shards")
         prewarm = train.prewarm_fsdp2_scalar_collectives
         if type(prewarm) is not bool or (prewarm and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None

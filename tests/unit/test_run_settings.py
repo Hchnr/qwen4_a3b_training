@@ -143,15 +143,20 @@ def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     assert local.fingerprint == expected.fingerprint
 
 
-def test_fsdp2_master_remainders_require_bf16_adam_moments():
+def test_fsdp2_master_remainders_can_keep_fp32_adam_moments():
     settings = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k.toml")
     enabled = replace(settings, train=replace(settings.train, torch_fsdp2_adam_master_remainders=True))
     enabled.validate()
     assert enabled.fingerprint != settings.fingerprint
 
-    unsupported = replace(enabled, train=replace(enabled.train, torch_fsdp2_bf16_adam_moments=False))
-    with pytest.raises(ValueError, match="master remainders require"):
-        unsupported.validate()
+    enabled_fp32 = replace(enabled, train=replace(enabled.train, torch_fsdp2_bf16_adam_moments=False))
+    enabled_fp32.validate()
+    assert enabled_fp32.fingerprint != enabled.fingerprint
+    core = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_master_remainders.toml")
+    assert trial == replace(core, train=replace(core.train, torch_fsdp2_adam_master_remainders=True))
+    assert not trial.train.torch_fsdp2_bf16_adam_moments
+    assert trial.fingerprint != core.fingerprint
 
 
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
