@@ -136,6 +136,7 @@ class TrainingSettings:
     ddp_overlap_communication: bool = False
     te_fused_cross_entropy: bool = False
     vision_balance: bool = False
+    vision_dp_when_cp: bool = False
     vision_balance_spill_all_gather: bool = False
     vision_flash_attention: bool = False
     vision_fa3: bool = False
@@ -211,6 +212,8 @@ class TrainingSettings:
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         if not self.vision_balance_spill_all_gather:
             omit |= {"vision_balance_spill_all_gather"}
+        if not self.vision_dp_when_cp:
+            omit |= {"vision_dp_when_cp"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.torch_fsdp2_single_weight_all_gather:
@@ -250,6 +253,8 @@ class RunSettings:
             del settings["data"]["pack_segment_alignment"]
         if not self.train.vision_balance_spill_all_gather:
             del settings["train"]["vision_balance_spill_all_gather"]
+        if not self.train.vision_dp_when_cp:
+            del settings["train"]["vision_dp_when_cp"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
@@ -588,6 +593,8 @@ class RunSettings:
             or type(parallel.ep) is not int or parallel.ep < 1
         ):
             raise ValueError("The VL recipe requires TP in {1, 2, 4, 8}, PP=ETP=1, CP in {1, 2} and positive EP")
+        if type(train.vision_dp_when_cp) is not bool or (train.vision_dp_when_cp and parallel.cp != 2):
+            raise ValueError("vision_dp_when_cp requires the native Qwen3.5 CP2 Action58 recipe")
         if parallel.cp == 2 and not (
             model.is_qwen35 and not model.text_only and parallel.tp == 1 and parallel.torch_fsdp2
             and train.precision == "bf16" and train.fp8 is None and not train.optimizer_cpu_offload

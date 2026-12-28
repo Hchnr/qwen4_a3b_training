@@ -56,6 +56,8 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         model.freeze_language_model = False
         model.freeze_vision_model = False
         model.freeze_vision_projection = False
+        if settings.train.vision_dp_when_cp:
+            transformer.vision_dp_when_cp = True
         if settings.train.activation_recompute:
             transformer.recompute_granularity = model.vision_recompute_granularity = "full"
             transformer.recompute_method = model.vision_recompute_method = "uniform"
