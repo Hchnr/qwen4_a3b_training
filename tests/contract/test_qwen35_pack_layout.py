@@ -1,6 +1,8 @@
 from datetime import timedelta
+from math import gcd
 from pathlib import Path
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -12,14 +14,17 @@ from qwen_sft.sft.collate import TokenBatch
 from qwen_sft.sft.conversation import SequenceLengths
 
 
-def _loader(rank, world):
+def _loader(rank, world, ga):
     def fetch(c):
         value = rank * 10 + c.source + 1
         return Fetched(value, str(value), 0, {}, token_count=1)
 
     def collate(samples):
         values = torch.tensor([s.batch for s in samples]).reshape(1, -1)
-        grid = torch.tensor([[1, 2, 2 * (rank + 1)] for _ in samples])
+        # Different owners/source phases have different numbers of images, so
+        # routing exercises real variable tensor shapes as well as values.
+        num_images = 1 + int(values[0, 0]) % 5
+        grid = torch.tensor([[1, 2, 2 * (rank + 1)] for _ in range(num_images)])
         mask = values % 3 != 0
         labels = values + 3
         token_count = int(mask.sum())
@@ -50,7 +55,7 @@ def _loader(rank, world):
         fetch,
         dp_rank=rank,
         dp_size=world,
-        grad_accumulation=4,
+        grad_accumulation=ga,
         fingerprints={"test": "original"},
         pack_token_budget=5,
         collate=collate,
@@ -66,20 +71,20 @@ class _Telemetry:
         return t.tolist()
 
 
-def _run(rank, world, rendezvous):
+def _run(rank, world, rendezvous, ga):
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world, timeout=timedelta(seconds=60)
     )
     try:
-        original, transport = _loader(rank, world), _loader(rank, world)
+        original, transport = _loader(rank, world, ga), _loader(rank, world, ga)
 
         def new_layout(loader):
             loader.pack_layout = FixedPackLayout(dist.group.WORLD, 3)
 
         new_layout(transport)
         for step in range(1, 10):
-            reference = [next(original) for _ in range(4)]
-            reordered = [next(transport) for _ in range(4)]
+            reference = [next(original) for _ in range(ga)]
+            reordered = [next(transport) for _ in range(ga)]
             # Distinct contents of every transported tensor (including positions) must follow the same route.
             all_ids = [None] * world
             dist.all_gather_object(
@@ -96,11 +101,11 @@ def _run(rank, world, rendezvous):
             reports, counts = transport.pack_layout.route_loss(
                 [losses(q) for q in reordered],
                 _Telemetry() if step % 2 else None,
-                {"physical": 20} if step % 2 else None,
+                {"physical": 5 * ga} if step % 2 else None,
             )
             assert reports == [losses(q) for q in reference]
             if counts is not None:
-                assert counts["physical"] == 20 * world
+                assert counts["physical"] == 5 * ga * world
             # Native DP gradients use the sum of supervised losses and the global number of supervised tokens.
             gx = []
             for batches in [reference, reordered]:
@@ -120,19 +125,20 @@ def _run(rank, world, rendezvous):
             if step == 5:
                 saved = transport.save_state()
                 transport.close()
-                transport = _loader(rank, world)
+                transport = _loader(rank, world, ga)
                 new_layout(transport)
                 transport.restore_state(saved)
             if step in (4, 9):
-                assert len(transport.pack_layout.layouts) == 3
+                assert len(transport.pack_layout.layouts) == 3 // gcd(5 * ga, 3)
         original.close()
         transport.close()
     finally:
         dist.destroy_process_group()
 
 
-def test_fixed_layout_gloo_resume_and_original_ce(tmp_path):
-    mp.spawn(_run, args=(8, Path(tmp_path / "rendezvous").as_uri()), nprocs=8)
+@pytest.mark.parametrize("ga", [2, 3, 4])
+def test_fixed_layout_gloo_resume_and_original_ce(tmp_path, ga):
+    mp.spawn(_run, args=(8, Path(tmp_path / "rendezvous").as_uri(), ga), nprocs=8)
 
 
 def test_known_16k_skew():
