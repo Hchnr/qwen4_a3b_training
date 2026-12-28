@@ -11,6 +11,7 @@ from qwen_sft.assets import MEGATRON_REVISION
 from qwen_sft.config import RunSettings
 from qwen_sft.data.catalogs import build_registry, load_manifest
 from qwen_sft.data.loader import Fetched, SkipCandidate, TransactionalLoader
+from qwen_sft.data.reference_packs import FixedReferencePackLoader
 from qwen_sft.data.schedule import SourceSchedule
 from qwen_sft.data.windows import Drop, WindowReader
 from qwen_sft.sft.action_text import select_chunk
@@ -20,7 +21,7 @@ from qwen_sft.sft.conversation import QwenSFTEncoder, SequenceBudgetError
 
 @dataclass
 class LoaderRuntime:
-    loader: TransactionalLoader | None = None
+    loader: TransactionalLoader | FixedReferencePackLoader | None = None
     readers: list[WindowReader] = field(default_factory=list)
 
     def close(self) -> None:
@@ -53,7 +54,7 @@ def _batch_trace(batch) -> dict:
 
 
 def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
-                          dp_group: dist.ProcessGroup | None = None) -> TransactionalLoader:
+                          dp_group: dist.ProcessGroup | None = None) -> TransactionalLoader | FixedReferencePackLoader:
     """Create the same rank-local slots for any backend using this ordinary DP group."""
     if runtime.loader is not None:
         raise RuntimeError("Action58 provider was initialized twice")
@@ -191,16 +192,29 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
             collate_cache[memo_key] = result
         return result
 
-    runtime.loader = TransactionalLoader(
-        schedule, source_blocks, fetch, dp_rank=dp_rank, dp_size=dp_size, grad_accumulation=accumulation,
-        fingerprints={"run": settings.fingerprint, "manifest": sources[0].manifest_digest,
-                      "source_specs": identity[0], "episode_metadata": identity[1],
-                      "megatron": MEGATRON_REVISION, "hf": settings.model.hf_revision},
-        execution={"tp": settings.parallel.tp, "pp": settings.parallel.pp, "cp": settings.parallel.cp,
-                   "ep": settings.parallel.ep, "etp": settings.parallel.etp},
-        max_candidate_skips=data.max_candidate_skips, physical_workers=data.physical_workers,
-        prefetch_limit=data.prefetch_limit, samples_per_microbatch=sft.samples_per_microbatch or 1,
-        pack_token_budget=sft.pack_token_budget, pack_segment_alignment=data.pack_segment_alignment,
-        collate=collate if sft.packing or sft.fixed_length_padding else None,
-    )
+    reference_dp = data.fixed_pack_reference_dp or dp_size
+    if reference_dp % dp_size or settings.train.global_batch_size % reference_dp:
+        raise ValueError("ordinary DP must divide the reference DP and reference DP must divide GBS")
+    num_lanes = reference_dp // dp_size
+    lanes = []
+    for lane in range(num_lanes):
+        workers, extra_workers = divmod(data.physical_workers, num_lanes)
+        lookahead, extra_slots = divmod(data.prefetch_limit, num_lanes)
+        workers += int(lane < extra_workers)
+        queue_depth = max(1, lookahead + int(lane < extra_slots)) if workers else 0
+        lanes.append(TransactionalLoader(
+            schedule, source_blocks, fetch, dp_rank=dp_rank + lane * dp_size, dp_size=reference_dp,
+            grad_accumulation=accumulation // num_lanes,
+            fingerprints={"run": settings.fingerprint, "manifest": sources[0].manifest_digest,
+                          "source_specs": identity[0], "episode_metadata": identity[1],
+                          "megatron": MEGATRON_REVISION, "hf": settings.model.hf_revision},
+            execution={"tp": settings.parallel.tp, "pp": settings.parallel.pp, "cp": settings.parallel.cp,
+                       "ep": settings.parallel.ep, "etp": settings.parallel.etp},
+            max_candidate_skips=data.max_candidate_skips, physical_workers=workers,
+            prefetch_limit=queue_depth, samples_per_microbatch=sft.samples_per_microbatch or 1,
+            pack_token_budget=sft.pack_token_budget, pack_segment_alignment=data.pack_segment_alignment,
+            collate=collate if sft.packing or sft.fixed_length_padding else None,
+        ))
+    runtime.loader = (FixedReferencePackLoader(lanes, dp_rank=dp_rank, dp_size=dp_size)
+                      if data.fixed_pack_reference_dp else lanes[0])
     return runtime.loader
