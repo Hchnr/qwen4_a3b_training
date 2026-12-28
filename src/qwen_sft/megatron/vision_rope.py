@@ -88,6 +88,12 @@ class _VisionRotation(torch.autograd.Function):
         return _apply_rotation(dy, *ctx.angles.get(freqs), ctx.interleaved, True), None, None, None
 
 
+@torch.compiler.disable
+def _run(x, freqs, interleaved, angles):
+    angles.calls += 1
+    return _VisionRotation.apply(x, freqs, interleaved, angles)
+
+
 def mark_vision_absolute_rope(models):
     from megatron.bridge.models.qwen.qwen3.modeling.attention import Qwen3VLSelfAttention
 
@@ -113,8 +119,7 @@ def _dispatch(native, angles, t, freqs, config, cu_seqlens=None):
             and t.shape[0] > 0 and freqs.shape == (t.shape[0], 1, 1, 72)
             and freqs.dtype == torch.float32 and freqs.device == t.device and not freqs.requires_grad
             and not torch.is_inference_mode_enabled() and not freqs.is_inference()):
-        angles.calls += 1
-        return _VisionRotation.apply(t, freqs, config.rotary_interleaved, angles)
+        return _run(t, freqs, config.rotary_interleaved, angles)
     return native(t, freqs, config=config, cu_seqlens=cu_seqlens)
 
 

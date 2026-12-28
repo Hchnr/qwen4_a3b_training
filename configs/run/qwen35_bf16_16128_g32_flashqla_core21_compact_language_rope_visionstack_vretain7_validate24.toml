@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core21_compact_language_rope_visionstack_validate24.toml"]
+
+[train]
+vision_recompute_layers = 20
