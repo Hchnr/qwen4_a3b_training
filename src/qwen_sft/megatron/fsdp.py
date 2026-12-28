@@ -97,10 +97,12 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         elif settings.parallel.torch_fsdp2 and (
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
+            or settings.train.torch_fsdp2_accumulate_vision_layers
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
                 accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
+                accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
             ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -235,7 +237,7 @@ def _torch_fsdp2_prefetch_decoder(layers):
 
 
 @contextmanager
-def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers):
+def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumulate_vision):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.utils import unwrap_model
@@ -244,11 +246,14 @@ def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers):
 
     def init_with_schedule(wrapper, config, ddp_config, module, *args, **kwargs):
         init(wrapper, config, ddp_config, module, *args, **kwargs)
-        layers = list(unwrap_model(module).language_model.decoder.layers)
-        if accumulate_layers:
-            if accumulate_layers > len(layers):
-                raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
-            resident = layers[-accumulate_layers:]
+        model = unwrap_model(module)
+        layers = list(model.language_model.decoder.layers)
+        if accumulate_layers > len(layers):
+            raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
+        resident = layers[-accumulate_layers:] if accumulate_layers else []
+        if accumulate_vision:
+            resident.extend(model.vision_model.decoder.layers)
+        if resident:
             for layer in resident:
                 layer.set_reshard_after_forward(False, recurse=False)
             _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident)

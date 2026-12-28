@@ -53,6 +53,7 @@ _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
     "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
     "torch_fsdp2_forward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
+    "torch_fsdp2_accumulate_vision_layers",
 })
 _BACKEND_SPECIFIC_FIELDS = {
     "model": frozenset({"ple_embedding_sharding"}),
@@ -71,7 +72,7 @@ _LEGACY_DEFAULTS = {
         "overlap_shared_expert": False, "torch_fsdp2_bf16_adam_moments": False,
         "torch_fsdp2_adam_master_remainders": False,
         "torch_fsdp2_forward_prefetch": False, "torch_fsdp2_engram_count_prefetch": False,
-        "torch_fsdp2_accumulate_dense_layers": 0,
+        "torch_fsdp2_accumulate_dense_layers": 0, "torch_fsdp2_accumulate_vision_layers": False,
     },
 }
 

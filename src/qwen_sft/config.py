@@ -155,6 +155,7 @@ class TrainingSettings:
     torch_fsdp2_hybrid_shard: bool = False
     torch_fsdp2_retain_dense_layers: int = 0
     torch_fsdp2_accumulate_dense_layers: int = 0
+    torch_fsdp2_accumulate_vision_layers: bool = False
     torch_fsdp2_retain_expert_layers: int = 0
     torch_fsdp2_accumulate_expert_gradients: bool = False
     torch_fsdp2_bf16_adam_moments: bool = False
@@ -277,6 +278,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_retain_dense_layers"]
         if self.train.torch_fsdp2_accumulate_dense_layers == 0:
             del settings["train"]["torch_fsdp2_accumulate_dense_layers"]
+        if not self.train.torch_fsdp2_accumulate_vision_layers:
+            del settings["train"]["torch_fsdp2_accumulate_vision_layers"]
         if self.train.torch_fsdp2_retain_expert_layers == 0:
             del settings["train"]["torch_fsdp2_retain_expert_layers"]
         if not self.train.torch_fsdp2_accumulate_expert_gradients:
@@ -564,6 +567,12 @@ class RunSettings:
             accumulate_dense and (not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None)
         ):
             raise ValueError("Dense gradient accumulation requires Qwen3.5 BF16 Torch FSDP2 and zero to 64 sublayers")
+        accumulate_vision = train.torch_fsdp2_accumulate_vision_layers
+        if type(accumulate_vision) is not bool or (accumulate_vision and (
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2
+            or not train.torch_fsdp2_vision_units or train.fp8 is not None
+        )):
+            raise ValueError("Vision gradient accumulation requires Qwen3.5 VL BF16 Torch FSDP2 vision units")
         retain_experts = train.torch_fsdp2_retain_expert_layers
         if type(retain_experts) is not int or not 0 <= retain_experts <= 40 or (
             retain_experts and (not parallel.torch_fsdp2 or model.is_dense)

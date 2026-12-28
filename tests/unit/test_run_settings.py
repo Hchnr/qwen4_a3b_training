@@ -109,6 +109,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"]
+    del legacy_params["train"]["torch_fsdp2_accumulate_vision_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
@@ -701,3 +702,12 @@ def test_dense_gradient_accumulation_recipe():
     for count in (True, -1, 65):
         with pytest.raises(ValueError, match="Dense gradient accumulation"):
             replace(base, train=replace(base.train, torch_fsdp2_accumulate_dense_layers=count)).validate()
+
+
+def test_vision_gradient_accumulation_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_fsdp2_c_b32k_gb16_fuse.toml")
+    resident = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_resident_vision.toml")
+    assert replace(base, train=replace(base.train, torch_fsdp2_accumulate_vision_layers=True)) == resident
+    assert base.fingerprint != resident.fingerprint
+    with pytest.raises(ValueError, match="Vision gradient accumulation"):
+        replace(resident, train=replace(resident.train, torch_fsdp2_vision_units=False)).validate()
