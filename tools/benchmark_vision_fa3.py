@@ -49,6 +49,7 @@ def trace_layouts(path, step):
 
 def native_vision(config_path, scratch):
     from megatron.bridge.models.qwen.qwen3.modeling import model as bridge
+    from megatron.core.transformer.enums import AttnBackend
     from qwen_sft.config import load_run_settings
     from qwen_sft.megatron.recipe import build_recipe
 
@@ -56,6 +57,7 @@ def native_vision(config_path, scratch):
     cfg = bridge.get_vision_model_config(provider.vision_config, megatron_config=provider)
     assert cfg.num_layers == 27 and not cfg.attention_dropout and not cfg.hidden_dropout
     cfg.num_layers = 1
+    cfg.attention_backend = AttnBackend.fused
     cfg.deepstack_visual_indexes = []
     layer = bridge.get_vit_layer_with_transformer_engine_spec()
     layer.submodules.self_attention.module = bridge.Qwen3VLSelfAttention
