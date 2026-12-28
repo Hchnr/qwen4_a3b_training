@@ -864,13 +864,15 @@ class RunSettings:
         if (type(core) is not tuple or any(type(i) is not int or i not in range(0, 64, 2) or i % 8 == 6 for i in core)
                 or tuple(sorted(set(core))) != core):
             raise ValueError("gdn_core_recompute_positions must be unique increasing native GDN decoder positions")
+        te_core = train.gdn_kernel_backend == "transformer_engine" and sft.packing and not train.fused_gdn_input
         if core and (not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
                 or not parallel.torch_fsdp2 or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
-                or not train.fla_grouped_value_heads or not train.activation_recompute
+                or not (train.fla_grouped_value_heads or te_core) or not train.activation_recompute
                 or train.decoder_retain_mlp_layers != 32 or train.decoder_recompute_gdn_only
                 or train.reuse_terminal_mixer_output or set(core).intersection(train.decoder_retain_mixer_positions)
                 or set(core).intersection(train.gdn_input_replay_positions)):
-            raise ValueError("gdn_core_recompute_positions requires individually retained Qwen3.5 BF16 FSDP2 TP1 GVA mixers")
+            raise ValueError("gdn_core_recompute_positions requires Qwen3.5 BF16 FSDP2 TP1 mixers "
+                             "with grouped FLA or packed unfused TE")
         cached_gdn = train.gdn_input_replay_positions
         if (type(cached_gdn) is not tuple or any(type(i) is not int or i not in range(0, 64, 2)
                                                   or i % 8 == 6 for i in cached_gdn)

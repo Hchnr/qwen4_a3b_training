@@ -26,7 +26,7 @@ def _core(projected, mixer, packed):
 
     # At CP=SP=1 the native method reads only the sequence/batch axes and device
     # of its first argument before calling in_proj. The adapters for packed
-    # offsets and GVA, convolution, FLA and gated norm all live on the real mixer.
+    # offsets, convolution, the native recurrence and gated norm live on the real mixer.
     return GatedDeltaNet.forward_pre_attn_and_core_attn(
         _ProjectedCore(mixer), projected, attention_mask=None, packed_seq_params=packed
     )
@@ -98,6 +98,7 @@ def _atomic_mixer():
 
 def configure_gdn_core_recompute(models, *, positions, recompute_input_norm=False):
     from megatron.core.extensions.transformer_engine import (
+        TEGatedDeltaNetAttention,
         TELayerNormColumnParallelLinear,
         TERowParallelLinear,
     )
@@ -114,7 +115,13 @@ def configure_gdn_core_recompute(models, *, positions, recompute_input_norm=Fals
         mixer = layers[pos].self_attention
         if (
             type(mixer) is not GatedDeltaNet
-            or mixer.gdn_backend != "fla"
+            or mixer.gdn_backend not in ("fla", "transformer_engine")
+            or (mixer.gdn_backend == "transformer_engine" and (
+                type(mixer.gated_delta_rule) is not TEGatedDeltaNetAttention
+                or mixer.gated_delta_rule is not mixer.core_attention
+                or (mixer.num_key_heads, mixer.num_value_heads, mixer.key_head_dim, mixer.value_head_dim)
+                != (16, 32, 128, 128)
+            ))
             or mixer.gdn_pre_gated_delta_rule_fusion
             or not mixer.use_qk_l2norm
             or (mixer.tp_size, mixer.cp_size, mixer.sp_size) != (1, 1, 1)
