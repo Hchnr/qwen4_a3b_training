@@ -187,6 +187,7 @@ class TrainingSettings:
     reuse_terminal_mixer_output: bool = False
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
+    vision_recompute_group_size: int | None = None
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
@@ -216,6 +217,8 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        if self.vision_recompute_group_size is None:
+            omit |= {"vision_recompute_group_size"}
         if not self.vision_balance_spill_all_gather:
             omit |= {"vision_balance_spill_all_gather"}
         if not self.vision_dp_when_cp:
@@ -295,6 +298,8 @@ class RunSettings:
             del settings["train"]["gdn_input_replay_positions"]
         if not self.train.reuse_terminal_mixer_output:
             del settings["train"]["reuse_terminal_mixer_output"]
+        if self.train.vision_recompute_group_size is None:
+            del settings["train"]["vision_recompute_group_size"]
         return settings
 
     @property
@@ -1083,6 +1088,23 @@ class RunSettings:
             or type(vision_layers) is not int or not 0 <= vision_layers <= 27
         ):
             raise ValueError("vision_recompute_layers requires Qwen3.5 BF16 and 0 to 27 vision blocks")
+        vision_group = train.vision_recompute_group_size
+        if vision_group is not None and (
+            type(vision_group) is not int or vision_group not in (1, 3, 9, 27)
+            or not model.is_qwen35 or model.text_only or model.trainable != "all"
+            or train.precision != "bf16" or train.fp8 is not None or train.fp8_param
+            or not parallel.torch_fsdp2 or parallel.megatron_fsdp
+            or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
+            or not train.activation_recompute or vision_layers is not None
+            or not train.torch_fsdp2_vision_stack or not train.torch_fsdp2_accumulate_vision_layers
+            or not data.balance_fixed_packs or not sft.packing or not sft.fixed_length_padding
+            or train.global_batch_size != 32 or train.micro_batch_size != 1
+            or train.optimizer_cpu_offload or train.vision_layer_cudagraphs or train.compile_vlm
+        ):
+            raise ValueError(
+                "vision_recompute_group_size requires a divisor of 27 (1, 3, 9, 27) and Qwen3.5 BF16 "
+                "full-parameter FSDP2 multimodal uniform vision recomputation with GA4/DP8 fixed-pack recipe"
+            )
         layers = train.decoder_recompute_layers
         if layers is not None:
             max_layers = 64 if model.is_qwen35 else 40

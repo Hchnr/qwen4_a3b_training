@@ -65,6 +65,15 @@ def test_comparison_uses_steady_tokens_and_reports_checkpoint_and_device_peaks(t
     assert stats["max_trace_allocated_gib"] == 2 and stats["max_trace_reserved_gib"] == 3
 
 
+def test_vision_checkpoint_group_is_a_performance_not_workload_difference(tmp_path):
+    baseline = _benchmark(tmp_path / "one", ep=1, step_ms=(10000, 2000, 4000))
+    candidate = _benchmark(tmp_path / "two", ep=1, step_ms=(10000, 2000, 4000))
+    candidate[1]["settings"]["train"]["vision_recompute_group_size"] = 3
+    result = _compare_inputs(baseline, candidate)
+    assert result["same_workload"]
+    assert "settings.train.vision_recompute_group_size" in result["performance_setting_differences"]
+
+
 def test_benchmark_counts_variable_samples_and_contiguous_sample_ids(tmp_path):
     run = tmp_path / "run"
     _benchmark(run, ep=2, step_ms=(10000, 2000, 4000))

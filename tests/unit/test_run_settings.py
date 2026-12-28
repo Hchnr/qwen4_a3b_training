@@ -320,6 +320,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["vision_recompute_group_size"]
     del legacy_params["train"]["decoder_retain_mlp_layers"], legacy_params["train"]["decoder_retain_mlp_positions"]
     del legacy_params["train"]["recompute_retained_swiglu"], legacy_params["train"]["recompute_retained_ffn_norm"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
