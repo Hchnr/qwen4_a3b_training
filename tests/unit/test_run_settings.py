@@ -165,6 +165,22 @@ def test_flashqla_changes_only_the_recurrence_of_the_measured_qwen35_recipe():
             replace(trial, train=replace(trial.train, **conflict)).validate()
 
 
+def test_direct_fc2_recipe_changes_only_selected_ffn_ownership():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_flashqla_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_flashqla_fc2_direct_one_validate24.toml")
+    assert trial == replace(base, train=replace(base.train, torch_fsdp2_direct_fc2_positions=(1,)))
+    assert trial.gradient_accumulation(8) == 4 and trial.fingerprint != base.fingerprint
+    assert "torch_fsdp2_direct_fc2_positions" not in base.snapshot_dict()["train"]
+    for conflict in ((0,), (1, 1), (3, 1), (True,), [1]):
+        with pytest.raises(ValueError, match="Direct FC2"):
+            replace(trial, train=replace(trial.train, torch_fsdp2_direct_fc2_positions=conflict)).validate()
+    for conflict in ({"torch_fsdp2_copy_engine_all_gather": True},
+                     {"torch_fsdp2_single_weight_all_gather": True},
+                     {"torch_fsdp2_accumulate_dense_layers": 1}):
+        with pytest.raises(ValueError, match="Direct FC2"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
 def test_masked_action58_head_matches_baseline_recipe_and_keeps_full_rows():
     base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
     trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_masked_head4096.toml")
@@ -234,6 +250,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
     del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
+    del legacy_params["train"]["torch_fsdp2_direct_fc2_positions"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
     del legacy_params["train"]["attention_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
