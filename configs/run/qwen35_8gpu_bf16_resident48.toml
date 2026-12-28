@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_bf16_supervised_output.toml"]
+
+[train]
+torch_fsdp2_accumulate_dense_layers = 48

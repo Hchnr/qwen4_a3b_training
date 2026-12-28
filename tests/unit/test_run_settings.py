@@ -108,6 +108,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_forward_reshard_size"]
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
+    del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
@@ -690,3 +691,13 @@ def test_fused_gdn_layout_requires_strided_gate():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Fused GDN layout"):
         replace(candidate, train=replace(candidate.train, strided_gdn_gate=False)).validate()
+
+
+def test_dense_gradient_accumulation_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_supervised_output.toml")
+    resident = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_bf16_resident48.toml")
+    assert replace(base, train=replace(base.train, torch_fsdp2_accumulate_dense_layers=48)) == resident
+    assert base.fingerprint != resident.fingerprint
+    for count in (True, -1, 65):
+        with pytest.raises(ValueError, match="Dense gradient accumulation"):
+            replace(base, train=replace(base.train, torch_fsdp2_accumulate_dense_layers=count)).validate()

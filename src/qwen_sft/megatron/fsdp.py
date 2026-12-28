@@ -95,8 +95,13 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
             ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
-        elif settings.parallel.torch_fsdp2 and settings.train.torch_fsdp2_forward_prefetch:
-            stack.enter_context(_torch_fsdp2_dense_forward_prefetch())
+        elif settings.parallel.torch_fsdp2 and (
+            settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
+        ):
+            stack.enter_context(_torch_fsdp2_dense_schedule(
+                forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
+                accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
+            ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
 
@@ -230,18 +235,27 @@ def _torch_fsdp2_prefetch_decoder(layers):
 
 
 @contextmanager
-def _torch_fsdp2_dense_forward_prefetch():
-    """Prefetch the next decoder layer's FSDP2 all-gather during forward compute."""
+def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers):
+    """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.utils import unwrap_model
 
     init = native.TorchFullyShardedDataParallel.__init__
 
-    def init_with_forward_prefetch(wrapper, config, ddp_config, module, *args, **kwargs):
+    def init_with_schedule(wrapper, config, ddp_config, module, *args, **kwargs):
         init(wrapper, config, ddp_config, module, *args, **kwargs)
-        _torch_fsdp2_prefetch_decoder(list(unwrap_model(module).language_model.decoder.layers))
+        layers = list(unwrap_model(module).language_model.decoder.layers)
+        if accumulate_layers:
+            if accumulate_layers > len(layers):
+                raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
+            resident = layers[-accumulate_layers:]
+            for layer in resident:
+                layer.set_reshard_after_forward(False, recurse=False)
+            _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident)
+        if forward_prefetch:
+            _torch_fsdp2_prefetch_decoder(layers)
 
-    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_forward_prefetch):
+    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_schedule):
         yield
 
 

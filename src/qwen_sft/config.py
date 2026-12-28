@@ -154,6 +154,7 @@ class TrainingSettings:
     torch_fsdp2_forward_reshard_size: int | None = None
     torch_fsdp2_hybrid_shard: bool = False
     torch_fsdp2_retain_dense_layers: int = 0
+    torch_fsdp2_accumulate_dense_layers: int = 0
     torch_fsdp2_retain_expert_layers: int = 0
     torch_fsdp2_accumulate_expert_gradients: bool = False
     torch_fsdp2_bf16_adam_moments: bool = False
@@ -274,6 +275,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_hybrid_shard"]
         if self.train.torch_fsdp2_retain_dense_layers == 0:
             del settings["train"]["torch_fsdp2_retain_dense_layers"]
+        if self.train.torch_fsdp2_accumulate_dense_layers == 0:
+            del settings["train"]["torch_fsdp2_accumulate_dense_layers"]
         if self.train.torch_fsdp2_retain_expert_layers == 0:
             del settings["train"]["torch_fsdp2_retain_expert_layers"]
         if not self.train.torch_fsdp2_accumulate_expert_gradients:
@@ -556,6 +559,11 @@ class RunSettings:
         dense = train.torch_fsdp2_retain_dense_layers
         if type(dense) is not int or not 0 <= dense <= 40 or (dense and not train.torch_fsdp2_hybrid_shard):
             raise ValueError("Dense residency requires hybrid FSDP2 and zero to 40 decoder layers")
+        accumulate_dense = train.torch_fsdp2_accumulate_dense_layers
+        if type(accumulate_dense) is not int or not 0 <= accumulate_dense <= 64 or (
+            accumulate_dense and (not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None)
+        ):
+            raise ValueError("Dense gradient accumulation requires Qwen3.5 BF16 Torch FSDP2 and zero to 64 sublayers")
         retain_experts = train.torch_fsdp2_retain_expert_layers
         if type(retain_experts) is not int or not 0 <= retain_experts <= 40 or (
             retain_experts and (not parallel.torch_fsdp2 or model.is_dense)
