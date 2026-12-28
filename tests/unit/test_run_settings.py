@@ -951,3 +951,13 @@ def test_selective_gdn_input_replay_recipe():
                     {"decoder_retain_mixer_positions": (4,)}, {"activation_recompute": False}):
         with pytest.raises(ValueError, match=name):
             replace(trial, train=replace(trial.train, **changes)).validate()
+
+
+def test_qwen35_low_memory_adam_preserves_training_precision_and_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    moments = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_adam_moments.toml")
+    remainders = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_adam_remainders.toml")
+    assert moments == replace(base, train=replace(base.train, torch_fsdp2_bf16_adam_moments=True))
+    assert remainders == replace(moments, train=replace(moments.train, torch_fsdp2_adam_master_remainders=True))
+    assert moments.train.precision == "bf16" and moments.train.fp8 is None
+    assert remainders.train.precision == "bf16" and remainders.train.fp8 is None
