@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_fc2_direct_one_validate24.toml"]
+
+[train]
+torch_fsdp2_direct_fc2_positions = [1, 3, 5, 7, 9, 11, 13, 15]
