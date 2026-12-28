@@ -414,6 +414,8 @@ class RunSettings:
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.precision != "bf16"
         ):
             raise ValueError("Cut cross entropy requires BF16 Qwen3.5 with Torch FSDP2")
+        if train.cut_cross_entropy and train.supervised_output:
+            raise ValueError("Choose one output projection path for the language head")
         if type(train.supervised_output) is not bool:
             raise ValueError("supervised_output must be a boolean")
         if train.supervised_output:
