@@ -22,11 +22,12 @@ PYTHONDONTWRITEBYTECODE=1 bash "$b/src-$revision/tools/run_pair_perf24_sequence.
 
 Local artifacts are `/tmp/qwen35-bf16-PXjBhe/UNIQUE_PREFIX-{control,paired}`. Shared summaries are `$b/results/<label>` and `$b/<label>-longer-audit/replay-audit.json`, with `<label>.driver` retaining supervisor output. `exit` is the training exit; `supervisor.exit` also covers auditing. All must be 0/PASS. Unexpected rank counts, input mismatch, OOM/retries, nonfinite loss, skipped updates, source changes or audit failure must be reported, not inferred as successful performance. Compare the two completed screens using the current `compare_performance.py` and the same sample identities; the script identifies paired batch settings as performance differences while requiring original-pack identity.
 
-The separate `tools/run_pair_ffn_probe8.sh REV LABEL 4|12|16` runs a conditional
-8-step paired screening with four warmup and four timed updates. All three
+The separate `tools/run_pair_ffn_probe8.sh REV LABEL 4|12|16|20` runs a conditional
+8-step paired screening with four warmup and four timed updates. All four
 configs are identical except the number of retained FFN projections. Run the
 4-layer control first, then 12 and 16 sequentially only after reviewing the
-previous result and memory; do not combine these 4 timed steps with the 24-step
+previous result and memory. Screen 20 only when 16 peaks below 70 GiB, has
+zero allocator retries on every rank, and is otherwise healthy; do not combine these 4 timed steps with the 24-step
 results or describe this as an accuracy gate. Each invocation checks the same
 lock, source snapshot, full trace, effective FLOP reconstruction and integrity
 as the 24-step runner. The paired equivalence gate remains inconclusive.

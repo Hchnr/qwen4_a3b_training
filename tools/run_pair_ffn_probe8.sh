@@ -3,14 +3,14 @@
 set -euo pipefail
 revision=${1:?commit prefix required}
 label=${2:?unique node-local attempt label required}
-retain=${3:?FFN retention must be 4, 12 or 16}
+retain=${3:?FFN retention must be 4, 12, 16 or 20}
 b=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe
 repo="$b/src-$revision"
 : "${BF16_PY:?pinned shared runtime python required}"
 : "${QWEN35_GATE_GIT_REPO:?isolated git repository required}"
 case "$retain" in
-  4|12|16) config=qwen35_bf16_16128_pair_fixed_pack_ffn${retain}_probe8 ;;
-  *) echo 'FFN retention must be 4, 12 or 16' >&2; exit 2 ;;
+  4|12|16|20) config=qwen35_bf16_16128_pair_fixed_pack_ffn${retain}_probe8 ;;
+  *) echo 'FFN retention must be 4, 12, 16 or 20' >&2; exit 2 ;;
 esac
 [[ "$label" =~ ^[[:alnum:]][[:alnum:]._-]*$ && -x "$BF16_PY" && -f "$repo/configs/run/$config.toml" ]] || exit 2
 local_run="/tmp/qwen35-bf16-PXjBhe/$label"
