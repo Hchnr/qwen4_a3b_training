@@ -164,6 +164,8 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     legacy_params = asdict(full)
     del legacy_params["train"]["vision_layer_cudagraphs"]
     del legacy_params["train"]["vision_balance_spill_all_gather"]
+    del legacy_params["train"]["vision_dp_when_cp"]
+    del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
@@ -1111,3 +1113,16 @@ def test_cp2_full_row_chunked_head_changes_only_head_storage_strategy():
     for unsupported in ({"cut_cross_entropy": True}, {"supervised_output": True}, {"masked_head_chunk_rows": 1024}):
         with pytest.raises(ValueError):
             replace(candidate, train=replace(candidate.train, **unsupported)).validate()
+
+
+def test_cp2_vision_frames_preserve_pack_and_head_recipe():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_aligned_cp2_no_recompute_ce1024_vision_frames.toml")
+    assert trial == replace(base, train=replace(base.train, vision_dp_when_cp=True))
+    assert trial.gradient_accumulation(4) == 8 and trial.sft.sequence_length == 16128
+    assert "vision_dp_when_cp" not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"]["vision_dp_when_cp"] and base.fingerprint != trial.fingerprint
+    with pytest.raises(ValueError, match="vision_dp_when_cp"):
+        replace(trial, parallel=replace(trial.parallel, cp=1)).validate()
+    with pytest.raises(ValueError, match="vision_dp_when_cp"):
+        replace(trial, train=replace(trial.train, vision_dp_when_cp=1)).validate()

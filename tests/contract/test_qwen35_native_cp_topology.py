@@ -25,8 +25,9 @@ class _MetaFactories(TorchFunctionMode):
 
 @pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
                     reason="requires the pinned local Qwen3.5 snapshot and Torch/TE stack")
-@pytest.mark.parametrize("cp,chunked", [(1, False), (2, False), (2, True)])
-def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp, chunked):
+@pytest.mark.parametrize("cp,chunked,split_frames", [(1, False, False), (2, False, False),
+                                                    (2, True, False), (2, True, True)])
+def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp, chunked, split_frames):
     from torch.testing._internal.distributed.fake_pg import FakeStore
     from megatron.core import parallel_state
     from megatron.core.extensions.transformer_engine import TEDotProductAttention
@@ -39,6 +40,8 @@ def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp
 
     configs = Path(__file__).resolve().parents[2] / "configs" / "run"
     suffix = "_no_recompute_ce1024" if chunked else ""
+    if split_frames:
+        suffix += "_vision_frames"
     settings = load_run_settings(configs / f"qwen35_bf16_16128_g32_aligned_cp{cp}{suffix}.toml")
     cfg = build_recipe(settings, tmp_path)
     # Construct MCore's native rank lists. No collectives are executed by the fake backend.
@@ -64,7 +67,8 @@ def test_native_pilot_builds_full_meta_vl_and_connects_dp_cp_groups(tmp_path, cp
               patch.object(torch.cuda, "get_device_capability", return_value=(9, 0))):
             native = cfg.model.get_builder_cls()(cfg.model).build_model(groups)
         assert native.config.linear_cp_mode == "headwise" and native.config.global_cp_layout == "zigzag"
-        assert not native.config.vision_dp_when_cp and native.vision_model.config.context_parallel_size == 1
+        assert native.config.vision_dp_when_cp is split_frames
+        assert native.vision_model.config.context_parallel_size == 1
         assert len(native.vision_model.decoder.layers) == 27
         for layer in native.vision_model.decoder.layers:
             assert layer.self_attention.core_attention.cp_group is None
