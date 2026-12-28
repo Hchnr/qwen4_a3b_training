@@ -46,3 +46,28 @@ if capture succeeds. The FSDP model gate uses the recipe's `fullgraph=False`
 for TE modules and requires an actual TE custom-op node in the overlay graph;
 it does **not** claim a whole model full graph. Performance must be evaluated
 separately.
+
+## Opt-in full training screen
+
+Only after the final signed-zero-safe GPU gate exits 0, invoke the following
+on the **same node as the chosen reference** after confirming it is idle:
+
+    b=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe
+    BF16_PY=$b/runtime-recovery-1741/venv/bin/python bash tools/te_opaque_probe/run_training_probe.sh \
+      "$b/runtime-recovery-1741/te-opaque-gpu-gate-1229d" UNIQUE_LABEL 913ecd5 \
+      qwen35_bf16_16128_g32_flashqla_core20_compact_lrope_visionstack_headag_validate24 \
+      worker-16128-flashqla-core20-compact-lrope-visionstack-headag-1229a
+
+The runner independently rechecks the GPU gate, each package file, and the
+patched TE digest, then copies the certified overlay to a unique private
+directory; it never modifies the shared venv. It checks exact source and
+resolved settings against the reference, validates the host, preserves the
+existing node lock and GPU occupancy check, and records per-rank actual TE
+import paths, FX captures, graph breaks, allocation retries and OOMs. The
+normal trace/packing/FLOPs/integrity audits still run. A first-step loss and
+gradient-norm check is **not** a per-parameter whole-model gradient check or
+long-term convergence validation. The outer result is under
+`$b/runtime-recovery-1741/te-training-probe-UNIQUE_LABEL/` and must have exit
+0 and `training-audit.json` with status PRELIMINARY_PASS; a 0 from the inner
+training supervisor alone does not prove the overlay audit succeeded. An MFU
+result remains provisional until the untested whole-model parity is addressed.
