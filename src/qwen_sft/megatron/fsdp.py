@@ -128,6 +128,19 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
 
             stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
+        # Profiling only; the native collective and its event order are unchanged.
+        if os.environ.get("QWEN_FSDP_RS_DIAG") == "1":
+            rank = int(os.environ["RANK"])
+            ranks = {int(value) for value in os.environ.get("QWEN_FSDP_RS_DIAG_RANKS", "0").split(",")}
+            if rank in ranks:
+                if settings.parallel.pp != 1 or not settings.parallel.torch_fsdp2:
+                    raise ValueError("FSDP copy diagnostic requires PP1 and Torch FSDP2")
+                from megatron.core.num_microbatches_calculator import get_num_microbatches
+                from .fsdp_copy_diagnostic import fsdp_copy_diagnostic
+
+                forward_step = stack.enter_context(fsdp_copy_diagnostic(
+                    forward_step, rank=rank, get_ga=get_num_microbatches,
+                ))
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks,
                  tensor_metric_observer=loss_validation)
 
