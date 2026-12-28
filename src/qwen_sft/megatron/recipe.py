@@ -183,6 +183,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .gdn_gva import enable_fla_grouped_value_heads
 
             model.pre_wrap_hooks.append(enable_fla_grouped_value_heads)
+        if settings.train.gdn_flashqla:
+            from .gdn_flashqla import enable_gdn_flashqla
+
+            model.pre_wrap_hooks.append(enable_gdn_flashqla)
         if settings.train.gdn_norm_fusion:
             transformer.gdn_gated_output_norm_fusion = True
         if settings.train.fused_residual_rmsnorm:

@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance_cuda_conv_remainders_validate24.toml"]
+
+[train]
+gdn_flashqla = true

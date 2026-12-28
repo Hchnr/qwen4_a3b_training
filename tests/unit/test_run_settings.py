@@ -152,6 +152,19 @@ def test_deferred_loss_keeps_the_measured_qwen35_recipe():
             replace(trial, train=replace(trial.train, **conflict)).validate()
 
 
+def test_flashqla_changes_only_the_recurrence_of_the_measured_qwen35_recipe():
+    stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}_te_gdn_pack_balance_cuda_conv_remainders_validate24.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"{stem}_flashqla_validate24.toml")
+    assert trial == replace(base, train=replace(base.train, gdn_flashqla=True))
+    assert not base.train.gdn_flashqla
+    assert trial.snapshot_dict()["train"]["gdn_flashqla"] is True
+    assert base.fingerprint != trial.fingerprint
+    for conflict in ({"gdn_flashqla": 1}, {"gdn_kernel_backend": "torch"}):
+        with pytest.raises(ValueError, match="gdn_flashqla"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
 def test_masked_action58_head_matches_baseline_recipe_and_keeps_full_rows():
     base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
     trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_masked_head4096.toml")
@@ -265,7 +278,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     for key in (
         "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows", "dp_vocabulary_head",
         "defer_masked_loss_validation", "skip_masked_head_backward_unshard", "fused_vision_absolute_rope",
-        "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
+        "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_flashqla", "gdn_norm_fusion", "fused_residual_rmsnorm",
         "compile_vision", "compile_static", "compile_vlm", "compile_vision_units", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
     ):
         del legacy_params["train"][key]
