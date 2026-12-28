@@ -2,7 +2,7 @@ include = ["qwen35_8gpu_fsdp2_c_b32k_gb16_fuse_gva.toml"]
 
 [data]
 precompute_mrope = true
+host_vision_grid = true
 
 [train]
 packed_gdn_metadata = true
-host_vision_grid = true
