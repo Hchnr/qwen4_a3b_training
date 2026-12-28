@@ -179,6 +179,7 @@ class TrainingSettings:
     decoder_retain_mixer_positions: tuple[int, ...] = ()
     gdn_input_replay_positions: tuple[int, ...] = ()
     gdn_core_recompute_positions: tuple[int, ...] = ()
+    attention_core_recompute_positions: tuple[int, ...] = ()
     reuse_terminal_mixer_output: bool = False
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
@@ -226,6 +227,8 @@ class TrainingSettings:
             omit |= {"vision_fa3"}
         if not self.decoder_retain_mixer_positions:
             omit |= {"decoder_retain_mixer_positions"}
+        if not self.attention_core_recompute_positions:
+            omit |= {"attention_core_recompute_positions"}
         if not self.gdn_core_recompute_positions:
             omit |= {"gdn_core_recompute_positions"}
         if not self.packed_gdn_cuda_conv:
@@ -265,6 +268,8 @@ class RunSettings:
             del settings["train"]["vision_layer_cudagraphs"]
         if not self.train.decoder_retain_mixer_positions:
             del settings["train"]["decoder_retain_mixer_positions"]
+        if not self.train.attention_core_recompute_positions:
+            del settings["train"]["attention_core_recompute_positions"]
         if not self.train.gdn_core_recompute_positions:
             del settings["train"]["gdn_core_recompute_positions"]
         if not self.train.packed_gdn_cuda_conv:
@@ -972,6 +977,19 @@ class RunSettings:
                 or set(core).intersection(train.gdn_input_replay_positions)):
             raise ValueError("gdn_core_recompute_positions requires Qwen3.5 BF16 FSDP2 TP1 mixers "
                              "with grouped FLA or packed unfused TE")
+        attention_core = train.attention_core_recompute_positions
+        if (type(attention_core) is not tuple or any(type(i) is not int or i not in range(6, 64, 8)
+                                                     for i in attention_core)
+                or tuple(sorted(set(attention_core))) != attention_core):
+            raise ValueError("attention_core_recompute_positions must be unique increasing native full-attention positions")
+        if attention_core and (
+            not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None or not sft.packing
+            or not parallel.torch_fsdp2 or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
+            or not train.activation_recompute or train.decoder_retain_mlp_layers != 32
+            or train.reuse_terminal_mixer_output or set(attention_core).intersection(train.decoder_retain_mixer_positions)
+        ):
+            raise ValueError("attention_core_recompute_positions requires packed Qwen3.5 BF16 TP1/CP1/PP1 FSDP2 "
+                             "and 32 retained FFNs")
         cached_gdn = train.gdn_input_replay_positions
         if (type(cached_gdn) is not tuple or any(type(i) is not int or i not in range(0, 64, 2)
                                                   or i % 8 == 6 for i in cached_gdn)
@@ -1082,7 +1100,7 @@ def load_run_settings(path: Path | str) -> RunSettings:
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
     train = sections["train"]
     for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions",
-                "gdn_core_recompute_positions"):
+                "gdn_core_recompute_positions", "attention_core_recompute_positions"):
         if key in train:
             if not isinstance(train[key], list):
                 raise ValueError(f"{key} must be an array")

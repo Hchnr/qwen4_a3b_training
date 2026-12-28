@@ -72,7 +72,9 @@ def _configure_architecture(model, settings: RunSettings) -> None:
                 model.pre_wrap_hooks.append(partial(
                     configure_qwen35_replay_segments, retain_mlps=settings.train.decoder_retain_mlp_layers,
                     retain_positions=settings.train.decoder_retain_mlp_positions,
-                    retain_mixers=tuple(sorted(settings.train.decoder_retain_mixer_positions + settings.train.gdn_core_recompute_positions)),
+                    retain_mixers=tuple(sorted(settings.train.decoder_retain_mixer_positions
+                                               + settings.train.gdn_core_recompute_positions
+                                               + settings.train.attention_core_recompute_positions)),
                     recompute_swiglu=settings.train.recompute_retained_swiglu,
                     recompute_ffn_norm=settings.train.recompute_retained_ffn_norm,
                 ))
@@ -127,6 +129,13 @@ def _configure_architecture(model, settings: RunSettings) -> None:
 
             model.pre_wrap_hooks.append(partial(
                 configure_gdn_core_recompute, positions=settings.train.gdn_core_recompute_positions,
+                recompute_input_norm=settings.train.recompute_retained_ffn_norm,
+            ))
+        if settings.train.attention_core_recompute_positions:
+            from .attention_core_recompute import configure_attention_core_recompute
+
+            model.pre_wrap_hooks.append(partial(
+                configure_attention_core_recompute, positions=settings.train.attention_core_recompute_positions,
                 recompute_input_norm=settings.train.recompute_retained_ffn_norm,
             ))
         if settings.train.gdn_input_replay_positions:

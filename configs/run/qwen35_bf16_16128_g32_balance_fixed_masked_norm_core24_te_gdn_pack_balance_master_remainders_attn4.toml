@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance_master_remainders.toml"]
+
+[train]
+attention_core_recompute_positions = [38, 46, 54, 62]

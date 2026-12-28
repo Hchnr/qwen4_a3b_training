@@ -55,7 +55,7 @@ _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "cache_mlp_fc2_replay", "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
     "packed_gdn_metadata", "packed_gdn_cuda_conv", "fused_gdn_input", "fused_language_absolute_rope", "reuse_gdn_state",
     "vision_flash_attention", "vision_fa3", "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows",
-    "skip_masked_head_backward_unshard", "torch_fsdp2_single_weight_all_gather",
+    "skip_masked_head_backward_unshard", "torch_fsdp2_single_weight_all_gather", "attention_core_recompute_positions",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
     "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
     "torch_fsdp2_forward_prefetch", "defer_output_backward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
