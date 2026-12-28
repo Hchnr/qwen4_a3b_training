@@ -60,6 +60,7 @@ def _run_snapshot(settings, world_size: int) -> dict:
         "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
         "megatron_revision": MEGATRON_REVISION, "packages": packages,
         "fla_tilelang": os.environ.get("FLA_TILELANG"),
+        "convdet_performance_env": os.environ.get("CAUSAL_CONV1D_DETERMINISTIC"),
         "code_sha256": hashlib.sha256(json.dumps(sources).encode()).hexdigest(),
     }
 
@@ -108,6 +109,8 @@ def main() -> None:
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
     world_size = minimum_world_size if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    from qwen_sft.megatron.convdet_perf_guard import configure as configure_convdet_perf
+    configure_convdet_perf()
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
     if not args.validate_config:
