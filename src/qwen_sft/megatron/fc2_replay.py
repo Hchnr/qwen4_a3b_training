@@ -8,7 +8,7 @@ import torch
 
 # Set only during one checkpoint's forward or replay. Each checkpoint invocation
 # captures its own cache, even when several microbatches are in flight.
-_CURRENT = ContextVar("qwen35_fc2_checkpoint", default=None)
+checkpoint_values = ContextVar("qwen35_projection_checkpoint", default=None)
 
 
 class _ReplayDownProjection(torch.autograd.Function):
@@ -27,7 +27,7 @@ class _ReplayDownProjection(torch.autograd.Function):
 
 @torch.compiler.disable
 def _fc2_forward(module, native, x):
-    cache = _CURRENT.get()
+    cache = checkpoint_values.get()
     if cache is None:
         return native(x)
     if not torch.is_grad_enabled():
@@ -71,18 +71,22 @@ def _scoped_checkpoint(native, fn, *args, **kwargs):
     cache = {}
 
     def run(*inputs):
-        token = _CURRENT.set(cache)
+        token = checkpoint_values.set(cache)
         try:
             return fn(*inputs)
         finally:
-            _CURRENT.reset(token)
+            checkpoint_values.reset(token)
 
     return native(run, *args, **kwargs)
 
 
-def fc2_checkpoint_cache():
+def projection_checkpoint_cache():
     from megatron.core.activation_policy.recompute import recompute
 
     return patch.object(
         recompute, "precision_aware_checkpoint", partial(_scoped_checkpoint, recompute.precision_aware_checkpoint),
     )
+
+
+# Existing FC2 callers use the same per-invocation scope.
+fc2_checkpoint_cache = projection_checkpoint_cache

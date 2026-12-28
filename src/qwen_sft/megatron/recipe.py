@@ -113,6 +113,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .vision_balance import enable_balanced_vision
 
             model.pre_wrap_hooks.append(enable_balanced_vision)
+        if settings.train.gdn_input_replay_positions:
+            from .gdn_input_replay import configure_gdn_input_replay
+
+            model.pre_wrap_hooks.append(partial(configure_gdn_input_replay, positions=settings.train.gdn_input_replay_positions))
         if settings.train.cache_mlp_fc2_replay:
             from .fc2_replay import configure_fc2_replay
 
