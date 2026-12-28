@@ -182,6 +182,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["ddp_overlap_communication"]
     del legacy_params["train"]["vision_flash_attention"]
     del legacy_params["train"]["vision_fa3"]
+    del legacy_params["train"]["fused_language_absolute_rope"]
     del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]

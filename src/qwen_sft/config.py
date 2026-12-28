@@ -166,6 +166,7 @@ class TrainingSettings:
     fused_gdn_input: bool = False
     fla_grouped_value_heads: bool = False
     fused_vision_absolute_rope: bool = False
+    fused_language_absolute_rope: bool = False
     gdn_kernel_backend: str | None = None
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
@@ -212,6 +213,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.vision_layer_cudagraphs:
             omit |= {"vision_layer_cudagraphs"}
+        if not self.fused_language_absolute_rope:
+            omit |= {"fused_language_absolute_rope"}
         if not self.vision_fa3:
             omit |= {"vision_fa3"}
         if not self.decoder_retain_mixer_positions:
@@ -350,6 +353,8 @@ class RunSettings:
             del settings["train"]["packed_gdn_metadata"]
         if not self.train.fused_vision_absolute_rope:
             del settings["train"]["fused_vision_absolute_rope"]
+        if not self.train.fused_language_absolute_rope:
+            del settings["train"]["fused_language_absolute_rope"]
         if not self.train.fla_grouped_value_heads:
             del settings["train"]["fla_grouped_value_heads"]
         if not self.train.fused_gdn_input:
@@ -756,6 +761,11 @@ class RunSettings:
             raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
+        if type(train.fused_language_absolute_rope) is not bool or train.fused_language_absolute_rope and not (
+            model.is_qwen35 and parallel.torch_fsdp2 and train.precision == "bf16" and train.fp8 is None
+            and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1) and sft.packing and data.precompute_mrope
+        ):
+            raise ValueError("Language partial mRoPE requires packed BF16 Qwen3.5 FSDP2 TP1/PP1/CP1 and prepared positions")
         if type(train.fused_vision_absolute_rope) is not bool or (train.fused_vision_absolute_rope and (
             not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1) or not sft.packing
