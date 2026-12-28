@@ -115,6 +115,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"]
+    del legacy_params["train"]["torch_fsdp2_vision_stack"]
     del legacy_params["train"]["torch_fsdp2_accumulate_vision_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_expert_gradients"]
@@ -877,3 +878,15 @@ def test_vision_flash_attention_is_opt_in_for_native_qwen35_tower():
     assert cfg.fingerprint != base.fingerprint
     with pytest.raises(ValueError, match="vision_flash_attention"):
         replace(cfg, train=replace(cfg.train, vision_flash_attention=1)).validate()
+
+def test_qwen35_resident_visual_stack_changes_one_sharding_option():
+    folder = "qwen35_bf16_16k_g32_swiglu_balance_grid_resident"
+    control = load_run_settings(RUN_CONFIGS / (folder + ".toml"))
+    grouped = load_run_settings(RUN_CONFIGS / (folder + "_stack.toml"))
+    assert grouped == replace(control, train=replace(control.train, torch_fsdp2_vision_stack=True))
+    assert grouped.train.compile_static and grouped.train.compile_vision_units
+    assert grouped.train.torch_fsdp2_accumulate_vision_layers and grouped.gradient_accumulation(8) == 4
+    replace(grouped, train=replace(grouped.train, torch_fsdp2_accumulate_vision_layers=False)).validate()
+    with pytest.raises(ValueError, match="vision stack"):
+        replace(grouped, train=replace(grouped.train, torch_fsdp2_accumulate_vision_layers=False,
+                                       torch_fsdp2_vision_units=False)).validate()

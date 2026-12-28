@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy
 from dataclasses import fields, replace
 from functools import partial
+from inspect import signature
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -97,12 +98,14 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         elif settings.parallel.torch_fsdp2 and (
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
-            or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.defer_output_backward_prefetch
+            or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
+            or settings.train.defer_output_backward_prefetch
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
                 accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
                 accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
+                vision_stack=settings.train.torch_fsdp2_vision_stack,
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
             ))
         if settings.model.ple_embedding_sharding == "world":
@@ -237,8 +240,49 @@ def _torch_fsdp2_prefetch_decoder(layers):
         layer.set_modules_to_forward_prefetch([next_layer])
 
 
+def _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs):
+    """Use native wrapping/prefetch order, replacing only the visual decoder subtree."""
+    from megatron.core import tensor_parallel
+    from torch.distributed.fsdp import FSDPModule
+
+    call = signature(init).bind(wrapper, config, ddp_config, module, *args, **kwargs)
+    call.apply_defaults()
+    # Core adds the class selectors of *all* modules to its defaults before wrapping.
+    # Evaluate that same selection once. TransformerLayer can match both towers, so
+    # dropping a class globally would also change the language model's sharding.
+    native_types = set(call.arguments["sub_modules_to_wrap"])
+    if config.transformer_impl == "local":
+        native_types.discard(tensor_parallel.ColumnParallelLinear)
+    modules = tuple(module.modules())
+    inside_decoder = {id(child) for child in decoder.modules()}
+    with ExitStack() as stack:
+        for child in modules:
+            extra_types = getattr(child, "_fsdp_modules", ())
+            if extra_types:
+                native_types.update(extra_types)
+                stack.enter_context(patch.object(child, "_fsdp_modules", ()))
+        types = tuple(native_types)
+        owners = {id(child) for child in modules if id(child) not in inside_decoder and isinstance(child, types)}
+        owners.add(id(decoder))
+
+        class SelectedUnits:
+            # The pinned native wrapper tests each selector with isinstance().
+            def __instancecheck__(self, candidate):
+                return id(candidate) in owners
+
+        call.arguments["sub_modules_to_wrap"] = {SelectedUnits()}
+        init(*call.args, **call.kwargs)
+
+    if not isinstance(decoder, FSDPModule) or any(
+        isinstance(child, FSDPModule) for child in decoder.modules() if child is not decoder
+    ):
+        raise RuntimeError("Expected a single FSDP2 owner for the complete Qwen3.5 vision decoder")
+
+
 @contextmanager
-def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumulate_vision, defer_output_prefetch=False):
+def _torch_fsdp2_dense_schedule(
+    *, forward_prefetch, accumulate_layers, accumulate_vision, defer_output_prefetch=False, vision_stack=False,
+):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.utils import unwrap_model
@@ -246,7 +290,11 @@ def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumula
     init = native.TorchFullyShardedDataParallel.__init__
 
     def init_with_schedule(wrapper, config, ddp_config, module, *args, **kwargs):
-        init(wrapper, config, ddp_config, module, *args, **kwargs)
+        if vision_stack:
+            decoder = unwrap_model(module).vision_model.decoder
+            _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs)
+        else:
+            init(wrapper, config, ddp_config, module, *args, **kwargs)
         model = unwrap_model(module)
         layers = list(model.language_model.decoder.layers)
         if defer_output_prefetch:
@@ -263,7 +311,7 @@ def _torch_fsdp2_dense_schedule(*, forward_prefetch, accumulate_layers, accumula
             raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
         resident = layers[-accumulate_layers:] if accumulate_layers else []
         if accumulate_vision:
-            resident.extend(model.vision_model.decoder.layers)
+            resident.extend([model.vision_model.decoder] if vision_stack else model.vision_model.decoder.layers)
         if resident:
             for layer in resident:
                 layer.set_reshard_after_forward(False, recurse=False)
