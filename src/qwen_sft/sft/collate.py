@@ -107,6 +107,7 @@ def collate_microbatch(
     max_segment_length: int | None = None,
     precompute_mrope: bool = False,
     pack_segment_alignment: int = 1,
+    compact_pack_padding: bool = False,
 ) -> TokenBatch:
     """Pack independently shifted documents and right-pad their physical spans."""
     import torch
@@ -161,8 +162,15 @@ def collate_microbatch(
         count = min(len(segments), units)
         if max_segment_length is not None:
             count = max(count, (tail + max_segment_length - 1) // max_segment_length)
-        width, extra = divmod(units, count)
-        dummy_widths = ((width + 1) * alignment,) * extra + (width * alignment,) * (count - extra)
+        if compact_pack_padding:
+            # Use single-chunk GDN spans while preserving the maximum real document length.
+            cap = min(64, max(segments))
+            full, remainder = divmod(tail, cap)
+            if full + (remainder > 0) < count:
+                dummy_widths = (cap,) * full + ((remainder,) if remainder else ())
+        if not dummy_widths:
+            width, extra = divmod(units, count)
+            dummy_widths = ((width + 1) * alignment,) * extra + (width * alignment,) * (count - extra)
         segments += dummy_widths
     logical_segments = raw_lengths + dummy_widths if alignment > 1 else ()
     image_grid_thw = torch.cat([batch.image_grid_thw for batch in batches])

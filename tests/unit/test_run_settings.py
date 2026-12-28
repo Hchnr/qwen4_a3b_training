@@ -11,6 +11,30 @@ from qwen_sft.config import load_run_settings
 RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
 
 
+def test_qwen35_compact_pack_padding_preset_and_scope():
+    stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance"
+    base = load_run_settings(RUN_CONFIGS / f"{stem}_validate24.toml")
+    compact = load_run_settings(RUN_CONFIGS / f"{stem}_compact_padding.toml")
+    assert compact == replace(base, data=replace(base.data, compact_pack_padding=True))
+    assert "compact_pack_padding" not in base.snapshot_dict()["data"]
+    assert compact.snapshot_dict()["data"]["compact_pack_padding"] is True
+    assert compact.fingerprint != base.fingerprint
+
+    compact = replace(compact, data=replace(
+        compact.data, balance_fixed_packs=False, host_vision_grid=False, host_vision_frame_offsets=False,
+        fixed_device_inputs=False, fixed_device_input_slots=2,
+    ))
+    for incompatible in (
+        replace(compact, data=replace(compact.data, compact_pack_padding=1)),
+        replace(compact, parallel=replace(compact.parallel, cp=2)),
+        replace(compact, parallel=replace(compact.parallel, torch_fsdp2=False)),
+        replace(compact, train=replace(compact.train, precision="fp16")),
+        replace(compact, sft=replace(compact.sft, pack_token_budget=None, fixed_length_padding=False)),
+    ):
+        with pytest.raises(ValueError, match="compact_pack_padding"):
+            incompatible.validate()
+
+
 def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
     debug, coverage, weighted = [load_run_settings(RUN_CONFIGS / name) for name in (
         "debug8.toml", "coverage8.toml", "weighted8.toml",
@@ -174,6 +198,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["balance_fixed_packs"], legacy_params["data"]["pack_segment_alignment"]
+    del legacy_params["data"]["compact_pack_padding"]
     del legacy_params["data"]["fixed_pack_reference_dp"]
     del legacy_params["data"]["host_vision_frame_offsets"]
     del legacy_params["data"]["fixed_device_inputs"], legacy_params["data"]["fixed_device_input_slots"]

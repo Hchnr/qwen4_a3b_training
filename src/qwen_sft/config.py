@@ -32,6 +32,7 @@ class DataSettings:
     fixed_device_input_slots: int = 2
     fetch_cache: bool = True
     balance_fixed_packs: bool = False
+    compact_pack_padding: bool = False
     pack_segment_alignment: int = 1
     fixed_pack_reference_dp: int | None = None
     text_path: str | None = None
@@ -254,6 +255,8 @@ class RunSettings:
             del settings["data"]["fixed_pack_reference_dp"]
         if self.data.pack_segment_alignment == 1:
             del settings["data"]["pack_segment_alignment"]
+        if not self.data.compact_pack_padding:
+            del settings["data"]["compact_pack_padding"]
         if not self.train.vision_balance_spill_all_gather:
             del settings["train"]["vision_balance_spill_all_gather"]
         if not self.train.vision_dp_when_cp:
@@ -564,6 +567,12 @@ class RunSettings:
             or not (sft.packing and sft.fixed_length_padding)
         ):
             raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
+        if type(data.compact_pack_padding) is not bool or data.compact_pack_padding and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2
+            and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1)
+            and train.precision == "bf16" and train.fp8 is None and sft.packing and sft.fixed_length_padding
+        ):
+            raise ValueError("compact_pack_padding requires fixed-length packed Qwen3.5 BF16 FSDP2 with TP=PP=CP=1")
         alignment = data.pack_segment_alignment
         if type(alignment) is not int or alignment not in (1, 4) or alignment > 1 and not (
             model.is_qwen35 and not model.text_only and sft.pack_token_budget
