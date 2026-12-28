@@ -75,10 +75,10 @@ def checked_metadata(lib, context):
         raise RuntimeError('no checked algorithms')
     all_metadata = []
     for i in range(count):
-        values = (C.c_int * 7)(); workspace = C.c_size_t()
-        if lib.lt_metadata(context, i, values, C.byref(workspace)):
+        values = (C.c_int * 9)(); workspace = C.c_size_t(); flags=C.c_uint64()
+        if lib.lt_metadata(context, i, values, C.byref(workspace), C.byref(flags)):
             raise RuntimeError('algorithm metadata incomplete; refusing to benchmark')
-        all_metadata.append({'config': list(values), 'workspace_bytes': workspace.value})
+        all_metadata.append({'config': list(values), 'workspace_bytes': workspace.value, 'numerical_flags':flags.value})
     return all_metadata
 
 
@@ -88,13 +88,17 @@ def load_library(path):
     lib.lt_version.restype = C.c_size_t
     lib.lt_layout.argtypes = [C.c_int64] * 7 + [C.POINTER(C.c_int64)]
     lib.lt_layout.restype = C.c_int
-    lib.lt_create.argtypes = [C.c_int64] * 7 + [C.c_int, C.c_size_t, C.c_int]
+    lib.lt_create.argtypes = [C.c_int64] * 7 + [C.c_int, C.c_size_t, C.c_int, C.c_int, C.c_uint64]
     lib.lt_create.restype = C.c_void_p
     lib.lt_count.argtypes = [C.c_void_p]; lib.lt_count.restype = C.c_int
-    lib.lt_metadata.argtypes = [C.c_void_p, C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_size_t)]
+    lib.lt_metadata.argtypes = [C.c_void_p, C.c_int, C.POINTER(C.c_int), C.POINTER(C.c_size_t), C.POINTER(C.c_uint64)]
     lib.lt_metadata.restype = C.c_int
     lib.lt_run.argtypes = [C.c_void_p, C.c_int] + [C.c_void_p] * 5
     lib.lt_run.restype = C.c_int
+    lib.lt_stats.argtypes = [C.c_void_p, C.POINTER(C.c_int64)]; lib.lt_stats.restype = C.c_int
+    lib.lt_reservoir_test.argtypes = [C.c_int,C.c_int,C.c_uint64,C.POINTER(C.c_int)]; lib.lt_reservoir_test.restype = C.c_int
+    lib.lt_unique_test.argtypes = [C.POINTER(C.c_int32),C.c_int]; lib.lt_unique_test.restype = C.c_int
+    lib.lt_flags_allowed.argtypes = [C.c_uint64]; lib.lt_flags_allowed.restype = C.c_int
     lib.lt_destroy.argtypes = [C.c_void_p]; lib.lt_destroy.restype = None
     return lib
 
@@ -147,6 +151,7 @@ def collective_checked(fn):
 def measure(lib, cfg, device, args):
     from transformer_engine.pytorch.cpp_extensions import general_gemm
     name, phase, input_width, output_width, precision = cfg
+    if dist.get_rank()==0: print(json.dumps({'event':'shape_start','projection':name,'phase':phase,'precision':precision}),flush=True)
     torch.manual_seed(args.seed + dist.get_rank())
     left, right, first, second, layout = operands(ROWS, input_width, output_width, phase, device)
     m, k = left.shape; k2, n = right.shape
@@ -158,9 +163,14 @@ def measure(lib, cfg, device, args):
     context = collective_checked(lambda: create_context(lib,m,n,k,left,right,precision,args))
     try:
         metadata = collective_checked(lambda: checked_metadata(lib,context))
-        gathered = [None] * dist.get_world_size(); dist.all_gather_object(gathered,metadata)
-        if any(x != metadata for x in gathered):
+        raw_stats=(C.c_int64*8)()
+        if lib.lt_stats(context,raw_stats): raise RuntimeError('missing enumeration statistics')
+        stats=dict(zip(('heuristic_returned','heuristic_unique','ids_returned','ids_unsupported',
+                        'combinations_checked','legal_combinations','duplicates','enumerated_selected'),list(raw_stats),strict=True))
+        gathered = [None] * dist.get_world_size(); dist.all_gather_object(gathered,(metadata,stats))
+        if any(x != (metadata,stats) for x in gathered):
             raise RuntimeError('algorithm identities/order differ by rank; refusing incomparable timings')
+        if dist.get_rank()==0: print(json.dumps({'event':'algorithms_ready','projection':name,'phase':phase,'count':len(metadata),'stats':stats}),flush=True)
         stream = torch.cuda.current_stream(device).cuda_stream
         def candidate(i):
             status = lib.lt_run(context, i, left.data_ptr(), right.data_ptr(), out.data_ptr(),
@@ -181,6 +191,7 @@ def measure(lib, cfg, device, args):
             dist.barrier(); out.fill_(float('nan'))
             collective_checked(lambda: (candidate(i), torch.cuda.synchronize(device)))
             errors.append(collective_checked(lambda: validate_sample(out,ri,ci,reference,native_sample,args.tolerance,native_out)))
+            if dist.get_rank()==0 and (i+1)%16==0: print(json.dumps({'event':'validation_progress','projection':name,'phase':phase,'completed':i+1,'total':len(metadata)}),flush=True)
         # Native TE is included in every randomly ordered paired round.
         times = [[] for _ in range(len(metadata)+1)]
         starts = torch.cuda.Event(enable_timing=True); ends = torch.cuda.Event(enable_timing=True)
@@ -207,16 +218,17 @@ def measure(lib, cfg, device, args):
                             'max_native_relative_l2':None if i==len(metadata) else max(r['errors'][i]['native_relative_l2'] for r in records),
                             'max_full_native_relative_l2':None if i==len(metadata) else max(r['errors'][i]['full_native_relative_l2'] for r in records),
                             'max_native_abs':None if i==len(metadata) else max(r['errors'][i]['native_max_abs'] for r in records)})
+        if dist.get_rank()==0: print(json.dumps({'event':'shape_complete','projection':name,'phase':phase}),flush=True)
         return {'projection':name,'phase':phase,'precision':precision,'shape':[m,n,k],
                 'left_stride':list(left.stride()),'right_stride':list(right.stride()),'te_layout':layout,
-                'calls_per_step':128,'summary':summary,'per_rank':records}
+                'search_stats':stats,'calls_per_step':128,'summary':summary,'per_rank':records}
     finally:
         lib.lt_destroy(context)
 
 
 def create_context(lib,m,n,k,left,right,precision,args):
     c = lib.lt_create(m,n,k,*left.stride(),*right.stride(),int(precision=='fp32_probe'),
-                      args.workspace_mib*1024*1024,args.algorithms)
+                      args.workspace_mib*1024*1024,args.algorithms,int(args.enumerate_ids),args.search_seed)
     if not c: raise RuntimeError((lib.lt_error() or b'unknown cuBLASLt error').decode())
     return c
 
@@ -254,6 +266,19 @@ def cpu_test(library=None):
         invalid=(C.c_int64*8)()
         assert lib.lt_layout(11,7,5,1,1,7,1,invalid)!=0
         assert lib.lt_layout(11,7,5,4,1,7,1,invalid)!=0
+        first=(C.c_int*10)(); repeat=(C.c_int*10)(); other=(C.c_int*10)()
+        assert lib.lt_reservoir_test(100,10,9231,first)==0
+        assert lib.lt_reservoir_test(100,10,9231,repeat)==0
+        assert lib.lt_reservoir_test(100,10,9232,other)==0
+        assert list(first)==list(repeat) and len(set(first))==10 and list(first)!=list(other)
+        assert all(0<=v<100 for v in first)
+        assert lib.lt_reservoir_test(9,10,9231,first)!=0
+        configs=(C.c_int32*27)(*([1]*18+[1]*8+[2]))
+        assert lib.lt_unique_test(configs,3)==2
+        assert lib.lt_flags_allowed(0x20200)==1  # BF16 input, FP32 accumulator
+        assert lib.lt_flags_allowed(0x20100)==0  # FP16 accumulator
+        assert lib.lt_flags_allowed(0x40200)==0  # TF32 input
+        assert lib.lt_flags_allowed(0)==0
     # A wrong element outside the FP32 sample must still fail the full-output
     # TE comparison, and a nonfinite element anywhere must fail as well.
     reference_out=torch.ones((11,7),dtype=torch.bfloat16)
@@ -284,11 +309,15 @@ def main():
     ap.add_argument('--algorithms',type=int,default=128); ap.add_argument('--warmup',type=int,default=2)
     ap.add_argument('--repeats',type=int,default=6); ap.add_argument('--samples',type=int,default=256)
     ap.add_argument('--tolerance',type=float,default=.008); ap.add_argument('--seed',type=int,default=71)
-    ap.add_argument('--probe-fp32-wgrad',action='store_true'); args=ap.parse_args()
+    ap.add_argument('--probe-fp32-wgrad',action='store_true')
+    ap.add_argument('--enumerate-ids',action='store_true')
+    ap.add_argument('--search-seed',type=int,default=9231); args=ap.parse_args()
     if args.cpu_test: cpu_test(args.library); return
     if not args.library or not args.output or not args.library.is_file(): ap.error('existing --library and --output required')
     if not 0<=args.workspace_mib<=512 or not 1<=args.algorithms<=512 or args.samples<128 or not 0<args.tolerance<=.008:
         ap.error('workspace, algorithm count, sample count or tolerance out of bounds')
+    if args.enumerate_ids and (args.workspace_mib>32 or args.algorithms>128 or args.search_seed<0):
+        ap.error('ID enumeration requires workspace <=32 MiB, <=128 candidates, nonnegative seed')
     balanced_orders(1,args.warmup,args.repeats,args.seed)
     rank=int(os.environ['LOCAL_RANK']); device=torch.device('cuda',rank); torch.cuda.set_device(device)
     dist.init_process_group('gloo',timeout=timedelta(minutes=10))
@@ -310,6 +339,7 @@ def main():
                      'library_sha256':hashlib.sha256(args.library.read_bytes()).hexdigest(),'seed':args.seed,
                      'workspace_mib':args.workspace_mib,'requested_algorithms':args.algorithms,'warmup':args.warmup,
                      'repeats':args.repeats,'samples':args.samples,'tolerance':args.tolerance,
+                     'enumerate_ids':args.enumerate_ids,'search_seed':args.search_seed,
                      'weighted_te_ms_per_step':base,'weighted_best_ms_per_step':best,
                      'weighted_candidate_delta_ms_per_step':base-best,
                      'caveat':'microbenchmark; no NCCL contention or production equivalence; FP32 wgrad is diagnostic only',
