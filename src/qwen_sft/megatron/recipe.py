@@ -60,6 +60,12 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             transformer.recompute_granularity = model.vision_recompute_granularity = "full"
             transformer.recompute_method = model.vision_recompute_method = "uniform"
             transformer.recompute_num_layers = model.vision_recompute_num_layers = 1
+        if settings.train.gdn_kernel_backend is not None:
+            transformer.gdn_kernel_backend = settings.train.gdn_kernel_backend
+        if settings.train.gdn_norm_fusion:
+            transformer.gdn_gated_output_norm_fusion = True
+        if settings.train.fused_residual_rmsnorm:
+            transformer.fused_residual_rmsnorm = True
         return
 
     if (builder != "Qwen4ExpVLModelBuilder" or transformer.num_layers != 40
@@ -138,6 +144,10 @@ def build_recipe(
     transformer.bf16 = True
     transformer.params_dtype = torch.bfloat16
     transformer.pipeline_dtype = torch.bfloat16
+    if settings.train.fp8 is not None:
+        transformer.fp8 = settings.train.fp8
+        transformer.fp8_recipe = settings.train.fp8_recipe
+        transformer.fp8_param = settings.train.fp8_param
     transformer.tensor_model_parallel_size = settings.parallel.tp
     transformer.pipeline_model_parallel_size = settings.parallel.pp
     transformer.context_parallel_size = settings.parallel.cp
@@ -273,10 +283,15 @@ def build_recipe(
 
         from .fsdp import configure_qwen4_torch_fsdp2_config, configure_torch_fsdp2_units
 
-        cfg.model.pre_wrap_hooks.append(configure_torch_fsdp2_units)
+        cfg.model.pre_wrap_hooks.append(
+            configure_torch_fsdp2_units if train.torch_fsdp2_vision_units
+            else partial(configure_torch_fsdp2_units, vision_units=False)
+        )
         transformer.gradient_accumulation_fusion = False
         cfg.ddp = TorchFullyShardedDataParallelConfig(
-            reshard_after_forward=train.torch_fsdp2_forward_reshard_size or True,
+            reshard_after_forward=(
+                False if train.torch_fsdp2_keep_params else (train.torch_fsdp2_forward_reshard_size or True)
+            ),
             check_for_nan_in_grad=True,
         )
         cfg.checkpoint.ckpt_format = "torch_dcp"
@@ -285,6 +300,10 @@ def build_recipe(
     if train.compile:
         from .compile import compile_model
 
-        compiler = partial(compile_model, dynamic=False) if settings.parallel.torch_fsdp2 and not dense else compile_model
+        compile_kwargs = {"vision": train.compile_vision}
+        if settings.parallel.torch_fsdp2 and not dense:
+            compiler = partial(compile_model, dynamic=False, **compile_kwargs)
+        else:
+            compiler = partial(compile_model, **compile_kwargs)
         cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

@@ -95,6 +95,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
             ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
+        elif settings.parallel.torch_fsdp2 and settings.train.torch_fsdp2_forward_prefetch:
+            stack.enter_context(_torch_fsdp2_dense_forward_prefetch())
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
 
@@ -153,14 +155,15 @@ def _torch_fsdp2_bf16_adam_moments(*, master_remainders=False):
         yield
 
 
-def configure_torch_fsdp2_units(models):
+def configure_torch_fsdp2_units(models, *, vision_units=True):
     """Shard each hybrid and vision layer independently of the root VL module."""
     model, = models
     language_layers = model.language_model.decoder.layers
     vision_layers = model.vision_model.decoder.layers
+    vision_types = {type(layer) for layer in vision_layers} if vision_units else set()
     model._fsdp_modules = {
         *(type(layer) for layer in language_layers),
-        *(type(layer) for layer in vision_layers),
+        *vision_types,
         type(model.vision_model.merger),
         type(model.language_model.output_layer),
     }
@@ -224,6 +227,22 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_unit
 def _torch_fsdp2_prefetch_decoder(layers):
     for layer, next_layer in zip(layers[:-1], layers[1:], strict=True):
         layer.set_modules_to_forward_prefetch([next_layer])
+
+
+@contextmanager
+def _torch_fsdp2_dense_forward_prefetch():
+    """Prefetch the next decoder layer's FSDP2 all-gather during forward compute."""
+    from megatron.core.distributed import torch_fully_sharded_data_parallel as native
+    from megatron.core.utils import unwrap_model
+
+    init = native.TorchFullyShardedDataParallel.__init__
+
+    def init_with_forward_prefetch(wrapper, config, ddp_config, module, *args, **kwargs):
+        init(wrapper, config, ddp_config, module, *args, **kwargs)
+        _torch_fsdp2_prefetch_decoder(list(unwrap_model(module).language_model.decoder.layers))
+
+    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_forward_prefetch):
+        yield
 
 
 @contextmanager

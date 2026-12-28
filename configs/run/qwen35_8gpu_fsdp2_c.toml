@@ -1,0 +1,4 @@
+include = ["qwen35_8gpu_torch_fsdp2.toml"]
+
+[train]
+compile = true

@@ -378,27 +378,34 @@ class ActionTrainCallback(Callback):
 
     def _record_telemetry(self, loader, iteration, loss, grad_norm, rows):
         telemetry = self.telemetry
-        local_flops = telemetry.local_flops(rows)
-        physical = sum(row.get("physical_sequence_length", row["sequence_length"]) for row in rows)
-        nonpadding = sum(row["sequence_length"] for row in rows)
-        supervised = sum(row["supervised_tokens"] for row in rows)
-        questions = sum(row.get("num_questions", 1) for row in rows)
+        local_counts = telemetry.local_counts(rows) or {}
+        keys = sorted(local_counts)
         try:
             world = dist.get_world_size()
         except Exception:
             world = 1
         replica = max(1, world // max(1, loader.dp_size))
-        flops, physical, nonpadding, supervised, questions = telemetry.reduce_stats(
-            [local_flops, physical, nonpadding, supervised, questions], replica
-        )
+        reduced = telemetry.reduce_stats([local_counts[key] for key in keys], replica)
+        counts = {key: value for key, value in zip(keys, reduced, strict=True)}
+        flops, breakdown = telemetry.flop_breakdown(counts)
+        if telemetry.mfu_coefficients is not None:
+            counts["vision_merge_tokens"] = counts.get("vision_patch_count", 0.0) // max(
+                1, int(telemetry.mfu_coefficients["merge_unit"])
+            )
         phases = telemetry.end_step()
         elapsed = (time.perf_counter() - self._telemetry_step_started
                    if self._telemetry_step_started is not None else 0.0)
         self._telemetry_step_started = None
         memory_allocated = memory_reserved = None
-        if torch.cuda.is_available():
+        memory_current_allocated = memory_current_reserved = None
+        memory_free = memory_total = None
+        if telemetry.rank == 0 and torch.cuda.is_available():
             memory_allocated = torch.cuda.max_memory_allocated() / 1024**3
             memory_reserved = torch.cuda.max_memory_reserved() / 1024**3
+            memory_current_allocated = torch.cuda.memory_allocated() / 1024**3
+            memory_current_reserved = torch.cuda.memory_reserved() / 1024**3
+            free, total = torch.cuda.mem_get_info()
+            memory_free, memory_total = free / 1024**3, total / 1024**3
         train = telemetry.snapshot.get("settings", {}).get("train", {})
         global_batch_size = train.get("global_batch_size")
         consumed_samples = (iteration * global_batch_size
@@ -409,20 +416,28 @@ class ActionTrainCallback(Callback):
             "grad_norm": grad_norm,
             "learning_rate": self.learning_rate,
             "elapsed_seconds": elapsed,
-            "physical_tokens": physical,
-            "nonpadding_tokens": nonpadding,
-            "supervised_tokens": supervised,
+            "physical_tokens": counts.get("physical_tokens", 0.0),
+            "nonpadding_tokens": counts.get("tokens", 0.0),
+            "supervised_tokens": counts.get("supervised_tokens", 0.0),
             "useful_flops": flops,
             "world_size": telemetry.world_size,
             "memory_allocated": memory_allocated,
             "memory_reserved": memory_reserved,
-            "questions": questions,
+            "questions": counts.get("questions", 0.0),
             "consumed_samples": consumed_samples,
+            "geometry": counts,
+            "flop_breakdown": breakdown,
+            "mfu_coefficients": telemetry.mfu_coefficients,
+            "memory_current_allocated": memory_current_allocated,
+            "memory_current_reserved": memory_current_reserved,
+            "memory_free": memory_free,
+            "memory_total": memory_total,
         }, phase_seconds=phases)
 
     def on_log(self, context):
         if self.telemetry is not None:
-            self.telemetry.flush_step(context.elapsed_time_per_iteration)
+            self.telemetry.flush_step(context.elapsed_time_per_iteration,
+                                      megatron_tflops_per_gpu=getattr(context, "throughput", None))
 
     def on_checkpoint_saved(self, context):
         loader = self.runtime.loader

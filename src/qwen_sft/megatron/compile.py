@@ -78,7 +78,7 @@ def megatron_compiler_boundaries(
         yield
 
 
-def compile_model(models, *, dynamic=True):
+def compile_model(models, *, dynamic=True, vision=False):
     """Keep the vision encoder and indexed embedding splice outside Dynamo."""
     model, = models
     # The in-place API keeps Megatron's module type, parameter objects and
@@ -91,4 +91,11 @@ def compile_model(models, *, dynamic=True):
         dynamic=dynamic,
         options={"triton.cudagraphs": False, "emulate_precision_casts": True},
     )
+    if vision and getattr(model, "vision_model", None) is not None:
+        model.vision_model.compile(
+            backend="inductor",
+            fullgraph=False,
+            dynamic=dynamic,
+            options={"triton.cudagraphs": False, "emulate_precision_casts": True},
+        )
     return models

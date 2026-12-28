@@ -26,6 +26,7 @@ class DataSettings:
     max_candidate_skips: int = 0
     tp_batch_broadcast: bool = False
     precompute_mrope: bool = False
+    fetch_cache: bool = True
     text_path: str | None = None
     text_sha256: str | None = None
 
@@ -99,6 +100,9 @@ class TrainingSettings:
     warmup_iters: int = 10
     save_interval: int = 20
     precision: str = "bf16"
+    fp8: str | None = None
+    fp8_recipe: str = "blockwise"
+    fp8_param: bool = False
     micro_batch_size: int = 1
     lr: float = 1e-5
     min_lr: float = 1e-6
@@ -108,6 +112,7 @@ class TrainingSettings:
     router_metrics_interval: int = 0
     activation_recompute: bool = False
     compile: bool = False
+    compile_vision: bool = False
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
@@ -136,6 +141,9 @@ class TrainingSettings:
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
     fused_gdn_input: bool = False
+    gdn_kernel_backend: str | None = None
+    gdn_norm_fusion: bool = False
+    fused_residual_rmsnorm: bool = False
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
@@ -147,6 +155,8 @@ class TrainingSettings:
     torch_fsdp2_bf16_adam_moments: bool = False
     torch_fsdp2_adam_master_remainders: bool = False
     torch_fsdp2_forward_prefetch: bool = False
+    torch_fsdp2_keep_params: bool = False
+    torch_fsdp2_vision_units: bool = True
     torch_fsdp2_engram_count_prefetch: bool = False
 
 
@@ -166,6 +176,8 @@ class RunSettings:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"]
+        if self.data.fetch_cache:
+            del settings["data"]["fetch_cache"]
         if self.parallel.megatron_fsdp_version == 2:
             del settings["parallel"]["megatron_fsdp_version"]
         if not self.parallel.torch_fsdp2:
@@ -225,6 +237,19 @@ class RunSettings:
             del settings["train"]["packed_gdn_metadata"]
         if not self.train.fused_gdn_input:
             del settings["train"]["fused_gdn_input"]
+        if self.train.gdn_kernel_backend is None:
+            del settings["train"]["gdn_kernel_backend"]
+        if not self.train.gdn_norm_fusion:
+            del settings["train"]["gdn_norm_fusion"]
+        if not self.train.fused_residual_rmsnorm:
+            del settings["train"]["fused_residual_rmsnorm"]
+        if not self.train.compile_vision:
+            del settings["train"]["compile_vision"]
+        if self.train.fp8 is None:
+            del settings["train"]["fp8"]
+            del settings["train"]["fp8_recipe"]
+        if not self.train.fp8_param:
+            del settings["train"]["fp8_param"]
         if self.train.decoder_recompute_layers is None:
             del settings["train"]["decoder_recompute_layers"]
         if self.train.decoder_recompute_group_size is None:
@@ -247,6 +272,10 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_adam_master_remainders"]
         if not self.train.torch_fsdp2_forward_prefetch:
             del settings["train"]["torch_fsdp2_forward_prefetch"]
+        if not self.train.torch_fsdp2_keep_params:
+            del settings["train"]["torch_fsdp2_keep_params"]
+        if self.train.torch_fsdp2_vision_units:
+            del settings["train"]["torch_fsdp2_vision_units"]
         if not self.train.torch_fsdp2_engram_count_prefetch:
             del settings["train"]["torch_fsdp2_engram_count_prefetch"]
         if self.train.optimizer_offload_fraction == 1.0:
@@ -298,6 +327,8 @@ class RunSettings:
             raise ValueError("tp_batch_broadcast must be a boolean")
         if type(data.precompute_mrope) is not bool:
             raise ValueError("precompute_mrope must be a boolean")
+        if type(data.fetch_cache) is not bool:
+            raise ValueError("fetch_cache must be a boolean")
         if data.precompute_mrope and (model.is_dense or not sft.packing):
             raise ValueError("precompute_mrope requires packed Qwen4 training")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
@@ -453,12 +484,22 @@ class RunSettings:
             raise ValueError("overlap_expert_wgrad requires Qwen4 expert parallelism with native DDP")
         if type(train.packed_gdn_metadata) is not bool:
             raise ValueError("packed_gdn_metadata must be a boolean")
-        if train.packed_gdn_metadata and (model.is_dense or not sft.packing):
-            raise ValueError("packed_gdn_metadata requires packed Qwen4 training")
+        if train.packed_gdn_metadata and not sft.packing:
+            raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
         if train.fused_gdn_input and model.is_dense:
             raise ValueError("fused_gdn_input requires Qwen4")
+        if train.gdn_kernel_backend is not None and (
+            train.gdn_kernel_backend not in {"fla", "transformer_engine", "torch"} or not model.is_dense
+        ):
+            raise ValueError("gdn_kernel_backend selects dense Qwen3.5 Gated DeltaNet kernels")
+        if type(train.compile_vision) is not bool or (train.compile_vision and not train.compile):
+            raise ValueError("compile_vision requires compile")
+        if type(train.gdn_norm_fusion) is not bool or (train.gdn_norm_fusion and not model.is_dense):
+            raise ValueError("gdn_norm_fusion requires dense Qwen3.5 training")
+        if type(train.fused_residual_rmsnorm) is not bool or (train.fused_residual_rmsnorm and not model.is_dense):
+            raise ValueError("fused_residual_rmsnorm requires dense Qwen3.5 training")
         if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
             raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
         if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
@@ -490,8 +531,14 @@ class RunSettings:
         if type(remainders) is not bool or (remainders and not bf16_moments):
             raise ValueError("Adam master remainders require Qwen4 Torch FSDP2 with BF16 Adam moments")
         forward_prefetch = train.torch_fsdp2_forward_prefetch
-        if type(forward_prefetch) is not bool or (forward_prefetch and (not parallel.torch_fsdp2 or model.is_dense)):
-            raise ValueError("Decoder forward prefetch requires Qwen4 Torch FSDP2")
+        if type(forward_prefetch) is not bool or (forward_prefetch and not parallel.torch_fsdp2):
+            raise ValueError("Decoder forward prefetch requires Torch FSDP2")
+        keep_params = train.torch_fsdp2_keep_params
+        if type(keep_params) is not bool or (keep_params and not parallel.torch_fsdp2):
+            raise ValueError("Retained FSDP2 parameters require Torch FSDP2")
+        vision_units = train.torch_fsdp2_vision_units
+        if type(vision_units) is not bool or (not vision_units and not parallel.torch_fsdp2):
+            raise ValueError("Vision FSDP2 units switch requires Torch FSDP2")
         engram_prefetch = train.torch_fsdp2_engram_count_prefetch
         if type(engram_prefetch) is not bool or (engram_prefetch and (
             not parallel.torch_fsdp2 or model.is_dense or parallel.pp != 1 or parallel.cp != 1 or not sft.packing
@@ -526,6 +573,12 @@ class RunSettings:
         if (train.precision != "bf16" or train.micro_batch_size != 1
                 or train.async_save or not train.strict_dataloader_state_load):
             raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")
+        if train.fp8 is not None and train.fp8 not in {"e4m3", "hybrid"}:
+            raise ValueError("fp8 supports e4m3 or hybrid (e4m3 fwd / e5m2 bwd)")
+        if train.fp8_recipe not in {"tensorwise", "blockwise", "delayed", "mxfp8"}:
+            raise ValueError("Unsupported FP8 recipe")
+        if type(train.fp8_param) is not bool or (train.fp8_param and train.fp8 is None):
+            raise ValueError("fp8_param requires fp8")
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
