@@ -201,7 +201,9 @@ def main() -> None:
             if settings.data.fixed_device_inputs:
                 from qwen_sft.megatron.input_transfer import FixedBatchTransfer
 
-                transfer = FixedBatchTransfer(host_vision_grid=host_vision_grid)
+                transfer = FixedBatchTransfer(
+                    host_vision_grid=host_vision_grid, slots=settings.data.fixed_device_input_slots,
+                )
             loss_reports = []
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:

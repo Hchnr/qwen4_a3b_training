@@ -29,6 +29,7 @@ class DataSettings:
     host_vision_grid: bool = False
     host_vision_frame_offsets: bool = False
     fixed_device_inputs: bool = False
+    fixed_device_input_slots: int = 2
     fetch_cache: bool = True
     balance_fixed_packs: bool = False
     text_path: str | None = None
@@ -226,7 +227,7 @@ class RunSettings:
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
         del settings["data"]["host_vision_frame_offsets"]
-        del settings["data"]["fixed_device_inputs"]
+        del settings["data"]["fixed_device_inputs"], settings["data"]["fixed_device_input_slots"]
         del settings["data"]["tp_batch_broadcast"]
         del settings["data"]["precompute_mrope"], settings["data"]["host_vision_grid"]
         if not self.data.balance_fixed_packs:
@@ -465,6 +466,10 @@ class RunSettings:
             and train.global_batch_size == 32 and train.micro_batch_size == 1
         ):
             raise ValueError("balance_fixed_packs requires fixed cached 16K Qwen3.5 DP8 packs with GBS32 and MBS1")
+        if type(data.fixed_device_input_slots) is not int or not 2 <= data.fixed_device_input_slots <= 4 or (
+            data.fixed_device_input_slots != 2 and not data.fixed_device_inputs
+        ):
+            raise ValueError("fixed_device_input_slots must be 2 to 4 and requires fixed_device_inputs to change")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
         if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):

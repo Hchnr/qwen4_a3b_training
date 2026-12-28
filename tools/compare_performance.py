@@ -43,7 +43,7 @@ _SAMPLE_FIELDS = (*_HASH_FIELDS, "source", "epoch", "position", "index", "worker
                   "sequence_length", "supervised_tokens", "vision_tokens")
 _PACK_FIELDS = ("num_questions", "physical_sequence_length", "padding_tokens", "segment_lengths", "samples")
 _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
-_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope", "balance_fixed_packs", "fixed_device_inputs", "host_vision_grid", "host_vision_frame_offsets"})
+_PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope", "balance_fixed_packs", "fixed_device_inputs", "fixed_device_input_slots", "host_vision_grid", "host_vision_frame_offsets"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "compile", "dynamo_recompile_limit", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
     "decoder_recompute_group_size", "decoder_recompute_gdn_only", "decoder_retain_mlp_layers", "decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions", "recompute_retained_swiglu",
@@ -62,7 +62,7 @@ _BACKEND_SPECIFIC_FIELDS = {
 _LEGACY_DEFAULTS = {
     "parallel": {"megatron_fsdp_version": 2, "torch_fsdp2": False},
     "data": {"tp_batch_broadcast": False, "precompute_mrope": False, "balance_fixed_packs": False,
-             "fixed_device_inputs": False, "host_vision_grid": False, "host_vision_frame_offsets": False},
+             "fixed_device_inputs": False, "fixed_device_input_slots": 2, "host_vision_grid": False, "host_vision_frame_offsets": False},
     "train": {
         "compile_hyper_connections": False, "dynamo_recompile_limit": None, "decoder_recompute_layers": None, "decoder_recompute_group_size": None, "decoder_recompute_gdn_only": False,
         "decoder_retain_mlp_layers": 0, "decoder_retain_mlp_positions": [], "decoder_retain_mixer_positions": [], "gdn_input_replay_positions": [], "recompute_retained_swiglu": False,

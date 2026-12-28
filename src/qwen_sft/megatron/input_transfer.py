@@ -22,12 +22,12 @@ def _versions(tensors):
 
 
 class FixedBatchTransfer:
-    # Rank 6 alternates between two packs. Each individual 16K pack fits in 84 MiB.
-    # At most two 128-MiB entries per process; larger packs use the original path.
-    max_entries = 2
     max_entry_bytes = 128 * 1024**2
 
-    def __init__(self, *, host_vision_grid=False):
+    def __init__(self, *, host_vision_grid=False, slots=2):
+        if type(slots) is not int or not 2 <= slots <= 4:
+            raise ValueError("Fixed inputs need two to four device cache slots")
+        self.max_entries = slots
         self.host_vision_grid = host_vision_grid
         self.entries = OrderedDict()
         self.hits = self.uploads = self.bypasses = 0

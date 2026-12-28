@@ -127,7 +127,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["balance_fixed_packs"]
     del legacy_params["data"]["host_vision_frame_offsets"]
-    del legacy_params["data"]["fixed_device_inputs"]
+    del legacy_params["data"]["fixed_device_inputs"], legacy_params["data"]["fixed_device_input_slots"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
     del legacy_params["parallel"]["megatron_fsdp_version"]
@@ -974,3 +974,12 @@ def test_qwen35_low_memory_adam_preserves_training_precision_and_recipe():
     assert remainders == replace(moments, train=replace(moments.train, torch_fsdp2_adam_master_remainders=True))
     assert moments.train.precision == "bf16" and moments.train.fp8 is None
     assert remainders.train.precision == "bf16" and remainders.train.fp8 is None
+
+
+def test_qwen35_alternate_input_cache_depth_preserves_pack_identity():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_validate24.toml")
+    three = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_fixed_slots3_validate24.toml")
+    assert three == replace(base, data=replace(base.data, fixed_device_input_slots=3))
+    assert three.fingerprint == base.fingerprint
+    with pytest.raises(ValueError, match="fixed_device_input_slots"):
+        replace(three, data=replace(three.data, fixed_device_inputs=False)).validate()

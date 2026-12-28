@@ -112,3 +112,13 @@ def test_different_streams_do_not_reuse_inflight_uploads():
     assert first is not second
     torch.cuda.synchronize()
     assert torch.equal(first.pixel_values.cpu(), second.pixel_values.cpu())
+
+
+def test_three_fixed_inputs_cycle_without_evicting_a_live_slot():
+    transfer = FixedBatchTransfer(slots=3)
+    sources = [batch(i) for i in range(3)]
+    first = [transfer.prepare(source, "cpu") for source in sources]
+    for source, uploaded in zip(sources, first, strict=True):
+        assert transfer.prepare(source, "cpu") is uploaded
+    assert (transfer.hits, transfer.uploads, transfer.bypasses) == (3, 3, 0)
+    assert len(transfer.entries) == 3
