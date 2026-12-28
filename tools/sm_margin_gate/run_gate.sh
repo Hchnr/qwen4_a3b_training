@@ -17,9 +17,13 @@ trap 'status=$?; printf "%s\n" "$status" > "$out/driver.exit"' EXIT
 c++ -shared -fPIC -I/usr/local/cuda/include "$repo/tools/sm_margin_gate/trace_sm_target.c" -ldl -o "$out/trace.so"
 nm -D "$out/trace.so" | grep -q ' T cublasLtMatmulDescSetAttribute$'
 git -C "$repo" rev-parse HEAD
+printf 'host=%s driver_pid=%s parent_pid=%s python=%s output=%s\n' "$(hostname)" "$$" "$PPID" "$python" "$out"
+ps -o pid=,ppid=,pgid=,args= -p "$$"
+nvidia-smi --query-gpu=index,name,uuid,driver_version,memory.total --format=csv
 for lane in baseline_a baseline_b margin8; do
   echo "$(date -u +%FT%TZ) starting $lane"
   if [[ "$lane" == margin8 ]]; then margin=(NVTE_EXT_MARGIN_SM=8); else margin=(); fi
+  printf 'lane=%s margin=%s nnodes=1 node_rank=0 nproc=2 timeout_s=3600\n' "$lane" "${margin[*]:-unset}"
   env "${torchrun_unset_args[@]}" \
       CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=2 LD_PRELOAD="$out/trace.so" "${margin[@]}" \
       timeout 3600 "$python" -m torch.distributed.run --standalone --nnodes=1 --node-rank=0 --nproc-per-node=2 \
