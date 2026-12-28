@@ -17,10 +17,10 @@ def _linear_ce(head, hidden_states, labels):
     )
 
 
-def _head_forward(head, native, hidden_states, *args, ce_labels=None, **kwargs):
+def _head_forward(head, native, kernel, hidden_states, *args, ce_labels=None, **kwargs):
     if ce_labels is None:
         return native(hidden_states, *args, **kwargs)
-    return _linear_ce(head, hidden_states, ce_labels)
+    return kernel(head, hidden_states, ce_labels)
 
 
 def _project_and_compute_loss(*, output_layer, hidden_states, labels, **_):
@@ -33,19 +33,29 @@ def _language_forward(native, *args, **kwargs):
     if (kwargs.get("labels") is not None and kwargs.get("inference_context") is None
             and kwargs.get("inference_params") is None):
         if kwargs.get("output_processor") is not None:
-            raise ValueError("Cut cross entropy cannot replace another output processor")
+            raise ValueError("Linear cross entropy cannot replace another output processor")
         kwargs["output_processor"] = _project_and_compute_loss
     return native(*args, **kwargs)
 
 
-def enable_cut_cross_entropy(models):
+def _enable_linear_ce(models, kernel):
     """Set up the hybrid decoder's labeled output path before FSDP2 wrapping."""
     model, = models
     language = model.language_model
     head = language.output_layer
     if (language.config.use_mup or language.config.mtp_num_layers or language.share_embeddings_and_output_weights
             or head.bias is not None or head.weight is None):
-        raise ValueError("Cut cross entropy requires an untied, unscaled, bias-free head without MTP")
-    head.forward = partial(_head_forward, head, head.forward)
+        raise ValueError("Linear cross entropy requires an untied, unscaled, bias-free head without MTP")
+    head.forward = partial(_head_forward, head, head.forward, kernel)
     language.forward = partial(_language_forward, language.forward)
     return models
+
+
+def enable_cut_cross_entropy(models):
+    return _enable_linear_ce(models, _linear_ce)
+
+
+def enable_chunked_head(models, *, chunk_rows):
+    from .chunked_head import project_chunked
+
+    return _enable_linear_ce(models, partial(project_chunked, chunk_rows=chunk_rows))

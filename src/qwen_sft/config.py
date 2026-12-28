@@ -135,6 +135,7 @@ class TrainingSettings:
     vision_flash_attention: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
+    head_ce_chunk_rows: int = 0
     supervised_output: bool = False
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
@@ -261,6 +262,8 @@ class RunSettings:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
             del settings["train"]["cache_mlp_fc2_replay"]
+        if not self.train.head_ce_chunk_rows:
+            del settings["train"]["head_ce_chunk_rows"]
         if not self.train.cut_cross_entropy:
             del settings["train"]["cut_cross_entropy"]
         if not self.train.supervised_output:
@@ -554,6 +557,13 @@ class RunSettings:
             or not train.activation_recompute or train.fused_wgrad
         )):
             raise ValueError("cache_mlp_fc2_replay requires Qwen3.5 BF16 FSDP2 with checkpointed activations")
+        if type(train.head_ce_chunk_rows) is not int or train.head_ce_chunk_rows < 0:
+            raise ValueError("head_ce_chunk_rows must be a nonnegative integer")
+        if train.head_ce_chunk_rows and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or parallel.tp != 1
+            or train.fp8 is not None or train.precision != "bf16" or train.supervised_output or train.cut_cross_entropy
+        ):
+            raise ValueError("head_ce_chunk_rows requires a full-row BF16 Qwen3.5 TP1 Torch FSDP2 head")
         if type(train.cut_cross_entropy) is not bool:
             raise ValueError("cut_cross_entropy must be a boolean")
         if train.cut_cross_entropy and (

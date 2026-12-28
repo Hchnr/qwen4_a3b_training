@@ -49,7 +49,7 @@ _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "decoder_recompute_group_size", "decoder_recompute_gdn_only", "decoder_retain_mlp_layers", "decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions", "recompute_retained_swiglu",
     "ddp_bf16_grad_buffer", "ddp_overlap_communication",
     "cache_mlp_fc2_replay", "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
-    "packed_gdn_metadata", "fused_gdn_input", "reuse_gdn_state", "vision_flash_attention", "cut_cross_entropy",
+    "packed_gdn_metadata", "fused_gdn_input", "reuse_gdn_state", "vision_flash_attention", "cut_cross_entropy", "head_ce_chunk_rows",
     "optimizer_offload_fraction", "optimizer_release_cache", "overlap_cpu_optimizer_d2h_h2d",
     "overlap_shared_expert", "torch_fsdp2_bf16_adam_moments", "torch_fsdp2_adam_master_remainders",
     "torch_fsdp2_forward_prefetch", "defer_output_backward_prefetch", "torch_fsdp2_engram_count_prefetch", "torch_fsdp2_accumulate_dense_layers",
@@ -66,7 +66,7 @@ _LEGACY_DEFAULTS = {
     "train": {
         "compile_hyper_connections": False, "dynamo_recompile_limit": None, "decoder_recompute_layers": None, "decoder_recompute_group_size": None, "decoder_recompute_gdn_only": False,
         "decoder_retain_mlp_layers": 0, "decoder_retain_mlp_positions": [], "decoder_retain_mixer_positions": [], "gdn_input_replay_positions": [], "recompute_retained_swiglu": False,
-        "ddp_bf16_grad_buffer": False, "ddp_overlap_communication": False, "cut_cross_entropy": False,
+        "ddp_bf16_grad_buffer": False, "ddp_overlap_communication": False, "cut_cross_entropy": False, "head_ce_chunk_rows": 0,
         "cache_mlp_fc2_replay": False, "supervised_output": False, "fused_wgrad": False, "host_engram": False,
         "moe_ncclep": False, "moe_flex_dispatcher": None,
         "overlap_expert_wgrad": False, "packed_gdn_metadata": False, "fused_gdn_input": False, "reuse_gdn_state": False, "vision_flash_attention": False,

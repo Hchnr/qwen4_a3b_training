@@ -1,14 +1,16 @@
 import sys
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
-from qwen_sft.megatron.linear_ce import enable_cut_cross_entropy
+from qwen_sft.megatron.linear_ce import enable_chunked_head, enable_cut_cross_entropy
 
 
-def test_cut_ce_preserves_shifted_rows_gradients_and_output_hooks(monkeypatch):
+@pytest.mark.parametrize("enable", [enable_cut_cross_entropy, partial(enable_chunked_head, chunk_rows=2)])
+def test_linear_ce_preserves_shifted_rows_gradients_and_output_hooks(monkeypatch, enable):
     modeling = pytest.importorskip("megatron.bridge.models.qwen.qwen35.modeling.hybrid_model")
 
     class Decoder(torch.nn.Module):
@@ -58,7 +60,7 @@ def test_cut_ce_preserves_shifted_rows_gradients_and_output_hooks(monkeypatch):
 
     entries = []
     language.output_layer.register_forward_pre_hook(lambda _m, _args: entries.append(True))
-    enable_cut_cross_entropy([SimpleNamespace(language_model=language)])
+    enable([SimpleNamespace(language_model=language)])
     after = language(labels, None, None, **kwargs)
     actual = torch.autograd.grad((after * mask).sum(), params)
     untargeted = language(labels, None, None, decoder_input=hidden)

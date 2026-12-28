@@ -121,6 +121,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .fc2_replay import configure_fc2_replay
 
             model.pre_wrap_hooks.append(configure_fc2_replay)
+        if settings.train.head_ce_chunk_rows:
+            from .linear_ce import enable_chunked_head
+
+            model.pre_wrap_hooks.append(partial(enable_chunked_head, chunk_rows=settings.train.head_ce_chunk_rows))
         if settings.train.cut_cross_entropy:
             from .linear_ce import enable_cut_cross_entropy
 
