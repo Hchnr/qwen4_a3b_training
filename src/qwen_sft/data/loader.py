@@ -243,6 +243,7 @@ class TransactionalLoader:
         self._iteration = 0
         self._skip_watermark = 0
         self._pending: list[Delivered] = []
+        self.pack_layout = None
         self._slots: deque[_Slot] = deque()
         self._stats = _LoaderStats() if os.getenv("QWEN_SFT_LOADER_STATS") == "1" else None
         self._pool: ThreadPoolExecutor | None = None
@@ -380,6 +381,13 @@ class TransactionalLoader:
             tokens += count
 
     def __next__(self):
+        if self.pack_layout is not None:
+            if self._closed:
+                raise RuntimeError("loader is closed")
+            return self.pack_layout.next_batch(self)
+        return self._next_canonical_batch()
+
+    def _next_canonical_batch(self):
         if self._closed:
             raise RuntimeError("loader is closed")
         if len(self._pending) == self.grad_accumulation:
@@ -434,6 +442,8 @@ class TransactionalLoader:
         """Called by the trainer after a successful optimizer update."""
         if self._closed or type(iteration) is not int or iteration != self._iteration + 1:
             raise RuntimeError(f"invalid optimizer iteration commit {iteration!r}, last was {self._iteration}")
+        if self.pack_layout is not None:
+            self.pack_layout.check_delivered(self.grad_accumulation)
         start = self._committed_global_id + 1
         expected = list(range(start, start + self.grad_accumulation))
         if [record.global_id for record in self._pending] != expected:
