@@ -69,7 +69,7 @@ env -u CUDA_DEVICE_MAX_CONNECTIONS PYTORCH_ALLOC_CONF=expandable_segments:True \
   2>&1 | tee "${RUN_DIR}.log"
 ```
 
-基础预设使用 eager；下面的 BF16 快速配方启用 static/vision/units 编译、打包 GDN 元数据和 CUDA conv 优化。`data.physical_workers` 控制取数并发，`data.prefetch_limit` 控制每 rank 的在途上限。TP8 预设使用 12 worker、384 条预取。 [编译入口](../src/qwen_sft/megatron/compile.py) · [TP8 配置](../configs/run/qwen38_8gpu_tp8.toml)
+`train.compile = true` 对语言主干启用 dynamic Inductor。预设使用 eager，static compile 和 CUDA Graph 尚未接入。`data.physical_workers` 控制取数并发，`data.prefetch_limit` 控制每 rank 的在途上限。TP8 预设使用 12 worker、384 条预取。 [编译入口](../src/qwen_sft/megatron/compile.py) · [TP8 配置](../configs/run/qwen38_8gpu_tp8.toml)
 
 ## 性能复跑
 
@@ -81,27 +81,3 @@ python tools/compare_performance.py --warmup-steps 1 --peak-bf16-tflops 989.4 \
 ```
 
 按相同输入、训练设置和稳态窗口对照数据预取或编译开关。性能脚本汇总有效 token/s、MFU 和峰值显存。
-
-
-## BF16 高速配方
-
-Qwen3.8-27B 与 Qwen3.5-9B 共用 `Qwen35VLModelBuilder`，因此可以直接复用 Qwen3.5 的 packed BF16 优化。以下配方以 [PyTorch FSDP2 八卡配置](../configs/run/qwen38_8gpu_torch_fsdp2.toml) 为基线：
-
-| 配方 | 包长 / GBS | 说明 |
-|---|---|---|
-| [qwen38_bf16_16128_g32_fast](../configs/run/qwen38_bf16_16128_g32_fast.toml) | 16,128 / 32 | 峰值 MFU 候选：固定包长，全部 64 个 FFN 位置保留、48 个 GDN 位置核心重算，static/vision/units 编译，TE GDN 后端，packed GDN metadata + CUDA conv，FlashQLA BF16 递推，DP 词表头，norm 融合，masked head 分段与 AdamW BF16 余数 |
-| [qwen38_bf16_16128_g32_keep16](../configs/run/qwen38_bf16_16128_g32_keep16.toml) | 16,128 / 32 | 显存均衡：保留 16 个 FFN 并关闭 GDN 核心重算，首次在 80 GB 卡上试跑可优先选它 |
-| [qwen38_bf16_16128_g32_keep8](../configs/run/qwen38_bf16_16128_g32_keep8.toml) | 16,128 / 32 | 显存偏紧时的回退：只保留 8 个 FFN，并关闭 GDN 核心重算 |
-| [qwen38_bf16_16128_g16_fast](../configs/run/qwen38_bf16_16128_g16_fast.toml) | 16,384 / 16 | 较小 batch 的快速配方，关闭固定包平衡 |
-
-这些配方启用了 `data.host_vision_grid`、`data.host_vision_frame_offsets`、`data.fixed_device_inputs`、`data.precompute_mrope`、`data.pack_segment_alignment = 4`、`data.balance_fixed_packs`、`train.compile_static`、`train.compile_vision`、`train.compile_vision_units`、`train.gdn_norm_fusion`、`train.fused_residual_rmsnorm`、`train.fla_grouped_value_heads = false`、`train.gdn_kernel_backend = "transformer_engine"`、`train.packed_gdn_metadata`、`train.packed_gdn_cuda_conv`、`train.gdn_flashqla`、`train.dp_vocabulary_head`、`train.masked_head_chunk_rows = 4096`、`train.skip_masked_head_backward_unshard`、`train.torch_fsdp2_adam_master_remainders`、`train.decoder_retain_mlp_layers = 64`、`train.recompute_retained_ffn_norm`、`train.recompute_retained_swiglu`、`train.gdn_core_recompute_positions`、`train.torch_fsdp2_accumulate_vision_layers` 和 `train.vision_balance = false`。GDN 的 24/48 头、non-square 注意力和 GDN 输出投影、partial mRoPE 与 64/128 decoder positions 均已按 Qwen3.8 配置动态校验。
-
-启动方式与同一 FSDP2 目录保持一致，只需替换配置名；例如 GPU 空闲后可直接运行：
-
-```bash
-RUN_DIR="$RUN_ROOT/qwen38-fast"
-PYTORCH_ALLOC_CONF=expandable_segments:True python -m torch.distributed.run \
-  --standalone --nproc-per-node=8 -m qwen_sft.train \
-  --config configs/run/qwen38_bf16_16128_g32_fast.toml \
-  --init "$INIT" --out "$RUN_DIR" 2>&1 | tee "${RUN_DIR}.log"
-```

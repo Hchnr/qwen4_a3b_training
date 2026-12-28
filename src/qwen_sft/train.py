@@ -178,7 +178,7 @@ def main() -> None:
                 vision_layer_cudagraphs=settings.train.vision_layer_cudagraphs,
                 torch_fsdp2=parallel.torch_fsdp2,
                 qwen35_bf16=(
-                    settings.model.is_dense and settings.train.precision == "bf16" and settings.train.fp8 is None
+                    settings.model.is_qwen35 and settings.train.precision == "bf16" and settings.train.fp8 is None
                 ),
                 overlap_shared_expert=settings.train.overlap_shared_expert,
                 flex_dispatcher=cfg.model.transformer.moe_token_dispatcher_type == "flex",
@@ -298,7 +298,7 @@ def main() -> None:
 
                 language_rope = fused_language_absolute_rope()
             grouped_replay = nullcontext()
-            if settings.model.is_dense and (
+            if settings.model.is_qwen35 and (
                 settings.train.decoder_retain_mlp_layers or settings.train.decoder_retain_mlp_positions
                 or settings.train.decoder_retain_mixer_positions
                 or (settings.train.decoder_recompute_layers is not None

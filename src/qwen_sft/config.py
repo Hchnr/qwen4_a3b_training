@@ -95,16 +95,6 @@ class ModelSettings:
         spec = self.spec
         return bool(spec and spec.key == "qwen35")
 
-    @property
-    def dense_positions(self) -> int:
-        """Hybrid decoder positions for dense Qwen3.5/Qwen3.8 (2 per HF layer)."""
-        spec = self.spec
-        return spec.megatron_layers if spec and spec.dense else 0
-
-    @property
-    def dense_ffn_positions(self) -> int:
-        return self.dense_positions // 2
-
 
 @dataclass(frozen=True)
 class ParallelSettings:
@@ -531,11 +521,11 @@ class RunSettings:
         if type(data.precompute_mrope) is not bool:
             raise ValueError("precompute_mrope must be a boolean")
         if type(train.vision_balance) is not bool or train.vision_balance and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None or train.compile_vlm
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.compile_vlm
             or (train.compile_vision and not train.compile_vision_units)
             or model.text_only or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
-            raise ValueError("vision_balance requires dense Qwen3.5/Qwen3.8 BF16 FSDP2 with an eager vision entry and TP=PP=CP=1")
+            raise ValueError("vision_balance requires Qwen3.5 BF16 FSDP2 with an eager vision entry and TP=PP=CP=1")
         if type(train.vision_balance_spill_all_gather) is not bool or (
             train.vision_balance_spill_all_gather and not train.vision_balance
         ):
@@ -545,11 +535,11 @@ class RunSettings:
         ):
             raise ValueError("vision_fa3 requires BF16 host frame offsets and a single vision attention backend")
         if type(train.vision_flash_attention) is not bool or (train.vision_flash_attention or train.vision_fa3) and (
-            model.text_only or not parallel.torch_fsdp2 or train.fp8 is not None
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or train.fp8 is not None
             or train.compile_vlm or (train.compile_vision and not train.compile_vision_units)
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
-            raise ValueError("vision_flash_attention requires BF16 VL FSDP2 with eager vision metadata and TP=PP=CP=1")
+            raise ValueError("vision_flash_attention requires Qwen3.5 BF16 FSDP2 with eager vision metadata and TP=PP=CP=1")
         if type(data.host_vision_frame_offsets) is not bool or (data.host_vision_frame_offsets and not (
             data.host_vision_grid and data.fetch_cache
         )):
@@ -557,32 +547,32 @@ class RunSettings:
         if type(data.host_vision_grid) is not bool:
             raise ValueError("host_vision_grid must be a boolean")
         if data.host_vision_grid and (
-            model.text_only or train.fp8 is not None
+            not model.is_qwen35 or model.text_only or train.fp8 is not None
             or (train.compile_vision and not train.compile_vision_units) or train.compile_vlm
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
-            raise ValueError("host_vision_grid requires BF16 VL training with TP=PP=CP=1 and eager vision geometry")
+            raise ValueError("host_vision_grid requires Qwen3.5 BF16 with TP=PP=CP=1 and eager vision geometry")
         if type(data.fixed_device_inputs) is not bool or (data.fixed_device_inputs and (
-            model.text_only or train.precision != "bf16" or train.fp8 is not None
+            not model.is_qwen35 or model.text_only or train.precision != "bf16" or train.fp8 is not None
             or data.mode != "fixed" or not data.fetch_cache or data.tp_batch_broadcast
         )):
-            raise ValueError("fixed_device_inputs requires fixed cached BF16 VL Action58 batches on each rank")
+            raise ValueError("fixed_device_inputs requires fixed cached Qwen3.5 BF16 Action58 batches on each rank")
         if type(data.balance_fixed_packs) is not bool or data.balance_fixed_packs and not (
-            model.is_dense and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
             and not train.fp8 and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
             and data.mode == "fixed" and data.fetch_cache
             and sft.packing and sft.pack_token_budget is not None and sft.fixed_length_padding
             and train.global_batch_size == 32 and train.micro_batch_size == 1
         ):
-            raise ValueError("balance_fixed_packs requires fixed cached dense Qwen3.5/Qwen3.8 DP8 packing with GBS32 and MBS1")
+            raise ValueError("balance_fixed_packs requires fixed cached Qwen3.5 DP8 packing with GBS32 and MBS1")
         if type(data.fixed_device_input_slots) is not int or not 2 <= data.fixed_device_input_slots <= 4 or (
             data.fixed_device_input_slots != 2 and not data.fixed_device_inputs
         ):
             raise ValueError("fixed_device_input_slots must be 2 to 4 and requires fixed_device_inputs to change")
         if type(data.fetch_cache) is not bool:
             raise ValueError("fetch_cache must be a boolean")
-        if data.precompute_mrope and not sft.packing:
-            raise ValueError("precompute_mrope requires packed training")
+        if data.precompute_mrope and (not sft.packing or (model.is_dense and not model.is_qwen35)):
+            raise ValueError("precompute_mrope requires packed Qwen4 or Qwen3.5 training")
         if ((sft.format, sft.numeric_scale, sft.reasoning_effort) != ("act128-v1", 1000, "off")
                 or min(sft.chunk_rows, sft.vision_token_budget, sft.reserved_answer_tokens) < 1
                 or sft.reserved_answer_tokens >= sft.max_sequence_length):
@@ -596,20 +586,20 @@ class RunSettings:
         ):
             raise ValueError("pack_token_budget requires a positive integer and enables variable packing with fixed padding")
         if type(data.compact_pack_padding) is not bool or data.compact_pack_padding and not (
-            not model.text_only and parallel.torch_fsdp2
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2
             and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1)
             and train.precision == "bf16" and train.fp8 is None and sft.packing and sft.fixed_length_padding
         ):
-            raise ValueError("compact_pack_padding requires fixed-length packed BF16 VL FSDP2 with TP=PP=CP=1")
+            raise ValueError("compact_pack_padding requires fixed-length packed Qwen3.5 BF16 FSDP2 with TP=PP=CP=1")
         alignment = data.pack_segment_alignment
         if type(alignment) is not int or alignment not in (1, 4) or alignment > 1 and not (
-            not model.text_only and sft.pack_token_budget
+            model.is_qwen35 and not model.text_only and sft.pack_token_budget
             and sft.pack_token_budget % alignment == 0 and sft.max_sequence_length % alignment == 0
         ):
-            raise ValueError("pack_segment_alignment=4 requires Action58 VL training with aligned pack and segment limits")
+            raise ValueError("pack_segment_alignment=4 requires Qwen3.5 Action58 with aligned pack and segment limits")
         if data.fixed_pack_reference_dp is not None and not (
             type(data.fixed_pack_reference_dp) is int and data.fixed_pack_reference_dp == 8
-            and model.is_dense and not model.text_only and data.mode == "fixed" and data.fetch_cache
+            and model.is_qwen35 and not model.text_only and data.mode == "fixed" and data.fetch_cache
             and data.pack_segment_alignment == 4 and not data.balance_fixed_packs and not data.tp_batch_broadcast
             and parallel.tp == 1 and train.global_batch_size == 32 and train.micro_batch_size == 1
         ):
@@ -636,15 +626,15 @@ class RunSettings:
         ):
             raise ValueError("The VL recipe requires TP in {1, 2, 4, 8}, PP=ETP=1, CP in {1, 2} and positive EP")
         if type(train.vision_dp_when_cp) is not bool or (train.vision_dp_when_cp and parallel.cp != 2):
-            raise ValueError("vision_dp_when_cp requires the native dense Qwen3.5/Qwen3.8 CP2 Action58 recipe")
+            raise ValueError("vision_dp_when_cp requires the native Qwen3.5 CP2 Action58 recipe")
         if parallel.cp == 2 and not (
-            model.is_dense and not model.text_only and parallel.tp == 1 and parallel.torch_fsdp2
+            model.is_qwen35 and not model.text_only and parallel.tp == 1 and parallel.torch_fsdp2
             and train.precision == "bf16" and train.fp8 is None and not train.optimizer_cpu_offload
             and data.pack_segment_alignment == 4 and train.gdn_kernel_backend == "transformer_engine"
             and not (train.fused_gdn_input or train.supervised_output or train.cut_cross_entropy
                      or train.masked_head_chunk_rows)
         ):
-            raise ValueError("CP2 requires aligned dense Qwen3.5/Qwen3.8 BF16 TP1 Torch FSDP2 Action58 packs, a GPU optimizer, "
+            raise ValueError("CP2 requires aligned Qwen3.5 BF16 TP1 Torch FSDP2 Action58 packs, a GPU optimizer, "
                              "unfused native TE GDN and native or full-row chunked cross entropy")
         if model.is_dense and (parallel.ep != 1 or model.trainable != "all" or train.router_metrics_interval):
             raise ValueError("Dense Qwen3.5/Qwen3.8 training requires full SFT with EP=1 and no router metrics")
@@ -686,10 +676,10 @@ class RunSettings:
         if fraction != 1.0 and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
             raise ValueError("A partial optimizer_offload_fraction requires the native hybrid optimizer")
         if type(train.ddp_bf16_grad_buffer) is not bool or (train.ddp_bf16_grad_buffer and (
-            not model.is_dense or parallel.tp != 1 or parallel.torch_fsdp2 or parallel.megatron_fsdp
+            not model.is_qwen35 or parallel.tp != 1 or parallel.torch_fsdp2 or parallel.megatron_fsdp
             or train.fp8 is not None or train.optimizer_cpu_offload
         )):
-            raise ValueError("ddp_bf16_grad_buffer requires dense Qwen3.5/Qwen3.8 BF16 native DDP, TP=1 and a GPU optimizer")
+            raise ValueError("ddp_bf16_grad_buffer requires Qwen3.5 BF16 native DDP, TP=1 and a GPU optimizer")
         if type(train.ddp_overlap_communication) is not bool or (
             train.ddp_overlap_communication and not train.ddp_bf16_grad_buffer
         ):
@@ -697,10 +687,10 @@ class RunSettings:
         if type(train.te_fused_cross_entropy) is not bool:
             raise ValueError("te_fused_cross_entropy must be a boolean")
         if type(train.cache_mlp_fc2_replay) is not bool or (train.cache_mlp_fc2_replay and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
             or not train.activation_recompute or train.fused_wgrad
         )):
-            raise ValueError("cache_mlp_fc2_replay requires dense Qwen3.5/Qwen3.8 BF16 FSDP2 with checkpointed activations")
+            raise ValueError("cache_mlp_fc2_replay requires Qwen3.5 BF16 FSDP2 with checkpointed activations")
         if type(train.skip_masked_head_backward_unshard) is not bool or (
             train.skip_masked_head_backward_unshard and not train.masked_head_chunk_rows
         ):
@@ -719,7 +709,7 @@ class RunSettings:
         ):
             raise ValueError("dp_vocabulary_head requires fixed-length Action58 masked-head packs and ordinary head sharding")
         if train.masked_head_chunk_rows and (
-            model.text_only or not parallel.torch_fsdp2 or not sft.packing
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or not sft.packing
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1) or train.fp8 is not None or train.precision != "bf16"
             or train.head_ce_chunk_rows or train.supervised_output or train.cut_cross_entropy
         ):
@@ -727,16 +717,16 @@ class RunSettings:
         if type(train.head_ce_chunk_rows) is not int or train.head_ce_chunk_rows < 0:
             raise ValueError("head_ce_chunk_rows must be a nonnegative integer")
         if train.head_ce_chunk_rows and (
-            not parallel.torch_fsdp2 or parallel.tp != 1
+            not model.is_qwen35 or not parallel.torch_fsdp2 or parallel.tp != 1
             or train.fp8 is not None or train.precision != "bf16" or train.supervised_output or train.cut_cross_entropy
         ):
-            raise ValueError("head_ce_chunk_rows requires a full-row BF16 TP1 Torch FSDP2 head")
+            raise ValueError("head_ce_chunk_rows requires a full-row BF16 Qwen3.5 TP1 Torch FSDP2 head")
         if type(train.cut_cross_entropy) is not bool:
             raise ValueError("cut_cross_entropy must be a boolean")
         if train.cut_cross_entropy and (
-            not parallel.torch_fsdp2 or train.fp8 is not None or train.precision != "bf16"
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.precision != "bf16"
         ):
-            raise ValueError("Cut cross entropy requires BF16 with Torch FSDP2")
+            raise ValueError("Cut cross entropy requires BF16 Qwen3.5 with Torch FSDP2")
         if train.cut_cross_entropy and train.supervised_output:
             raise ValueError("Choose one output projection path for the language head")
         if type(train.supervised_output) is not bool:
@@ -744,8 +734,8 @@ class RunSettings:
         if train.supervised_output:
             if not sft.packing:
                 raise ValueError("supervised_output requires packed training")
-            if model.is_dense and (parallel.tp != 1 or train.fp8 is not None):
-                raise ValueError("Dense supervised_output requires Qwen3.5/Qwen3.8 BF16 with TP=1")
+            if model.is_dense and (not model.is_qwen35 or parallel.tp != 1 or train.fp8 is not None):
+                raise ValueError("Dense supervised_output requires Qwen3.5 BF16 with TP=1")
         if type(train.fused_wgrad) is not bool:
             raise ValueError("fused_wgrad must be a boolean")
         if train.fused_wgrad and (model.is_dense or parallel.megatron_fsdp or parallel.torch_fsdp2):
@@ -756,10 +746,10 @@ class RunSettings:
             not train.triton_gdn_output or train.fused_gdn_input
         )):
             raise ValueError("Strided gate requires Triton GDN output and native input preparation")
-        if train.reuse_gdn_state and model.is_dense:
+        if train.reuse_gdn_state and model.is_qwen35:
             if (not train.fla_grouped_value_heads or not parallel.torch_fsdp2 or not sft.packing
                     or not train.activation_recompute or train.decoder_recompute_layers == 0):
-                raise ValueError("GDN state reuse requires packed dense Qwen3.5/Qwen3.8 BF16 FSDP2 with checkpointed FLA GVA")
+                raise ValueError("GDN state reuse requires packed Qwen3.5 BF16 FSDP2 with checkpointed FLA GVA")
         elif train.reuse_gdn_state and (
             not train.triton_gdn_output or not train.activation_recompute or train.compile or parallel.pp != 1
         ):
@@ -828,32 +818,32 @@ class RunSettings:
         if type(train.packed_gdn_metadata) is not bool:
             raise ValueError("packed_gdn_metadata must be a boolean")
         if type(train.packed_gdn_cuda_conv) is not bool or train.packed_gdn_cuda_conv and not (
-            model.is_dense and not model.text_only and parallel.torch_fsdp2 and sft.packing
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and sft.packing
             and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1) and train.precision == "bf16"
             and train.fp8 is None and train.packed_gdn_metadata and not train.fused_gdn_input
         ):
-            raise ValueError("packed_gdn_cuda_conv requires packed dense Qwen3.5/Qwen3.8 BF16 FSDP2 with host offsets and TP=PP=CP=1")
+            raise ValueError("packed_gdn_cuda_conv requires packed Qwen3.5 BF16 FSDP2 with host offsets and TP=PP=CP=1")
         if train.packed_gdn_metadata and not sft.packing:
             raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
         if type(train.fused_language_absolute_rope) is not bool or train.fused_language_absolute_rope and not (
-            model.is_dense and parallel.torch_fsdp2 and train.precision == "bf16" and train.fp8 is None
+            model.is_qwen35 and parallel.torch_fsdp2 and train.precision == "bf16" and train.fp8 is None
             and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1) and sft.packing and data.precompute_mrope
         ):
-            raise ValueError("Language partial mRoPE requires packed BF16 dense Qwen3.5/Qwen3.8 FSDP2 TP1/PP1/CP1 and prepared positions")
+            raise ValueError("Language partial mRoPE requires packed BF16 Qwen3.5 FSDP2 TP1/PP1/CP1 and prepared positions")
         if type(train.fused_vision_absolute_rope) is not bool or (train.fused_vision_absolute_rope and (
-            model.text_only or train.precision != "bf16" or train.fp8 is not None
+            not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1) or not sft.packing
         )):
-            raise ValueError("Fused vision absolute RoPE requires packed BF16 VL Qwen3.5/Qwen3.8/Qwen4 TP1/PP1/CP1")
+            raise ValueError("Fused vision absolute RoPE requires packed BF16 Qwen3.5 TP1/PP1/CP1")
         if type(train.fla_grouped_value_heads) is not bool:
             raise ValueError("fla_grouped_value_heads must be a boolean")
         if train.fla_grouped_value_heads or (train.fused_gdn_input and model.is_dense):
-            if (not model.is_dense or train.fp8 is not None or train.precision != "bf16"
+            if (not model.is_qwen35 or train.fp8 is not None or train.precision != "bf16"
                     or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
                     or train.gdn_kernel_backend not in (None, "fla", "transformer_engine")):
-                raise ValueError("Dense GDN input optimization requires BF16 dense Qwen3.5/Qwen3.8 TP1/PP1/CP1 with FLA or TE")
+                raise ValueError("Dense GDN input optimization requires BF16 Qwen3.5 TP1/PP1/CP1 with FLA or TE")
         if train.fla_grouped_value_heads and train.gdn_kernel_backend == "transformer_engine":
             raise ValueError("Grouped FLA value heads require the FLA backend")
         if train.fla_grouped_value_heads and train.fused_gdn_input:
@@ -861,7 +851,7 @@ class RunSettings:
         if train.gdn_kernel_backend is not None and (
             train.gdn_kernel_backend not in {"fla", "transformer_engine", "torch"} or not model.is_dense
         ):
-            raise ValueError("gdn_kernel_backend selects dense Qwen3.5/Qwen3.8 Gated DeltaNet kernels")
+            raise ValueError("gdn_kernel_backend selects dense Qwen3.5 Gated DeltaNet kernels")
         if type(train.gdn_flashqla) is not bool or train.gdn_flashqla and not (
             model.is_dense and not model.text_only and parallel.torch_fsdp2
             and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1) and train.precision == "bf16"
@@ -869,37 +859,37 @@ class RunSettings:
             and train.gdn_kernel_backend == "transformer_engine"
             and not (train.fused_gdn_input or train.fla_grouped_value_heads)
         ):
-            raise ValueError("gdn_flashqla requires fixed packed dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2 with "
+            raise ValueError("gdn_flashqla requires fixed packed dense Qwen3.5 BF16 Torch FSDP2 with "
                              "unfused TE GDN and TP=PP=CP=1")
         if type(train.compile_vlm) is not bool or train.compile_vlm and not (
-            model.is_dense and parallel.torch_fsdp2 and train.fp8 is None and train.precision == "bf16"
+            model.is_qwen35 and parallel.torch_fsdp2 and train.fp8 is None and train.precision == "bf16"
             and train.compile_static and train.compile_vision and not train.compile_vision_units
         ):
-            raise ValueError("compile_vlm requires dense Qwen3.5/Qwen3.8 BF16 FSDP2 with static vision compilation")
+            raise ValueError("compile_vlm requires Qwen3.5 BF16 FSDP2 with static vision compilation")
         if type(train.compile_static) is not bool or train.compile_static and not (train.compile and sft.fixed_length_padding):
             raise ValueError("compile_static requires compile and fixed-length padding")
         limit = train.dynamo_recompile_limit
         if limit is not None and (
-            type(limit) is not int or limit < 1 or not model.is_dense or train.fp8 is not None
+            type(limit) is not int or limit < 1 or not model.is_qwen35 or train.fp8 is not None
             or not parallel.torch_fsdp2 or not train.compile_static
         ):
-            raise ValueError("dynamo_recompile_limit requires a positive integer and static dense Qwen3.5/Qwen3.8 BF16 FSDP2")
+            raise ValueError("dynamo_recompile_limit requires a positive integer and static Qwen3.5 BF16 FSDP2")
         if type(train.compile_vision_units) is not bool or train.compile_vision_units and not (
-            train.compile_static and train.compile_vision
+            train.compile_static and train.compile_vision and model.is_qwen35
         ):
-            raise ValueError("compile_vision_units requires compile_vision and compile_static")
+            raise ValueError("compile_vision_units requires Qwen3.5 with compile_vision and compile_static")
         if type(train.vision_layer_cudagraphs) is not bool or train.vision_layer_cudagraphs and not (
-            not model.text_only and train.precision == "bf16" and train.fp8 is None
+            model.is_qwen35 and not model.text_only and train.precision == "bf16" and train.fp8 is None
             and data.mode == "fixed" and parallel.torch_fsdp2 and parallel.pp == 1 and train.compile_vision_units
             and train.torch_fsdp2_vision_units and not train.torch_fsdp2_vision_stack and not train.compile_vlm
         ):
-            raise ValueError("vision_layer_cudagraphs requires fixed BF16 VL training with PP1 and static per-layer vision FSDP2 units")
+            raise ValueError("vision_layer_cudagraphs requires fixed BF16 Qwen3.5 with PP1 and static per-layer vision FSDP2 units")
         if type(train.compile_vision) is not bool or (train.compile_vision and not train.compile):
             raise ValueError("compile_vision requires compile")
         if type(train.gdn_norm_fusion) is not bool or (train.gdn_norm_fusion and not model.is_dense):
-            raise ValueError("gdn_norm_fusion requires dense Qwen3.5/Qwen3.8 training")
+            raise ValueError("gdn_norm_fusion requires dense Qwen3.5 training")
         if type(train.fused_residual_rmsnorm) is not bool or (train.fused_residual_rmsnorm and not model.is_dense):
-            raise ValueError("fused_residual_rmsnorm requires dense Qwen3.5/Qwen3.8 training")
+            raise ValueError("fused_residual_rmsnorm requires dense Qwen3.5 training")
         if type(train.overlap_cpu_optimizer_d2h_h2d) is not bool:
             raise ValueError("overlap_cpu_optimizer_d2h_h2d must be a boolean")
         if train.overlap_cpu_optimizer_d2h_h2d and (not train.optimizer_cpu_offload or parallel.megatron_fsdp):
@@ -910,17 +900,17 @@ class RunSettings:
         copy_engine = train.torch_fsdp2_copy_engine_all_gather
         single_weight = train.torch_fsdp2_single_weight_all_gather
         if type(single_weight) is not bool or single_weight and not (
-            model.is_dense and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
             and train.fp8 is None and (parallel.tp, parallel.pp, parallel.cp) == (1, 1, 1)
             and reshard_size is None and not copy_engine
         ):
-            raise ValueError("Direct single-weight all-gather requires dense Qwen3.5/Qwen3.8 BF16 FSDP2 TP=PP=CP=1 and native collectives")
+            raise ValueError("Direct single-weight all-gather requires Qwen3.5 BF16 FSDP2 TP=PP=CP=1 and native collectives")
         if type(copy_engine) is not bool or (copy_engine and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
             or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
             or reshard_size is not None
         )):
-            raise ValueError("Copy-engine all-gather requires dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2 with DP-only sharding")
+            raise ValueError("Copy-engine all-gather requires dense Qwen3.5 BF16 Torch FSDP2 with DP-only sharding")
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:
@@ -931,22 +921,21 @@ class RunSettings:
         if type(dense) is not int or not 0 <= dense <= 40 or (dense and not train.torch_fsdp2_hybrid_shard):
             raise ValueError("Dense residency requires hybrid FSDP2 and zero to 40 decoder layers")
         accumulate_dense = train.torch_fsdp2_accumulate_dense_layers
-        if type(accumulate_dense) is not int or not 0 <= accumulate_dense <= model.dense_positions or (
-            accumulate_dense and (not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None)
+        if type(accumulate_dense) is not int or not 0 <= accumulate_dense <= 64 or (
+            accumulate_dense and (not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None)
         ):
-            raise ValueError("Dense gradient accumulation requires dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2 "
-                             f"and up to {model.dense_positions} sublayers")
+            raise ValueError("Dense gradient accumulation requires Qwen3.5 BF16 Torch FSDP2 and zero to 64 sublayers")
         accumulate_output = train.torch_fsdp2_accumulate_output_layer
         if type(accumulate_output) is not bool or (accumulate_output and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
         )):
-            raise ValueError("Output layer accumulation requires dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2")
+            raise ValueError("Output layer accumulation requires Qwen3.5 BF16 Torch FSDP2")
         accumulate_vision = train.torch_fsdp2_accumulate_vision_layers
         if type(accumulate_vision) is not bool or (accumulate_vision and (
-            not model.is_dense or model.text_only or not parallel.torch_fsdp2
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2
             or not train.torch_fsdp2_vision_units or train.fp8 is not None
         )):
-            raise ValueError("Vision gradient accumulation requires dense Qwen3.5/Qwen3.8 VL BF16 Torch FSDP2 vision units")
+            raise ValueError("Vision gradient accumulation requires Qwen3.5 VL BF16 Torch FSDP2 vision units")
         retain_experts = train.torch_fsdp2_retain_expert_layers
         if type(retain_experts) is not int or not 0 <= retain_experts <= 40 or (
             retain_experts and (not parallel.torch_fsdp2 or model.is_dense)
@@ -961,25 +950,25 @@ class RunSettings:
             raise ValueError("BF16 Adam moments and Adam master remainders must be booleans")
         if (bf16_moments or remainders) and (
             not parallel.torch_fsdp2 or (model.is_dense and (
-                train.precision != "bf16" or train.fp8 is not None
+                not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
             ))
         ):
-            raise ValueError("BF16 Adam moments and master remainders require Qwen4 or BF16 dense Qwen3.5/Qwen3.8 Torch FSDP2 "
+            raise ValueError("BF16 Adam moments and master remainders require Qwen4 or BF16 Qwen3.5 Torch FSDP2 "
                              "with GPU optimizer shards")
         prewarm = train.prewarm_fsdp2_scalar_collectives
         if type(prewarm) is not bool or (prewarm and (
-            not parallel.torch_fsdp2 or train.fp8 is not None
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
         )):
-            raise ValueError("Scalar collective prewarm requires BF16 Torch FSDP2 with GPU optimizer shards")
+            raise ValueError("Scalar collective prewarm requires dense BF16 Qwen3.5 Torch FSDP2")
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and not parallel.torch_fsdp2):
             raise ValueError("Decoder forward prefetch requires Torch FSDP2")
         defer_output = train.defer_output_backward_prefetch
         if type(defer_output) is not bool or (defer_output and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
             or not train.activation_recompute or train.decoder_recompute_layers == 0
         )):
-            raise ValueError("defer_output_backward_prefetch requires dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2 with decoder replay")
+            raise ValueError("defer_output_backward_prefetch requires Qwen3.5 BF16 Torch FSDP2 with decoder replay")
         keep_params = train.torch_fsdp2_keep_params
         if type(keep_params) is not bool or (keep_params and not parallel.torch_fsdp2):
             raise ValueError("Retained FSDP2 parameters require Torch FSDP2")
@@ -987,10 +976,10 @@ class RunSettings:
         if type(vision_units) is not bool or (not vision_units and not parallel.torch_fsdp2):
             raise ValueError("Vision FSDP2 units switch requires Torch FSDP2")
         if type(train.torch_fsdp2_vision_stack) is not bool or (train.torch_fsdp2_vision_stack and (
-            not model.is_dense or model.text_only or not parallel.torch_fsdp2 or not vision_units
+            not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or not vision_units
             or train.precision != "bf16" or train.fp8 is not None
         )):
-            raise ValueError("Whole vision stack sharding requires dense Qwen3.5/Qwen3.8 VL BF16 Torch FSDP2 vision units")
+            raise ValueError("Whole vision stack sharding requires Qwen3.5 VL BF16 Torch FSDP2 vision units")
         engram_prefetch = train.torch_fsdp2_engram_count_prefetch
         if type(engram_prefetch) is not bool or (engram_prefetch and (
             not parallel.torch_fsdp2 or model.is_dense or parallel.pp != 1 or parallel.cp != 1 or not sft.packing
@@ -1001,117 +990,112 @@ class RunSettings:
         retain_mlps = train.decoder_retain_mlp_layers
         positions = train.decoder_retain_mlp_positions
         if type(train.recompute_retained_ffn_norm) is not bool or (train.recompute_retained_ffn_norm and (
-            not (retain_mlps or positions) or not model.is_dense or not parallel.torch_fsdp2 or parallel.tp != 1
+            not (retain_mlps or positions) or not model.is_qwen35 or not parallel.torch_fsdp2 or parallel.tp != 1
             or train.precision != "bf16" or train.fp8 is not None
         )):
-            raise ValueError("recompute_retained_ffn_norm requires retained dense Qwen3.5/Qwen3.8 BF16 TP1 Torch FSDP2 FFNs")
+            raise ValueError("recompute_retained_ffn_norm requires retained Qwen3.5 BF16 TP1 Torch FSDP2 FFNs")
         if type(train.recompute_retained_swiglu) is not bool or (
             train.recompute_retained_swiglu and not (retain_mlps or positions)
         ):
-            raise ValueError("recompute_retained_swiglu requires retained dense Qwen3.5/Qwen3.8 BF16 decoder FFNs")
-        ffn_positions = range(1, model.dense_positions, 2)
+            raise ValueError("recompute_retained_swiglu requires retained Qwen3.5 BF16 decoder FFNs")
         if (not isinstance(positions, tuple)
-                or any(type(i) is not int or i not in ffn_positions for i in positions)
+                or any(type(i) is not int or i not in range(1, 64, 2) for i in positions)
                 or tuple(sorted(set(positions))) != positions or (positions and retain_mlps)):
-            raise ValueError("decoder_retain_mlp_positions must be unique increasing odd positions "
-                             f"1..{max(model.dense_positions - 1, 1)} without decoder_retain_mlp_layers")
+            raise ValueError("decoder_retain_mlp_positions must be unique increasing odd positions 1..63 "
+                             "without decoder_retain_mlp_layers")
         if type(train.reuse_terminal_mixer_output) is not bool or (train.reuse_terminal_mixer_output and (
-            not model.is_dense or train.precision != "bf16" or train.fp8 is not None or not parallel.torch_fsdp2
+            not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None or not parallel.torch_fsdp2
             or (parallel.tp, parallel.cp, parallel.pp) != (1, 1, 1) or not train.fla_grouped_value_heads
-            or not train.activation_recompute or train.decoder_retain_mlp_layers != model.dense_ffn_positions or not train.recompute_retained_swiglu
+            or not train.activation_recompute or train.decoder_retain_mlp_layers != 32 or not train.recompute_retained_swiglu
             or train.decoder_retain_mixer_positions or train.decoder_recompute_gdn_only
             or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
         )):
-            raise ValueError("reuse_terminal_mixer_output requires individually checkpointed dense Qwen3.5/Qwen3.8 BF16 mixers and all FFNs retained")
+            raise ValueError("reuse_terminal_mixer_output requires individually checkpointed Qwen3.5 BF16 mixers and 32 retained FFNs")
         core = train.gdn_core_recompute_positions
-        gdn_positions = range(0, model.dense_positions, 2)
-        if (type(core) is not tuple or any(type(i) is not int or i not in gdn_positions or i % 8 == 6 for i in core)
+        if (type(core) is not tuple or any(type(i) is not int or i not in range(0, 64, 2) or i % 8 == 6 for i in core)
                 or tuple(sorted(set(core))) != core):
             raise ValueError("gdn_core_recompute_positions must be unique increasing native GDN decoder positions")
         te_core = train.gdn_kernel_backend == "transformer_engine" and sft.packing and not train.fused_gdn_input
-        if core and (not model.is_dense or train.precision != "bf16" or train.fp8 is not None
+        if core and (not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
                 or not parallel.torch_fsdp2 or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
                 or not (train.fla_grouped_value_heads or te_core) or not train.activation_recompute
-                or train.decoder_retain_mlp_layers != model.dense_ffn_positions or train.decoder_recompute_gdn_only
+                or train.decoder_retain_mlp_layers != 32 or train.decoder_recompute_gdn_only
                 or train.reuse_terminal_mixer_output or set(core).intersection(train.decoder_retain_mixer_positions)
                 or set(core).intersection(train.gdn_input_replay_positions)):
-            raise ValueError("gdn_core_recompute_positions requires dense Qwen3.5/Qwen3.8 BF16 FSDP2 TP1 mixers "
+            raise ValueError("gdn_core_recompute_positions requires Qwen3.5 BF16 FSDP2 TP1 mixers "
                              "with grouped FLA or packed unfused TE")
         attention_core = train.attention_core_recompute_positions
-        attention_positions = range(6, model.dense_positions, 8)
-        if (type(attention_core) is not tuple or any(type(i) is not int or i not in attention_positions
+        if (type(attention_core) is not tuple or any(type(i) is not int or i not in range(6, 64, 8)
                                                      for i in attention_core)
                 or tuple(sorted(set(attention_core))) != attention_core):
             raise ValueError("attention_core_recompute_positions must be unique increasing native full-attention positions")
         if attention_core and (
-            not model.is_dense or train.precision != "bf16" or train.fp8 is not None or not sft.packing
+            not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None or not sft.packing
             or not parallel.torch_fsdp2 or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
-            or not train.activation_recompute or train.decoder_retain_mlp_layers != model.dense_ffn_positions
+            or not train.activation_recompute or train.decoder_retain_mlp_layers != 32
             or train.reuse_terminal_mixer_output or set(attention_core).intersection(train.decoder_retain_mixer_positions)
         ):
-            raise ValueError("attention_core_recompute_positions requires packed dense Qwen3.5/Qwen3.8 BF16 TP1/CP1/PP1 FSDP2 "
-                             "and all FFNs retained")
+            raise ValueError("attention_core_recompute_positions requires packed Qwen3.5 BF16 TP1/CP1/PP1 FSDP2 "
+                             "and 32 retained FFNs")
         cached_gdn = train.gdn_input_replay_positions
-        if (type(cached_gdn) is not tuple or any(type(i) is not int or i not in gdn_positions
+        if (type(cached_gdn) is not tuple or any(type(i) is not int or i not in range(0, 64, 2)
                                                   or i % 8 == 6 for i in cached_gdn)
                 or tuple(sorted(set(cached_gdn))) != cached_gdn):
             raise ValueError("gdn_input_replay_positions must be unique increasing native GDN decoder positions")
         if cached_gdn and (
-            not model.is_dense or not train.fla_grouped_value_heads or not parallel.torch_fsdp2
+            not model.is_qwen35 or not train.fla_grouped_value_heads or not parallel.torch_fsdp2
             or not train.activation_recompute or train.decoder_recompute_gdn_only
             or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
             or set(cached_gdn).intersection(train.decoder_retain_mixer_positions)
         ):
-            raise ValueError("gdn_input_replay_positions requires checkpointed dense Qwen3.5/Qwen3.8 BF16 FSDP2 GVA mixers")
+            raise ValueError("gdn_input_replay_positions requires checkpointed Qwen3.5 BF16 FSDP2 GVA mixers")
         mixers = train.decoder_retain_mixer_positions
-        if (not isinstance(mixers, tuple) or any(type(i) is not int or i not in range(0, model.dense_positions, 2) for i in mixers)
+        if (not isinstance(mixers, tuple) or any(type(i) is not int or i not in range(0, 64, 2) for i in mixers)
                 or tuple(sorted(set(mixers))) != mixers):
-            raise ValueError("decoder_retain_mixer_positions must be unique increasing decoder mixer positions")
-        if type(retain_mlps) is not int or not 0 <= retain_mlps <= model.dense_ffn_positions or ((retain_mlps or positions or mixers) and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None or not train.activation_recompute
+            raise ValueError("decoder_retain_mixer_positions must be unique increasing even positions 0..62")
+        if type(retain_mlps) is not int or not 0 <= retain_mlps <= 32 or ((retain_mlps or positions or mixers) and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or not train.activation_recompute
             or train.decoder_recompute_gdn_only or train.cache_mlp_fc2_replay
             or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
         )):
             raise ValueError("decoder_retain_mlp_layers / decoder_retain_mlp_positions / decoder_retain_mixer_positions "
                              "require supported Hybrid positions "
-                             "and dense Qwen3.5/Qwen3.8 BF16 FSDP2 with "
+                             "and Qwen3.5 BF16 FSDP2 with "
                              "per-layer activation recompute and no other language replay policy")
         if type(train.decoder_recompute_gdn_only) is not bool or (train.decoder_recompute_gdn_only and (
-            not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
             or not train.activation_recompute or train.decoder_recompute_layers is not None
             or train.decoder_recompute_group_size is not None or train.cache_mlp_fc2_replay
         )):
-            raise ValueError("decoder_recompute_gdn_only requires dense Qwen3.5/Qwen3.8 BF16 FSDP2 activation recomputation "
+            raise ValueError("decoder_recompute_gdn_only requires Qwen3.5 BF16 FSDP2 activation recomputation "
                              "without a decoder replay prefix, group size or cached MLP replay")
         vision_layers = train.vision_recompute_layers
         if vision_layers is not None and (
-            model.text_only or train.fp8 is not None or train.precision != "bf16"
+            not model.is_qwen35 or train.fp8 is not None or train.precision != "bf16"
             or type(vision_layers) is not int or not 0 <= vision_layers <= 27
         ):
-            raise ValueError("vision_recompute_layers requires BF16 VL training and 0 to 27 vision blocks")
+            raise ValueError("vision_recompute_layers requires Qwen3.5 BF16 and 0 to 27 vision blocks")
         layers = train.decoder_recompute_layers
         if layers is not None:
-            max_layers = model.dense_positions if model.is_dense else 40
+            max_layers = 64 if model.is_qwen35 else 40
             if (
-                not train.activation_recompute
+                model.is_qwen38 or not train.activation_recompute
                 or type(layers) is not int or not 0 <= layers <= max_layers
             ):
                 raise ValueError(
-                    "decoder_recompute_layers requires Qwen3.5, Qwen3.8 or Qwen4 activation recomputation "
+                    "decoder_recompute_layers requires Qwen3.5 or Qwen4 activation recomputation "
                     f"and 0 to {max_layers} decoder positions"
                 )
         group_size = train.decoder_recompute_group_size
-        max_group_layers = model.dense_positions if model.is_dense else 40
         if group_size is not None and (
-            type(group_size) is not int or not 1 <= group_size <= max_group_layers
-            or not train.activation_recompute
-            or (layers is not None and (not model.is_dense or layers < group_size))
-            or (model.is_dense and train.fp8 is not None)
+            type(group_size) is not int or not 1 <= group_size <= (64 if model.is_qwen35 else 40)
+            or not train.activation_recompute or model.is_qwen38
+            or (layers is not None and (not model.is_qwen35 or layers < group_size))
+            or (model.is_qwen35 and train.fp8 is not None)
         ):
             raise ValueError(
                 "decoder_recompute_group_size requires full Qwen4 decoder recomputation with groups of 1 to 40, "
-                "or BF16 dense Qwen3.5/Qwen3.8 decoder recomputation with groups fitting the replay prefix "
-                f"(up to {max_group_layers} positions)"
+                "or BF16 Qwen3.5 decoder recomputation with groups fitting the replay prefix (up to 64 positions)"
             )
         if parallel.megatron_fsdp:
             if parallel.megatron_fsdp_version == 1:

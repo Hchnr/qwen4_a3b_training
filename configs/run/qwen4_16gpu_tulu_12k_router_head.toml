@@ -1,6 +1,0 @@
-include = ["qwen4_16gpu_tulu_12k_router.toml"]
-
-[train]
-supervised_output = false
-head_ce_chunk_rows = 4096
-prewarm_fsdp2_scalar_collectives = true

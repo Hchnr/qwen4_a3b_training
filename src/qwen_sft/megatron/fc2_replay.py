@@ -45,21 +45,14 @@ def _fc2_forward(module, native, x):
 
 def configure_fc2_replay(models):
     model, = models
-    layers = model.language_model.decoder.layers
     projections = {
         name: module for name, module in model.language_model.decoder.named_modules() if name.endswith(".mlp.linear_fc2")
     }
-    expected = len(layers) // 2
-    if len(projections) != expected:
-        raise ValueError(f"FC2 replay expected {expected} dense Qwen down projections, found {len(projections)}")
-    cfg = model.language_model.config
-    hidden = cfg.hidden_size
-    ffn_hidden = getattr(cfg, "ffn_hidden_size", getattr(cfg, "intermediate_size", None))
-    if ffn_hidden is None:
-        raise ValueError("FC2 replay could not infer the dense Qwen FFN width")
+    if len(projections) != 32:
+        raise ValueError(f"FC2 replay expected 32 Qwen3.5-9B down projections, found {len(projections)}")
     for name, module in projections.items():
-        if module.weight.shape != (hidden, ffn_hidden):
-            raise ValueError(f"FC2 replay expected a TP1 ({hidden}, {ffn_hidden}) weight at {name}, got {module.weight.shape}")
+        if module.weight.shape != (4096, 12288):
+            raise ValueError(f"FC2 replay expected a TP1 (4096, 12288) weight at {name}, got {module.weight.shape}")
         # TE sets an ordinary empty tensor on bias=False. A vector bias, even
         # if frozen, changes the projection and is outside the replay contract.
         bias = module.bias

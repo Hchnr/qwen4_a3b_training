@@ -88,10 +88,10 @@ def configure_attention_core_recompute(models, *, positions, recompute_input_nor
 
     (model,) = models
     layers = model.language_model.decoder.layers
-    if len(layers) not in (64, 128):
-        raise ValueError(f"Expected the complete native dense Qwen decoder, found {len(layers)} positions")
+    if len(layers) != 64:
+        raise ValueError("Expected the complete native Qwen3.5-9B decoder")
     for pos in positions:
-        if pos not in range(6, len(layers), 8):
+        if pos not in range(6, 64, 8):
             raise ValueError(f"Expected a gated full-attention decoder position, got {pos}")
         attention = layers[pos].self_attention
         cfg = attention.config
@@ -106,14 +106,10 @@ def configure_attention_core_recompute(models, *, positions, recompute_input_nor
             or type(attention.linear_proj) is not TERowParallelLinear
             or attention.linear_qkv.use_bias or attention.linear_proj.use_bias
             or attention.linear_qkv.normalization != "RMSNorm"
-            or attention.linear_qkv.weight.shape != (
-                2 * cfg.num_attention_heads * cfg.kv_channels + 2 * cfg.num_query_groups * cfg.kv_channels,
-                cfg.hidden_size)
-            or attention.linear_proj.weight.shape != (cfg.hidden_size,
-                                                      cfg.num_attention_heads * cfg.kv_channels)
+            or attention.linear_qkv.weight.shape != (10240, 4096) or attention.linear_proj.weight.shape != (4096, 4096)
             or attention.q_layernorm is None or attention.k_layernorm is None
         ):
-            raise ValueError(f"Expected bias-free native BF16 TP1 packed gated dense Qwen attention at position {pos}")
+            raise ValueError(f"Expected bias-free native BF16 TP1 packed gated Qwen3.5 attention at position {pos}")
         if recompute_input_norm:
             configure_projection_norm_replay(attention.linear_qkv)
         attention.forward = partial(_forward, attention)

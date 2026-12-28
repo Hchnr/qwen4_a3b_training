@@ -26,17 +26,13 @@ def enable_fla_grouped_value_heads(models):
 
     model, = models
     modules = [m for m in model.language_model.modules() if type(m) is GatedDeltaNet]
-    decoder_layers = getattr(getattr(model.language_model, "decoder", None), "layers", None)
-    expected = len(decoder_layers) * 3 // 8 if decoder_layers is not None else 24
-    if len(modules) != expected:
-        raise ValueError(f"Expected the {expected} dense Qwen3.5/Qwen3.8 GatedDeltaNet layers, found {len(modules)}")
+    if len(modules) != 24:
+        raise ValueError(f"Expected the 24 Qwen3.5-9B GatedDeltaNet layers, found {len(modules)}")
     prepare = jit_fuser(_prepare_grouped_inputs)
     for module in modules:
         if (module.gdn_backend != "fla" or module.gdn_pre_gated_delta_rule_fusion
                 or not module.use_qk_l2norm or module.config.deterministic_mode
-                or module.num_key_heads != 16 or module.num_value_heads <= module.num_key_heads
-                or module.num_value_heads % module.num_key_heads
-                or (module.tp_size, module.cp_size) != (1, 1)):
-            raise ValueError("Grouped heads require the normalized, unfused dense Qwen3.5/Qwen3.8 FLA input path")
+                or (module.num_key_heads, module.num_value_heads, module.tp_size, module.cp_size) != (16, 32, 1, 1)):
+            raise ValueError("Grouped heads require the normalized, unfused Qwen3.5-9B FLA input path")
         module._prepare_input_for_gated_delta_rule = partial(prepare, module, l2norm)
     return models
