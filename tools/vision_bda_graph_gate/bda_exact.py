@@ -33,7 +33,7 @@ def run():
           patch.object(CUDAGraphTreeManager, "execute_node", replay)):
         for with_bias, residual_dtype in ((False, torch.bfloat16), (True, torch.bfloat16), (True, torch.float32)):
             initial_bias = torch.randn((1152,), device="cuda", dtype=torch.bfloat16, generator=generator)
-            ref_bias, test_bias = (initial_bias.detach().clone().requires_grad_() for _ in range(2))
+            ref_bias, test_bias = (torch.nn.Parameter(initial_bias.detach().clone()) for _ in range(2))
             for step in range(3):
                 ref_bias.grad = test_bias.grad = None
                 for slot in range(4):
