@@ -62,6 +62,7 @@ def _run_snapshot(settings, world_size: int) -> dict:
         "fla_tilelang": os.environ.get("FLA_TILELANG"),
         "diagnostic_torch_deterministic": os.environ.get("QWEN35_DETERMINISTIC_DIAG") == "1",
         "diagnostic_cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
+        "diagnostic_conv_deterministic": os.environ.get("CAUSAL_CONV1D_DETERMINISTIC"),
         "code_sha256": hashlib.sha256(json.dumps(sources).encode()).hexdigest(),
     }
 
@@ -130,8 +131,10 @@ def main() -> None:
     from qwen_sft.megatron.deterministic_diagnostic import configure_deterministic_diagnostic
 
     deterministic_diag = configure_deterministic_diagnostic(settings)
-    if deterministic_diag and rank == 0:
-        print("DIAGNOSTIC ONLY: strict PyTorch deterministic algorithms enabled; custom kernels may ignore it", flush=True)
+    if deterministic_diag:
+        import torch
+        print(f"DIAGNOSTIC rank={rank} torch_deterministic={torch.are_deterministic_algorithms_enabled()} "
+              f"CAUSAL_CONV1D_DETERMINISTIC={os.environ.get('CAUSAL_CONV1D_DETERMINISTIC')}", flush=True)
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
     if not args.validate_config:

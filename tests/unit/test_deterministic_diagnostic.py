@@ -50,3 +50,32 @@ def test_rejects_unsupported_modes(settings, monkeypatch):
     monkeypatch.setenv('QWEN35_DETERMINISTIC_DIAG','0')
     with pytest.raises(ValueError,match='unset or exactly 1'):
         configure_deterministic_diagnostic(settings)
+
+
+def test_causal_conv_mode_requires_fixed_env_and_global_off(settings, monkeypatch):
+    old = torch.are_deterministic_algorithms_enabled()
+    old_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(False)
+        monkeypatch.delenv('QWEN35_DETERMINISTIC_DIAG', raising=False)
+        monkeypatch.setenv('QWEN35_CONV_DETERMINISTIC_DIAG', '1')
+        monkeypatch.setattr(torch.cuda, 'is_initialized', lambda: False)
+        monkeypatch.delenv('CAUSAL_CONV1D_DETERMINISTIC', raising=False)
+        with pytest.raises(RuntimeError, match='settings changed'):
+            configure_deterministic_diagnostic(settings)
+        monkeypatch.setenv('CAUSAL_CONV1D_DETERMINISTIC', '1')
+        assert configure_deterministic_diagnostic(settings) is True
+        assert not torch.are_deterministic_algorithms_enabled()
+        verify_deterministic_diagnostic()
+        monkeypatch.setenv('CAUSAL_CONV1D_DETERMINISTIC', '0')
+        with pytest.raises(RuntimeError, match='settings changed'):
+            verify_deterministic_diagnostic()
+        monkeypatch.setenv('CAUSAL_CONV1D_DETERMINISTIC', '1')
+        torch.use_deterministic_algorithms(True)
+        with pytest.raises(RuntimeError, match='settings changed'):
+            verify_deterministic_diagnostic()
+        monkeypatch.setenv('QWEN35_DETERMINISTIC_DIAG', '1')
+        with pytest.raises(ValueError, match='cannot be combined'):
+            configure_deterministic_diagnostic(settings)
+    finally:
+        torch.use_deterministic_algorithms(old, warn_only=old_warn)
