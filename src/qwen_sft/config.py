@@ -159,6 +159,7 @@ class TrainingSettings:
     decoder_retain_mlp_layers: int = 0
     recompute_retained_swiglu: bool = False
     decoder_retain_mlp_positions: tuple[int, ...] = ()
+    decoder_retain_mixer_positions: tuple[int, ...] = ()
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
     decoder_recompute_layers: int | None = None
@@ -185,6 +186,8 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        if not self.decoder_retain_mixer_positions:
+            omit |= {"decoder_retain_mixer_positions"}
         return serialize_dataclass(self, skip_fields=omit)
 
 
@@ -200,6 +203,8 @@ class RunSettings:
         settings = asdict(self)
         if self.train.dynamo_recompile_limit is None:
             del settings["train"]["dynamo_recompile_limit"]
+        if not self.train.decoder_retain_mixer_positions:
+            del settings["train"]["decoder_retain_mixer_positions"]
         return settings
 
     @property
@@ -718,12 +723,17 @@ class RunSettings:
                 or tuple(sorted(set(positions))) != positions or (positions and retain_mlps)):
             raise ValueError("decoder_retain_mlp_positions must be unique increasing odd positions 1..63 "
                              "without decoder_retain_mlp_layers")
-        if type(retain_mlps) is not int or not 0 <= retain_mlps <= 32 or ((retain_mlps or positions) and (
+        mixers = train.decoder_retain_mixer_positions
+        if (not isinstance(mixers, tuple) or any(type(i) is not int or i not in range(0, 64, 2) for i in mixers)
+                or tuple(sorted(set(mixers))) != mixers):
+            raise ValueError("decoder_retain_mixer_positions must be unique increasing even positions 0..62")
+        if type(retain_mlps) is not int or not 0 <= retain_mlps <= 32 or ((retain_mlps or positions or mixers) and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or not train.activation_recompute
             or train.decoder_recompute_gdn_only or train.cache_mlp_fc2_replay
             or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
         )):
-            raise ValueError("decoder_retain_mlp_layers / decoder_retain_mlp_positions require up to 32 FFNs "
+            raise ValueError("decoder_retain_mlp_layers / decoder_retain_mlp_positions / decoder_retain_mixer_positions "
+                             "require supported Hybrid positions "
                              "and Qwen3.5 BF16 FSDP2 with "
                              "per-layer activation recompute and no other language replay policy")
         if type(train.decoder_recompute_gdn_only) is not bool or (train.decoder_recompute_gdn_only and (
@@ -810,10 +820,11 @@ def load_run_settings(path: Path | str) -> RunSettings:
     data = sections["data"]
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
     train = sections["train"]
-    if "decoder_retain_mlp_positions" in train:
-        if not isinstance(train["decoder_retain_mlp_positions"], list):
-            raise ValueError("decoder_retain_mlp_positions must be an array")
-        train["decoder_retain_mlp_positions"] = tuple(train["decoder_retain_mlp_positions"])
+    for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions"):
+        if key in train:
+            if not isinstance(train[key], list):
+                raise ValueError(f"{key} must be an array")
+            train[key] = tuple(train[key])
     settings = RunSettings(
         data=DataSettings(**data), model=ModelSettings(**sections["model"]),
         sft=SFTSettings(**sections["sft"]), parallel=ParallelSettings(**sections["parallel"]),

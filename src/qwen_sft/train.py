@@ -254,6 +254,7 @@ def main() -> None:
             grouped_replay = nullcontext()
             if settings.model.is_qwen35 and (
                 settings.train.decoder_retain_mlp_layers or settings.train.decoder_retain_mlp_positions
+                or settings.train.decoder_retain_mixer_positions
                 or (settings.train.decoder_recompute_layers is not None
                     and settings.train.decoder_recompute_group_size is not None)
             ):

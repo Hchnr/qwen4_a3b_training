@@ -96,7 +96,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
-    del legacy_params["train"]["dynamo_recompile_limit"]
+    del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"], legacy_params["data"]["host_vision_grid"], legacy_params["data"]["fetch_cache"]
@@ -831,3 +831,18 @@ def test_keep24_long_static_recompile_limit_recipe():
     for limit in (False, 0, -1, "32", 2.5):
         with pytest.raises(ValueError, match="dynamo_recompile_limit"):
             replace(base, train=replace(base.train, dynamo_recompile_limit=limit)).validate()
+
+
+@pytest.mark.parametrize("suffix,positions", [("gdn2", (58, 60)), ("attn8", tuple(range(6, 64, 8)))])
+def test_16k_retained_mixer_presets(suffix, positions):
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    trial = load_run_settings(RUN_CONFIGS / f"qwen35_bf16_16k_g32_keep32_swiglu_{suffix}.toml")
+    assert trial == replace(base, train=replace(base.train, decoder_retain_mixer_positions=positions))
+    assert "decoder_retain_mixer_positions" not in base.snapshot_dict()["train"]
+    assert trial.snapshot_dict()["train"]["decoder_retain_mixer_positions"] == positions
+    assert base.fingerprint != trial.fingerprint
+    for invalid in ((True,), (-2,), (7,), (64,), (58, 58), (60, 58)):
+        with pytest.raises(ValueError, match="decoder_retain_mixer_positions"):
+            replace(trial, train=replace(trial.train, decoder_retain_mixer_positions=invalid)).validate()
+    with pytest.raises(ValueError, match="decoder_retain_mixer_positions"):
+        replace(trial, train=replace(trial.train, decoder_recompute_group_size=2)).validate()
