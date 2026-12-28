@@ -175,6 +175,37 @@ def test_audit_replays_variable_sample_cursors_and_checks_maximal_packs(tmp_path
         audit_training_run(tmp_path)
 
 
+def test_audit_uses_aligned_occupancy_for_maximal_packing(tmp_path):
+    _run(tmp_path, "weighted")
+    snapshot_path = tmp_path / "run_config.json"
+    snapshot = json.loads(snapshot_path.read_text())
+    snapshot["settings"]["parallel"].update(tp=1, cp=2)
+    snapshot["settings"]["data"]["pack_segment_alignment"] = 4
+    snapshot["settings"]["sft"] = {
+        "packing": True, "fixed_length_padding": True, "pack_token_budget": 12, "max_sequence_length": 8,
+    }
+    snapshot_path.write_text(json.dumps(snapshot))
+    for rank in range(2):
+        path = tmp_path / "trace" / f"dp_rank_{rank:05}.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for record in rows:
+            record.update(samples=[dict(record)], num_questions=1, padding_tokens=7,
+                          physical_sequence_length=12, segment_lengths=[8, 4], logical_segment_lengths=[5, 4])
+        _write_trace(tmp_path, rank, rows)
+
+    result = audit_training_run(tmp_path)
+    assert result["totals"]["delivered_and_committed_questions"] == 8
+    assert result["totals"]["physical_tokens"] == 96
+    assert result["totals"]["nonpadding_tokens"] == 40
+    assert result["totals"]["padding_tokens"] == 56
+
+    rows[1]["samples"][0]["sequence_length"] = 4
+    rows[1].update(sequence_length=4, segment_lengths=[4, 8], logical_segment_lengths=[4, 8], padding_tokens=8)
+    _write_trace(tmp_path, 1, rows)
+    with pytest.raises(ValueError, match="fits in the preceding token budget"):
+        audit_training_run(tmp_path)
+
+
 @pytest.mark.parametrize("damage, error", [
     ("source", "source must be"),
     ("slot", "global_id must be"),

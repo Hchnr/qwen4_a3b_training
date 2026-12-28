@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
+from qwen_sft.sft.pack_geometry import validate_packed_segments
+
 
 _TRACE_NAME = re.compile(r"dp_rank_(\d{5,})\.jsonl\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -163,22 +165,6 @@ def _read_steps(log, plan_steps, batch, warmup):
     return steps, checkpoint_seconds, training_wall, windows
 
 
-def _validate_packed_segments(sample, lengths, sequence, padding, alignment):
-    physical = sample.get("segment_lengths")
-    logical = sample.get("logical_segment_lengths") if alignment > 1 else physical
-    questions = len(lengths)
-    if (not isinstance(physical, list) or not isinstance(logical, list)
-            or logical[:questions] != lengths or sum(lengths) != sequence):
-        raise ValueError("inconsistent packed lengths")
-    aligned = [
-        ((_integer(length, "logical segment length", 1) + alignment - 1) // alignment) * alignment
-        for length in logical
-    ]
-    actual = [_integer(length, "physical segment length", 1) for length in physical]
-    if actual != aligned or sum(aligned) != sequence + padding:
-        raise ValueError("inconsistent packed segment alignment or padding")
-
-
 def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budget=None,
                 tp_rank=0, cp_rank=0, text_only=False, segment_alignment=1):
     directory = run / "trace"
@@ -235,7 +221,7 @@ def _trace_rows(run, dp, ga, steps, samples_per_microbatch=1, *, pack_token_budg
                         raise ValueError(f"invalid packed sample order at {path}:{slot + 1}")
                     lengths = [_integer(row["sequence_length"], "packed sample length", 1) for row in samples]
                     try:
-                        _validate_packed_segments(sample, lengths, sequence, padding, segment_alignment)
+                        validate_packed_segments(sample, lengths, segment_alignment)
                     except ValueError as exc:
                         raise ValueError(f"{exc} at {path}:{slot + 1}") from exc
                     if any(sample[field] != sum(_integer(row[field], field, 0 if text_only and field == "vision_tokens" else 1) for row in samples)
