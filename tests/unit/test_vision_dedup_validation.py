@@ -81,7 +81,7 @@ def test_byte_equality_including_hash_collision_and_signed_zero(monkeypatch):
     monkeypatch.setattr(vd.hashlib, 'sha256', lambda *_: SimpleNamespace(digest=lambda: b'x'))
     plan = build_plan(pixels, grid)
     assert plan.unique_image_indices == (0, 1)
-    assert tuple(plan.expand_indices.tolist()) == (0, 1, 0)
+    assert plan.expand_indices == (0, 1, 0)
 
 
 def test_guards_mutation_and_unsupported_config():
@@ -179,7 +179,7 @@ def test_multi_frame_attention_geometry_counts_each_frame_independently():
     assert plan.unique_image_indices == (0, 2)
     assert plan.audit_geometry()['original']['attention_pairs'] == 128
     assert plan.audit_geometry()['unique']['attention_pairs'] == 96
-    assert plan.expand_indices.numel() == 6
+    assert len(plan.expand_indices) == 6
 
 
 def test_cpu_ga4_three_step_fp32_master_adam():
@@ -217,3 +217,58 @@ def test_cpu_ga4_three_step_fp32_master_adam():
                     p.copy_(m.to(p.dtype))
         for a, b in zip(masters[0], masters[1], strict=True):
             torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-5)
+
+
+def test_mapping_is_immutable_and_rederived_before_execution():
+    from dataclasses import FrozenInstanceError
+    pixels, grid = data()
+    plan = build_plan(pixels, grid)
+    binding = transfer_for_validation(plan, 'cpu')
+    assert isinstance(plan.pixel_indices, tuple) and isinstance(plan.expand_indices, tuple)
+    with pytest.raises(TypeError):
+        plan.expand_indices[0] = 1
+    with pytest.raises(FrozenInstanceError):
+        plan.expand_indices = (1,) + plan.expand_indices[1:]
+    # Even bypassing frozen dataclass deliberately cannot bypass recomputation.
+    object.__setattr__(plan, 'expand_indices', (1,) + plan.expand_indices[1:])
+    with pytest.raises(RuntimeError, match='canonical mapping changed'):
+        validation_forward(Vision().train(), binding, validation_only=True)
+    plan2 = build_plan(pixels, grid)
+    binding2 = transfer_for_validation(plan2, 'cpu')
+    object.__setattr__(plan2, 'pixel_indices', (1,) + plan2.pixel_indices[1:])
+    with pytest.raises(RuntimeError, match='canonical mapping changed'):
+        validation_forward(Vision().train(), binding2, validation_only=True)
+
+
+def test_source_dtype_and_storage_identity_cannot_be_reinterpreted():
+    pixels, grid = data()
+    plan = build_plan(pixels, grid)
+    binding = transfer_for_validation(plan, 'cpu')
+    old_version = pixels._version
+    pixels.data = pixels.data.view(torch.int32)
+    assert pixels._version == old_version
+    with pytest.raises(RuntimeError, match='source changed'):
+        validation_forward(Vision().train(), binding, validation_only=True)
+    pixels, grid = data()
+    plan = build_plan(pixels, grid)
+    binding = transfer_for_validation(plan, 'cpu')
+    # Same values/shape/strides but different storage must also fail closed.
+    pixels.data = pixels.data.clone()
+    with pytest.raises(RuntimeError, match='source changed'):
+        validation_forward(Vision().train(), binding, validation_only=True)
+
+
+def test_device_dtype_reinterpretation_and_grid_metadata_are_rejected():
+    pixels, grid = data()
+    plan = build_plan(pixels, grid)
+    binding = transfer_for_validation(plan, 'cpu')
+    old_version = binding.pixels._version
+    binding.pixels.data = binding.pixels.data.view(torch.float16)
+    assert binding.pixels._version == old_version
+    with pytest.raises(RuntimeError, match='device inputs changed'):
+        validation_forward(Vision().train(), binding, validation_only=True)
+    plan2 = build_plan(pixels, grid)
+    binding2 = transfer_for_validation(plan2, 'cpu')
+    binding2.grid.data = binding2.grid.data.view(torch.int32)
+    with pytest.raises(RuntimeError, match='device inputs changed'):
+        validation_forward(Vision().train(), binding2, validation_only=True)
