@@ -2,6 +2,7 @@
 import argparse
 import json
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Optional
 
@@ -60,7 +61,11 @@ def _op():
 
 
 def _reject_bad_metadata():
-    for value in ([1], {"inner": 1}, (1, [2]), torch.ones(1), float("nan"), float("inf"), object()):
+    class MutableEnum(Enum):
+        VALUE = [1]
+
+    # Upstream hash/equality collapse +0.0 and -0.0, so accept only +0.0.
+    for value in ([1], {"inner": 1}, (1, [2]), torch.ones(1), float("nan"), float("inf"), -0.0, MutableEnum.VALUE, object()):
         try:
             OpaqueValueBundle({"unsafe": value})
         except TypeError:
@@ -71,6 +76,7 @@ def _reject_bad_metadata():
     y = OpaqueValueBundle({"value": (1, 2.5, True, None, torch.bfloat16, torch.Size([2, 3]))})
     assert x == y and hash(x) == hash(y)
     assert x != OpaqueValueBundle({"value": (1, 2.5, False, None, torch.bfloat16, torch.Size([2, 3]))})
+    assert OpaqueValueBundle({"zero": 0.0}) == OpaqueValueBundle({"zero": 0.0})
 
 
 def main():

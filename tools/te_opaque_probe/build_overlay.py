@@ -51,8 +51,10 @@ def patch_source(source):
         '            if type(value) is tuple:\n'
         '                return all(_qwen_bf16_immutable(item) for item in value)\n'
         '            if type(value) is float:\n'
-        '                return math.isfinite(value)\n'
-        '            return type(value) in (type(None), bool, int, str, torch.dtype, torch.device) or isinstance(value, Enum)\n'
+        '                return math.isfinite(value) and not (value == 0.0 and math.copysign(1.0, value) < 0)\n'
+        '            if isinstance(value, Enum):\n'
+        '                return _qwen_bf16_immutable(value.value)\n'
+        '            return type(value) in (type(None), bool, int, str, torch.dtype, torch.device)\n'
         '        for k, v in data.items():\n'
         '            if not isinstance(k, str) or not _qwen_bf16_immutable(v):\n'
         '                raise TypeError(f"unsupported mutable or non-BF16 opaque metadata: {k}")\n',

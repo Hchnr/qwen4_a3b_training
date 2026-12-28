@@ -6,7 +6,7 @@ PyTorch instead exposes `register_opaque_type(..., typ="value")` and requires
 an `OpaqueBase` subclass. The builder checks source and binary SHA-256 digests,
 copies the package and binary extensions to a new private directory, and
 patches only its private `custom_op.py`. The probe only targets BF16. Mutable,
-nested opaque, quantized and non-finite metadata are rejected: upstream's
+nested opaque, quantized, non-finite and negative-zero metadata are rejected: upstream's
 cached hash combined with a nested mutable container is not a safe graph guard.
 It does not enable FP8 or modify the production dependency.
 
