@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_24576_g24_flashqla_lrope_visionstack_ffn16_probe8.toml"]
+
+[train]
+decoder_retain_mlp_layers = 28
