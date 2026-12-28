@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core21_compact_lrope_visionstack_headag_validate24.toml"]
+
+[train]
+attention_core_recompute_positions = [38, 46, 54, 62]
