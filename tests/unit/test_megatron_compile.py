@@ -291,7 +291,7 @@ def test_compiled_tensor_parallel_rng_setter_runs_outside_dynamo(monkeypatch):
     assert tp_random._set_cuda_rng_state is set_rng_state
 
 
-@pytest.mark.parametrize("scope", ["language", "vision_units", "vision"])
+@pytest.mark.parametrize("scope", ["language", "vision_units", "vision", "vlm"])
 def test_static_qwen35_recompute_gradients_and_shape_reuse(scope):
     torch = pytest.importorskip("torch")
     from torch._dynamo.utils import counters
@@ -319,20 +319,21 @@ def test_static_qwen35_recompute_gradients_and_shape_reuse(scope):
             self.vision_model = Encoder()
             self.language_model = torch.nn.Linear(4, 6)
 
-        def forward(self, words, pixels):
-            # Same ownership as the native THD stage: fixed-length language
-            # inputs with a variable number of interior visual rows.
-            fused = words.clone()
-            fused[1:1 + len(pixels)] = self.vision_model(pixels)
-            return self.language_model(fused)
+        def forward(self, words, pixels, image_mask):
+            # Qwen3VLModel.forward transposes [S,B,H] to [B,S,H], performs
+            # boolean patch-token assignment, then restores [S,B,H].
+            fused = words.clone().transpose(0, 1).contiguous()
+            fused[image_mask] = self.vision_model(pixels)
+            return self.language_model(fused.transpose(0, 1).contiguous())
 
     torch.manual_seed(23)
     stage = Stage().to(torch.bfloat16)
     eager = deepcopy(stage)
     params = dict(stage.named_parameters())
-    compile_model([stage], dynamic=False, vision=scope != "language", vision_units=scope == "vision_units")
-    assert stage._compiled_call_impl is None
-    assert stage.language_model._compiled_call_impl is not None
+    compile_model([stage], dynamic=False, vision=scope != "language",
+                  vision_units=scope == "vision_units", vlm=scope == "vlm")
+    assert (stage._compiled_call_impl is not None) == (scope == "vlm")
+    assert (stage.language_model._compiled_call_impl is not None) == (scope != "vlm")
     assert (stage.vision_model._compiled_call_impl is not None) == (scope == "vision")
     for module in (stage.vision_model.patch_embed, *stage.vision_model.decoder.layers, stage.vision_model.merger):
         assert (module._compiled_call_impl is not None) == (scope == "vision_units")
@@ -340,17 +341,28 @@ def test_static_qwen35_recompute_gradients_and_shape_reuse(scope):
     assert list(stage.state_dict()) == list(eager.state_dict())
 
     graph_counts = []
-    for patch_rows in (3, 5, 3, 5):
-        tokens = torch.randn(12, 4, dtype=torch.bfloat16)
+    for update, patch_rows in enumerate((3, 5, 3, 5)):
+        tokens = torch.randn(12, 1, 4, dtype=torch.bfloat16)
         patches = torch.randn(patch_rows, 4, dtype=torch.bfloat16)
-        actual = stage(tokens, patches)
-        expected = eager(tokens, patches)
+        mask = torch.zeros(1, 12, dtype=torch.bool)
+        mask[0, torch.randperm(12)[:patch_rows]] = True
+        actual = stage(tokens, patches, mask)
+        expected = eager(tokens, patches, mask)
         torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.008)
         actual.float().sum().backward()
         expected.float().sum().backward()
         for compiled_param, eager_param in zip(stage.parameters(), eager.parameters(), strict=True):
             assert compiled_param.grad is not None and compiled_param.grad.abs().max() > 0
             torch.testing.assert_close(compiled_param.grad, eager_param.grad, atol=0.05, rtol=0.02)
+        if update == 3:
+            stem = stage.vision_model.patch_embed.weight
+            merger = stage.vision_model.merger.weight
+            before = (stem.detach().clone(), merger.detach().clone())
+            torch.optim.SGD(stage.parameters(), lr=0.125).step()
+            torch.optim.SGD(eager.parameters(), lr=0.125).step()
+            assert not torch.equal(before[0], stem) and not torch.equal(before[1], merger)
+            for got, ref in zip(stage.parameters(), eager.parameters(), strict=True):
+                torch.testing.assert_close(got, ref, atol=0.008, rtol=0.02)
         graph_counts.append(counters["stats"]["unique_graphs"])
         stage.zero_grad(set_to_none=True)
         eager.zero_grad(set_to_none=True)
