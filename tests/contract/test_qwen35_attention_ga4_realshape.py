@@ -29,6 +29,7 @@ from qwen_sft.megatron.language_rope import fused_language_absolute_rope
 from test_qwen35_attention_core_recompute import RECIPE
 from test_qwen35_gdn_core_recompute import build_spec
 from tools.attention_ga4_gate.capture import BoundaryCapture
+from tools.attention_ga4_gate.metrics import tensor_statistics
 from tools.attention_ga4_gate.trace import execution_segments
 
 
@@ -44,15 +45,29 @@ def _stage(message):
     print(f"ATTN_REAL_GA4_STAGE rank={os.environ.get('RANK', '?')} {message}", flush=True)
 
 
+def _require(condition, name):
+    passed = torch.tensor(int(bool(condition)), dtype=torch.int32,
+                          device=torch.device("cuda", torch.cuda.current_device()))
+    dist.all_reduce(passed, op=dist.ReduceOp.MIN)
+    if not passed.item():
+        raise AssertionError(f"distributed requirement failed: {name}; local={bool(condition)}")
+
+
 def _same(a, b, name):
     _stage(f"compare {name} begin")
     failure = None
     try:
         a, b = _local(a), _local(b)
         assert a.dtype == b.dtype and a.shape == b.shape, name
-        if a.is_floating_point():
-            assert torch.isfinite(a).all() and torch.isfinite(b).all(), name
-        torch.testing.assert_close(a, b, rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}")
+        if os.environ.get("QWEN35_ATTN_METRICS_ONLY") == "1":
+            stats = tensor_statistics(a, b)
+            stats.update(rank=dist.get_rank(), comparison=name)
+            print("ATTN_METRIC " + json.dumps(stats, sort_keys=True, allow_nan=False), flush=True)
+            assert not stats.get("nonfinite_actual", 0) and not stats.get("nonfinite_reference", 0), name
+        else:
+            if a.is_floating_point():
+                assert torch.isfinite(a).all() and torch.isfinite(b).all(), name
+            torch.testing.assert_close(a, b, rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}")
     except Exception as exc:
         failure = str(exc)
     # Neither rank may start the next FSDP collective after its peer has
@@ -162,6 +177,9 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
             _stage(f"initial compare {name} done")
 
         capture = BoundaryCapture() if os.environ.get("QWEN35_ATTN_BOUNDARY_DIAGNOSTIC") == "1" else None
+        capture_micro = int(os.environ.get("QWEN35_ATTN_CAPTURE_MICRO", "4"))
+        if capture is not None and capture_micro not in range(1, 5):
+            raise ValueError("QWEN35_ATTN_CAPTURE_MICRO must be 1, 2, 3 or 4")
         if capture is not None:
             for name in names:
                 attn = layers[name].self_attention
@@ -179,7 +197,7 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                 for micro in range(4):
                     _stage(f"step={step + 1} micro={micro + 1} begin")
                     if capture is not None:
-                        capture.enabled = step == 0 and micro == 3
+                        capture.enabled = step == 0 and micro == capture_micro - 1
                     physical, logical = layouts[step * 4 + micro]
                     packed = _packed(physical, logical, device)
                     isolate = micro == 0
@@ -205,12 +223,13 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                         torch.cuda.synchronize()
                         dist.barrier()
                         _stage(f"step={step + 1} micro={micro + 1} {name} backward done")
-                        assert x.grad is not None
+                        _require(x.grad is not None, f"input gradient present {name}")
                         if isolate:
                             start, end = physical[0], physical[0] + physical[1]
-                            assert not torch.count_nonzero(x.grad[:start])
-                            assert not torch.count_nonzero(x.grad[end:])
-                            assert torch.count_nonzero(x.grad[start:end])
+                            isolated = (not torch.count_nonzero(x.grad[:start])
+                                        and not torch.count_nonzero(x.grad[end:])
+                                        and bool(torch.count_nonzero(x.grad[start:end])))
+                            _require(isolated, f"THD document isolation {name}")
                         outputs[name], input_grads[name] = y.detach(), x.grad.detach()
                     if capture is not None and capture.enabled:
                         for lane in names[1:]:
@@ -227,7 +246,9 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                         _same(outputs[name], outputs["baseline_a"], f"output step={step} micro={micro} {name}")
                         _same(input_grads[name], input_grads["baseline_a"], f"dx step={step} micro={micro} {name}")
                         for key in params[name]:
-                            assert params[name][key].grad is not None and params["baseline_a"][key].grad is not None, key
+                            _require(params[name][key].grad is not None and
+                                     params["baseline_a"][key].grad is not None,
+                                     f"parameter gradient present {name} {key}")
                             _same(params[name][key].grad, params["baseline_a"][key].grad,
                                   f"gradient step={step} micro={micro} {name} {key}")
                         _stage(f"step={step + 1} micro={micro + 1} compare {name} done")
@@ -253,6 +274,9 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                             _same(state[field], baseline[field], f"Adam {field} {step} {name} {key}")
                 print(f"ATTN_REAL_GA4_GATE_STEP rank={rank} step={step + 1} PASS", flush=True)
         torch.cuda.synchronize()
+        if os.environ.get("QWEN35_ATTN_METRICS_ONLY") == "1":
+            print(f"ATTN_METRICS_ONLY_COMPLETE rank={rank} updates=3 acceptance=NOT_EVALUATED", flush=True)
+            pytest.fail("metrics-only diagnostic is not an acceptance gate", pytrace=False)
         print(f"ATTN_REAL_GA4_GATE_PASS rank={rank} 16128 THD GA4 updates=3", flush=True)
     finally:
         dist.destroy_process_group()
