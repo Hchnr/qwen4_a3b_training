@@ -8,14 +8,9 @@ native multi-microbatch CUDA correctness gate and FSDP test pass.
 import torch
 
 
-def _pointwise_bda(x, bias, residual):
-    # Keep the native Megatron operation order and intermediate dtype casts.
-    if x.dtype != residual.dtype:
-        x = x.to(residual.dtype)
-        if bias is not None:
-            bias = bias.to(residual.dtype)
-    if bias is not None:
-        x = x + bias
+def _pointwise_residual_add(x, residual):
+    # This graph deliberately has no bias input. Its backward cannot produce
+    # the broadcast-reduced bias gradient that must survive GA microbatches.
     return residual + x
 
 
@@ -38,7 +33,7 @@ class VisionBDACapture:
 
     def __init__(self, *, compiler=torch.compile):
         self._compiled = compiler(
-            _pointwise_bda, backend="inductor", fullgraph=True, dynamic=False,
+            _pointwise_residual_add, backend="inductor", fullgraph=True, dynamic=False,
             options={"triton.cudagraphs": True, "triton.cudagraph_unexpected_rerecord_limit": 2,
                      "emulate_precision_casts": True},
         )
@@ -75,10 +70,22 @@ class VisionBDACapture:
             raise ValueError("vision BDA graph requires a BF16 hidden-size bias")
         if x.shape != residual.shape:
             raise ValueError("vision BDA graph requires equal activation and residual shapes")
-        output = self._compiled(x, bias, residual)
+        # Preserve native unfused BDA's casts and operation order, including
+        # BF16 rounding of x+bias. Keep this operation eager: capturing bias
+        # made its accumulated gradient a graph-owned output, which was
+        # invalidated across GA microbatches on the pinned PyTorch build.
+        prepared_x = x
+        prepared_bias = bias
+        if x.dtype != residual.dtype:
+            prepared_x = x.to(residual.dtype)
+            if bias is not None:
+                prepared_bias = bias.to(residual.dtype)
+        if prepared_bias is not None:
+            prepared_x = prepared_x + prepared_bias
+        output = self._compiled(prepared_x, residual)
         if type(output) is not torch.Tensor or output.shape != residual.shape or output.dtype != residual.dtype:
             raise RuntimeError("vision BDA graph returned an unexpected output")
-        if any(_aliases(output, value) for value in operands):
+        if any(_aliases(output, value) for value in (*operands, prepared_x)):
             raise RuntimeError("vision BDA graph output aliases an input")
         if output.is_cuda and torch.cuda.is_current_stream_capturing():
             raise RuntimeError("vision BDA output cannot be isolated during CUDA capture")

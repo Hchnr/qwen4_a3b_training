@@ -66,6 +66,27 @@ def run():
                         test_bias.sub_(test_bias.grad * 0.001)
                     assert torch.equal(ref_bias, test_bias), "bias update differs"
             assert all(counts[with_bias, str(residual_dtype), 2, slot] for slot in range(4)), "missing graph replay"
+
+        # Explicitly cover legal read-only input aliases. The returned graph
+        # output remains required to have fresh storage and preserve gradients.
+        for alias in ("residual", "bias"):
+            data = torch.randn((2920, 1, 1152), device="cuda", dtype=torch.bfloat16, generator=generator)
+            residual_data = torch.randn(data.shape, device="cuda", dtype=data.dtype, generator=generator)
+            dy = torch.randn(data.shape, device="cuda", dtype=data.dtype, generator=generator)
+            ref_x, test_x = (data.detach().clone().requires_grad_() for _ in range(2))
+            ref_r, test_r = ((ref_x, test_x) if alias == "residual" else
+                             tuple(residual_data.detach().clone().requires_grad_() for _ in range(2)))
+            ref_bias, test_bias = ((None, None) if alias == "residual" else (ref_x[0, 0], test_x[0, 0]))
+            ref = native((ref_x, ref_bias), ref_r, 0.0)
+            ref.backward(dy)
+            torch.compiler.cudagraph_mark_step_begin()
+            actual = candidate((test_x, test_bias), test_r, 0.0)
+            actual.backward(dy)
+            if not torch.equal(actual, ref) or not torch.equal(test_x.grad, ref_x.grad):
+                raise AssertionError(f"native and graph differ for {alias} alias")
+            if alias == "bias" and not torch.equal(test_r.grad, ref_r.grad):
+                raise AssertionError("native and graph residual gradients differ for bias alias")
+            print(json.dumps({"alias": alias, "exact": True}), flush=True)
     print("PASS: exact native unfused zero-dropout BDA outputs, gradients, updates and CUDA graph replay", flush=True)
 
 
