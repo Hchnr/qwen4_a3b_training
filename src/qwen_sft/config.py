@@ -122,6 +122,7 @@ class TrainingSettings:
     dynamo_recompile_limit: int | None = None
     compile_vlm: bool = False
     compile_vision_units: bool = False
+    vision_layer_cudagraphs: bool = False
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
     joint_hc_projection: bool = False
@@ -200,6 +201,8 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        if not self.vision_layer_cudagraphs:
+            omit |= {"vision_layer_cudagraphs"}
         if not self.decoder_retain_mixer_positions:
             omit |= {"decoder_retain_mixer_positions"}
         if not self.gdn_core_recompute_positions:
@@ -223,6 +226,8 @@ class RunSettings:
         settings = asdict(self)
         if self.train.dynamo_recompile_limit is None:
             del settings["train"]["dynamo_recompile_limit"]
+        if not self.train.vision_layer_cudagraphs:
+            del settings["train"]["vision_layer_cudagraphs"]
         if not self.train.decoder_retain_mixer_positions:
             del settings["train"]["decoder_retain_mixer_positions"]
         if not self.train.gdn_core_recompute_positions:
@@ -735,6 +740,12 @@ class RunSettings:
             train.compile_static and train.compile_vision and model.is_qwen35
         ):
             raise ValueError("compile_vision_units requires Qwen3.5 with compile_vision and compile_static")
+        if type(train.vision_layer_cudagraphs) is not bool or train.vision_layer_cudagraphs and not (
+            model.is_qwen35 and not model.text_only and train.precision == "bf16" and train.fp8 is None
+            and data.mode == "fixed" and parallel.torch_fsdp2 and train.compile_vision_units
+            and train.torch_fsdp2_vision_units and not train.torch_fsdp2_vision_stack and not train.compile_vlm
+        ):
+            raise ValueError("vision_layer_cudagraphs requires fixed BF16 Qwen3.5 with static per-layer vision FSDP2 units")
         if type(train.compile_vision) is not bool or (train.compile_vision and not train.compile):
             raise ValueError("compile_vision requires compile")
         if type(train.gdn_norm_fusion) is not bool or (train.gdn_norm_fusion and not model.is_dense):
