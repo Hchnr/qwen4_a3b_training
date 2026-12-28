@@ -22,6 +22,15 @@ def test_language_partial_rope_recipe_changes_one_setting():
         replace(cfg, data=replace(cfg.data, precompute_mrope=False)).validate()
 
 
+def test_flashqla_compact_language_rope_recipe_changes_one_setting():
+    runs = Path(__file__).resolve().parents[2] / "configs/run"
+    cfg = load_run_settings(
+        runs / "qwen35_bf16_16128_g32_flashqla_core21_compact_language_rope_validate24.toml"
+    )
+    base = load_run_settings(runs / "qwen35_bf16_16128_g32_flashqla_core21_compact_validate24.toml")
+    assert cfg == replace(base, train=replace(base.train, fused_language_absolute_rope=True))
+
+
 def test_marks_only_native_language_attention_and_falls_back_for_other_inputs():
     attn = pytest.importorskip("megatron.bridge.models.qwen.qwen3.modeling.attention")
     from qwen_sft.megatron.language_rope import mark_language_absolute_rope
