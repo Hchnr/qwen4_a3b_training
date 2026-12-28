@@ -369,7 +369,8 @@ def build_recipe(
 
         static = train.compile_static or (settings.parallel.torch_fsdp2 and not dense)
         compiler = partial(
-            compile_model, dynamic=not static, vision=train.compile_vision, vision_units=train.compile_vision_units,
+            compile_model, dynamic=not static, vision=train.compile_vision,
+            vision_units=train.compile_vision_units, vlm=train.compile_vlm,
         )
         cfg.model.pre_wrap_hooks.append(compiler)
     return cfg

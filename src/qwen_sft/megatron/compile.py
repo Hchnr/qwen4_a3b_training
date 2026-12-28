@@ -87,11 +87,13 @@ def megatron_compiler_boundaries(
         yield
 
 
-def compile_model(models, *, dynamic=True, vision=False, vision_units=False):
+def compile_model(models, *, dynamic=True, vision=False, vision_units=False, vlm=False):
     """Compile in place so FSDP hooks, state dicts and native module types survive."""
     model, = models
-    modules = [model.language_model]
-    if vision and getattr(model, "vision_model", None) is not None:
+    # Install exactly one level of compile entry points. Module.compile
+    # preserves identity for the subsequent native FSDP2 wrapping pass.
+    modules = [model] if vlm else [model.language_model]
+    if not vlm and vision and getattr(model, "vision_model", None) is not None:
         encoder = model.vision_model
         if vision_units:
             # Native full-recompute vision calls each layer via Module.__call__
@@ -100,8 +102,6 @@ def compile_model(models, *, dynamic=True, vision=False, vision_units=False):
             modules.extend((encoder.patch_embed, *encoder.decoder.layers, encoder.merger))
         else:
             modules.append(encoder)
-    # The enclosing VL stage's indexed vision/language splice stays eager;
-    # compiling that splice previously disconnected visual stem gradients.
     for module in modules:
         module.compile(
             backend="inductor",

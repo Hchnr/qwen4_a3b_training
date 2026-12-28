@@ -127,7 +127,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_hc_grad"]
     for key in (
         "cut_cross_entropy", "fla_grouped_value_heads", "gdn_kernel_backend", "gdn_norm_fusion", "fused_residual_rmsnorm",
-        "compile_vision", "compile_static", "compile_vision_units", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
+        "compile_vision", "compile_static", "compile_vlm", "compile_vision_units", "fp8", "fp8_recipe", "fp8_param", "torch_fsdp2_keep_params", "torch_fsdp2_vision_units",
     ):
         del legacy_params["train"][key]
     del legacy_params["train"]["supervised_output"]
