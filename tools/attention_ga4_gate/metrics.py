@@ -5,6 +5,16 @@ import math
 import torch
 
 
+def reconstruct_fp32_master(param, remainder):
+    """Reconstruct TE d05e4b8's BF16 high word plus signed low word."""
+    if (param.dtype != torch.bfloat16 or remainder.dtype != torch.int16
+            or param.shape != remainder.shape or param.device != remainder.device):
+        raise ValueError("expected colocated BF16 parameter and same-shaped int16 remainder")
+    high = param.contiguous().view(torch.int16).to(torch.int32) - (remainder < 0).to(torch.int32)
+    low = remainder.to(torch.int32).bitwise_and(0xFFFF)
+    return (high.bitwise_left_shift(16).bitwise_or(low)).view(torch.float32)
+
+
 def _ordered_bf16(tensor):
     bits = tensor.contiguous().view(torch.int16).to(torch.int32).bitwise_and(0xFFFF)
     # Adjacent numerical BF16 values map to adjacent integers, including

@@ -25,7 +25,9 @@ The first baseline is the comparison reference; baseline B provides an
 independent repeated-native measurement on the same input and weights. Logs
 contain every microbatch's output, input gradient and parameter-gradient
 comparison, then prepared FP32 gradient, BF16 parameter, master low word and
-both optimizer moments after each update. Statistics are per rank, not a
+both optimizer moments after each update. The FP32 master is also reconstructed
+from TE's BF16 high word and signed int16 low word before error metrics.
+Statistics are per rank, not a
 cross-rank average. Nonzero differences are recorded without assuming that
 they are acceptable. The metrics-only run intentionally exits nonzero even if
 it finishes all updates; require `ATTN_METRICS_ONLY_COMPLETE` from both ranks
@@ -37,3 +39,8 @@ Q/K norm, SDPA and output projection tensors for one selected microbatch;
 `QWEN35_ATTN_CAPTURE_MICRO` defaults to 4. The additional clones change memory
 and scheduling: failure to reproduce a prior mismatch under capture does not
 establish equivalence. The full torchrun output is the raw metrics record.
+
+`QWEN35_ATTN_SEED` selects the generated hidden-state and output-gradient
+seed (default 84711, plus rank, step and microbatch offsets); both baselines
+and the selective lane always consume identical generated inputs. Record the
+seed in the runner log and do not mix aggregate results from different seeds.

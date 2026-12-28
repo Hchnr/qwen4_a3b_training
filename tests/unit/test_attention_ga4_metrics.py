@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from tools.attention_ga4_gate.metrics import tensor_statistics
+from tools.attention_ga4_gate.metrics import reconstruct_fp32_master, tensor_statistics
 
 
 def test_bf16_statistics_include_numeric_bit_and_ulp_differences():
@@ -32,3 +32,17 @@ def test_remainder_words_are_reported_as_bits_not_float_errors():
 def test_shape_or_dtype_mismatch_raises():
     with pytest.raises(ValueError):
         tensor_statistics(torch.ones(2), torch.ones(2, dtype=torch.bfloat16))
+
+
+def test_fp32_master_reconstruction_recovers_every_low_word():
+    high = torch.tensor([0x3F80, 0x3F81, 0xBF80, 0xBF81], dtype=torch.int32)[:, None]
+    low = torch.arange(65536, dtype=torch.int32)[None, :]
+    expected_bits = (high << 16) | low
+    stored = (high + (low >> 15)).to(torch.int16).view(torch.bfloat16)
+    remainder = low.expand_as(expected_bits).to(torch.int16)
+    assert torch.equal(reconstruct_fp32_master(stored, remainder).view(torch.int32), expected_bits)
+
+
+def test_master_reconstruction_fails_closed_for_wrong_dtype():
+    with pytest.raises(ValueError):
+        reconstruct_fp32_master(torch.ones(2), torch.zeros(2, dtype=torch.int16))

@@ -29,7 +29,7 @@ from qwen_sft.megatron.language_rope import fused_language_absolute_rope
 from test_qwen35_attention_core_recompute import RECIPE
 from test_qwen35_gdn_core_recompute import build_spec
 from tools.attention_ga4_gate.capture import BoundaryCapture
-from tools.attention_ga4_gate.metrics import tensor_statistics
+from tools.attention_ga4_gate.metrics import reconstruct_fp32_master, tensor_statistics
 from tools.attention_ga4_gate.trace import execution_segments
 
 
@@ -85,7 +85,8 @@ def _positions(lengths, device):
 
 
 def _inputs(width, lengths, *, device, rank, step, micro, isolate):
-    generator = torch.Generator(device=device).manual_seed(84711 + rank * 1000 + step * 4 + micro)
+    base_seed = int(os.environ.get("QWEN35_ATTN_SEED", "84711"))
+    generator = torch.Generator(device=device).manual_seed(base_seed + rank * 1000 + step * 4 + micro)
     x = torch.randn((sum(lengths), 1, width), generator=generator, device=device,
                     dtype=torch.bfloat16).requires_grad_()
     positions = _positions(lengths, device)
@@ -269,10 +270,17 @@ def test_real_shape_thd_ga4_sharded_attention_and_adam(tmp_path):
                         _same(params[name][key], params["baseline_a"][key], f"bf16 weight {step} {name} {key}")
                         state = wrappers[name].optimizer.state[params[name][key]]
                         baseline = wrappers["baseline_a"].optimizer.state[params["baseline_a"][key]]
+                        _same(reconstruct_fp32_master(_local(params[name][key]), _local(state["master_param"])),
+                              reconstruct_fp32_master(_local(params["baseline_a"][key]),
+                                                      _local(baseline["master_param"])),
+                              f"fp32 reconstructed master {step} {name} {key}")
                         for field in ("master_param", "exp_avg", "exp_avg_sq"):
                             assert field in state and field in baseline, (key, field)
                             _same(state[field], baseline[field], f"Adam {field} {step} {name} {key}")
-                print(f"ATTN_REAL_GA4_GATE_STEP rank={rank} step={step + 1} PASS", flush=True)
+                if os.environ.get("QWEN35_ATTN_METRICS_ONLY") == "1":
+                    print(f"ATTN_METRICS_ONLY_STEP rank={rank} step={step + 1} COLLECTED", flush=True)
+                else:
+                    print(f"ATTN_REAL_GA4_GATE_STEP rank={rank} step={step + 1} PASS", flush=True)
         torch.cuda.synchronize()
         if os.environ.get("QWEN35_ATTN_METRICS_ONLY") == "1":
             print(f"ATTN_METRICS_ONLY_COMPLETE rank={rank} updates=3 acceptance=NOT_EVALUATED", flush=True)
