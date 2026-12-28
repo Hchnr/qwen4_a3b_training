@@ -334,6 +334,9 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        if os.environ.get("QWEN35_FLASHQLA_METADATA_TRACE_DIR"):
+            from .flashqla_metadata_probe import get_probe
+            get_probe().begin_step(context.train_state.iteration + 1)
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
         if self.telemetry is not None and self.telemetry.enabled:
             self.telemetry.begin_step()
@@ -360,6 +363,9 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Non-finite loss or gradient norm")
         # The pinned callback runs before Megatron increments its iteration counter.
         iteration = context.train_state.iteration + 1
+        if os.environ.get("QWEN35_FLASHQLA_METADATA_TRACE_DIR"):
+            from .flashqla_metadata_probe import get_probe
+            get_probe().end_step(iteration)
         observations = {}
         for group, (name, parameter, previous) in self.param_probes.items():
             current = _sample_tensor(parameter)

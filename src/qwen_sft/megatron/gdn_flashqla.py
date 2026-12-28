@@ -1,6 +1,7 @@
 """Run the Qwen3.5 Action58 packed recurrence with compact BF16 FlashQLA heads."""
 
 from functools import partial
+import os
 
 import torch
 from torch import nn
@@ -33,6 +34,10 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
 
         from flash_qla import chunk_gated_delta_rule
 
+        if os.environ.get("QWEN35_FLASHQLA_METADATA_TRACE_DIR"):
+            from .flashqla_metadata_probe import get_probe
+            get_probe().gdn(cu_seqlens)
+
         # Checkpoint forward can run under no_grad. Keep the kernel's training
         # policy connected to the module mode for both forward and replay.
         return chunk_gated_delta_rule(
@@ -47,6 +52,9 @@ def enable_gdn_flashqla(models):
     from megatron.core.ssm.gated_delta_net import GatedDeltaNet
     from megatron.core.ssm.gated_delta_net.common import l2norm
 
+    if os.environ.get("QWEN35_FLASHQLA_METADATA_TRACE_DIR"):
+        from .flashqla_metadata_probe import install
+        install()
     model, = models
     mixers = [module for module in model.language_model.modules() if type(module) is GatedDeltaNet]
     if len(mixers) != 24:

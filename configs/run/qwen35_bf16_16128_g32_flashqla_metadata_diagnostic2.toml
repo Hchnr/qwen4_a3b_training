@@ -1,0 +1,6 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core24_lrope_visionstack_headag_attn8_validate24.toml"]
+
+[train]
+train_iters = 2
+warmup_iters = 1
+save_interval = 2

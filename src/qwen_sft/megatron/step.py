@@ -1,6 +1,7 @@
 """Pass the shifted multimodal batch directly to the native Qwen LM head."""
 
 from functools import partial
+import os
 
 import torch
 
@@ -41,6 +42,9 @@ def action_vl_forward_step(
         model_kwargs["packed_seq_params"] = action58_packed_seq_params(
             input_ids, batch.segment_lengths, retain_host_offsets=packed_gdn_metadata, **offsets,
         )
+        if os.environ.get("QWEN35_FLASHQLA_METADATA_TRACE_DIR"):
+            from .flashqla_metadata_probe import get_probe
+            get_probe().begin_microbatch(model_kwargs["packed_seq_params"])
     if masked_head:
         if not batch.segment_lengths:
             raise ValueError("Masked head requires a packed Action58 batch")
