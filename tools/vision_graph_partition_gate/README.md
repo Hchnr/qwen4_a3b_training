@@ -1,8 +1,11 @@
 # Experimental CUDA Graph partition-output isolation gate
 
 The opt-in implementation is **unverified on CUDA**. It leaves CUDA Graph
-Trees' native lifetime checks enabled, fails closed on aliased outputs and
-mutated inputs, and isolates boxed partition outputs outside captured kernels.
+Trees' native lifetime checks enabled and isolates fresh boxed partition
+outputs outside captured kernels. An output passes through only when it is
+exactly one original input object, with unchanged metadata and version; the
+input snapshot holds only weak references. Reconstructed views, multiple
+aliases, mutated inputs and unproven identities still fail closed.
 Even if this gate passes, test the full FSDP2 recipe and peak memory separately.
 
 The gate compares original BF16 checkpoint weights in three native vision
@@ -27,7 +30,7 @@ env -u RANK -u WORLD_SIZE -u LOCAL_RANK -u LOCAL_WORLD_SIZE \
     --checkpoint "$b/init-recovered/iter_0000000" --partition-copy --updates 3
 ```
 
-An alias, input mutation, unsupported output or graph-overwrite exception is a
-failed gate, not permission to bypass a check. The isolated-copy byte and call
-counts are logged by the compiler context. Measure the resulting memory and
-end-to-end performance only after all numerical checks pass.
+An unsupported alias, input mutation, unsupported output or graph-overwrite
+exception is a failed gate, not permission to bypass a check. The copied-byte
+and isolation-call counts are logged by the compiler context. Measure the
+resulting memory and end-to-end performance only after all numerical checks pass.

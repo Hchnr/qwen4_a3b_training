@@ -74,7 +74,11 @@ def _vision_cudagraph_rerecord_limit(*, copy_partition_outputs=False):
                 outputs = run(inputs)
                 isolated = isolate_partition_outputs(outputs, input_storages)
                 copy_calls += 1
-                copy_bytes += sum(t.numel() * t.element_size() for t in isolated if isinstance(t, torch.Tensor))
+                copy_bytes += sum(
+                    copy.numel() * copy.element_size()
+                    for original, copy in zip(outputs, isolated, strict=True)
+                    if isinstance(copy, torch.Tensor) and copy is not original
+                )
                 return isolated
             finally:
                 inside_vision.reset(token)

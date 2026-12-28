@@ -6,6 +6,7 @@ it must never disable the CUDA Graph Tree lifetime checks.
 """
 
 from dataclasses import dataclass
+import weakref
 
 
 @dataclass(frozen=True)
@@ -14,6 +15,8 @@ class _Storage:
     identity: int
     start: int
     end: int
+    tensor_ref: object = None
+    metadata: tuple | None = None
 
     def aliases(self, other):
         if self.device != other.device:
@@ -23,7 +26,14 @@ class _Storage:
         )
 
 
-def _storage(tensor, *, allow_parameter=False):
+def _metadata(tensor):
+    # The version check catches ordinary in-place mutation between snapshot and
+    # return; Inductor's mutated_input_idxs guard remains independently required.
+    return (tuple(tensor.shape), tuple(tensor.stride()), tensor.storage_offset(),
+            tensor.dtype, tensor.layout, tensor.device, tensor.requires_grad, tensor._version)
+
+
+def _storage(tensor, *, allow_parameter=False, snapshot_identity=False):
     import torch
 
     # A subclass may expose synthetic or non-owning storage and needs its own
@@ -42,7 +52,9 @@ def _storage(tensor, *, allow_parameter=False):
         raise RuntimeError("vision graph partition copy requires real CPU/CUDA storage")
     storage = tensor.untyped_storage()
     start = storage.data_ptr()
-    return _Storage(tensor.device, storage._cdata, start, start + storage.nbytes())
+    return _Storage(tensor.device, storage._cdata, start, start + storage.nbytes(),
+                    weakref.ref(tensor) if snapshot_identity else None,
+                    _metadata(tensor) if snapshot_identity else None)
 
 
 def snapshot_partition_inputs(inputs, constants=()):
@@ -53,7 +65,7 @@ def snapshot_partition_inputs(inputs, constants=()):
     for index, value in enumerate((*inputs, *constants)):
         if isinstance(value, torch.Tensor):
             try:
-                storages.append(_storage(value, allow_parameter=True))
+                storages.append(_storage(value, allow_parameter=True, snapshot_identity=True))
             except RuntimeError as error:
                 # Metadata only. Do not print any tensor contents or pointers.
                 kind = "input" if index < len(inputs) else "constant"
@@ -72,16 +84,21 @@ def isolate_partition_outputs(outputs, input_storages):
     The pinned boxed Inductor ABI can return a tuple during warmup and a list
     during graph replay, containing tensors, ints, and None. Preserve the
     exact built-in container type; reject container subclasses and nesting.
-    Views, output-input aliases, output-output aliases, tensor subclasses and
-    overlapping outputs must be handled explicitly before broadening this gate.
+    One output may pass through unchanged only if it is exactly one original
+    input Tensor object with unchanged metadata/version. Weak references do not
+    extend its lifetime; the native graph-overwrite check remains responsible
+    for any graph-managed input. Views, multiple aliases, tensor subclasses and
+    overlapping outputs still fail closed.
     """
     import torch
 
     if type(outputs) not in (list, tuple):
         raise RuntimeError(f"unexpected vision graph partition output container: {type(outputs).__qualname__}")
     storages = []
+    copy_output = []
     for value in outputs:
         if value is None or type(value) is int:
+            copy_output.append(False)
             continue
         if type(value) is not torch.Tensor:
             raise RuntimeError("unsupported vision graph partition output")
@@ -90,13 +107,21 @@ def isolate_partition_outputs(outputs, input_storages):
         if value.is_conj() or value.is_neg() or torch._debug_has_internal_overlap(value) != 0:
             raise RuntimeError("unsupported vision graph partition output view")
         info = _storage(value)
-        if any(info.aliases(previous) for previous in (*input_storages, *storages)):
-            raise RuntimeError("aliased vision graph partition output requires explicit semantics")
+        if any(info.aliases(previous) for previous in storages):
+            raise RuntimeError("aliased vision graph partition outputs require explicit semantics")
+        aliases = [previous for previous in input_storages if info.aliases(previous)]
+        if aliases:
+            if (len(aliases) != 1 or aliases[0].tensor_ref is None
+                    or aliases[0].tensor_ref() is not value or aliases[0].metadata != _metadata(value)):
+                raise RuntimeError("aliased vision graph partition output requires unchanged input identity and metadata")
+            copy_output.append(False)
+        else:
+            copy_output.append(True)
         storages.append(info)
 
     copies = []
-    for value in outputs:
-        if not isinstance(value, torch.Tensor):
+    for value, should_copy in zip(outputs, copy_output, strict=True):
+        if not should_copy:
             copies.append(value)
             continue
         # empty_strided alone drops storage_offset. Preserve the exact shape,

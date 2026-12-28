@@ -2,6 +2,8 @@
 
 import pytest
 import torch
+import gc
+import weakref
 
 from qwen_sft.megatron.vision_graph_partition_copy import (
     isolate_partition_outputs,
@@ -72,6 +74,82 @@ def test_boxed_inputs_can_be_cleared_without_losing_alias_guard():
         isolate_partition_outputs([x.view(2, 4)], storage)
     with pytest.raises(RuntimeError, match="unsupported vision graph partition input"):
         snapshot_partition_inputs([[x]])
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_exact_input_passthrough_preserves_identity_and_gradient(container):
+    x = torch.arange(1.0, 5.0, requires_grad=True)
+    fresh = x.square()
+    output = isolate_partition_outputs(container([fresh, x]), snapshot_partition_inputs([x]))
+    assert type(output) is container
+    assert output[1] is x
+    assert not torch._C._is_alias_of(output[0], fresh)
+    (output[0] + output[1]).sum().backward()
+    torch.testing.assert_close(x.grad, 2 * x.detach() + 1, atol=0, rtol=0)
+
+
+def test_snapshot_has_only_weak_references_to_input():
+    x = torch.ones(4)
+    reference = weakref.ref(x)
+    snapshot = snapshot_partition_inputs([x])
+    assert snapshot[0].tensor_ref() is x
+    del x
+    gc.collect()
+    assert reference() is None and snapshot[0].tensor_ref() is None
+
+
+def test_same_storage_different_replay_identity_and_multiple_aliases_fail_closed():
+    x = torch.arange(8.0)
+    snapshot = snapshot_partition_inputs([x])
+    # A replay may reconstruct another Tensor around the same storage. Equal
+    # shape/stride/offset do not prove the identity and lifetime are the same.
+    reconstructed = x.detach()
+    assert reconstructed is not x and torch._C._is_alias_of(x, reconstructed)
+    assert reconstructed.shape == x.shape and reconstructed.stride() == x.stride()
+    with pytest.raises(RuntimeError, match="unchanged input identity"):
+        isolate_partition_outputs([reconstructed], snapshot)
+    with pytest.raises(RuntimeError, match="aliased vision graph partition outputs"):
+        isolate_partition_outputs([x, x], snapshot)
+    with pytest.raises(RuntimeError, match="unchanged input identity"):
+        isolate_partition_outputs([x], snapshot_partition_inputs([x, x.view_as(x)]))
+    with pytest.raises(RuntimeError, match="unchanged input identity"):
+        isolate_partition_outputs([x], snapshot_partition_inputs([x, x]))
+
+
+@pytest.mark.parametrize("kind", ["metadata", "inplace"])
+def test_passthrough_rejects_input_changed_during_partition(kind):
+    x = torch.ones(2, 3)
+    snapshot = snapshot_partition_inputs([x])
+    if kind == "metadata":
+        x.transpose_(0, 1)
+    else:
+        x.add_(1)
+    with pytest.raises(RuntimeError, match="unchanged input identity and metadata"):
+        isolate_partition_outputs([x], snapshot)
+
+
+def test_passthrough_does_not_mask_native_saved_tensor_lifetime_error():
+    class SavesInput(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            ctx.save_for_backward(value)
+            return value.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            value, = ctx.saved_tensors
+            return grad * value
+
+    x = torch.tensor([2.0], requires_grad=True)
+    loss = SavesInput.apply(x)
+    passed, = isolate_partition_outputs([x], snapshot_partition_inputs([x]))
+    assert passed is x
+    message = "Error: accessing tensor output of CUDAGraphs that has been overwritten"
+    # This is the same Tensor-level error mechanism used by the pinned Trees
+    # manager when it invalidates graph outputs, exercised on CPU deliberately.
+    torch._C._set_storage_access_error_msg(x, message)
+    with pytest.raises(RuntimeError, match="has been overwritten"):
+        loss.backward()
 
 
 def test_exact_parameter_input_and_constant_storage_aliases_and_gradients():
