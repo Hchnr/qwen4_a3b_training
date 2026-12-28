@@ -252,6 +252,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
     del legacy_params["train"]["torch_fsdp2_direct_fc2_positions"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
+    del legacy_params["train"]["diagnostic_mixed_gdn_core_ffn"]
     del legacy_params["train"]["attention_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]

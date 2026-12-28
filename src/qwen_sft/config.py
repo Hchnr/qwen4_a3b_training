@@ -183,6 +183,7 @@ class TrainingSettings:
     decoder_retain_mixer_positions: tuple[int, ...] = ()
     gdn_input_replay_positions: tuple[int, ...] = ()
     gdn_core_recompute_positions: tuple[int, ...] = ()
+    diagnostic_mixed_gdn_core_ffn: bool = False
     attention_core_recompute_positions: tuple[int, ...] = ()
     reuse_terminal_mixer_output: bool = False
     decoder_recompute_gdn_only: bool = False
@@ -238,6 +239,8 @@ class TrainingSettings:
             omit |= {"attention_core_recompute_positions"}
         if not self.gdn_core_recompute_positions:
             omit |= {"gdn_core_recompute_positions"}
+        if not self.diagnostic_mixed_gdn_core_ffn:
+            omit |= {"diagnostic_mixed_gdn_core_ffn"}
         if not self.packed_gdn_cuda_conv:
             omit |= {"packed_gdn_cuda_conv"}
         if not self.gdn_flashqla:
@@ -285,6 +288,8 @@ class RunSettings:
             del settings["train"]["attention_core_recompute_positions"]
         if not self.train.gdn_core_recompute_positions:
             del settings["train"]["gdn_core_recompute_positions"]
+        if not self.train.diagnostic_mixed_gdn_core_ffn:
+            del settings["train"]["diagnostic_mixed_gdn_core_ffn"]
         if not self.train.packed_gdn_cuda_conv:
             del settings["train"]["packed_gdn_cuda_conv"]
         if not self.train.gdn_flashqla:
@@ -1023,11 +1028,38 @@ class RunSettings:
         if (type(core) is not tuple or any(type(i) is not int or i not in range(0, 64, 2) or i % 8 == 6 for i in core)
                 or tuple(sorted(set(core))) != core):
             raise ValueError("gdn_core_recompute_positions must be unique increasing native GDN decoder positions")
+        mixed_diagnostic = train.diagnostic_mixed_gdn_core_ffn
+        if type(mixed_diagnostic) is not bool:
+            raise ValueError("diagnostic_mixed_gdn_core_ffn must be a boolean")
+        if mixed_diagnostic and not (
+            model.is_qwen35 and not model.text_only and model.trainable == "all"
+            and parallel.torch_fsdp2 and not parallel.megatron_fsdp
+            and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+            and data.mode == "fixed" and data.fixed_sources == (27, 30, 52)
+            and data.fetch_cache and data.balance_fixed_packs and data.compact_pack_padding
+            and data.precompute_mrope and data.host_vision_grid and data.host_vision_frame_offsets
+            and sft.packing and sft.fixed_length_padding and sft.pack_token_budget == 24576
+            and train.global_batch_size == 24 and train.micro_batch_size == 1
+            and type(train.train_iters) is int and 1 <= train.train_iters <= 3
+            and train.precision == "bf16" and train.fp8 is None and not train.fp8_param
+            and not train.optimizer_cpu_offload and train.torch_fsdp2_adam_master_remainders
+            and not train.torch_fsdp2_bf16_adam_moments
+            and train.compile and train.compile_static and train.activation_recompute
+            and train.decoder_retain_mlp_layers == 12 and not train.decoder_retain_mlp_positions
+            and train.recompute_retained_swiglu and train.recompute_retained_ffn_norm
+            and train.gdn_flashqla and train.gdn_kernel_backend == "transformer_engine"
+            and train.packed_gdn_metadata and train.packed_gdn_cuda_conv and core
+            and train.masked_head_chunk_rows == 4096 and not train.supervised_output
+            and train.torch_fsdp2_vision_stack and train.torch_fsdp2_accumulate_vision_layers
+            and not train.decoder_retain_mixer_positions and not train.attention_core_recompute_positions
+        ):
+            raise ValueError("diagnostic_mixed_gdn_core_ffn is limited to a three-step 24K GA3 "
+                             "fixed Action58 BF16 full-model GPU diagnostic")
         te_core = train.gdn_kernel_backend == "transformer_engine" and sft.packing and not train.fused_gdn_input
         if core and (not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None
                 or not parallel.torch_fsdp2 or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
                 or not (train.fla_grouped_value_heads or te_core) or not train.activation_recompute
-                or train.decoder_retain_mlp_layers != 32 or train.decoder_recompute_gdn_only
+                or (train.decoder_retain_mlp_layers != 32 and not mixed_diagnostic) or train.decoder_recompute_gdn_only
                 or train.reuse_terminal_mixer_output or set(core).intersection(train.decoder_retain_mixer_positions)
                 or set(core).intersection(train.gdn_input_replay_positions)):
             raise ValueError("gdn_core_recompute_positions requires Qwen3.5 BF16 FSDP2 TP1 mixers "

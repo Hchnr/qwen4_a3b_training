@@ -64,6 +64,21 @@ def _run_snapshot(settings, world_size: int) -> dict:
     }
 
 
+def _require_mixed_diagnostic_launch(settings, *, validate_config, no_checkpoint, init, world_size, rank):
+    """Fail closed before model construction for the explicitly scoped mixed-replay probe."""
+    if not settings.train.diagnostic_mixed_gdn_core_ffn or validate_config:
+        return
+    if world_size != 8 or not no_checkpoint or init is None:
+        raise ValueError("mixed GDN/FFN diagnostic requires fresh initialization, DP8 and --no-checkpoint")
+    value = os.environ.get("QWEN35_PARITY_DIR", "")
+    if not value or not Path(value).is_absolute():
+        raise ValueError("mixed GDN/FFN diagnostic requires an absolute QWEN35_PARITY_DIR")
+    # Every rank uses the same directory. Only rank 0 checks prior existence:
+    # other ranks may arrive after rank 0's diagnostic collector has created it.
+    if rank == 0 and os.path.lexists(value):
+        raise FileExistsError(f"mixed GDN/FFN diagnostic output already exists: {value}")
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -106,8 +121,12 @@ def main() -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
-    world_size = minimum_world_size if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
+    world_size = (8 if settings.train.diagnostic_mixed_gdn_core_ffn else minimum_world_size) if args.validate_config \
+        else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    _require_mixed_diagnostic_launch(settings, validate_config=args.validate_config,
+                                     no_checkpoint=args.no_checkpoint, init=args.init,
+                                     world_size=world_size, rank=rank)
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
     if not args.validate_config:

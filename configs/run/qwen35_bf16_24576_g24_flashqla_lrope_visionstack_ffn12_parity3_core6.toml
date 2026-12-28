@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_24576_g24_flashqla_lrope_visionstack_ffn12_parity3_baseline.toml"]
+
+[train]
+diagnostic_mixed_gdn_core_ffn = true
+gdn_core_recompute_positions = [0, 2, 4, 48, 56, 60]
