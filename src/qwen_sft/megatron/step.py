@@ -7,7 +7,7 @@ import torch
 
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
-    packed_gdn_metadata=False, host_vision_grid=False,
+    packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
@@ -15,6 +15,9 @@ def action_vl_forward_step(
     if batch_check is not None:
         batch_check()
     device = next(model.parameters()).device
+    prepared = fixed_batch_transfer.prepare(batch, device) if fixed_batch_transfer is not None else None
+    if prepared is not None:
+        batch = prepared
     input_ids = batch.input_ids.to(device)
     labels = batch.labels.to(device)
     loss_mask = batch.loss_mask.to(device)
@@ -37,7 +40,7 @@ def action_vl_forward_step(
         )
     image_grid = None
     if batch.image_grid_thw.numel():
-        if host_vision_grid:
+        if host_vision_grid and prepared is None:
             from .vision_grid import copy_vision_grid
 
             image_grid = copy_vision_grid(batch.image_grid_thw, device)

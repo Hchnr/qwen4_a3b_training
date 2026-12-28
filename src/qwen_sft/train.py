@@ -195,7 +195,13 @@ def main() -> None:
 
             host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp)
         telemetry = TrainingTelemetry(out, snapshot, model=settings.model, rank=rank)
+        transfer = None
         try:
+            host_vision_grid = settings.data.host_vision_grid or settings.train.vision_balance
+            if settings.data.fixed_device_inputs:
+                from qwen_sft.megatron.input_transfer import FixedBatchTransfer
+
+                transfer = FixedBatchTransfer(host_vision_grid=host_vision_grid)
             loss_reports = []
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
@@ -206,7 +212,7 @@ def main() -> None:
                 action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
                 supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                 packed_gdn_metadata=settings.train.packed_gdn_metadata,
-                host_vision_grid=settings.data.host_vision_grid or settings.train.vision_balance,
+                host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
             )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
@@ -267,6 +273,8 @@ def main() -> None:
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
+            if transfer is not None:
+                print(f"[rank{rank}] Fixed input transfer hits={transfer.hits} uploads={transfer.uploads} bypasses={transfer.bypasses}", flush=True)
             telemetry.close()
             runtime.close()
 
