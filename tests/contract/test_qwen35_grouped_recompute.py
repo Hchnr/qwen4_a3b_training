@@ -65,8 +65,13 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, reta
     for layer in layers:
         layer.calls = 0
 
+    selected_for_swiglu = []
+    if retain or positions:
+        from qwen_sft.megatron import swiglu_recompute
+
+        monkeypatch.setattr(swiglu_recompute, "configure_retained_swiglu", selected_for_swiglu.extend)
     configure_qwen35_replay_segments([model], retain_mlps=retain, retain_positions=positions,
-                                    prefix=None if retain or positions else 56)
+                                    recompute_swiglu=bool(retain or positions), prefix=None if retain or positions else 56)
     with qwen35_grouped_replay():
         y = hybrid_block.checkpointed_forward(
             decoder, hidden_states=x, attention_mask=None, context=None, context_mask=None,
@@ -79,6 +84,7 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, reta
         torch.testing.assert_close(grad, ref, atol=0, rtol=0)
     if retain or positions:
         selected = set(positions or range(65 - 2 * retain, 64, 2))
+        assert selected_for_swiglu == [layers[i] for i in sorted(selected)]
         expected = [1 if i in selected else 2 for i in range(64)]
         assert [layer.calls for layer in layers] == expected
         assert len(checkpoint_calls) == 64 - len(selected)

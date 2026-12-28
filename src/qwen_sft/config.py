@@ -156,6 +156,7 @@ class TrainingSettings:
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
     decoder_retain_mlp_layers: int = 0
+    recompute_retained_swiglu: bool = False
     decoder_retain_mlp_positions: tuple[int, ...] = ()
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
@@ -291,6 +292,8 @@ class RunSettings:
             del settings["train"]["fp8_param"]
         if not self.train.decoder_retain_mlp_layers:
             del settings["train"]["decoder_retain_mlp_layers"]
+        if not self.train.recompute_retained_swiglu:
+            del settings["train"]["recompute_retained_swiglu"]
         if not self.train.decoder_retain_mlp_positions:
             del settings["train"]["decoder_retain_mlp_positions"]
         if not self.train.decoder_recompute_gdn_only:
@@ -686,6 +689,10 @@ class RunSettings:
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         retain_mlps = train.decoder_retain_mlp_layers
         positions = train.decoder_retain_mlp_positions
+        if type(train.recompute_retained_swiglu) is not bool or (
+            train.recompute_retained_swiglu and not (retain_mlps or positions)
+        ):
+            raise ValueError("recompute_retained_swiglu requires retained Qwen3.5 BF16 decoder FFNs")
         if (not isinstance(positions, tuple)
                 or any(type(i) is not int or i not in range(1, 64, 2) for i in positions)
                 or tuple(sorted(set(positions))) != positions or (positions and retain_mlps)):

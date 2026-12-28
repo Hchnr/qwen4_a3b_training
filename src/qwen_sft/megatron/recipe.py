@@ -69,6 +69,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
                 model.pre_wrap_hooks.append(partial(
                     configure_qwen35_replay_segments, retain_mlps=settings.train.decoder_retain_mlp_layers,
                     retain_positions=settings.train.decoder_retain_mlp_positions,
+                    recompute_swiglu=settings.train.recompute_retained_swiglu,
                 ))
             elif settings.train.decoder_recompute_gdn_only:
                 transformer.recompute_granularity = "selective"

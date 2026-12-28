@@ -152,6 +152,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
     del legacy_params["train"]["decoder_retain_mlp_layers"], legacy_params["train"]["decoder_retain_mlp_positions"]
+    del legacy_params["train"]["recompute_retained_swiglu"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -806,3 +807,14 @@ def test_deferring_output_prefetch_only_changes_one_fsdp_schedule(ffns):
     assert trial.fingerprint != base.fingerprint
     with pytest.raises(ValueError, match="defer_output_backward_prefetch"):
         replace(trial, train=replace(trial.train, defer_output_backward_prefetch="true")).validate()
+
+
+def test_16k_retained_swiglu_recipes():
+    keep24 = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24.toml")
+    gate24 = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep24_swiglu.toml")
+    gate32 = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    assert gate24 == replace(keep24, train=replace(keep24.train, recompute_retained_swiglu=True))
+    assert gate32 == replace(gate24, train=replace(gate24.train, decoder_retain_mlp_layers=32))
+    assert len({keep24.fingerprint, gate24.fingerprint, gate32.fingerprint}) == 3
+    with pytest.raises(ValueError, match="recompute_retained_swiglu"):
+        replace(gate24, train=replace(gate24.train, decoder_retain_mlp_layers=0)).validate()
