@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_gva_static_vision_units.toml"]
+
+[train]
+cache_mlp_fc2_replay = true
