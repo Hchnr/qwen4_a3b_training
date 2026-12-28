@@ -77,6 +77,8 @@ def _require_mixed_diagnostic_launch(settings, *, validate_config, no_checkpoint
     # other ranks may arrive after rank 0's diagnostic collector has created it.
     if rank == 0 and os.path.lexists(value):
         raise FileExistsError(f"mixed GDN/FFN diagnostic output already exists: {value}")
+    if rank == 0:
+        print("DIAGNOSTIC ONLY: mixed GDN/FFN replay is not a performance or production run", flush=True)
 
 
 def parse_args():
