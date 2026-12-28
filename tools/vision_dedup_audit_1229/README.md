@@ -39,3 +39,22 @@ CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 ## GPU 门槛草案（尚未执行）
 
 在独占节点的两卡上，用真实 checkpoint 视觉模型和真实独立重读的图片，FSDP2、BF16、GA4、三次 GPU AdamW 更新，分别运行原生 A/B 重复及候选 C。初始化模型、参数、输入、模型配置、RNG 和 optimizer 状态必须逐项核验；四个微批包含实际不同 grid/重复模式。对所有原始占位比较视觉输出及分帧位置、输入梯度、每个视觉参数梯度及 FP32 主权重/Adam 矩，并检查 RNG、frame 隔离、缓存生命周期、FSDP hook 次序、无跨微批复用。先独立分析 A/B 自身的误差分布，再预先确定候选比较和长程策略；不能因原生浮点波动大而事后放宽门限。随后完整多模态门槛需比较原样本 tokens、mRoPE、每 token CE、全参数梯度与多步更新。只有通过后才用 24 步原生配对训练，按候选实际视觉计算量重算有效 MFU、审计显存及所有 rank 重试。
+
+## 对验证原型 4271c88 的独立复审
+
+`hcr/q35-vision-dedup-1229` 提交 `4271c88` 已修复早前两个可复现问题：重复索引由可变 tensor 改为不可变 tuple、运行前由原始完整字节与 THW 重新生成并核验；来源和 binding 额外核验 dtype、shape、stride、storage 与字节。独立 CPU 复测中，篡改映射、通过 `.data` 将来源 FP32 重解释为 int32、将绑定 BF16 重解释为 FP16 均被拒绝，普通输出正确。控制容器的共享 venv 不含 pytest，独立复审脚本通过 Python 断言运行，不能声称在此容器重复跑完作者的 12 项 pytest。
+
+但该原型有**已确认的 BF16 梯度语义限制**。复审脚本构造 16×1 FP32 像素、THW `[[1,2,2],[1,2,2],[1,4,2]]`；前两张图内容及 THW 相同，第三张网格不同。伪视觉层将每 4 个 patch 做平均后乘 BF16 `1×1` 权重，输出 4×1 BF16；上游梯度为 `[256,1,-256,0]`。在此环境，原生与去重 forward 逐位一致，原生参数梯度为 **1.0**，去重后为 **0.0**：重复输出的 `index_select` backward 先把 256+1 以 BF16 聚合，舍入为 256，再与另一图 -256 抵消。**这是合成反例，证明不能保证 BF16 梯度普遍严格等价，不证明真实 Action58 训练必然不稳定或失败。** 真实 BF16 视觉模型必须对照双基线的逐参数绝对/相对误差和多步更新，不能根据 forward 一致或本目录 CPU FP32 Jacobian PASS 推断等价。将聚合改为 FP32 后在视觉网络入口再 cast 回 BF16 也不能自动消除最后一步舍入。
+
+```bash
+candidate=/share-mixed/project/eai_pwm/home/hcr/tmp/q35-vision-dedup-1229
+work=/share-mixed/project/eai_pwm/home/hcr/tmp/q35-vision-dedup-worktree-1229
+b=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe
+git -C "$candidate" rev-parse HEAD   # 必须为 4271c88；更新版本另行审核
+CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 PYTHONPATH="$candidate/src" \
+  "$b/runtime-recovery-1741/venv/bin/python" "$work/tools/vision_dedup_audit_1229/review_4271c88.py"
+```
+
+更保守的潜在设计是只在 forward 去重，自定义 backward 保留**所有原位置未聚合的上游梯度**，还原原完整顺序和 full-shape 的逐层输入，执行原生 full-shape 重算与反向。这样避免提前对重复 embedding 梯度做 BF16 求和，但保留视觉反向的重复计算，需要正确管理每层 checkpoint 输入、RNG、FSDP hooks 和显存，可能出现额外前向或 OOM。唯一形状的 forward 本身也可能改变 kernel 和 BF16 舍入，所以此设计仍不能保证与 native 逐位相同。它只是一项未实现、未测性能的备选，不可宣称已证明等价或达到目标。
+
+此外，原型的接口不接收 `input_ids`、视觉占位 mask 或语言 position IDs；检查原 grid 不变不等于已验证 `reorganize_inputs`、语言 mRoPE 和逐占位对应关系。接入完整模型前须明确限制或覆盖 mixed image/video、CP 重排及空图 dummy 等路径。真实模型虽然配置零 dropout，TE fused attention 的 C++ 入口仍调用 Philox 状态提取，且原 Nsight 每 rank 每步可见 280 次 seed/offset kernel；这不证明候选 RNG 必然变化，但必须实测原生与候选的 CPU/CUDA/Megatron RNG 及 checkpoint 重放。已采样 640 个 pack 的唯一输入总 patch 均为 2,920、grid 行数均为 3，但有 **3 种 grid 顺序**（506/107/27 次）；静态 shape 不代表 THW 数值、帧边界或缓存键相同，真实门槛必须覆盖这些顺序与编译图行为。
