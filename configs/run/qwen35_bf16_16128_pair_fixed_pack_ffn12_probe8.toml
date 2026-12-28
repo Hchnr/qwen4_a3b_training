@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_pair_fixed_pack_ffn4_probe8.toml"]
+
+[train]
+decoder_retain_mlp_layers = 12
