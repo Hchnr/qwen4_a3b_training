@@ -189,6 +189,7 @@ class TrainingSettings:
     torch_fsdp2_bf16_adam_moments: bool = False
     torch_fsdp2_adam_master_remainders: bool = False
     prewarm_fsdp2_scalar_collectives: bool = False
+    torch_fsdp2_copy_engine_all_gather: bool = False
     torch_fsdp2_forward_prefetch: bool = False
     defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
@@ -201,6 +202,8 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        if not self.torch_fsdp2_copy_engine_all_gather:
+            omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.vision_layer_cudagraphs:
             omit |= {"vision_layer_cudagraphs"}
         if not self.decoder_retain_mixer_positions:
@@ -224,6 +227,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if not self.train.torch_fsdp2_copy_engine_all_gather:
+            del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
         if self.train.dynamo_recompile_limit is None:
             del settings["train"]["dynamo_recompile_limit"]
         if not self.train.vision_layer_cudagraphs:
@@ -761,6 +766,13 @@ class RunSettings:
         if parallel.torch_fsdp2 and train.optimizer_cpu_offload:
             raise ValueError("Torch FSDP2 uses its native optimizer shards")
         reshard_size = train.torch_fsdp2_forward_reshard_size
+        copy_engine = train.torch_fsdp2_copy_engine_all_gather
+        if type(copy_engine) is not bool or (copy_engine and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
+            or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
+            or reshard_size is not None
+        )):
+            raise ValueError("Copy-engine all-gather requires dense Qwen3.5 BF16 Torch FSDP2 with DP-only sharding")
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:

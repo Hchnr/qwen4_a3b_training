@@ -100,7 +100,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
-            or settings.train.skip_masked_head_backward_unshard
+            or settings.train.skip_masked_head_backward_unshard or settings.train.torch_fsdp2_copy_engine_all_gather
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
@@ -110,6 +110,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 vision_stack=settings.train.torch_fsdp2_vision_stack,
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
                 skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
+                copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
             ))
         if settings.model.ple_embedding_sharding == "world":
             from .ep_ngram import world_engram_rows
@@ -294,6 +295,7 @@ def _preserve_native_logits_backward(head, _args, kwargs):
 def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
+    copy_engine_all_gather=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -307,6 +309,10 @@ def _torch_fsdp2_dense_schedule(
             _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs)
         else:
             init(wrapper, config, ddp_config, module, *args, **kwargs)
+        if copy_engine_all_gather:
+            from .copy_engine import install_copy_engine_all_gather
+
+            install_copy_engine_all_gather(module, wrapper.process_group)
         model = unwrap_model(module)
         layers = list(model.language_model.decoder.layers)
         if skip_masked_head_backward_unshard:

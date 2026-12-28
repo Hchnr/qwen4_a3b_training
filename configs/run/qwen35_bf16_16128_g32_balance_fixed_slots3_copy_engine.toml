@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_balance_fixed_slots3.toml"]
+
+[train]
+torch_fsdp2_copy_engine_all_gather = true
