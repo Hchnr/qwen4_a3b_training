@@ -320,6 +320,18 @@ def test_qwen35_host_mrope_only_changes_position_transport():
     assert host.fingerprint == base.fingerprint and not host.data.fetch_cache
 
 
+def test_qwen35_static_vision_balance_keeps_collectives_outside_compile():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_vision_units.toml")
+    balance = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_units_balance.toml")
+    retain = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_units_balance_vr0.toml")
+    assert balance == replace(base, train=replace(base.train, vision_balance=True))
+    assert retain == replace(balance, train=replace(balance.train, vision_recompute_layers=0))
+    for name in ("qwen35_bf16_gva_static_vision.toml", "qwen35_bf16_gva_static_vlm.toml"):
+        cfg = load_run_settings(RUN_CONFIGS / name)
+        with pytest.raises(ValueError, match="vision_balance"):
+            replace(cfg, train=replace(cfg.train, vision_balance=True)).validate()
+
+
 def test_qwen35_host_vision_grid_changes_only_geometry_transport():
     base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_cacheoff.toml")
     host = load_run_settings(RUN_CONFIGS / "qwen35_bf16_b32k_g16_host_vision_grid.toml")

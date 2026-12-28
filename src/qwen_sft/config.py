@@ -377,10 +377,11 @@ class RunSettings:
         if type(data.precompute_mrope) is not bool:
             raise ValueError("precompute_mrope must be a boolean")
         if type(train.vision_balance) is not bool or train.vision_balance and (
-            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.compile_vision
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.compile_vlm
+            or (train.compile_vision and not train.compile_vision_units)
             or model.text_only or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
-            raise ValueError("vision_balance requires Qwen3.5 BF16 FSDP2 with eager vision and TP=PP=CP=1")
+            raise ValueError("vision_balance requires Qwen3.5 BF16 FSDP2 with an eager vision entry and TP=PP=CP=1")
         if type(data.host_vision_grid) is not bool:
             raise ValueError("host_vision_grid must be a boolean")
         if data.host_vision_grid and (
