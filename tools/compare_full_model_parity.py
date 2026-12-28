@@ -298,6 +298,9 @@ def compare_run_configs(run_a, run_b, *, comparison):
     for field in ("backend", "code_sha256", "megatron_revision", "packages", "world_size"):
         if field not in snapshots[0] or snapshots[0][field] != snapshots[1].get(field):
             raise ValueError(f"Run provenance mismatch: {field}")
+    for field in ("diagnostic_torch_deterministic", "diagnostic_cublas_workspace_config"):
+        if snapshots[0].get(field) != snapshots[1].get(field):
+            raise ValueError(f"Diagnostic environment mismatch: {field}")
     if snapshots[0]["world_size"] != 8:
         raise ValueError("Parity requires DP8")
     a, b = (copy.deepcopy(snapshot["settings"]) for snapshot in snapshots)

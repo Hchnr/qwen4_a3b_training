@@ -60,6 +60,8 @@ def _run_snapshot(settings, world_size: int) -> dict:
         "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
         "megatron_revision": MEGATRON_REVISION, "packages": packages,
         "fla_tilelang": os.environ.get("FLA_TILELANG"),
+        "diagnostic_torch_deterministic": os.environ.get("QWEN35_DETERMINISTIC_DIAG") == "1",
+        "diagnostic_cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         "code_sha256": hashlib.sha256(json.dumps(sources).encode()).hexdigest(),
     }
 
@@ -125,6 +127,11 @@ def main() -> None:
             raise FileExistsError(f"full-model parity output already exists: {parity_directory}")
         if rank == 0:
             print("DIAGNOSTIC ONLY: full-shard capture invalidates training performance measurements", flush=True)
+    from qwen_sft.megatron.deterministic_diagnostic import configure_deterministic_diagnostic
+
+    deterministic_diag = configure_deterministic_diagnostic(settings)
+    if deterministic_diag and rank == 0:
+        print("DIAGNOSTIC ONLY: strict PyTorch deterministic algorithms enabled; custom kernels may ignore it", flush=True)
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
     if not args.validate_config:
@@ -259,6 +266,7 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 context_parallel_size=parallel.cp,
                 pair_fixed_packs=settings.train.pair_fixed_packs,
+                deterministic_diag=deterministic_diag,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry,
                 prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,

@@ -137,13 +137,14 @@ class ActionTrainCallback(Callback):
                  router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
                  prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1,
                  pair_fixed_packs: bool = False, parity_directory: str | None = None, parity_steps: int = 0,
-                 pack_capture=None):
+                 pack_capture=None, deterministic_diag=False):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
         self.text_only = text_only
         self.pair_fixed_packs = pair_fixed_packs
         self.pack_capture = pack_capture
+        self.deterministic_diag = deterministic_diag
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
@@ -348,6 +349,10 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        if self.deterministic_diag:
+            from .deterministic_diagnostic import verify_deterministic_diagnostic
+
+            verify_deterministic_diagnostic()
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
         if self.telemetry is not None and self.telemetry.enabled:
             self.telemetry.begin_step()
@@ -363,6 +368,10 @@ class ActionTrainCallback(Callback):
             self._router_counts = {layer: [] for layer in self._router_topk} if self._observe_routers else {}
 
     def on_train_step_end(self, context):
+        if self.deterministic_diag:
+            from .deterministic_diagnostic import verify_deterministic_diagnostic
+
+            verify_deterministic_diagnostic()
         loader = self.runtime.loader
         if context.skipped_iter or not context.loss_dict or "lm loss" not in context.loss_dict:
             loader.abort()
