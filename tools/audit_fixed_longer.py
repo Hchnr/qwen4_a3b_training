@@ -53,13 +53,21 @@ def validated_longer_ga(budget, actual_ga):
     return actual_ga
 
 
+def validate_window(steps, warmup):
+    # The eight-step probe has just four timed steps under the current runner;
+    # never compare that screening window to a 24-step result as a long run.
+    if (steps, warmup) not in ((8, 1), (8, 4), (24, 4)):
+        raise ValueError(f"Unexpected timing window: {steps=}, {warmup=}")
+
+
 def audit(label):
     p = NODES/label
     assert (p/'exit').read_text().strip() == '0'
     compiled_perf = json.loads((p/'performance.json').read_bytes())
     cached = compiled_perf['runs'][label]
     warm, n = cached['warmup_steps'], cached['steps']
-    assert compiled_perf['status'] == cached['status'] == 'PASS' and (n,warm) in [(8,1),(24,4)]
+    assert compiled_perf['status'] == cached['status'] == 'PASS'
+    validate_window(n, warm)
     native, config, rows = perf._run_result(p/'run',p/'train.log',warm,None,None)
     cfg = config['settings']
     budget = cfg['sft']['pack_token_budget']

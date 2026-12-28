@@ -19,3 +19,14 @@ def test_expected_real_ga_only(budget, ga):
 def test_reject_wrong_or_unknown_geometry(budget, ga):
     with pytest.raises(ValueError, match="Unexpected long-pack"):
         audit.validated_longer_ga(budget, ga)
+
+
+@pytest.mark.parametrize("steps,warmup", [(8, 1), (8, 4), (24, 4)])
+def test_supported_timing_windows(steps, warmup):
+    audit.validate_window(steps, warmup)
+
+
+@pytest.mark.parametrize("steps,warmup", [(8, 2), (24, 1), (4, 1)])
+def test_reject_unexpected_timing_window(steps, warmup):
+    with pytest.raises(ValueError, match="Unexpected timing window"):
+        audit.validate_window(steps, warmup)
