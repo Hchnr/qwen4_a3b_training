@@ -322,6 +322,18 @@ def test_qwen35_architecture_gating_rejects_wrong_shapes():
     _configure_architecture(model, settings)
     assert model.hybrid_layer_pattern == "G-G-G-*-" and model.transformer.mtp_num_layers is None
     assert model.transformer.recompute_granularity == "full"
+    assert (model.transformer.recompute_method, model.transformer.recompute_num_layers) == ("uniform", 1)
+    partial = load_run_settings(RUN_CONFIGS / "qwen35_8gpu_fsdp2_c_b32k_gb16_fuse_rc60.toml")
+    _configure_architecture(model, partial)
+    assert (model.transformer.recompute_method, model.transformer.recompute_num_layers) == ("block", 60)
+    assert (model.vision_recompute_method, model.vision_recompute_num_layers) == ("uniform", 1)
+    no_decoder_replay = replace(partial, train=replace(partial.train, decoder_recompute_layers=0))
+    no_decoder_replay.validate()
+    _configure_architecture(model, no_decoder_replay)
+    assert model.transformer.recompute_granularity is None and model.vision_recompute_granularity == "full"
+    for invalid in (65, True):
+        with pytest.raises(ValueError, match="decoder_recompute_layers"):
+            replace(partial, train=replace(partial.train, decoder_recompute_layers=invalid)).validate()
     wrong = SimpleNamespace(
         **{**vars(model), "transformer": SimpleNamespace(
             **{**vars(model.transformer), "hidden_size": 5120}

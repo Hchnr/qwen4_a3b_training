@@ -547,10 +547,16 @@ class RunSettings:
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         layers = train.decoder_recompute_layers
-        if layers is not None and (
-            type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_dense
-        ):
-            raise ValueError("decoder_recompute_layers requires Qwen4 activation recomputation and 0 to 40 layers")
+        if layers is not None:
+            max_layers = 64 if model.is_qwen35 else 40
+            if (
+                model.is_qwen38 or not train.activation_recompute
+                or type(layers) is not int or not 0 <= layers <= max_layers
+            ):
+                raise ValueError(
+                    "decoder_recompute_layers requires Qwen3.5 or Qwen4 activation recomputation "
+                    f"and 0 to {max_layers} decoder positions"
+                )
         group_size = train.decoder_recompute_group_size
         if group_size is not None and (
             type(group_size) is not int or not 1 <= group_size <= 40 or not train.activation_recompute
