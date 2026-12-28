@@ -143,6 +143,7 @@ class TrainingSettings:
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
     fused_gdn_input: bool = False
+    fla_grouped_value_heads: bool = False
     gdn_kernel_backend: str | None = None
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
@@ -241,6 +242,8 @@ class RunSettings:
             del settings["train"]["overlap_expert_wgrad"]
         if not self.train.packed_gdn_metadata:
             del settings["train"]["packed_gdn_metadata"]
+        if not self.train.fla_grouped_value_heads:
+            del settings["train"]["fla_grouped_value_heads"]
         if not self.train.fused_gdn_input:
             del settings["train"]["fused_gdn_input"]
         if self.train.gdn_kernel_backend is None:
@@ -510,8 +513,15 @@ class RunSettings:
             raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:
             raise ValueError("fused_gdn_input must be a boolean")
-        if train.fused_gdn_input and model.is_dense:
-            raise ValueError("fused_gdn_input requires Qwen4")
+        if type(train.fla_grouped_value_heads) is not bool:
+            raise ValueError("fla_grouped_value_heads must be a boolean")
+        if train.fla_grouped_value_heads or (train.fused_gdn_input and model.is_dense):
+            if (not model.is_qwen35 or train.fp8 is not None or train.precision != "bf16"
+                    or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
+                    or train.gdn_kernel_backend not in (None, "fla")):
+                raise ValueError("Dense GDN input optimization requires BF16 Qwen3.5 TP1/PP1/CP1 with FLA")
+        if train.fla_grouped_value_heads and train.fused_gdn_input:
+            raise ValueError("Choose grouped FLA heads or fused GDN input preparation")
         if train.gdn_kernel_backend is not None and (
             train.gdn_kernel_backend not in {"fla", "transformer_engine", "torch"} or not model.is_dense
         ):
