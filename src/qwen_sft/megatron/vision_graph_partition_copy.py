@@ -23,13 +23,21 @@ class _Storage:
         )
 
 
-def _storage(tensor):
+def _storage(tensor, *, allow_parameter=False):
     import torch
 
-    # A subclass may expose a synthetic or non-owning storage and needs its own
-    # copy semantics; silently treating it as a regular Tensor is unsafe.
-    if type(tensor) is not torch.Tensor or tensor.layout != torch.strided:
-        raise RuntimeError("vision graph partition copy requires ordinary strided tensors")
+    # A subclass may expose synthetic or non-owning storage and needs its own
+    # semantics. The exact Parameter class is the only allowed input subclass:
+    # it inherits Tensor storage and has disabled __torch_function__ dispatch.
+    # Parameter subclasses, DTensor and other custom tensors are still rejected.
+    tensor_type = type(tensor)
+    if tensor_type is not torch.Tensor and not (allow_parameter and tensor_type is torch.nn.Parameter):
+        raise RuntimeError(
+            "vision graph partition copy unsupported tensor type "
+            f"{tensor_type.__module__}.{tensor_type.__qualname__}"
+        )
+    if tensor.layout != torch.strided:
+        raise RuntimeError(f"vision graph partition copy unsupported tensor layout {tensor.layout}")
     if tensor.device.type not in ("cpu", "cuda"):
         raise RuntimeError("vision graph partition copy requires real CPU/CUDA storage")
     storage = tensor.untyped_storage()
@@ -42,9 +50,15 @@ def snapshot_partition_inputs(inputs, constants=()):
     import torch
 
     storages = []
-    for value in (*inputs, *constants):
+    for index, value in enumerate((*inputs, *constants)):
         if isinstance(value, torch.Tensor):
-            storages.append(_storage(value))
+            try:
+                storages.append(_storage(value, allow_parameter=True))
+            except RuntimeError as error:
+                # Metadata only. Do not print any tensor contents or pointers.
+                kind = "input" if index < len(inputs) else "constant"
+                location = index if kind == "input" else index - len(inputs)
+                raise RuntimeError(f"vision graph partition {kind}[{location}]: {error}") from error
         elif value is not None and not isinstance(value, (int, torch.SymInt)):
             # The pinned ABI contains tensors, integer/symbolic sizes and None.
             # In particular, do not skip a nested container hiding a tensor.

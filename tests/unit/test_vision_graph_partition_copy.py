@@ -74,6 +74,47 @@ def test_boxed_inputs_can_be_cleared_without_losing_alias_guard():
         snapshot_partition_inputs([[x]])
 
 
+def test_exact_parameter_input_and_constant_storage_aliases_and_gradients():
+    parameter = torch.nn.Parameter(torch.tensor([0.25, 0.75, 1.25]))
+    x = torch.tensor([2.0, 3.0, 4.0], requires_grad=True)
+    snapshots = snapshot_partition_inputs([x, parameter], [parameter])
+    with pytest.raises(RuntimeError, match="aliased"):
+        isolate_partition_outputs([parameter.detach()], snapshots)
+    with pytest.raises(RuntimeError, match="unsupported vision graph partition output"):
+        isolate_partition_outputs([parameter], snapshots)
+    isolated, = isolate_partition_outputs([x * parameter], snapshots)
+    isolated.sum().backward()
+    torch.testing.assert_close(parameter.grad, x.detach(), atol=0, rtol=0)
+    torch.testing.assert_close(x.grad, parameter.detach(), atol=0, rtol=0)
+
+
+def test_unknown_tensor_and_parameter_subclasses_rejected_with_type_only():
+    class CustomTensor(torch.Tensor):
+        pass
+
+    class CustomParameter(torch.nn.Parameter):
+        pass
+
+    for instance, expected in (
+        (torch.ones(3).as_subclass(CustomTensor), "CustomTensor"),
+        (CustomParameter(torch.ones(3)), "CustomParameter"),
+    ):
+        with pytest.raises(RuntimeError) as caught:
+            snapshot_partition_inputs([torch.zeros(2), instance])
+        message = str(caught.value)
+        assert "input[1]" in message and expected in message
+        assert "tensor(" not in message and "0x" not in message
+
+
+def test_unsupported_layout_diagnostic_does_not_render_tensor_values():
+    sparse = torch.sparse_coo_tensor(torch.tensor([[0]]), torch.tensor([37.0]), (2,))
+    with pytest.raises(RuntimeError) as caught:
+        snapshot_partition_inputs([], [sparse])
+    message = str(caught.value)
+    assert "constant[0]" in message and "torch.sparse_coo" in message
+    assert "37" not in message and "0x" not in message
+
+
 def test_reused_partition_buffer_isolated_across_four_saved_microbatches():
     class ReusingAOTPartition(torch.autograd.Function):
         @staticmethod
