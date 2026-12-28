@@ -89,12 +89,12 @@ Qwen3.8-27B 与 Qwen3.5-9B 共用 `Qwen35VLModelBuilder`，因此可以直接复
 
 | 配方 | 包长 / GBS | 说明 |
 |---|---|---|
-| [qwen38_bf16_16128_g32_fast](../configs/run/qwen38_bf16_16128_g32_fast.toml) | 16,128 / 32 | 峰值 MFU 候选：固定包长，全部 64 个 FFN 位置保留、48 个 GDN 位置核心重算，static/vision/units 编译，TE GDN 后端，packed GDN metadata + CUDA conv，norm 融合，masked head 分段与 AdamW BF16 余数 |
+| [qwen38_bf16_16128_g32_fast](../configs/run/qwen38_bf16_16128_g32_fast.toml) | 16,128 / 32 | 峰值 MFU 候选：固定包长，全部 64 个 FFN 位置保留、48 个 GDN 位置核心重算，static/vision/units 编译，TE GDN 后端，packed GDN metadata + CUDA conv，FlashQLA BF16 递推，DP 词表头，norm 融合，masked head 分段与 AdamW BF16 余数 |
 | [qwen38_bf16_16128_g32_keep16](../configs/run/qwen38_bf16_16128_g32_keep16.toml) | 16,128 / 32 | 显存均衡：保留 16 个 FFN 并关闭 GDN 核心重算，首次在 80 GB 卡上试跑可优先选它 |
 | [qwen38_bf16_16128_g32_keep8](../configs/run/qwen38_bf16_16128_g32_keep8.toml) | 16,128 / 32 | 显存偏紧时的回退：只保留 8 个 FFN，并关闭 GDN 核心重算 |
 | [qwen38_bf16_16128_g16_fast](../configs/run/qwen38_bf16_16128_g16_fast.toml) | 16,384 / 16 | 较小 batch 的快速配方，关闭固定包平衡 |
 
-这些配方启用了 `data.host_vision_grid`、`data.host_vision_frame_offsets`、`data.fixed_device_inputs`、`data.precompute_mrope`、`data.pack_segment_alignment = 4`、`data.balance_fixed_packs`、`train.compile_static`、`train.compile_vision`、`train.compile_vision_units`、`train.gdn_norm_fusion`、`train.fused_residual_rmsnorm`、`train.fla_grouped_value_heads = false`、`train.gdn_kernel_backend = "transformer_engine"`、`train.packed_gdn_metadata`、`train.packed_gdn_cuda_conv`、`train.masked_head_chunk_rows = 4096`、`train.skip_masked_head_backward_unshard`、`train.torch_fsdp2_adam_master_remainders`、`train.decoder_retain_mlp_layers = 64`、`train.recompute_retained_ffn_norm`、`train.recompute_retained_swiglu`、`train.gdn_core_recompute_positions`、`train.torch_fsdp2_accumulate_vision_layers` 和 `train.vision_balance = false`。GDN 的 24/48 头、non-square 注意力和 GDN 输出投影、partial mRoPE 与 64/128 decoder positions 均已按 Qwen3.8 配置动态校验。
+这些配方启用了 `data.host_vision_grid`、`data.host_vision_frame_offsets`、`data.fixed_device_inputs`、`data.precompute_mrope`、`data.pack_segment_alignment = 4`、`data.balance_fixed_packs`、`train.compile_static`、`train.compile_vision`、`train.compile_vision_units`、`train.gdn_norm_fusion`、`train.fused_residual_rmsnorm`、`train.fla_grouped_value_heads = false`、`train.gdn_kernel_backend = "transformer_engine"`、`train.packed_gdn_metadata`、`train.packed_gdn_cuda_conv`、`train.gdn_flashqla`、`train.dp_vocabulary_head`、`train.masked_head_chunk_rows = 4096`、`train.skip_masked_head_backward_unshard`、`train.torch_fsdp2_adam_master_remainders`、`train.decoder_retain_mlp_layers = 64`、`train.recompute_retained_ffn_norm`、`train.recompute_retained_swiglu`、`train.gdn_core_recompute_positions`、`train.torch_fsdp2_accumulate_vision_layers` 和 `train.vision_balance = false`。GDN 的 24/48 头、non-square 注意力和 GDN 输出投影、partial mRoPE 与 64/128 decoder positions 均已按 Qwen3.8 配置动态校验。
 
 启动方式与同一 FSDP2 目录保持一致，只需替换配置名；例如 GPU 空闲后可直接运行：
 
