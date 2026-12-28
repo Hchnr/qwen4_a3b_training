@@ -403,3 +403,54 @@ def test_static_dynamo_recompile_limit_compiles_more_shapes_and_restores():
                 assert config.recompile_limit == 32
                 raise RuntimeError("training failed")
         assert config.recompile_limit == 3
+
+
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+def test_qwen35_bf16_fused_gdn_boundary_keeps_native_call_and_compiles_both_sides(monkeypatch):
+    import torch
+    from torch._dynamo.testing import CompileCounter
+    from megatron.core.fusions import fused_pre_gated_delta_rule as kernels
+    from megatron.core.ssm.gated_delta_net.gdn import GatedDeltaNet
+    from qwen_sft.megatron.compile import megatron_compiler_boundaries
+
+    original = GatedDeltaNet._fused_streamed_pre_gated_delta_rule
+    for bf16, fused in ((True, False), (False, True)):
+        with megatron_compiler_boundaries(qwen4=False, qwen35_bf16=bf16, fused_gdn_input=fused):
+            assert GatedDeltaNet._fused_streamed_pre_gated_delta_rule is original
+
+    mixer = GatedDeltaNet.__new__(GatedDeltaNet)
+    torch.nn.Module.__init__(mixer)
+    mixer.qk_dim_local_tp = mixer.v_dim_local_tp = mixer.key_head_dim = mixer.value_head_dim = 2
+    mixer.use_qk_l2norm, mixer.conv_bias = True, False
+    mixer.conv1d = torch.nn.Conv1d(6, 6, 4, groups=6, bias=False, dtype=torch.bfloat16)
+    mixer.A_log = torch.nn.Parameter(torch.rand(1))
+    mixer.dt_bias = torch.nn.Parameter(torch.rand(1))
+    cu = torch.tensor([0, 3, 8], dtype=torch.int32)
+    ids = torch.tensor([[0, 0, 0, 1, 1, 1, 1, 1]], dtype=torch.int32)
+    observed = []
+
+    def cpu_kernel(x, weight, bias, a_log, dt_bias, *, cu_seqlens, seq_idx, **kwargs):
+        observed.append(torch.compiler.is_compiling())
+        assert bias is None and cu_seqlens is cu and seq_idx is ids
+        return x * weight.mean() + a_log + dt_bias
+
+    monkeypatch.setattr(kernels, "fused_streamed_pre_gated_delta_rule", cpu_kernel)
+
+    def caller(x):
+        return mixer._fused_streamed_pre_gated_delta_rule(x.sin(), cu, ids).square()
+
+    x = torch.randn(8, 1, 10, dtype=torch.bfloat16, requires_grad=True)
+    reference = caller(x)
+    inputs = (x, *mixer.parameters())
+    expected = torch.autograd.grad(reference.sum(), inputs)
+    observed.clear()
+    captured = CompileCounter()
+    with megatron_compiler_boundaries(qwen4=False, qwen35_bf16=True, fused_gdn_input=True):
+        actual = torch.compile(caller, backend=captured, dynamic=False)(x)
+        grads = torch.autograd.grad(actual.sum(), inputs)
+    assert observed == [False] and captured.frame_count == 2
+    assert GatedDeltaNet._fused_streamed_pre_gated_delta_rule is original
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    for value, target in zip(grads, expected, strict=True):
+        torch.testing.assert_close(value, target, rtol=0, atol=0)

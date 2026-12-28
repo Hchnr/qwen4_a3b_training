@@ -174,6 +174,7 @@ def main() -> None:
             compiler_boundaries = megatron_compiler_boundaries(
                 tensor_parallel=parallel.tp > 1, qwen4=not settings.model.is_dense,
                 recompile_limit=settings.train.dynamo_recompile_limit,
+                fused_gdn_input=settings.train.fused_gdn_input,
                 vision_layer_cudagraphs=settings.train.vision_layer_cudagraphs,
                 torch_fsdp2=parallel.torch_fsdp2,
                 qwen35_bf16=(

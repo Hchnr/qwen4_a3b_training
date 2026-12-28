@@ -76,7 +76,7 @@ def _vision_cudagraph_rerecord_limit():
 def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
     overlap_shared_expert: bool = False, flex_dispatcher: bool = False, qwen35_bf16: bool = False,
-    recompile_limit: int | None = None, vision_layer_cudagraphs: bool = False,
+    recompile_limit: int | None = None, vision_layer_cudagraphs: bool = False, fused_gdn_input: bool = False,
 ):
     import torch
     from megatron.core import utils
@@ -148,6 +148,13 @@ def megatron_compiler_boundaries(
             model_boundaries.enter_context(patch.object(
                 GatedDeltaNet, "_apply_gated_norm", torch.compiler.disable(apply_gated_norm),
             ))
+            if qwen35_bf16 and fused_gdn_input:
+                # Dynamo's mutation analysis of the packed Triton launches can
+                # clone and copy back the entire read-only QKVZBA projection.
+                fused_prepare = GatedDeltaNet._fused_streamed_pre_gated_delta_rule
+                model_boundaries.enter_context(patch.object(
+                    GatedDeltaNet, "_fused_streamed_pre_gated_delta_rule", torch.compiler.disable(fused_prepare),
+                ))
             if qwen35_bf16 and torch.__version__.split(".")[:2] == ["2", "16"]:
                 from transformer_engine.pytorch import Linear
 
