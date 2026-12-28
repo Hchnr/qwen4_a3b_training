@@ -101,6 +101,17 @@ def test_chunked_full_vocab_head_changes_only_projection_workspace():
             replace(chunked, train=replace(chunked.train, **unsupported)).validate()
 
 
+def test_qwen35_retained_ffn_norm_only_changes_replay_of_normalized_fc1_input():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_grid_resident.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_ffn_norm.toml")
+    assert trial == replace(base, train=replace(base.train, recompute_retained_ffn_norm=True))
+    assert trial.fingerprint != base.fingerprint and trial.train.head_ce_chunk_rows == 0
+    mix = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16128_g32_balance_ffn_norm_mix4.toml")
+    assert mix == replace(trial, train=replace(trial.train, decoder_retain_mixer_positions=(56, 58, 60, 62)))
+    with pytest.raises(ValueError, match="recompute_retained_ffn_norm"):
+        replace(trial, train=replace(trial.train, decoder_retain_mlp_layers=0)).validate()
+
+
 def test_qwen4_ga16_local_compile_only_changes_compile_scope():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16.toml")
     local = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_torch_fsdp2_hsdp_12k_ga16_hc.toml")
@@ -185,7 +196,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
     del legacy_params["train"]["decoder_retain_mlp_layers"], legacy_params["train"]["decoder_retain_mlp_positions"]
-    del legacy_params["train"]["recompute_retained_swiglu"]
+    del legacy_params["train"]["recompute_retained_swiglu"], legacy_params["train"]["recompute_retained_ffn_norm"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

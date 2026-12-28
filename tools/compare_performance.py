@@ -46,7 +46,7 @@ _PARALLEL_STRATEGY_FIELDS = frozenset({"ep", "etp", "megatron_fsdp"})
 _PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_broadcast", "precompute_mrope", "balance_fixed_packs", "fixed_device_inputs", "fixed_device_input_slots", "host_vision_grid", "host_vision_frame_offsets"})
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "compile", "dynamo_recompile_limit", "compile_hyper_connections", "activation_recompute", "decoder_recompute_layers",
-    "decoder_recompute_group_size", "decoder_recompute_gdn_only", "decoder_retain_mlp_layers", "decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions", "recompute_retained_swiglu",
+    "decoder_recompute_group_size", "decoder_recompute_gdn_only", "decoder_retain_mlp_layers", "decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions", "recompute_retained_swiglu", "recompute_retained_ffn_norm",
     "ddp_bf16_grad_buffer", "ddp_overlap_communication",
     "cache_mlp_fc2_replay", "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
     "packed_gdn_metadata", "fused_gdn_input", "reuse_gdn_state", "vision_flash_attention", "cut_cross_entropy", "head_ce_chunk_rows",
@@ -65,7 +65,7 @@ _LEGACY_DEFAULTS = {
              "fixed_device_inputs": False, "fixed_device_input_slots": 2, "host_vision_grid": False, "host_vision_frame_offsets": False},
     "train": {
         "compile_hyper_connections": False, "dynamo_recompile_limit": None, "decoder_recompute_layers": None, "decoder_recompute_group_size": None, "decoder_recompute_gdn_only": False,
-        "decoder_retain_mlp_layers": 0, "decoder_retain_mlp_positions": [], "decoder_retain_mixer_positions": [], "gdn_input_replay_positions": [], "recompute_retained_swiglu": False,
+        "decoder_retain_mlp_layers": 0, "decoder_retain_mlp_positions": [], "decoder_retain_mixer_positions": [], "gdn_input_replay_positions": [], "recompute_retained_swiglu": False, "recompute_retained_ffn_norm": False,
         "ddp_bf16_grad_buffer": False, "ddp_overlap_communication": False, "cut_cross_entropy": False, "head_ce_chunk_rows": 0,
         "cache_mlp_fc2_replay": False, "supervised_output": False, "fused_wgrad": False, "host_engram": False,
         "moe_ncclep": False, "moe_flex_dispatcher": None,

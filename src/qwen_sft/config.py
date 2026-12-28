@@ -164,6 +164,7 @@ class TrainingSettings:
     fused_residual_rmsnorm: bool = False
     decoder_retain_mlp_layers: int = 0
     recompute_retained_swiglu: bool = False
+    recompute_retained_ffn_norm: bool = False
     decoder_retain_mlp_positions: tuple[int, ...] = ()
     decoder_retain_mixer_positions: tuple[int, ...] = ()
     gdn_input_replay_positions: tuple[int, ...] = ()
@@ -332,6 +333,8 @@ class RunSettings:
             del settings["train"]["fp8_param"]
         if not self.train.decoder_retain_mlp_layers:
             del settings["train"]["decoder_retain_mlp_layers"]
+        if not self.train.recompute_retained_ffn_norm:
+            del settings["train"]["recompute_retained_ffn_norm"]
         if not self.train.recompute_retained_swiglu:
             del settings["train"]["recompute_retained_swiglu"]
         if not self.train.decoder_retain_mlp_positions:
@@ -794,6 +797,11 @@ class RunSettings:
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         retain_mlps = train.decoder_retain_mlp_layers
         positions = train.decoder_retain_mlp_positions
+        if type(train.recompute_retained_ffn_norm) is not bool or (train.recompute_retained_ffn_norm and (
+            not (retain_mlps or positions) or not model.is_qwen35 or not parallel.torch_fsdp2 or parallel.tp != 1
+            or train.precision != "bf16" or train.fp8 is not None
+        )):
+            raise ValueError("recompute_retained_ffn_norm requires retained Qwen3.5 BF16 TP1 Torch FSDP2 FFNs")
         if type(train.recompute_retained_swiglu) is not bool or (
             train.recompute_retained_swiglu and not (retain_mlps or positions)
         ):

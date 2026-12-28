@@ -39,7 +39,8 @@ def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_si
 
 
 def configure_qwen35_replay_segments(
-    models, *, prefix=None, retain_mlps=0, retain_positions=(), retain_mixers=(), recompute_swiglu=False,
+    models, *, prefix=None, retain_mlps=0, retain_positions=(), retain_mixers=(),
+    recompute_swiglu=False, recompute_ffn_norm=False,
 ):
     """Partition only the native replay loop, never the registered FSDP modules."""
     model, = models
@@ -100,6 +101,10 @@ def configure_qwen35_replay_segments(
             tail_config.recompute_num_layers = 1
             spans = [(decoder.config, layers[:prefix])]
             spans.extend((tail_config, layers[i:i+2]) for i in range(prefix, len(layers), 2))
+        if recompute_ffn_norm:
+            from .ffn_norm_replay import configure_retained_ffn_norm
+
+            configure_retained_ffn_norm(layers[i] for i in sorted(selected_ffns))
         if recompute_swiglu:
             from .swiglu_recompute import configure_retained_swiglu
 
