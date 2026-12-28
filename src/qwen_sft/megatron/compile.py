@@ -9,6 +9,28 @@ from unittest.mock import patch
 _VISION_RERECORD_LIMIT = 2
 
 
+def vision_cudagraph_microbatches(forward_step, transformer):
+    """Keep the captured vision layers and their checkpoint replay in one Trees generation."""
+    import torch
+
+    if (
+        transformer.pipeline_model_parallel_size != 1
+        or transformer.virtual_pipeline_model_parallel_size is not None
+        or transformer.overlap_moe_expert_parallel_comm
+    ):
+        raise ValueError("Vision CUDA Graphs require PP1 with backward immediately after each microbatch")
+
+    @wraps(forward_step)
+    def run(data_iterator, model):
+        # The PP1 schedule has finished the preceding microbatch's backward.
+        # Reentrant checkpoint recomputation calls the layers directly and must
+        # keep using the generation that owns their saved forward tensors.
+        torch.compiler.cudagraph_mark_step_begin()
+        return forward_step(data_iterator, model)
+
+    return run
+
+
 @contextmanager
 def _vision_cudagraph_rerecord_limit():
     import os

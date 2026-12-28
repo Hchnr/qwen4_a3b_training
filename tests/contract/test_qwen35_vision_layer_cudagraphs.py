@@ -12,7 +12,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from qwen_sft.config import load_run_settings
-from qwen_sft.megatron.compile import compile_model
+from qwen_sft.megatron.compile import compile_model, vision_cudagraph_microbatches
 
 
 _CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
@@ -35,9 +35,50 @@ def test_fixed_16128_recipe_only_changes_vision_layer_capture():
         replace(trial, train=replace(trial.train, precision="fp16")),
         replace(trial, data=replace(trial.data, mode="weighted", fixed_sources=(), fixed_device_inputs=False)),
         replace(trial, parallel=replace(trial.parallel, torch_fsdp2=False)),
+        replace(trial, parallel=replace(trial.parallel, pp=2)),
     ):
         with pytest.raises(ValueError):
             invalid.validate()
+
+
+@pytest.mark.parametrize("override", [
+    {"pipeline_model_parallel_size": 2}, {"virtual_pipeline_model_parallel_size": 2},
+    {"overlap_moe_expert_parallel_comm": True},
+])
+def test_manual_generation_rejects_delayed_backward(override):
+    cfg = dict(pipeline_model_parallel_size=1, virtual_pipeline_model_parallel_size=None,
+               overlap_moe_expert_parallel_comm=False)
+    with pytest.raises(ValueError, match="immediately after each microbatch"):
+        vision_cudagraph_microbatches(lambda *_: None, SimpleNamespace(**(cfg | override)))
+
+
+def test_one_generation_per_microbatch_includes_all_recomputation(monkeypatch):
+    marks, calls = [], []
+    monkeypatch.setattr(torch.compiler, "cudagraph_mark_step_begin", lambda: marks.append(len(marks) + 1))
+
+    def native_forward(iterator, model):
+        x = next(iterator)
+
+        def layer(x, weight):
+            calls.append((marks[-1], weight.item(), torch.is_grad_enabled()))
+            return x * weight
+
+        for weight in model:
+            x = checkpoint(layer, x, weight, use_reentrant=True)
+        return x
+
+    schedule = SimpleNamespace(pipeline_model_parallel_size=1, virtual_pipeline_model_parallel_size=None,
+                               overlap_moe_expert_parallel_comm=False)
+    forward_step = vision_cudagraph_microbatches(native_forward, schedule)
+    weights = [nn.Parameter(torch.tensor(float(i))) for i in (2, 3, 5)]
+    iterator = iter(torch.tensor(float(i), requires_grad=True) for i in (1, 2, 3, 4))
+    for microbatch in range(1, 5):
+        forward_step(iterator, weights).backward()
+        assert calls == ([(microbatch, w, False) for w in (2, 3, 5)]
+                         + [(microbatch, w, True) for w in (5, 3, 2)])
+        calls.clear()
+    assert marks == [1, 2, 3, 4]
+    assert [w.grad.item() for w in weights] == [150, 100, 60]
 
 
 def test_rerecord_limit_only_follows_marked_compiled_regions(monkeypatch):

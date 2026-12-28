@@ -224,6 +224,10 @@ def main() -> None:
                 host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
                 masked_head=bool(settings.train.masked_head_chunk_rows),
             )
+            if settings.train.vision_layer_cudagraphs:
+                from qwen_sft.megatron.compile import vision_cudagraph_microbatches
+
+                forward_step = vision_cudagraph_microbatches(forward_step, cfg.model.transformer)
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
