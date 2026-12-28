@@ -62,3 +62,34 @@ CPU tests exercise frame-key validation, storage/alias guards, lease misuse,
 and one/three layers of deterministic toy arithmetic under native reentrant
 checkpoint, including GA4 gradient accumulation. The toy test performs no
 CUDA graph capture and proves nothing about TE or FSDP internals.
+
+## RNG trajectory diagnostic
+
+The first GPU run failed before capture because two ordinary native no-grad
+warmup forwards advanced the default CUDA RNG; it did not identify which TE
+operator did so. `real_te_rng_diagnostic.py` is a separate experimental
+probe. It preserves independent lane snapshots of the CPU RNG, the rank-local
+default CUDA RNG, and Megatron's tensor-backed RNG tracker. Extra warmup and
+graph capture are logged and rolled back to the logical start state. One
+logical candidate replay is then compared with the same logical native forward
+in each uncaptured lane. Unsupported tracker representations fail closed.
+
+Every layer's logical forward and checkpoint recompute record hashes of the
+observable RNG states, CUDA generator seed and offset, and offset delta; the
+delta is the generator's counter change, not a claim about the number of random
+values. Outer records compare state after forward and after backward. Both
+baseline-vs-baseline and candidate-vs-baseline comparisons are emitted beside
+full activation, gradient and Adam-state metrics. A false comparison, missing
+record, RNG restore failure, capture error, frame crossing, or nonfinite buffer
+is evidence to investigate; no exit status automatically proves correctness.
+It does not run the original perturbation probe and it cannot see all TE
+internal state, so neither this diagnostic nor CPU tests justify enabling the
+training optimization.
+
+On an exclusively reserved idle GPU node, with the environment and immutable
+snapshot above, replace the script name with `real_te_rng_diagnostic.py` and
+use a new output directory. A one-layer result does not imply 3-layer behavior;
+coordinate each GPU run separately. The CPU-only random-layer test runs two
+baselines and a simulated extra-warmup candidate over GA4 and three AdamW
+updates, checking outputs, input/parameter gradients, state restoration and
+optimizer moments; it does not implement or validate a CUDA graph.
