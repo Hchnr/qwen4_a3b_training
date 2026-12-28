@@ -146,7 +146,14 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .fc2_replay import configure_fc2_replay
 
             model.pre_wrap_hooks.append(configure_fc2_replay)
-        if settings.train.masked_head_chunk_rows:
+        if settings.train.dp_vocabulary_head:
+            from .linear_ce import enable_dp_vocabulary_head
+
+            model.pre_wrap_hooks.append(partial(
+                enable_dp_vocabulary_head, chunk_rows=settings.train.masked_head_chunk_rows,
+                expected_rows=settings.sft.sequence_length * settings.train.micro_batch_size,
+            ))
+        elif settings.train.masked_head_chunk_rows:
             from .linear_ce import enable_masked_head
 
             model.pre_wrap_hooks.append(partial(enable_masked_head, chunk_rows=settings.train.masked_head_chunk_rows))
