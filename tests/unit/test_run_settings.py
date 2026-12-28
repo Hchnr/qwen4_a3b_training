@@ -855,3 +855,13 @@ def test_16k_retained_mixer_presets(suffix, positions):
             replace(trial, train=replace(trial.train, decoder_retain_mixer_positions=invalid)).validate()
     with pytest.raises(ValueError, match="decoder_retain_mixer_positions"):
         replace(trial, train=replace(trial.train, decoder_recompute_group_size=2)).validate()
+
+
+def test_16k_gva_state_reuse_is_one_recipe_change():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_static_units_16k_g32_keep32_swiglu.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_16k_g32_keep32_swiglu_gdn_state.toml")
+    assert trial == replace(base, train=replace(base.train, reuse_gdn_state=True))
+    assert base.fingerprint != trial.fingerprint
+    for change in ({"fla_grouped_value_heads": False}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match="GDN state reuse"):
+            replace(trial, train=replace(trial.train, **change)).validate()
