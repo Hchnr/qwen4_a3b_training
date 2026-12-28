@@ -114,6 +114,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .vision_balance import enable_balanced_vision
 
             model.pre_wrap_hooks.append(enable_balanced_vision)
+        if settings.train.reuse_terminal_mixer_output:
+            from .terminal_replay import configure_terminal_replay
+
+            model.pre_wrap_hooks.append(configure_terminal_replay)
         if settings.train.gdn_input_replay_positions:
             from .gdn_input_replay import configure_gdn_input_replay
 

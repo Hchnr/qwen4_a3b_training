@@ -168,6 +168,7 @@ class TrainingSettings:
     decoder_retain_mlp_positions: tuple[int, ...] = ()
     decoder_retain_mixer_positions: tuple[int, ...] = ()
     gdn_input_replay_positions: tuple[int, ...] = ()
+    reuse_terminal_mixer_output: bool = False
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
     decoder_recompute_layers: int | None = None
@@ -200,6 +201,8 @@ class TrainingSettings:
             omit |= {"decoder_retain_mixer_positions"}
         if not self.gdn_input_replay_positions:
             omit |= {"gdn_input_replay_positions"}
+        if not self.reuse_terminal_mixer_output:
+            omit |= {"reuse_terminal_mixer_output"}
         return serialize_dataclass(self, skip_fields=omit)
 
 
@@ -219,6 +222,8 @@ class RunSettings:
             del settings["train"]["decoder_retain_mixer_positions"]
         if not self.train.gdn_input_replay_positions:
             del settings["train"]["gdn_input_replay_positions"]
+        if not self.train.reuse_terminal_mixer_output:
+            del settings["train"]["reuse_terminal_mixer_output"]
         return settings
 
     @property
@@ -811,6 +816,14 @@ class RunSettings:
                 or tuple(sorted(set(positions))) != positions or (positions and retain_mlps)):
             raise ValueError("decoder_retain_mlp_positions must be unique increasing odd positions 1..63 "
                              "without decoder_retain_mlp_layers")
+        if type(train.reuse_terminal_mixer_output) is not bool or (train.reuse_terminal_mixer_output and (
+            not model.is_qwen35 or train.precision != "bf16" or train.fp8 is not None or not parallel.torch_fsdp2
+            or (parallel.tp, parallel.cp, parallel.pp) != (1, 1, 1) or not train.fla_grouped_value_heads
+            or not train.activation_recompute or train.decoder_retain_mlp_layers != 32 or not train.recompute_retained_swiglu
+            or train.decoder_retain_mixer_positions or train.decoder_recompute_gdn_only
+            or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
+        )):
+            raise ValueError("reuse_terminal_mixer_output requires individually checkpointed Qwen3.5 BF16 mixers and 32 retained FFNs")
         cached_gdn = train.gdn_input_replay_positions
         if (type(cached_gdn) is not tuple or any(type(i) is not int or i not in range(0, 64, 2)
                                                   or i % 8 == 6 for i in cached_gdn)
