@@ -14,13 +14,18 @@ def copy_vision_grid(host_grid, device):
     return grid
 
 
-def _positions_from_host(native, grid_thw):
+def host_vision_grid(grid_thw):
     metadata = getattr(grid_thw, "_action58_host_vision_grid", None)
     if metadata is not None:
         host, host_version, device_version = metadata
         if host._version == host_version and grid_thw._version == device_version:
-            grid_thw = host
-    return native(grid_thw)
+            return host
+    return None
+
+
+def _positions_from_host(native, grid_thw):
+    host = host_vision_grid(grid_thw)
+    return native(host if host is not None else grid_thw)
 
 
 def enable_host_vision_grid(models):

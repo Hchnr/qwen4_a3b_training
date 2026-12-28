@@ -84,6 +84,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .vision_grid import enable_host_vision_grid
 
             model.pre_wrap_hooks.append(enable_host_vision_grid)
+        if settings.train.vision_balance:
+            from .vision_balance import enable_balanced_vision
+
+            model.pre_wrap_hooks.append(enable_balanced_vision)
         if settings.train.cache_mlp_fc2_replay:
             from .fc2_replay import configure_fc2_replay
 

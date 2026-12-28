@@ -124,6 +124,7 @@ class TrainingSettings:
     ddp_bf16_grad_buffer: bool = False
     ddp_overlap_communication: bool = False
     te_fused_cross_entropy: bool = False
+    vision_balance: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     supervised_output: bool = False
@@ -211,6 +212,8 @@ class RunSettings:
             del settings["train"]["compile_hyper_connections"]
         if self.train.optimizer_release_cache:
             del settings["train"]["optimizer_release_cache"]
+        if not self.train.vision_balance:
+            del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
             del settings["train"]["cache_mlp_fc2_replay"]
         if not self.train.cut_cross_entropy:
@@ -355,6 +358,11 @@ class RunSettings:
             raise ValueError("tp_batch_broadcast must be a boolean")
         if type(data.precompute_mrope) is not bool:
             raise ValueError("precompute_mrope must be a boolean")
+        if type(train.vision_balance) is not bool or train.vision_balance and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or train.compile_vision
+            or model.text_only or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
+        ):
+            raise ValueError("vision_balance requires Qwen3.5 BF16 FSDP2 with eager vision and TP=PP=CP=1")
         if type(data.host_vision_grid) is not bool:
             raise ValueError("host_vision_grid must be a boolean")
         if data.host_vision_grid and (

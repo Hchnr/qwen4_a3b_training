@@ -206,7 +206,7 @@ def main() -> None:
                 action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
                 supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                 packed_gdn_metadata=settings.train.packed_gdn_metadata,
-                host_vision_grid=settings.data.host_vision_grid,
+                host_vision_grid=settings.data.host_vision_grid or settings.train.vision_balance,
             )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
