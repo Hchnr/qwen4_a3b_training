@@ -252,9 +252,11 @@ def main() -> None:
 
                 vision_rope = fused_vision_absolute_rope()
             grouped_replay = nullcontext()
-            if settings.model.is_qwen35 and (settings.train.decoder_retain_mlp_layers or (
-                settings.train.decoder_recompute_layers is not None and settings.train.decoder_recompute_group_size is not None
-            )):
+            if settings.model.is_qwen35 and (
+                settings.train.decoder_retain_mlp_layers or settings.train.decoder_retain_mlp_positions
+                or (settings.train.decoder_recompute_layers is not None
+                    and settings.train.decoder_recompute_group_size is not None)
+            ):
                 from qwen_sft.megatron.recompute import qwen35_grouped_replay
 
                 grouped_replay = qwen35_grouped_replay()

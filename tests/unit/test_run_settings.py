@@ -151,7 +151,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
-    del legacy_params["train"]["decoder_retain_mlp_layers"]
+    del legacy_params["train"]["decoder_retain_mlp_layers"], legacy_params["train"]["decoder_retain_mlp_positions"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
     del legacy_params["train"]["decoder_recompute_group_size"]
     legacy_hash = hashlib.sha256(json.dumps(legacy_params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -781,4 +781,18 @@ def test_gva_retained_ffn_preset(retained):
     for conflict in ({"decoder_recompute_layers": 62}, {"decoder_recompute_gdn_only": True},
                      {"decoder_recompute_group_size": 1}, {"cache_mlp_fc2_replay": True}):
         with pytest.raises(ValueError, match="decoder_retain_mlp_layers"):
+            replace(trial, train=replace(trial.train, **conflict)).validate()
+
+
+def test_profiled_retained_ffns_preset():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_gva_static_vision_units.toml")
+    trial = load_run_settings(RUN_CONFIGS / "qwen35_bf16_units_profiled_ffn3.toml")
+    assert trial == replace(base, train=replace(base.train, decoder_retain_mlp_positions=(19, 21, 25)))
+    assert trial.fingerprint != base.fingerprint
+    for positions in ((0,), (2,), (65,), (True,), (21, 19), (19, 19)):
+        with pytest.raises(ValueError, match="decoder_retain_mlp_positions"):
+            replace(base, train=replace(base.train, decoder_retain_mlp_positions=positions)).validate()
+    for conflict in ({"decoder_retain_mlp_layers": 4}, {"cache_mlp_fc2_replay": True},
+                     {"decoder_recompute_group_size": 2}, {"activation_recompute": False}):
+        with pytest.raises(ValueError, match="decoder_retain_mlp_positions"):
             replace(trial, train=replace(trial.train, **conflict)).validate()

@@ -156,6 +156,7 @@ class TrainingSettings:
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
     decoder_retain_mlp_layers: int = 0
+    decoder_retain_mlp_positions: tuple[int, ...] = ()
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
     decoder_recompute_layers: int | None = None
@@ -289,6 +290,8 @@ class RunSettings:
             del settings["train"]["fp8_param"]
         if not self.train.decoder_retain_mlp_layers:
             del settings["train"]["decoder_retain_mlp_layers"]
+        if not self.train.decoder_retain_mlp_positions:
+            del settings["train"]["decoder_retain_mlp_positions"]
         if not self.train.decoder_recompute_gdn_only:
             del settings["train"]["decoder_recompute_gdn_only"]
         if self.train.vision_recompute_layers is None:
@@ -673,12 +676,19 @@ class RunSettings:
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
         retain_mlps = train.decoder_retain_mlp_layers
-        if type(retain_mlps) is not int or not 0 <= retain_mlps <= 32 or (retain_mlps and (
+        positions = train.decoder_retain_mlp_positions
+        if (not isinstance(positions, tuple)
+                or any(type(i) is not int or i not in range(1, 64, 2) for i in positions)
+                or tuple(sorted(set(positions))) != positions or (positions and retain_mlps)):
+            raise ValueError("decoder_retain_mlp_positions must be unique increasing odd positions 1..63 "
+                             "without decoder_retain_mlp_layers")
+        if type(retain_mlps) is not int or not 0 <= retain_mlps <= 32 or ((retain_mlps or positions) and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None or not train.activation_recompute
             or train.decoder_recompute_gdn_only or train.cache_mlp_fc2_replay
             or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
         )):
-            raise ValueError("decoder_retain_mlp_layers requires 0 to 32 FFNs and Qwen3.5 BF16 FSDP2 with "
+            raise ValueError("decoder_retain_mlp_layers / decoder_retain_mlp_positions require up to 32 FFNs "
+                             "and Qwen3.5 BF16 FSDP2 with "
                              "per-layer activation recompute and no other language replay policy")
         if type(train.decoder_recompute_gdn_only) is not bool or (train.decoder_recompute_gdn_only and (
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
@@ -763,10 +773,15 @@ def load_run_settings(path: Path | str) -> RunSettings:
         raise ValueError(f"Expected TOML sections {sorted(expected)}")
     data = sections["data"]
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
+    train = sections["train"]
+    if "decoder_retain_mlp_positions" in train:
+        if not isinstance(train["decoder_retain_mlp_positions"], list):
+            raise ValueError("decoder_retain_mlp_positions must be an array")
+        train["decoder_retain_mlp_positions"] = tuple(train["decoder_retain_mlp_positions"])
     settings = RunSettings(
         data=DataSettings(**data), model=ModelSettings(**sections["model"]),
         sft=SFTSettings(**sections["sft"]), parallel=ParallelSettings(**sections["parallel"]),
-        train=TrainingSettings(**sections["train"]),
+        train=TrainingSettings(**train),
     )
     settings.validate()
     return settings

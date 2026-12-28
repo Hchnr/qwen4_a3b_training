@@ -2,6 +2,7 @@
 
 from copy import copy
 from functools import partial
+from itertools import groupby
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -37,7 +38,7 @@ def enable_activation_recompute(models, *, decoder_layers=None, decoder_group_si
     return models
 
 
-def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0):
+def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0, retain_positions=()):
     """Partition only the native replay loop, never the registered FSDP modules."""
     model, = models
     decoder = model.language_model.decoder
@@ -45,29 +46,41 @@ def configure_qwen35_replay_segments(models, *, prefix=None, retain_mlps=0):
     if len(layers) != 64 or decoder.num_layers_per_pipeline_rank != len(layers):
         raise ValueError("Grouped Qwen3.5 replay expects one complete 64-position Hybrid decoder")
 
-    # Both views point at the original layer objects. Their FSDP hooks, absolute
+    # Segment views point at the original layer objects. Their FSDP hooks, absolute
     # layer numbers, initialized parameters and checkpoint names are unchanged.
     tail_config = copy(decoder.config)
     tail_config.recompute_method = "block"
-    if retain_mlps:
+    if retain_mlps or retain_positions:
         from megatron.core.ssm.mlp_layer import MLPLayer
 
         positions = [i for i, layer in enumerate(layers) if isinstance(layer, MLPLayer)]
         if positions != list(range(1, 64, 2)):
             raise ValueError(f"Unexpected Qwen3.5 MLPLayer positions: {positions}")
-        # Each tail segment contains a mixer and its FFN. Native block/1
-        # checkpoints the mixer alone, retaining the FFN's activations.
-        prefix = positions[-retain_mlps] - 1
-        tail_config.recompute_num_layers = 1
-        tail = [layers[i:i+2] for i in range(prefix, len(layers), 2)]
+        if retain_positions:
+            selected = set(retain_positions)
+            if retain_mlps or not selected.issubset(positions):
+                raise ValueError("Only explicit Qwen3.5 MLPLayer positions can be retained")
+            tail_config.recompute_num_layers = 0
+            # Every replayed span uses the original uniform/1 policy. A
+            # native block/0 span saves the selected FFN activations for backward.
+            spans = [
+                (tail_config if keep else decoder.config, tuple(layer for _, layer in group))
+                for keep, group in groupby(enumerate(layers), key=lambda item: item[0] in selected)
+            ]
+        else:
+            # Each tail segment contains a mixer and its FFN. Native block/1
+            # checkpoints the mixer alone, retaining the FFN's activations.
+            prefix = positions[-retain_mlps] - 1
+            tail_config.recompute_num_layers = 1
+            spans = [(decoder.config, layers[:prefix])]
+            spans.extend((tail_config, layers[i:i+2]) for i in range(prefix, len(layers), 2))
     else:
         tail_config.recompute_num_layers = 0
-        tail = [layers[prefix:]]
+        spans = [(decoder.config, layers[:prefix]), (tail_config, layers[prefix:])]
     decoder._qwen35_replay_segments = tuple(
         SimpleNamespace(config=config, layers=segment, num_layers_per_pipeline_rank=len(segment),
                         pg_collection=decoder.pg_collection)
-        for config, segments in ((decoder.config, [layers[:prefix]]), (tail_config, tail))
-        for segment in segments if segment
+        for config, segment in spans if segment
     )
     return models
 
@@ -85,7 +98,7 @@ def _forward_replay_segments(native_forward, decoder, *, hidden_states, **kwargs
 
 
 def qwen35_grouped_replay():
-    """Keep the upstream layer runner and RNG checkpoint logic for both ranges."""
+    """Keep the upstream layer runner and RNG checkpoint logic for each segment."""
     from megatron.core.models.hybrid import hybrid_block
 
     return patch.object(
