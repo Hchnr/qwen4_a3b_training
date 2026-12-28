@@ -272,7 +272,10 @@ def test_native_flashqla_mixed_replay_ga3_multistep_adam(tmp_path, monkeypatch):
         return original_h(*args, **kwargs)
     if h_gate:
         monkeypatch.setattr(replay_h, "replay_h_gdn", record_h)
-    offsets_list = OFFSETS + ((0, 15, 65, 128),) if h_gate else OFFSETS
+    # Each replay-h test microbatch includes a document crossing CHUNK_SIZE=64;
+    # shorter-only documents yield zero initial chunk states and are vacuous.
+    offsets_list = ((0, 80, 96, 128), (0, 24, 104, 128),
+                    (0, 12, 101, 128), (0, 15, 80, 128)) if h_gate else OFFSETS
 
     assert torch.__version__.startswith("2.12.0a0+0291f960b6"), torch.__version__
     assert os.environ.get("WORLD_SIZE") == "2", "Launch exactly two ranks with torchrun"
