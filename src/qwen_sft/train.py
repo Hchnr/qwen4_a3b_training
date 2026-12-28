@@ -211,6 +211,7 @@ def main() -> None:
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry,
+                prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,
             )
             replay = nullcontext()
             if settings.train.replay_moe_tail:

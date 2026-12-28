@@ -107,9 +107,36 @@ class _EngramRowsProbe:
         }
 
 
+@torch.no_grad()
+def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
+    """Initialize the NCCL communicators used by native token normalization and clipping."""
+    from megatron.core.pipeline_parallel.utils import get_pp_last_rank
+
+    groups = model.pg_collection
+    dp_tokens = getattr(groups, "dp_cp_gtp_remat", None) or groups.dp_cp
+    device = next(model.parameters()).device
+    tokens = torch.zeros((), dtype=torch.int32, device=device)
+    dist.broadcast(tokens, src=get_pp_last_rank(groups.pp), group=groups.pp)
+    dist.all_reduce(tokens, group=dp_tokens)
+
+    # get_grad_norm_fp32 first reduces the FP32 scalar over its DTensor's
+    # shard group, then over the optimizer's grad-stats group (including PP/TP=1).
+    norm = torch.zeros(1, dtype=torch.float32, device=device)
+    dist.all_reduce(norm, group=mesh.get_group())
+    optimizers = getattr(optimizer, "chained_optimizers", (optimizer,))
+    for group in dict.fromkeys(opt.get_grad_stats_parallel_group() for opt in optimizers):
+        dist.all_reduce(norm, group=group)
+        # Megatron also checks registered gradient norm groups using an int32 flag.
+        dist.all_reduce(tokens.view(1), op=dist.ReduceOp.MAX, group=group)
+    if device.type == "cuda":
+        torch.cuda.current_stream(device).synchronize()
+
+
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
-                 router_metrics_interval: int = 0, text_only: bool = False, telemetry=None):
+                 router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
+                 prewarm_fsdp2_scalar_collectives: bool = False):
+        self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
         self.text_only = text_only
@@ -146,6 +173,10 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Model and loader disagree on the starting iteration")
         wrapped_model = context.model[0]
         model = unwrap_model(wrapped_model)
+        if self.prewarm_fsdp2_scalar_collectives:
+            _prewarm_fsdp2_scalar_collectives(model, context.optimizer, wrapped_model.device_mesh)
+            if dist.get_rank() == 0:
+                print("Completed FSDP2 token-count and gradient-norm collective prewarm", flush=True)
         if isinstance(wrapped_model, FullyShardedDataParallelV1):
             # V1's adapter wraps the inner MegatronFSDP engine, whose .module
             # can still be a Float16Module. Observe the actual VL stage.

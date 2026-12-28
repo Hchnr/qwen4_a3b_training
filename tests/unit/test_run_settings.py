@@ -117,6 +117,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
     del legacy_params["train"]["torch_fsdp2_adam_master_remainders"]
     del legacy_params["train"]["torch_fsdp2_forward_prefetch"]
+    del legacy_params["train"]["prewarm_fsdp2_scalar_collectives"]
     del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
     del legacy_params["train"]["optimizer_offload_fraction"]
     del legacy_params["train"]["optimizer_release_cache"]
@@ -741,3 +742,12 @@ def test_selective_gdn_recompute_presets(pack, gbs):
                      {"cache_mlp_fc2_replay": True}, {"activation_recompute": False}):
         with pytest.raises(ValueError, match="decoder_recompute_gdn_only"):
             replace(s, train=replace(s.train, **conflict)).validate()
+
+
+def test_scalar_prewarm_8k_presets():
+    base = load_run_settings(RUN_CONFIGS / "qwen35_bf16_8k_compact_no_recompute.toml")
+    warm = load_run_settings(RUN_CONFIGS / "qwen35_bf16_8k_compact_no_recompute_prewarm.toml")
+    vision = load_run_settings(RUN_CONFIGS / "qwen35_bf16_8k_compact_vision_recompute_prewarm.toml")
+    assert warm == replace(base, train=replace(base.train, prewarm_fsdp2_scalar_collectives=True))
+    assert vision == replace(warm, train=replace(warm.train, activation_recompute=True, decoder_recompute_layers=0))
+    assert len({base.fingerprint, warm.fingerprint, vision.fingerprint}) == 3

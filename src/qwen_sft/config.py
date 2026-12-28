@@ -162,6 +162,7 @@ class TrainingSettings:
     torch_fsdp2_accumulate_expert_gradients: bool = False
     torch_fsdp2_bf16_adam_moments: bool = False
     torch_fsdp2_adam_master_remainders: bool = False
+    prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_forward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
     torch_fsdp2_vision_units: bool = True
@@ -294,6 +295,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_bf16_adam_moments"]
         if not self.train.torch_fsdp2_adam_master_remainders:
             del settings["train"]["torch_fsdp2_adam_master_remainders"]
+        if not self.train.prewarm_fsdp2_scalar_collectives:
+            del settings["train"]["prewarm_fsdp2_scalar_collectives"]
         if not self.train.torch_fsdp2_forward_prefetch:
             del settings["train"]["torch_fsdp2_forward_prefetch"]
         if not self.train.torch_fsdp2_keep_params:
@@ -597,6 +600,11 @@ class RunSettings:
         remainders = train.torch_fsdp2_adam_master_remainders
         if type(remainders) is not bool or (remainders and not bf16_moments):
             raise ValueError("Adam master remainders require Qwen4 Torch FSDP2 with BF16 Adam moments")
+        prewarm = train.prewarm_fsdp2_scalar_collectives
+        if type(prewarm) is not bool or (prewarm and (
+            not model.is_qwen35 or not parallel.torch_fsdp2 or train.fp8 is not None
+        )):
+            raise ValueError("Scalar collective prewarm requires dense BF16 Qwen3.5 Torch FSDP2")
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and not parallel.torch_fsdp2):
             raise ValueError("Decoder forward prefetch requires Torch FSDP2")
