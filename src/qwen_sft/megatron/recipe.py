@@ -116,6 +116,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .packed_gdn import enable_packed_gdn_metadata
 
             model.pre_wrap_hooks.append(enable_packed_gdn_metadata)
+        if settings.train.fused_vision_absolute_rope:
+            from .vision_rope import mark_vision_absolute_rope
+
+            model.pre_wrap_hooks.append(mark_vision_absolute_rope)
         if settings.train.fla_grouped_value_heads:
             from .gdn_gva import enable_fla_grouped_value_heads
 

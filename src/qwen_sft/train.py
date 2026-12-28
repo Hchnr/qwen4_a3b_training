@@ -246,6 +246,11 @@ def main() -> None:
                 from qwen_sft.megatron.fc2_replay import fc2_checkpoint_cache
 
                 fc2_cache = fc2_checkpoint_cache()
+            vision_rope = nullcontext()
+            if settings.train.fused_vision_absolute_rope:
+                from qwen_sft.megatron.vision_rope import fused_vision_absolute_rope
+
+                vision_rope = fused_vision_absolute_rope()
             grouped_replay = nullcontext()
             if settings.model.is_qwen35 and (settings.train.decoder_retain_mlp_layers or (
                 settings.train.decoder_recompute_layers is not None and settings.train.decoder_recompute_group_size is not None
@@ -255,7 +260,7 @@ def main() -> None:
                 grouped_replay = qwen35_grouped_replay()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
-                gdn, state, handle, phase_timing, grouped_replay, fc2_cache,
+                gdn, state, handle, phase_timing, grouped_replay, fc2_cache, vision_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=[callback])
         finally:
