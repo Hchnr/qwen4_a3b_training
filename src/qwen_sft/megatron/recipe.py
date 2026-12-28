@@ -269,7 +269,7 @@ def build_recipe(
     _configure_architecture(model, settings)
     transformer = model.transformer
     cfg.model = model
-    cfg.model.seq_length = settings.sft.sequence_length
+    cfg.model.seq_length = settings.sft.sequence_length * (2 if settings.train.pair_fixed_packs else 1)
     transformer.bf16 = True
     transformer.params_dtype = torch.bfloat16
     transformer.pipeline_dtype = torch.bfloat16

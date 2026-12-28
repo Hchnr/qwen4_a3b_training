@@ -17,20 +17,24 @@ class Action58DatasetConfig(CustomDatasetConfig):
     _runtime: LoaderRuntime = field(default_factory=LoaderRuntime, init=False, repr=False, compare=False)
 
     allowed_dataloader_types = ("external",)
-    required_micro_batch_size = 1
     is_sft = True
 
     @property
+    def required_micro_batch_size(self):
+        return 2 if self.settings.train.pair_fixed_packs else 1
+
+    @property
     def sequence_length(self) -> int:
-        return self.settings.sft.sequence_length
+        return self.settings.sft.sequence_length * (2 if self.settings.train.pair_fixed_packs else 1)
 
     def validate(self) -> None:
         self.settings.validate()
 
 
 def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_context):
-    if sample_counts[1:] != [0, 0] or native_context.micro_batch_size != 1:
-        raise ValueError("Action58 expects training only and MBS=1")
+    expected_mbs = 2 if dataset.settings.train.pair_fixed_packs else 1
+    if sample_counts[1:] != [0, 0] or native_context.micro_batch_size != expected_mbs:
+        raise ValueError("Action58 expects training only and the configured microbatch size")
     group = native_context.pg_collection.dp
     if group is None:
         raise RuntimeError("Ordinary model data parallel group is required")
@@ -54,6 +58,10 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
         from .batch_broadcast import TensorParallelBatchIterator
 
         loader = TensorParallelBatchIterator(loader, native_context.pg_collection.tp)
+    if dataset.settings.train.pair_fixed_packs:
+        from qwen_sft.data.paired_packs import PairedFixedPackIterator
+
+        loader = PairedFixedPackIterator(loader)
     return loader, None, None
 
 

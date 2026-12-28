@@ -112,6 +112,7 @@ class TrainingSettings:
     fp8_recipe: str = "blockwise"
     fp8_param: bool = False
     micro_batch_size: int = 1
+    pair_fixed_packs: bool = False
     lr: float = 1e-5
     min_lr: float = 1e-6
     clip_grad: float = 1.0
@@ -463,6 +464,8 @@ class RunSettings:
             del settings["train"]["defer_output_backward_prefetch"]
         if not self.train.torch_fsdp2_keep_params:
             del settings["train"]["torch_fsdp2_keep_params"]
+        if not self.train.pair_fixed_packs:
+            del settings["train"]["pair_fixed_packs"]
         if not self.train.torch_fsdp2_vision_stack:
             del settings["train"]["torch_fsdp2_vision_stack"]
         if self.train.torch_fsdp2_vision_units:
@@ -560,7 +563,7 @@ class RunSettings:
             and not train.fp8 and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
             and data.mode == "fixed" and data.fetch_cache
             and sft.packing and sft.pack_token_budget is not None and sft.fixed_length_padding
-            and train.global_batch_size in (16, 24, 32) and train.micro_batch_size == 1
+            and train.global_batch_size in (16, 24, 32) and train.micro_batch_size in (1, 2)
         ):
             raise ValueError("balance_fixed_packs requires fixed cached Qwen3.5 DP8 packing with GBS16/24/32 and MBS1")
         if type(data.fixed_device_input_slots) is not int or not 2 <= data.fixed_device_input_slots <= 4 or (
@@ -1116,9 +1119,21 @@ class RunSettings:
                     raise ValueError("Native Megatron FSDP v2 requires TP=1")
                 if (model.trainable == "all") != train.optimizer_cpu_offload:
                     raise ValueError("Full Megatron FSDP SFT requires the CPU AdamW shard adapter")
-        if (train.precision != "bf16" or train.micro_batch_size != 1
+        if type(train.pair_fixed_packs) is not bool:
+            raise ValueError("pair_fixed_packs must be boolean")
+        if train.pair_fixed_packs and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2
+            and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+            and train.micro_batch_size == 2 and train.global_batch_size == 32
+            and data.mode == "fixed" and data.fetch_cache and data.balance_fixed_packs
+            and sft.packing and sft.fixed_length_padding and sft.pack_token_budget is not None
+            and train.fp8 is None and not train.optimizer_cpu_offload
+            and not train.supervised_output
+        ):
+            raise ValueError("Paired packs require the fixed full-head Qwen3.5 BF16 DP8 GBS32 recipe")
+        if (train.precision != "bf16" or train.micro_batch_size != (2 if train.pair_fixed_packs else 1)
                 or train.async_save or not train.strict_dataloader_state_load):
-            raise ValueError("Training requires BF16, MBS=1 and strict synchronous checkpoints")
+            raise ValueError("Training requires BF16, the supported microbatch size and strict synchronous checkpoints")
         if train.fp8 is not None and train.fp8 not in {"e4m3", "hybrid"}:
             raise ValueError("fp8 supports e4m3 or hybrid (e4m3 fwd / e5m2 bwd)")
         if train.fp8_recipe not in {"tensorwise", "blockwise", "delayed", "mxfp8"}:

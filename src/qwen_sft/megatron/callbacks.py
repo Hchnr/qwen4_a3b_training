@@ -135,11 +135,13 @@ def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
                  router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
-                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1):
+                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1,
+                 pair_fixed_packs: bool = False):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
         self._telemetry_step_started = None
         self.text_only = text_only
+        self.pair_fixed_packs = pair_fixed_packs
         self.runtime = runtime
         self.out = out
         self.resume_iteration = resume_iteration
@@ -378,7 +380,7 @@ class ActionTrainCallback(Callback):
         if observations.get("frozen_vision", {}).get("changed_values", 0):
             loader.abort()
             raise RuntimeError("Frozen vision parameters changed during the optimizer update")
-        expected_vision = 0 if self.text_only else loader.grad_accumulation
+        expected_vision = 0 if self.text_only else loader.grad_accumulation // (2 if self.pair_fixed_packs else 1)
         if self.param_probes and self.vision_forwards != expected_vision:
             loader.abort()
             raise RuntimeError(

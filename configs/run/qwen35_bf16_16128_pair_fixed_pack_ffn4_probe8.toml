@@ -1,0 +1,8 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core19_compact_lrope_visionstack_headag_probe8.toml"]
+
+[train]
+micro_batch_size = 2
+pair_fixed_packs = true
+decoder_retain_mlp_layers = 4
+decoder_retain_mixer_positions = []
+gdn_core_recompute_positions = []

@@ -1,0 +1,94 @@
+from dataclasses import replace
+
+import pytest
+import torch
+
+from qwen_sft.data.paired_packs import PairedFixedPackIterator, combine_fixed_packs
+from qwen_sft.sft.collate import TokenBatch
+from qwen_sft.sft.conversation import SequenceLengths
+
+
+def pack(offset=0, *, logical=True):
+    ids = torch.tensor([[101, 102, 0, 103, 0, 0]]) + offset
+    return TokenBatch(
+        input_ids=ids, labels=ids + 10, loss_mask=torch.tensor([[0, 1, 0, 1, 0, 0]], dtype=torch.float32),
+        pixel_values=torch.arange(8, dtype=torch.float32).reshape(2, 4) + offset,
+        image_grid_thw=torch.tensor([[1, 1, 2]]), lengths=SequenceLengths(2, 2, 1, 4),
+        segment_lengths=(3, 3), logical_segment_lengths=(2, 1) if logical else (),
+        position_ids=torch.arange(18).reshape(3, 1, 6) + offset,
+    )
+
+
+def test_pair_preserves_each_pack_and_document():
+    a, b = pack(), pack(100)
+    p = combine_fixed_packs(a, b)
+    for name in ('input_ids', 'labels', 'loss_mask'):
+        x = getattr(p, name)
+        assert torch.equal(x[:, :6], getattr(a, name))
+        assert torch.equal(x[:, 6:], getattr(b, name))
+    assert torch.equal(p.position_ids[..., :6], a.position_ids)
+    assert torch.equal(p.position_ids[..., 6:], b.position_ids)
+    assert torch.equal(p.pixel_values[:2], a.pixel_values)
+    assert torch.equal(p.pixel_values[2:], b.pixel_values)
+    assert torch.equal(p.image_grid_thw, torch.cat([a.image_grid_thw, b.image_grid_thw]))
+    assert p.segment_lengths == (3, 3, 3, 3)
+    assert p.logical_segment_lengths == (2, 1, 2, 1)
+    assert sum(p.segment_lengths[:2]) == 6  # no segment crosses pack boundary
+    assert p.lengths == SequenceLengths(4, 4, 2, 8)
+    assert p.padding_tokens == 4
+    assert p.loss_mask.sum().item() == 4
+
+
+@pytest.mark.parametrize('bad', [
+    lambda p: replace(p, segment_lengths=(6, 1)),
+    lambda p: replace(p, logical_segment_lengths=(4, 1)),
+    lambda p: replace(p, input_ids=p.input_ids[:, :-1]),
+    lambda p: replace(p, position_ids=None),
+    lambda p: replace(p, image_grid_thw=torch.tensor([1, 1, 2])),
+    lambda p: replace(p, logical_segment_lengths=()),
+])
+def test_pair_fails_closed_for_malformed_or_mixed_inputs(bad):
+    with pytest.raises(ValueError):
+        combine_fixed_packs(pack(), bad(pack(100)))
+
+
+def test_iterator_consumes_two_original_slots_and_invalidates_mutation():
+    a, b = pack(), pack(100)
+    pair = PairedFixedPackIterator(iter([a, b, a, b, a, b]))
+    first = next(pair)
+    assert next(pair) is first
+    a.labels[0, 0] = 999
+    updated = next(pair)
+    assert updated is not first
+    assert updated.labels[0, 0].item() == 999
+
+
+def test_per_pack_loss_and_supervised_counts_are_separate():
+    from qwen_sft.megatron.step import _append_paired_loss_reports
+
+    rows = torch.tensor([[1., 2., 3., 4., 10., 20., 30., 40.]], requires_grad=True)
+    mask = torch.tensor([[1., 0., 1., 0., 0., 1., 1., 1.]])
+    reports = []
+    _append_paired_loss_reports(reports, rows, mask)
+    assert len(reports) == 2
+    assert torch.equal(reports[0], torch.tensor([4., 2.]))
+    assert torch.equal(reports[1], torch.tensor([90., 3.]))
+    assert all(not report.requires_grad for report in reports)
+    with pytest.raises(RuntimeError):
+        _append_paired_loss_reports([], rows[:, :-1], mask[:, :-1])
+
+
+def test_pair_recipe_is_explicit_and_baseline_unchanged():
+    from pathlib import Path
+    from qwen_sft.config import load_run_settings
+
+    root = Path(__file__).resolve().parents[2]
+    pair = load_run_settings(root / 'configs/run/qwen35_bf16_16128_pair_fixed_pack_ffn4_probe8.toml')
+    base = load_run_settings(root / 'configs/run/qwen35_bf16_16128_g32_flashqla_core19_compact_lrope_visionstack_headag_probe8.toml')
+    assert pair.train.pair_fixed_packs and not base.train.pair_fixed_packs
+    assert (pair.sft.sequence_length, pair.train.global_batch_size, pair.train.micro_batch_size,
+            pair.gradient_accumulation(8), pair.train.decoder_retain_mlp_layers) == (16128, 32, 2, 2, 4)
+    with pytest.raises(ValueError):
+        replace(pair, train=replace(pair.train, pair_fixed_packs=False)).validate()
+    with pytest.raises(ValueError):
+        replace(pair, data=replace(pair.data, balance_fixed_packs=False)).validate()

@@ -63,6 +63,10 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
     settings.validate()
     dp_rank, dp_size = dist.get_rank(dp_group), dist.get_world_size(dp_group)
     accumulation = settings.gradient_accumulation(dp_size)
+    if settings.train.pair_fixed_packs:
+        if dp_size != 8 or accumulation != 2:
+            raise ValueError("Paired fixed packs require DP8 and two paired microbatches")
+        accumulation *= 2  # Preserve the four original pack slots and ownership per update.
 
     data = settings.data
     sources = load_manifest(

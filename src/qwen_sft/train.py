@@ -224,6 +224,7 @@ def main() -> None:
                 packed_gdn_metadata=settings.train.packed_gdn_metadata,
                 host_vision_grid=host_vision_grid, fixed_batch_transfer=transfer,
                 masked_head=bool(settings.train.masked_head_chunk_rows),
+                pair_fixed_packs=settings.train.pair_fixed_packs,
             )
             if settings.train.vision_layer_cudagraphs:
                 from qwen_sft.megatron.compile import vision_cudagraph_microbatches
@@ -232,6 +233,7 @@ def main() -> None:
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
                 context_parallel_size=parallel.cp,
+                pair_fixed_packs=settings.train.pair_fixed_packs,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry,
                 prewarm_fsdp2_scalar_collectives=settings.train.prewarm_fsdp2_scalar_collectives,

@@ -7,10 +7,20 @@ import torch
 from .loss_validation import capture_masked_loss_validation
 
 
+def _append_paired_loss_reports(loss_reports, values, loss_mask):
+    if values.ndim != 2 or values.shape != loss_mask.shape or values.shape[1] % 2:
+        raise RuntimeError("Paired packs require two equal-width per-token loss slices")
+    width = values.shape[1] // 2
+    for offset in (0, width):
+        mask = loss_mask[:, offset:offset + width].detach().float()
+        pack_losses = values[:, offset:offset + width].detach().float()
+        loss_reports.append(torch.stack(((pack_losses * mask).sum(), mask.sum())))
+
+
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
     packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None, masked_head=False,
-    context_parallel_size=1,
+    context_parallel_size=1, pair_fixed_packs=False,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
@@ -79,7 +89,10 @@ def action_vl_forward_step(
             with capture_masked_loss_validation():
                 _, count, metrics = masked_next_token_loss(loss_mask, rows)
             if loss_reports is not None:
-                loss_reports.append(metrics["lm loss"])
+                if pair_fixed_packs:
+                    _append_paired_loss_reports(loss_reports, rows, loss_mask)
+                else:
+                    loss_reports.append(metrics["lm loss"])
             return value, count, metrics
 
         return scalar, scalar_loss
@@ -99,7 +112,10 @@ def action_vl_forward_step(
 
     def record_loss(values):
         result = loss(values)
-        loss_reports.append(result[2]["lm loss"])
+        if pair_fixed_packs:
+            _append_paired_loss_reports(loss_reports, values, loss_mask)
+        else:
+            loss_reports.append(result[2]["lm loss"])
         return result
 
     return output, record_loss
