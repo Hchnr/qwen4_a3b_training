@@ -5,6 +5,8 @@ builder. Integration must validate FSDP output traversal, distributed groups,
 checkpoint RNG, loading and saving before removing the existing recipe guard.
 """
 
+import os
+
 import torch
 from megatron.bridge.models.qwen.qwen3.modeling.rope import get_rope_index
 from megatron.bridge.models.qwen.qwen3.modeling.utils import reorganize_inputs
@@ -35,9 +37,23 @@ def _packed_lengths(metadata, packed_seq_params, total):
     expected = [0]
     for n in lengths:
         expected.append(expected[-1] + n)
+    dedup = os.environ.get('QWEN_FLASH_DEDUP_OFFSET_VALIDATION', '0')
+    if dedup not in ('0', '1'):
+        raise ValueError('QWEN_FLASH_DEDUP_OFFSET_VALIDATION must be 0 or 1')
+    checked = None
     for offsets in (packed_seq_params.cu_seqlens_q, packed_seq_params.cu_seqlens_kv):
-        if offsets is None or offsets.detach().cpu().tolist() != expected:
+        if offsets is None:
             raise ValueError('packed offsets differ from Flash-Next segment lengths')
+        if dedup == '1' and offsets is checked:
+            continue
+        from qwen_sft.megatron.packing import action58_validation_offsets
+        recorded = action58_validation_offsets(offsets)
+        if recorded is not None:
+            if recorded.total_tokens != total or recorded.offsets != tuple(expected):
+                raise ValueError('packed offsets differ from Flash-Next segment lengths')
+        elif offsets.detach().cpu().tolist() != expected:
+            raise ValueError('packed offsets differ from Flash-Next segment lengths')
+        checked = offsets
     return lengths, valid
 
 

@@ -12,6 +12,8 @@ from torch.utils.checkpoint import checkpoint
 
 @pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')
 def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
+    monkeypatch.delenv('QWEN_FLASH_HOST_OFFSET_VALIDATION', raising=False)
+    monkeypatch.delenv('QWEN_FLASH_DEDUP_OFFSET_VALIDATION', raising=False)
     from qwen_sft.megatron.flash_next import vl_model
     from qwen_sft.megatron.flash_next.mtp import MTPInputFusion
     from qwen_sft.megatron.flash_next.mtp_decoder import MTPAdapter, MTPDecoder
@@ -163,3 +165,28 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     assert model.language_model.output_layer.weight.grad.abs().sum() > 0
     assert all(layer.weight.grad is not None for layer in model.language_model.decoder.layers)
     assert all(p.grad is not None for p in model.mtp.parameters())
+
+    # Compare the opt-in internal host-offset path against the exact same
+    # synthetic packed VL/MTP/QSA graph and all parameter gradients.
+    expected_output = (result.ce.detach().clone(), result.mtp.detach().clone(),
+                       tuple(value.detach().clone() for value in result.qsa_sums), result.qsa_queries)
+    expected_grads = {name: (None if p.grad is None else p.grad.detach().clone())
+                      for name, p in model.named_parameters()}
+    for switch in ('QWEN_FLASH_HOST_OFFSET_VALIDATION', 'QWEN_FLASH_DEDUP_OFFSET_VALIDATION'):
+        model.zero_grad(set_to_none=True)
+        monkeypatch.delenv('QWEN_FLASH_HOST_OFFSET_VALIDATION', raising=False)
+        monkeypatch.delenv('QWEN_FLASH_DEDUP_OFFSET_VALIDATION', raising=False)
+        monkeypatch.setenv(switch, '1')
+        actual, loss_fn = flash_next_forward_step(iter([batch]), model,
+                                                  update_buffer=SimpleNamespace(global_counts=counts))
+        for want, got in zip(expected_output[:2], (actual.ce, actual.mtp), strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        for want, got in zip(expected_output[2], actual.qsa_sums, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        assert actual.qsa_queries == expected_output[3]
+        loss_fn(actual)[0].backward()
+        for name, parameter in model.named_parameters():
+            expected = expected_grads[name]
+            assert (parameter.grad is None) == (expected is None)
+            if expected is not None:
+                torch.testing.assert_close(parameter.grad, expected, rtol=0, atol=0)

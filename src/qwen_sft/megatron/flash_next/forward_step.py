@@ -4,6 +4,7 @@ This is not enabled by the current recipe. Its model contract requires the
 keyword ``flash_metadata`` and a FlashNextLossOutput return value.
 """
 from functools import partial
+import os
 
 import torch
 
@@ -36,8 +37,13 @@ def flash_next_forward_step(data_iterator, model, *, update_buffer=None, runtime
     if batch.position_ids is not None:
         kwargs['position_ids'] = batch.position_ids.to(device, non_blocking=True)
     from qwen_sft.megatron.packing import action58_packed_seq_params
-    kwargs['packed_seq_params'] = action58_packed_seq_params(
-        ids, lengths, retain_host_offsets=packed_gdn_metadata)
+    reuse_offsets = os.environ.get('QWEN_FLASH_HOST_OFFSET_VALIDATION', '0')
+    if reuse_offsets not in ('0', '1'):
+        raise ValueError('QWEN_FLASH_HOST_OFFSET_VALIDATION must be 0 or 1')
+    offset_options = {'retain_host_offsets': packed_gdn_metadata}
+    if reuse_offsets == '1':
+        offset_options['retain_validation_offsets'] = True
+    kwargs['packed_seq_params'] = action58_packed_seq_params(ids, lengths, **offset_options)
     from .mfu_runtime import capture_forward
     audit = getattr(runtime, 'flash_mfu_audit', None) if runtime is not None else None
     with capture_forward(audit):
