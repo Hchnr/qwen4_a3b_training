@@ -5,7 +5,11 @@ if L.prctl(36,1,0,0,0)!=0:raise OSError(ctypes.get_errno(),'PR_SET_CHILD_SUBREAP
 D=Path(sys.argv[1]);test_mode=os.environ.get('GUARD_ENABLE_TEST_INJECTION')=='1'
 cfg=json.loads(Path(sys.argv[2]).read_text());world=cfg['local_world_size'];mode=cfg.get('qsa_mode')
 if type(world) is not int or not 1<=world<=8:raise ValueError('invalid local world size')
-if mode not in ('0','1') or os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT')!=mode:raise ValueError('QSA mode mismatch before torchrun')
+if mode == 'native4k-ce64':
+ if (os.environ.get('QWEN_FLASH_CE_CHUNK_TOKENS')!='64'
+     or not os.environ.get('QWEN_FLASH_FINAL_GATE_RUN_ID')):raise ValueError('native 4K final diagnostic identity mismatch')
+elif mode not in ('0','1') or os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT')!=mode:
+ raise ValueError('QSA mode mismatch before torchrun')
 limit=float(cfg.get('absolute_timeout_seconds',172800))
 if not 0<limit<=172800:raise ValueError('invalid runtime deadline')
 absolute_deadline=time.monotonic()+limit;drain_errors=[];token=secrets.token_hex(32);sock=str(D/'guard.sock')
