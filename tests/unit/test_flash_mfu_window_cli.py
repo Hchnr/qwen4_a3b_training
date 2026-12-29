@@ -112,3 +112,35 @@ def test_coordinator_window_is_bound_to_rank_and_steps(tmp_path):
     with patch('tools.estimate_flash_mfu_window.estimate', lambda *args, **kwargs: {}):
         with pytest.raises(ValueError, match='incompatible'):
             run(args)
+
+
+def test_compact_and_dense_fallback_head_rows_and_mixed_schema(tmp_path):
+    args, training = _fixture(tmp_path)
+    for rank in range(2):
+        path = training / 'trace' / f'dp_rank_{rank:05d}.jsonl'
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            row['head_execution'] = {
+                'main': {'mode': 'dense_fallback' if rank == 0 else 'fixed_slots',
+                         'projected_rows': 4 if rank == 0 else 2, 'supervised_rows': 1,
+                         'useful_rows': 3 if rank == 0 else 1},
+                'mtp': {'mode': 'fixed_slots', 'projected_rows': 2,
+                        'supervised_rows': 1, 'useful_rows': 1}}
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    captured = {}
+    def fake_estimate(model, shapes, work, **kwargs):
+        captured.update(work=work)
+        return {}
+    with patch('tools.estimate_flash_mfu_window.estimate', fake_estimate):
+        result = run(args)
+    assert captured['work']['lm_head_tokens'] == 8
+    assert captured['work']['mtp_head_tokens'] == 4
+    assert result['heads']['recorded_microbatch_modes'] == {
+        'main.dense_fallback': 2, 'main.fixed_slots': 2, 'mtp.fixed_slots': 4}
+    path = training / 'trace' / 'dp_rank_00000.jsonl'
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    del rows[0]['head_execution']
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    with patch('tools.estimate_flash_mfu_window.estimate', fake_estimate):
+        with pytest.raises(ValueError, match='mixed recorded'):
+            run(args)

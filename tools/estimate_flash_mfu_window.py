@@ -66,7 +66,8 @@ def run(args):
     allnames = [f'trunk.{i}' for i in range(len(kinds))] + ['mtp.0']
     qnames = [f'trunk.{i}' for i, kind in enumerate(kinds) if kind == 'full_attention'] + ['mtp.0']
     totals = {name: Counter() for name in allnames}
-    vision, observed = Counter(), Counter()
+    vision, observed, head_totals, head_modes = Counter(), Counter(), Counter(), Counter()
+    head_schemas = set()
     roots = [Path(s) for s in args.node_training]
     if len(roots) != args.world // args.ranks_per_node or args.world % args.ranks_per_node:
         raise ValueError('need one node training directory per ranks-per-node block')
@@ -109,6 +110,33 @@ def run(args):
                 for name in qnames:
                     totals[name].update(mtp_qsa if name == 'mtp.0' else trunk_qsa)
                 vision.update(geom['vision'])
+                execution = row.get('head_execution')
+                if execution is None:
+                    head_schemas.add('legacy_dense_assumption')
+                    head_totals.update(lm_head_tokens=geom['real'], mtp_head_tokens=mtp)
+                else:
+                    head_schemas.add('observed_recipe_head_path')
+                    if not isinstance(execution, dict) or set(execution) != {'main', 'mtp'}:
+                        raise ValueError(f'invalid head execution metadata rank {rank} step {step}')
+                    for name, key, supervised, dense_useful in (
+                        ('main', 'lm_head_tokens', row['supervised_tokens'], geom['real']),
+                        ('mtp', 'mtp_head_tokens', row['mtp_loss_tokens'], mtp)):
+                        entry = execution[name]
+                        if (not isinstance(entry, dict) or set(entry) !=
+                                {'mode', 'projected_rows', 'supervised_rows', 'useful_rows'}):
+                            raise ValueError('invalid head execution fields')
+                        mode, projected, actual_supervised, useful = (
+                            entry['mode'], entry['projected_rows'], entry['supervised_rows'], entry['useful_rows'])
+                        if (mode not in ('fixed_slots', 'dense_fallback')
+                                or any(type(x) is not int for x in (projected, actual_supervised, useful))
+                                or actual_supervised != supervised or not 0 <= useful <= projected <= geom['physical']
+                                or projected < 1 or actual_supervised < 0
+                                or (mode == 'fixed_slots' and (useful != supervised or supervised > projected))
+                                or (mode == 'dense_fallback' and (projected != geom['physical']
+                                    or useful != dense_useful or supervised > useful))):
+                            raise ValueError(f'inconsistent head execution {rank} {step} {name}')
+                        head_totals[key] += useful
+                        head_modes[f'{name}.{mode}'] += 1
                 observed.update(nonpadding=geom['real'], physical=geom['physical'],
                                 supervised=row['supervised_tokens'], mtp_supervised=row['mtp_loss_tokens'],
                                 samples=len(geom['lengths']), mtp_useful=mtp)
@@ -155,15 +183,21 @@ def run(args):
             raise ValueError('invalid coordinator monotonic timing bounds')
         seconds = (end - start) / 1e9
         timing_scope = 'provisional coordinator monotonic window, including boundary barriers'
+    if len(head_schemas) != 1:
+        raise ValueError('mixed recorded and unrecorded head execution within the window')
     work = {'layers': [dict(totals[f'trunk.{i}']) for i in range(len(kinds))], 'mtp': dict(totals['mtp.0']),
-            'vision': dict(vision), 'lm_head_tokens': observed['nonpadding'], 'mtp_head_tokens': observed['mtp_useful']}
+            'vision': dict(vision), 'lm_head_tokens': head_totals['lm_head_tokens'],
+            'mtp_head_tokens': head_totals['mtp_head_tokens']}
     result = estimate(model, shapes, work, world_size=args.world, peak_bf16_tflops=args.peak,
                       seconds=seconds, engram_trainable=args.engram_mode == 'trainable')
     result.update(kind='ASSUMPTION_BASED_ESTIMATE_NOT_AUDITED', window=[args.first, args.last],
                   ga=args.ga, seqlen=args.seqlen, timing_ms=timings, log_interval_seconds=log_seconds,
                   timing=timing_scope,
                   observed=dict(observed), useful_tokens_per_second=observed['nonpadding'] / seconds,
-                  heads='assumed useful trunk and MTP rows; not observed head projection work',
+                  heads={'schema': next(iter(head_schemas)), 'useful_rows': dict(head_totals),
+                         'recorded_microbatch_modes': dict(head_modes),
+                         'note': 'legacy dense assumes nonpadding rows; compact heads count supervised rows; '
+                                 'dense fallback counts nonpadding rows. Metadata is recipe trace, not hardware profiling.'},
                   qsa_geometry='assumed useful document geometry; not observed selected pairs or GPU FLOPs',
                   vision_assumption='input grid implies patch/merger shapes and frame attention; dense backward proxy',
                   router='observed top-k no-drop and useful assignment trace; expert GEMM execution assumed',
