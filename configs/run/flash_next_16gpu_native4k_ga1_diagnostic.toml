@@ -1,0 +1,7 @@
+# Experimental fresh/no-checkpoint diagnostic. Native Action58 samples only.
+# Abort on sequence budget violations; do not truncate or synthesize context.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml"]
+
+[sft]
+max_sequence_length = 4096
+pack_token_budget = 4096
