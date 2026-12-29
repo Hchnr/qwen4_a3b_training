@@ -67,6 +67,20 @@ def tensor_stats(a, b):
             'reference_max_abs': float(x.abs().max())}
 
 
+def compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank):
+    comparisons = {}
+    for key in ('ce', 'mtp_ce', 'total', 'main_grad', 'mtp_grad', 'weight_grad', 'weight', 'master', 'm', 'v', 'step', 'norm', 'clip'):
+        stage(rank, f'compare_start:{key}')
+        if key == 'ce': baseline[key], candidate[key] = baseline[key][mask_cpu.bool()], candidate[key][mask_cpu.bool()]
+        if key == 'mtp_ce': baseline[key], candidate[key] = baseline[key][mtp_mask_cpu.bool()], candidate[key][mtp_mask_cpu.bool()]
+        comparisons[key] = tensor_stats(baseline[key], candidate[key]) if baseline[key].numel() else {'max_abs':0.,'mean_abs':0.,'reference_max_abs':0.}
+        atol = {'main_grad': 1e-6, 'mtp_grad': 1e-7, 'weight_grad': 1e-10, 'm': 1e-10, 'v': 1e-15}.get(key, 1e-5)
+        tol = {'rtol': 0.02 if key.endswith('_grad') else 1e-5, 'atol': atol}
+        torch.testing.assert_close(baseline[key], candidate[key], **tol)
+        stage(rank, f'compare_done:{key}')
+    return comparisons
+
+
 def complete_consensus(status_group, output, report, rank, timeout_seconds=120):
     output.mkdir(parents=True, exist_ok=True)
     with (output / f'rank{rank}.local.json').open('x') as out:
@@ -188,16 +202,7 @@ def main():
 
         baseline, candidate = one(False), one(True)
         stage(rank, 'both_runs_done')
-        comparisons = {}
-        for key in ('ce', 'mtp_ce', 'total', 'main_grad', 'mtp_grad', 'weight_grad', 'weight', 'master', 'm', 'v', 'step', 'norm', 'clip'):
-            stage(rank, f'compare_start:{key}')
-            if key == 'ce': baseline[key], candidate[key] = baseline[key][mask_cpu.bool()], candidate[key][mask_cpu.bool()]
-            if key == 'mtp_ce': baseline[key], candidate[key] = baseline[key][mtp_mask_cpu.bool()], candidate[key][mtp_mask_cpu.bool()]
-            comparisons[key] = tensor_stats(baseline[key], candidate[key]) if baseline[key].numel() else {'max_abs':0.,'mean_abs':0.,'reference_max_abs':0.}
-            atol = {'main_grad': 1e-6, 'mtp_grad': 1e-7, 'weight_grad': 1e-10, 'm': 1e-10, 'v': 1e-15}.get(key, 1e-5)
-            tol = {'rtol': 0.02 if key.endswith('_grad') else 1e-5, 'atol': atol}
-            torch.testing.assert_close(baseline[key], candidate[key], **tol)
-            stage(rank, f'compare_done:{key}')
+        comparisons = compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank)
         report = {'rank': rank, 'world': 2, 'kind': 'SYNTHETIC_MEGATRON_FSDP_V2_NCCL_NOT_FULL_MODEL',
                   'sequence': args.sequence, 'vocab': args.vocab, 'hidden':args.hidden, 'slots': args.slots, 'case':args.case,
                   'selections': {k: None if v is None else v.count for k,v in selections.items()},

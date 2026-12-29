@@ -1,5 +1,5 @@
 """Resource-guarded two-GPU Megatron FSDP v2 synthetic head contract."""
-import fcntl,json,os,signal,socket,subprocess,sys,time
+import fcntl,hashlib,json,os,signal,socket,subprocess,sys,time
 from pathlib import Path
 
 def reports_valid(reports, case):
@@ -7,11 +7,12 @@ def reports_valid(reports, case):
          and all(r.get('status')=='BARRIER_RETURNED' and r.get('case')==case and r.get('world')==2 for r in reports))
 
 
-root=Path('/tmp/flash-native4k-head-fsdp-gate-1230-v4'); out=Path(sys.argv[1])
+root=Path(__file__).resolve().parents[2]; out=Path(sys.argv[1])
+if not root.is_relative_to('/tmp'):raise ValueError('source must be a node-local /tmp bundle')
 if not out.is_absolute() or not out.is_relative_to('/tmp') or out.exists():raise ValueError('fresh local output required')
 locks=[];p=None
 try:
- for path in ('/tmp/qwen-flash-next-gpu0.lock','/tmp/qwen-flash-next-gpu01.lock'):
+ for path in ('/tmp/qwen-flash-next-gpu0.lock','/tmp/qwen-flash-next-gpu1.lock','/tmp/qwen-flash-next-gpu01.lock'):
   f=open(path,'a+');fcntl.flock(f.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB);locks.append(f)
  current=int(Path('/sys/fs/cgroup/memory.current').read_text());maximum=int(Path('/sys/fs/cgroup/memory.max').read_text())
  if maximum-current < 32*(1<<30):raise RuntimeError('insufficient cgroup memory headroom')
@@ -21,6 +22,12 @@ try:
  apps=subprocess.run(['nvidia-smi','--query-compute-apps=gpu_uuid,pid','--format=csv,noheader'],capture_output=True,text=True,timeout=8,check=True).stdout.splitlines()
  if any(row.split(',')[0].strip() in {g[i][0] for i in (0,1)} for row in apps if row.strip()):raise RuntimeError('GPU0/1 have compute apps')
  out.mkdir(mode=0o700)
+ source_files = ('tests/experimental/flash_native4k_head_fsdp_contract.py',
+                 'tests/experimental/flash_native4k_head_gate_runner.py',
+                 'src/qwen_sft/megatron/flash_next/supervised_heads.py',
+                 'src/qwen_sft/megatron/flash_next/loss_step.py')
+ hashes={name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in source_files}
+ (out/'source-hashes.json').write_text(json.dumps(hashes,indent=2,sort_keys=True)+'\n')
  python='/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
  env={**os.environ,'CUDA_VISIBLE_DEVICES':'0,1','GLOO_SOCKET_IFNAME':'lo','OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONPATH':f'{root}/src:/tmp/qwen4-kickoff-megatron'}
  results=[]

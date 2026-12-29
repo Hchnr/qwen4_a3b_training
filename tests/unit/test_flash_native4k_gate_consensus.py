@@ -58,3 +58,35 @@ def test_consensus_never_creates_pass_when_a_rank_is_missing(tmp_path, delayed_r
         assert result.returncode == 0, result.stdout + result.stderr
         assert len(passes) == len(locals_) == 2
         assert all(json.loads(p.read_text())['status'] == 'BARRIER_RETURNED' for p in passes)
+
+
+def test_cpu_comparisons_check_real_head_shard_dimensions_and_masks():
+    import torch
+
+    # Exercise the exact comparison loop with synthetic CPU tensors matching the
+    # prior gate's 4K sequence and the 32,768 x 128 head sharded over two ranks.
+    scope = {'torch': torch, 'stage': lambda *_: None}
+    exec(extracted(EXPERIMENTAL / 'flash_native4k_head_fsdp_contract.py',
+                   {'tensor_stats', 'compare_outputs'}), scope)
+    torch.set_num_threads(2)
+    def sample():
+        result = {name: torch.zeros(()) for name in ('total', 'step', 'norm', 'clip')}
+        result.update({name: torch.zeros((1, 4096)) for name in ('ce', 'mtp_ce')})
+        result.update({name: torch.zeros((4096, 1, 128)) for name in ('main_grad', 'mtp_grad')})
+        result.update({name: torch.zeros((32768 * 128 // 2,))
+                       for name in ('weight_grad', 'weight', 'master', 'm', 'v')})
+        return result
+    mask = torch.zeros((1, 4096), dtype=torch.bool)
+    mask[:, 1:3072:2] = True
+    baseline, candidate = sample(), sample()
+    # Non-supervised output-head values are immaterial by design.
+    candidate['ce'][0, 0] = 1000
+    assert scope['compare_outputs'](baseline, candidate, mask, mask, 0)['ce']['max_abs'] == 0
+    baseline, candidate = sample(), sample()
+    candidate['main_grad'][0, 0, 0] = 1e-4
+    with pytest.raises(AssertionError):
+        scope['compare_outputs'](baseline, candidate, mask, mask, 0)
+    baseline, candidate = sample(), sample()
+    candidate['weight_grad'][0] = 1e-8
+    with pytest.raises(AssertionError):
+        scope['compare_outputs'](baseline, candidate, mask, mask, 0)
