@@ -58,6 +58,8 @@ def _run_snapshot(settings, world_size: int) -> dict:
         del serialized_settings["train"]["cpu_optimizer_bucket_bytes"]
     if not settings.train.cpu_optimizer_pageable_master:
         del serialized_settings["train"]["cpu_optimizer_pageable_master"]
+    if not settings.train.flash_streaming_dcp:
+        del serialized_settings["train"]["flash_streaming_dcp"]
     if not settings.model.is_flash_next:
         del serialized_settings["data"]["flash_context_mode"]
         for name in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
@@ -85,13 +87,17 @@ def parse_args(argv=None):
     source.add_argument("--resume", type=Path, help="Resume this run from its latest completed iteration")
     source.add_argument("--validate-config", action="store_true", help="Check the pinned native recipe without CUDA")
     parser.add_argument("--import-proof", type=Path, help="Independent Flash-Next fresh-import proof")
+    parser.add_argument("--native-fault-diagnostics", action="store_true",
+                        help="Preload TileLang and install Python fault diagnostics")
     parser.add_argument("--validate-world-size", type=int, help="World size to use for configuration validation")
     stop = parser.add_mutually_exclusive_group()
     stop.add_argument("--stop-after-save", type=int)
     stop.add_argument("--stop-after-step", type=int)
     parser.add_argument("--no-checkpoint", action="store_true", help="Measure a fresh run without writing checkpoints")
     parser.add_argument("--memory-diagnostic", action="store_true",
-                        help="Non-resumable fresh Flash-Next memory diagnostic; never writes a checkpoint")
+                        help="Non-resumable fresh Flash-Next diagnostic; never writes a checkpoint")
+    parser.add_argument("--diagnostic-local-output", action="store_true",
+                        help="Use independently created node-local /tmp output for a no-save diagnostic")
     args = parser.parse_args(argv)
     if args.import_proof is not None and args.init is None:
         parser.error("--import-proof requires --init")
@@ -103,9 +109,22 @@ def parse_args(argv=None):
     return args
 
 
+def _enable_native_fault_diagnostics():
+    # tvm_ffi installs a process-wide SIGSEGV handler at import time. Enable
+    # faulthandler after loading it so a subsequent crash can include Python
+    # stacks. This is diagnostic instrumentation and changes import timing.
+    import faulthandler
+    import tilelang  # noqa: F401
+    import tvm_ffi  # noqa: F401
+
+    faulthandler.enable(all_threads=True)
+
+
 def main() -> None:
     args = parse_args()
     settings = load_run_settings(args.config)
+    if args.native_fault_diagnostics and not settings.model.is_flash_next:
+        raise ValueError('native fault diagnostics are restricted to Flash-Next')
     out = args.out.resolve()
     stop = args.stop_after_save if args.stop_after_save is not None else args.stop_after_step
     if stop is not None and not 1 <= stop <= settings.train.train_iters:
@@ -122,6 +141,10 @@ def main() -> None:
         from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic
 
         diagnostic = MemoryDiagnostic.from_args(args, settings)
+        if 'QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ:
+            raise ValueError('memory diagnostic does not support MFU window callbacks')
+    if args.diagnostic_local_output and diagnostic is None:
+        raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
         raise ValueError('bounded CPU optimizer requires checkpoint and progress output')
     if args.resume and (out / 'DIAGNOSTIC_NOT_RESUMABLE').exists():
@@ -141,6 +164,10 @@ def main() -> None:
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
     snapshot = _run_snapshot(settings, world_size)
+    if args.native_fault_diagnostics:
+        snapshot['native_fault_diagnostics'] = True
+    if diagnostic is not None and diagnostic.local_output:
+        snapshot['diagnostic_output_mode'] = 'node-local'
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
@@ -162,7 +189,8 @@ def main() -> None:
         }, indent=2, default=str))
         return
 
-    if args.init is not None and rank == 0:
+    local_creator = diagnostic is not None and diagnostic.local_output and int(os.environ['LOCAL_RANK']) == 0
+    if args.init is not None and (rank == 0 or local_creator):
         out.mkdir(parents=True, exist_ok=False)
         if diagnostic is not None:
             (out / 'DIAGNOSTIC_NOT_RESUMABLE').write_text(
@@ -195,6 +223,11 @@ def main() -> None:
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
                            resume_iteration=iteration, stop_iteration=stop, import_proof=args.import_proof)
+        if diagnostic is not None and diagnostic.local_output:
+            from qwen_sft.megatron.flash_next.memory_diagnostic import verify_local_diagnostic_world
+
+            cfg.model.pre_wrap_hooks.insert(0, partial(verify_local_diagnostic_world,
+                snapshot=snapshot, init=args.init, proof=args.import_proof, output=out))
         if args.no_checkpoint:
             cfg.checkpoint.save = None
         runtime = cfg.data.dataset._runtime
@@ -268,10 +301,21 @@ def main() -> None:
                 expect_cpu_shard_optimizer=settings.model.is_flash_next and settings.train.optimizer_cpu_offload,
                 expected_cpu_optimizer_bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
                 expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
+                native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
                                     if settings.model.is_flash_next else 0),
             )
+            callbacks = [callback]
+            if 'QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ:
+                from megatron.training.callbacks import CallbackManager
+                from qwen_sft.megatron.flash_next.mfu_window import (
+                    install_window_callbacks, window_from_environment,
+                )
+
+                window = window_from_environment(os.environ, callback=callback, out=out,
+                                                 settings=settings, resume_iteration=iteration)
+                callbacks = install_window_callbacks(callback, window, CallbackManager)
             replay = nullcontext()
             if settings.train.replay_moe_tail:
                 from qwen_sft.megatron.moe_tail import replay_moe_tail
@@ -300,7 +344,7 @@ def main() -> None:
 
                 phase_timing = megatron_phase_timing(telemetry.phase)
             with compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay, gdn, state, handle, phase_timing:
-                pretrain(cfg, forward_step, callbacks=[callback])
+                pretrain(cfg, forward_step, callbacks=callbacks)
         finally:
             telemetry.close()
             runtime.close()

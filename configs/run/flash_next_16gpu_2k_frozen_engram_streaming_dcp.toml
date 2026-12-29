@@ -1,0 +1,6 @@
+# Experimental synchronous fsdp_dtensor writer; must pass tiny save/restart
+# and resource monitoring before attempting real 180B checkpointing.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed.toml"]
+
+[train]
+flash_streaming_dcp = true

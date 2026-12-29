@@ -205,11 +205,15 @@ class ActionTrainCallback(Callback):
                  expect_cpu_shard_optimizer: bool = False, flash_mfu_interval: int = 0,
                  expected_cpu_optimizer_bucket_bytes: int | None = None,
                  expected_cpu_optimizer_pageable_master: bool = False,
+                 native_fault_diagnostics: bool = False,
                  memory_diagnostic: bool = False):
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
             raise ValueError('memory diagnostic callback cannot resume')
         self.memory_diagnostic = memory_diagnostic
         self.telemetry = telemetry
+        if type(native_fault_diagnostics) is not bool:
+            raise ValueError('native fault diagnostics must be boolean')
+        self.native_fault_diagnostics = native_fault_diagnostics
         self._telemetry_step_started = None
         if type(flash_mfu_interval) is not int or flash_mfu_interval < 0:
             raise ValueError('Flash-Next MFU interval must be a nonnegative integer')
@@ -266,6 +270,15 @@ class ActionTrainCallback(Callback):
         return self.out / 'frozen_engram' / f'iter_{iteration:07d}' / f'{name}.json'
 
     def on_train_start(self, context):
+        if self.native_fault_diagnostics:
+            error = None
+            try:
+                from qwen_sft.train import _enable_native_fault_diagnostics
+
+                _enable_native_fault_diagnostics()
+            except Exception as exc:
+                error = exc
+            _synchronize_cpu_optimizer_audit(error)
         loader = self.runtime.loader
         buffer = getattr(self.runtime, "update_buffer", None)
         if buffer is not None and buffer.loader is not loader:
