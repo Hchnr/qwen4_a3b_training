@@ -124,9 +124,14 @@ def acceptable(comparison, fraction=1.0):
 def fp32_reference(x, w, labels, mask, upstream):
     """Full-vocabulary FP32 CE; FP32 dX on selected tokens and dW on selected vocab rows."""
     w32 = w.float()
-    tokens = torch.tensor(sorted({idx for boundary in (0, 3840, 4096, 5376, 8064, 8192, 10_752, 12_288, _ROWS)
-                                  for idx in (boundary - 1, boundary, boundary + 1) if 0 <= idx < _ROWS}), device=x.device)
-    ids = torch.unique(labels[(mask != 0) & (labels != -100)])
+    boundaries = (0, 3840, 4096, 5376, 8064, 8192, 10_752, 12_288, _ROWS)
+    boundary_rows = torch.tensor(sorted({idx for boundary in boundaries
+                                         for idx in (boundary - 1, boundary, boundary + 1) if 0 <= idx < _ROWS}),
+                                 device=x.device)
+    supervised = ((mask != 0) & (labels != -100)).nonzero(as_tuple=True)[0]
+    positions = torch.linspace(0, supervised.numel() - 1, min(supervised.numel(), 16), device=x.device).long()
+    tokens = torch.unique(torch.cat((boundary_rows, supervised[positions])))
+    ids = torch.unique(labels[supervised])
     measured_vocab = torch.unique(torch.cat((ids[:64], torch.linspace(0, _VOCAB - 1, 64, device=x.device).long())))
     sampled_dw = torch.zeros((measured_vocab.numel(), _HIDDEN), dtype=torch.float32, device=x.device)
     sampled_dx = torch.empty((tokens.numel(), _HIDDEN), dtype=torch.float32, device=x.device)

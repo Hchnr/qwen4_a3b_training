@@ -41,6 +41,7 @@ def test_fp32_sampled_reference_computes_full_denominator_and_mask(monkeypatch):
     expected_rows = F.cross_entropy(F.linear(a, b), labels, reduction="none")
     expected = expected_rows @ mask
     gx, gw = torch.autograd.grad(expected, (a, b), upstream)
+    assert (mask[sample_rows] != 0).any() and dx.count_nonzero()
     for got, ref in ((rows, expected_rows), (scalar, expected), (dx, gx[sample_rows]), (dw, gw[sample_vocab])):
         torch.testing.assert_close(got, ref)
 
