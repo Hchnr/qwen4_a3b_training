@@ -6,6 +6,7 @@ not implement a training-completion exception or relax the independent guard.
 """
 import argparse
 import json
+import math
 import os
 import signal
 import subprocess
@@ -128,7 +129,8 @@ def main():
     p.add_argument('--error-grace-seconds', type=float, default=10)
     p.add_argument('--query-timeout-seconds', type=float, default=5)
     args = p.parse_args()
-    if args.interval_seconds <= 0 or args.error_grace_seconds < 0 or args.query_timeout_seconds <= 0:
+    if (not all(math.isfinite(x) for x in (args.interval_seconds, args.error_grace_seconds, args.query_timeout_seconds))
+            or args.interval_seconds <= 0 or args.error_grace_seconds < 0 or args.query_timeout_seconds <= 0):
         p.error('invalid interval, grace, or query timeout')
     if args.stop_file.exists():
         p.error('stop file already exists')

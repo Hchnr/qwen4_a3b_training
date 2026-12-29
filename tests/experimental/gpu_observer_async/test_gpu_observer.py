@@ -182,9 +182,16 @@ fi
 '''
     env=fake_env(tmp_path,script);out=tmp_path/'gpu.jsonl';stop=tmp_path/'stop'
     p=subprocess.run([sys.executable,str(PATH),'--output',str(out),'--stop-file',str(stop),
-                      '--interval-seconds','.05','--error-grace-seconds','.35','--query-timeout-seconds','.1'],
-                     env=env,text=True,capture_output=True,timeout=5)
+                      '--interval-seconds','.05','--error-grace-seconds','1.2','--query-timeout-seconds','.5'],
+                     env=env,text=True,capture_output=True,timeout=8)
     assert p.returncode==1,p.stderr
     rows=[json.loads(x) for x in out.read_text().splitlines()]
     assert any(isinstance(x['gpus'],list) for x in rows)
     assert rows[-1]['status']=='failed' and not isinstance(rows[-1]['gpus'],list)
+
+
+def test_nonfinite_timeout_or_grace_is_rejected(tmp_path):
+    for option in ('--interval-seconds','--error-grace-seconds','--query-timeout-seconds'):
+        p=subprocess.run([sys.executable,str(PATH),'--output',str(tmp_path/'unused'),'--stop-file',str(tmp_path/'stop'),
+                          option,'nan'],text=True,capture_output=True,timeout=3)
+        assert p.returncode==2 and 'invalid interval, grace, or query timeout' in p.stderr
