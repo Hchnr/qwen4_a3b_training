@@ -132,6 +132,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
 
             model.pre_wrap_hooks.append(partial(enable_vision_flash_attention, fa3=True)
                                         if settings.train.vision_fa3 else enable_vision_flash_attention)
+        if settings.train.vision_fa3_backward:
+            from .vision_fa3_backward import enable_vision_fa3_backward
+
+            model.pre_wrap_hooks.append(enable_vision_fa3_backward)
         if settings.train.vision_balance:
             from .vision_balance import enable_balanced_vision
 

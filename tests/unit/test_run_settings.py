@@ -270,6 +270,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["ddp_overlap_communication"]
     del legacy_params["train"]["vision_flash_attention"]
     del legacy_params["train"]["vision_fa3"]
+    del legacy_params["train"]["vision_fa3_backward"]
     del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
@@ -923,6 +924,18 @@ def test_qwen35_strided_gate_requires_flashqla_and_native_fused_norm():
                     {"triton_gdn_output": True}, {"fused_gdn_layout": True}):
         with pytest.raises(ValueError, match="Qwen3.5 strided gate"):
             replace(candidate, train=replace(candidate.train, **updates)).validate()
+
+
+def test_vision_fa3_backward_keeps_the_native_forward_recipe():
+    prefix = "qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn8_vgroup3_strided_gate_dynamo16"
+    base = load_run_settings(RUN_CONFIGS / f"{prefix}_validate24.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{prefix}_vision_fa3_backward_validate24.toml")
+    assert candidate == replace(base, train=replace(base.train, vision_fa3_backward=True))
+    assert "vision_fa3_backward" not in base.snapshot_dict()["train"]
+    assert candidate.fingerprint != base.fingerprint
+    for change in ({"vision_fa3": True}, {"vision_flash_attention": True}, {"vision_layer_cudagraphs": True}):
+        with pytest.raises(ValueError, match="vision_fa3_backward"):
+            replace(candidate, train=replace(candidate.train, **change)).validate()
 
 
 def test_fused_gdn_layout_requires_strided_gate():

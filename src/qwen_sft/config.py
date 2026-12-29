@@ -141,6 +141,7 @@ class TrainingSettings:
     vision_balance_spill_all_gather: bool = False
     vision_flash_attention: bool = False
     vision_fa3: bool = False
+    vision_fa3_backward: bool = False
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
@@ -235,6 +236,8 @@ class TrainingSettings:
             omit |= {"fused_language_absolute_rope"}
         if not self.vision_fa3:
             omit |= {"vision_fa3"}
+        if not self.vision_fa3_backward:
+            omit |= {"vision_fa3_backward"}
         if not self.decoder_retain_mixer_positions:
             omit |= {"decoder_retain_mixer_positions"}
         if not self.attention_core_recompute_positions:
@@ -300,6 +303,8 @@ class RunSettings:
             del settings["train"]["reuse_terminal_mixer_output"]
         if self.train.vision_recompute_group_size is None:
             del settings["train"]["vision_recompute_group_size"]
+        if not self.train.vision_fa3_backward:
+            del settings["train"]["vision_fa3_backward"]
         return settings
 
     @property
@@ -537,7 +542,14 @@ class RunSettings:
             train.vision_flash_attention or train.precision != "bf16" or not data.host_vision_frame_offsets
         ):
             raise ValueError("vision_fa3 requires BF16 host frame offsets and a single vision attention backend")
-        if type(train.vision_flash_attention) is not bool or (train.vision_flash_attention or train.vision_fa3) and (
+        if type(train.vision_fa3_backward) is not bool or train.vision_fa3_backward and (
+            train.vision_fa3 or train.vision_flash_attention or train.precision != "bf16"
+            or not data.host_vision_frame_offsets or train.vision_layer_cudagraphs
+        ):
+            raise ValueError("vision_fa3_backward requires native BF16 cuDNN vision forward and host frame offsets")
+        if type(train.vision_flash_attention) is not bool or (
+            train.vision_flash_attention or train.vision_fa3 or train.vision_fa3_backward
+        ) and (
             not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2 or train.fp8 is not None
             or train.compile_vlm or (train.compile_vision and not train.compile_vision_units)
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
