@@ -109,13 +109,22 @@ def analyze(roots: list[Path], train_steps: set[int], heldout_steps: set[int],
     results = []
     for node in range(len(roots)):
         before, after = [], []
+        per_step = []
         for step in sorted(heldout_steps):
+            step_before, step_after = [], []
             for layer in layers:
                 weights = counts[node, step, layer]
-                before.append(max_over_mean(weights, default))
-                after.append(max_over_mean(weights, mapping[layer]))
+                step_before.append(max_over_mean(weights, default))
+                step_after.append(max_over_mean(weights, mapping[layer]))
+            before.extend(step_before)
+            after.extend(step_after)
+            per_step.append({'step': step, 'baseline_max_mean': summarize(step_before),
+                             'permuted_max_mean': summarize(step_after),
+                             'improved_layers': sum(new < old for old, new in
+                                                    zip(step_before, step_after, strict=True))})
         results.append({'node': node, 'layer_steps': len(before), 'baseline_max_mean': summarize(before),
                         'permuted_max_mean': summarize(after),
+                        'per_step': per_step,
                         'improved_layer_steps': sum(new < old for old, new in zip(before, after, strict=True))})
     return {'train_steps': sorted(train_steps), 'heldout_steps': sorted(heldout_steps),
             'world_size': len(roots) * ep, 'ep': ep, 'num_experts': num_experts,

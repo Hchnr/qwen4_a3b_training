@@ -35,6 +35,8 @@ def test_analyzer_is_out_of_sample_and_fails_closed(tmp_path: Path):
     result = analyze([tmp_path], {1}, {2}, ep=2, num_experts=4)
     assert result['results'][0]['permuted_max_mean']['max'] == 1
     assert result['results'][0]['baseline_max_mean']['max'] > 1
+    assert result['results'][0]['per_step'][0]['step'] == 2
+    assert result['results'][0]['per_step'][0]['improved_layers'] == 1
     with pytest.raises(ValueError, match='disjoint'):
         analyze([tmp_path], {1}, {1}, ep=2, num_experts=4)
     with pytest.raises(ValueError, match='missing steps'):
