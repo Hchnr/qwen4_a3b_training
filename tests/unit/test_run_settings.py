@@ -40,6 +40,21 @@ def test_flash_static_compile_is_explicit_and_fingerprinted():
             replace(base, train=replace(base.train, **changes)).validate()
 
 
+def test_flash_mtp_mask_shift_is_opt_in_and_fingerprinted():
+    base = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_frozen_engram_bucketed.toml")
+    assert not base.train.flash_mtp_mask_shift
+    enabled = replace(base, train=replace(base.train, flash_mtp_mask_shift=True))
+    enabled.validate()
+    assert enabled.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match="MTP mask shift"):
+        replace(base, train=replace(base.train, flash_mtp_mask_shift="true")).validate()
+    dense = load_run_settings(RUN_CONFIGS / "qwen35_8gpu.toml")
+    with pytest.raises(ValueError, match="MTP mask shift"):
+        replace(dense, train=replace(dense.train, flash_mtp_mask_shift=True)).validate()
+    with pytest.raises(ValueError, match="MTP mask shift"):
+        replace(enabled, sft=replace(enabled.sft, fixed_length_padding=False, pack_token_budget=None)).validate()
+
+
 def test_flash_static_compile_hook_sets_static_scope(monkeypatch):
     from qwen_sft.megatron import compile as compile_module
     from qwen_sft.megatron.recipe import _make_compile_hook
@@ -122,6 +137,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
     del legacy_params["train"]["flash_compile_static"]
+    del legacy_params["train"]["flash_mtp_mask_shift"]
     del legacy_params["data"]["flash_context_mode"]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]

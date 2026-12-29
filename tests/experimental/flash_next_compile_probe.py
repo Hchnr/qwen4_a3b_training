@@ -20,15 +20,9 @@ from torch.utils.checkpoint import checkpoint
 from qwen_sft.megatron.flash_next import vl_model
 from qwen_sft.megatron.flash_next.mtp import MTPInputFusion
 from qwen_sft.megatron.flash_next.mtp_decoder import MTPAdapter, MTPDecoder
-from qwen_sft.megatron.flash_next.mtp_shift_vectorized import make_next_input_valid, shift_mtp_inputs_masked
+from qwen_sft.megatron.flash_next.mtp_shift_vectorized import prepare_mtp_shift
 
-_probe_next_valid = None
 _use_vectorized_shift = False
-
-
-def _vectorized_shift_for_probe(embeddings, labels, loss_mask, segment_lengths, *, valid_lengths):
-    # Probe-only stand-in for metadata staged ahead of the compiled forward.
-    return shift_mtp_inputs_masked(embeddings, labels, loss_mask, _probe_next_valid)
 
 
 class Layer(nn.Module):
@@ -121,23 +115,24 @@ class VL(nn.Module):
         self.language_model = Language()
         self.vision_model = Vision()
         self.mtp = MTPAdapter(MTPInputFusion(4), MTPDecoder(MTPLayer(), Mixer(), qsa_auxiliary=True))
+        self.mtp.decoder.flash_checkpoint_fn = lambda fn, x: checkpoint(fn, x, use_reentrant=False)
 
     def forward(self, input_ids, **kwargs):
         return vl_model.flash_vl_forward(self, input_ids, **kwargs)
 
 
 def execute(model, ids, labels, pixels, lengths, valid):
-    global _probe_next_valid
     model.zero_grad(set_to_none=True)
-    if _use_vectorized_shift:
-        _probe_next_valid = make_next_input_valid(lengths, valid, device=ids.device)
     offsets = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32)
     packed = SimpleNamespace(qkv_format='thd', cu_seqlens_q=offsets, cu_seqlens_kv=offsets,
                              cu_seqlens_q_padded=None, cu_seqlens_kv_padded=None, local_cp_size=None)
     pixels = pixels.clone().requires_grad_(True)
+    kwargs = {}
+    if _use_vectorized_shift:
+        kwargs['mtp_shift'] = prepare_mtp_shift(lengths, valid, device=ids.device)
     output = model(ids, labels=labels, pixel_values=pixels,
                    image_grid_thw=torch.ones(1, 3, dtype=torch.long), packed_seq_params=packed,
-                   flash_metadata={'segment_lengths': lengths, 'valid_lengths': valid})
+                   flash_metadata={'segment_lengths': lengths, 'valid_lengths': valid}, **kwargs)
     values = (output.ce, output.mtp, *output.qsa_sums)
     sum(value.sum() for value in values).backward()
     return ([value.detach().clone() for value in values],
@@ -150,7 +145,7 @@ def main():
     parser.add_argument('--eager-packed-validation', action='store_true',
                         help='experimentally isolate packed offset validation from tracing')
     parser.add_argument('--vectorized-mtp-shift', action='store_true',
-                        help='use a probe-only globally staged fixed-shape MTP mask')
+                        help='use the opt-in per-batch fixed-shape MTP mask path')
     args = parser.parse_args()
     global _use_vectorized_shift
     _use_vectorized_shift = args.vectorized_mtp_shift
@@ -164,8 +159,6 @@ def main():
     vl_model.get_rope_index = lambda *args, **kwargs: (torch.zeros(3, 1, 16, dtype=torch.long), None)
     if args.eager_packed_validation:
         vl_model._packed_lengths = torch.compiler.disable(vl_model._packed_lengths)
-    if args.vectorized_mtp_shift:
-        vl_model.shift_mtp_inputs = _vectorized_shift_for_probe
     ids = torch.tensor([[2, 19, 4, 5, 6, 7, 8, 9, 10, 19, 11, 12, 13, 14, 15, 0]])
     labels = torch.tensor([[0, 0, 0, 5, 6, 7, 8, 9, 0, 0, 11, 12, 13, 14, 15, 0]])
     pixels = torch.randn(2, 3)

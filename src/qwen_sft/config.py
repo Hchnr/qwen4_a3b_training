@@ -127,6 +127,7 @@ class TrainingSettings:
     activation_recompute: bool = False
     compile: bool = False
     flash_compile_static: bool = False
+    flash_mtp_mask_shift: bool = False
     compile_vision: bool = False
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
@@ -194,6 +195,8 @@ class RunSettings:
         settings = asdict(self)
         if not self.train.flash_compile_static:
             del settings["train"]["flash_compile_static"]
+        if not self.train.flash_mtp_mask_shift:
+            del settings["train"]["flash_mtp_mask_shift"]
         # Preserve previous run fingerprints unless this numerical change is enabled.
         if not self.train.stable_engram_reduction:
             del settings["train"]["stable_engram_reduction"]
@@ -462,6 +465,10 @@ class RunSettings:
             not model.is_flash_next or not train.compile or not sft.fixed_length_padding
         )):
             raise ValueError("Static Flash-Next compile requires compile and fixed-length padding")
+        if type(train.flash_mtp_mask_shift) is not bool or (train.flash_mtp_mask_shift and (
+            not model.is_flash_next or not sft.packing or not sft.fixed_length_padding
+        )):
+            raise ValueError("MTP mask shift requires Flash-Next with fixed-length packing")
         if type(train.fused_hc_grad) is not bool or (train.fused_hc_grad and not train.joint_hc_projection):
             raise ValueError("Fused HC gradient requires joint HC projection")
         if type(train.joint_hc_projection) is not bool or (

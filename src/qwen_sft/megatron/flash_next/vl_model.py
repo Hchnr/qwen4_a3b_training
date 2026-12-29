@@ -43,7 +43,7 @@ def _packed_lengths(metadata, packed_seq_params, total):
 
 
 def flash_language_forward(language, input_ids, position_ids, attention_mask, *, decoder_input,
-                           labels, packed_seq_params, flash_metadata, mtp):
+                           labels, packed_seq_params, flash_metadata, mtp, mtp_next_valid=None):
     """Apply the shared decoder, its mixer, MTP block and the shared output head."""
     config = language.config
     if (getattr(config, 'tensor_model_parallel_size', 1) != 1
@@ -90,8 +90,14 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
             non_recomputable_indices=getattr(language, 'flash_non_recomputable_indices', (1,)),
             query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
         main_hidden = language.decoder.final_norm(trunk)
-        shifted = shift_mtp_inputs(decoder_input[:, 0], labels[0], torch.ones_like(labels[0]),
-                                   lengths, valid_lengths=valid)
+        if mtp_next_valid is None:
+            shifted = shift_mtp_inputs(decoder_input[:, 0], labels[0], torch.ones_like(labels[0]),
+                                       lengths, valid_lengths=valid)
+        else:
+            from .mtp_shift_vectorized import shift_mtp_inputs_masked
+
+            shifted = shift_mtp_inputs_masked(decoder_input[:, 0], labels[0], torch.ones_like(labels[0]),
+                                               mtp_next_valid)
         mtp_hidden, mtp_kl = mtp(trunk, shifted.embeddings.unsqueeze(1), attention_mask=attention_mask,
                                   rotary_pos_emb=positions, packed_seq_params=packed_seq_params,
                                   segment_lengths=lengths, valid_lengths=valid,
@@ -113,10 +119,19 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
 
 
 def flash_vl_forward(model, input_ids, *, labels, pixel_values, image_grid_thw,
-                     packed_seq_params, flash_metadata, position_ids=None, attention_mask=None):
+                     packed_seq_params, flash_metadata, position_ids=None, attention_mask=None,
+                     mtp_shift=None):
     """Merge actual visual embeddings, then run the explicit language path."""
     if pixel_values is None or image_grid_thw is None or not pixel_values.numel() or not image_grid_thw.numel():
         raise ValueError('Flash-Next full-parameter training requires image inputs on every rank')
+    mtp_next_valid = None
+    if mtp_shift is not None:
+        from .mtp_shift_vectorized import validate_prepared_mtp_shift
+
+        if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+            raise ValueError('Flash-Next requires batch-one inputs for MTP shift')
+        mtp_next_valid = validate_prepared_mtp_shift(mtp_shift, flash_metadata, device=input_ids.device,
+                                                   total=input_ids.shape[1])
     config = model.model_config
     if getattr(config, 'sequence_parallel', False):
         raise ValueError('Flash-Next VL requires TP1 without sequence parallelism')
@@ -140,20 +155,23 @@ def flash_vl_forward(model, input_ids, *, labels, pixel_values, image_grid_thw,
         position_ids, _ = get_rope_index(merge_size, config.image_token_id, config.video_token_id,
                                           config.vision_start_token_id, input_ids,
                                           image_grid_thw=image_grid_thw, packed_seq_params=packed_seq_params)
-    return model.language_model(input_ids, position_ids, attention_mask, decoder_input=embeddings,
-                                labels=labels, packed_seq_params=packed_seq_params,
-                                flash_metadata=flash_metadata, mtp=model.mtp)
+    kwargs = dict(decoder_input=embeddings, labels=labels, packed_seq_params=packed_seq_params,
+                  flash_metadata=flash_metadata, mtp=model.mtp)
+    if mtp_next_valid is not None:
+        kwargs['mtp_next_valid'] = mtp_next_valid
+    return model.language_model(input_ids, position_ids, attention_mask, **kwargs)
 
 
 class FlashNextLanguageModel(Qwen4ExpHybridModel):
     """Native language-model construction with the explicit project forward."""
 
     def forward(self, input_ids, position_ids, attention_mask, *, decoder_input, labels,
-                packed_seq_params, flash_metadata, mtp):
+                packed_seq_params, flash_metadata, mtp, mtp_next_valid=None):
         return flash_language_forward(self, input_ids, position_ids, attention_mask,
                                       decoder_input=decoder_input, labels=labels,
                                       packed_seq_params=packed_seq_params,
-                                      flash_metadata=flash_metadata, mtp=mtp)
+                                      flash_metadata=flash_metadata, mtp=mtp,
+                                      mtp_next_valid=mtp_next_valid)
 
 
 class FlashNextVLModel(Qwen4ExpVLModel):
@@ -164,8 +182,8 @@ class FlashNextVLModel(Qwen4ExpVLModel):
         self.mtp = mtp
 
     def forward(self, input_ids, position_ids=None, attention_mask=None, *, pixel_values=None,
-                image_grid_thw=None, labels=None, packed_seq_params=None, flash_metadata=None):
+                image_grid_thw=None, labels=None, packed_seq_params=None, flash_metadata=None, mtp_shift=None):
         return flash_vl_forward(self, input_ids, labels=labels, pixel_values=pixel_values,
                                 image_grid_thw=image_grid_thw, packed_seq_params=packed_seq_params,
                                 flash_metadata=flash_metadata, position_ids=position_ids,
-                                attention_mask=attention_mask)
+                                attention_mask=attention_mask, mtp_shift=mtp_shift)

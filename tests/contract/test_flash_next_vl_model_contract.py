@@ -109,6 +109,9 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
         kw['pixel_values'], kw['image_grid_thw'], kw['input_ids'].eq(19)))
     monkeypatch.setattr(vl_model, 'get_rope_index', lambda *args, **kwargs: (torch.zeros(3, 1, 16, dtype=torch.long), None))
     model = VL()
+    # Exercise MTP replay as well as trunk replay; this CPU checkpoint is a
+    # stand-in for Megatron's CUDA/RNG-aware production checkpoint.
+    model.mtp.decoder.flash_checkpoint_fn = lambda fn, x: checkpoint(fn, x, use_reentrant=False)
     ids = torch.tensor([[2, 19, 4, 5, 6, 7, 8, 9, 10, 19, 11, 12, 13, 14, 15, 0]])
     labels = torch.tensor([[0, 0, 0, 5, 6, 7, 8, 9, 0, 0, 11, 12, 13, 14, 15, 0]])
     pixels = torch.randn(2, 3, requires_grad=True)
@@ -141,6 +144,32 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     baseline_grads = {name: parameter.grad.detach().clone() for name, parameter in model.named_parameters()
                       if parameter.grad is not None}
     baseline_pixels_grad = pixels.grad.detach().clone()
+
+    # Exercise the real project VL/language path with a mask made outside the
+    # compiled language model from the same physical and valid packed segments.
+    from qwen_sft.megatron.flash_next.mtp_shift_vectorized import prepare_mtp_shift
+    metadata = {'segment_lengths': (8, 8), 'valid_lengths': (8, 7)}
+    prepared = prepare_mtp_shift(metadata['segment_lengths'], metadata['valid_lengths'], device=ids.device)
+    model.zero_grad(set_to_none=True)
+    pixels.grad = None
+    masked = model(ids, labels=labels, pixel_values=pixels, image_grid_thw=torch.ones(1, 3, dtype=torch.long),
+                   packed_seq_params=packed, flash_metadata=metadata, mtp_shift=prepared)
+    for x, y in zip((output.ce, output.mtp, *output.qsa_sums),
+                    (masked.ce, masked.mtp, *masked.qsa_sums), strict=True):
+        torch.testing.assert_close(x, y, rtol=0, atol=0)
+    (masked.ce.sum() + masked.mtp.sum() + sum(masked.qsa_sums)).backward()
+    torch.testing.assert_close(pixels.grad, baseline_pixels_grad, rtol=0, atol=0)
+    for name, parameter in model.named_parameters():
+        if name in baseline_grads:
+            torch.testing.assert_close(parameter.grad, baseline_grads[name], rtol=0, atol=0)
+        else:
+            assert parameter.grad is None
+    bad = prepare_mtp_shift(metadata['segment_lengths'], metadata['valid_lengths'], device=ids.device)
+    bad.mask[0] = False
+    with pytest.raises(ValueError, match='MTP shift'):
+        model(ids, labels=labels, pixel_values=pixels, image_grid_thw=torch.ones(1, 3, dtype=torch.long),
+              packed_seq_params=packed, flash_metadata=metadata, mtp_shift=bad)
+
     model.zero_grad(set_to_none=True)
     pixels.grad = None
     ticks = iter((1., 2.))
@@ -201,3 +230,15 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     assert model.language_model.output_layer.weight.grad.abs().sum() > 0
     assert all(layer.weight.grad is not None for layer in model.language_model.decoder.layers)
     assert all(p.grad is not None for p in model.mtp.parameters())
+
+    # The real forward-step adapter builds the mask from the CPU batch,
+    # including an implicit trailing padding segment.
+    model.zero_grad(set_to_none=True)
+    masked_result, masked_loss_fn = flash_next_forward_step(
+        iter([batch]), model, update_buffer=SimpleNamespace(global_counts=counts), mtp_mask_shift=True)
+    masked_numerator, masked_tokens, _ = masked_loss_fn(masked_result)
+    torch.testing.assert_close(masked_numerator, numerator.detach(), rtol=0, atol=0)
+    assert masked_tokens.item() == tokens.item() and masked_result.qsa_queries == result.qsa_queries
+    masked_numerator.backward()
+    assert model.vision_model.proj.weight.grad.abs().sum() > 0
+    assert model.language_model.output_layer.weight.grad.abs().sum() > 0

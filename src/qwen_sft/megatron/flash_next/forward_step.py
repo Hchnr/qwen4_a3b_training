@@ -11,7 +11,8 @@ from .loss_step import FlashNextLossOutput, flash_next_loss
 
 
 def flash_next_forward_step(data_iterator, model, *, update_buffer=None, runtime=None, mtp_weight=0.1, qsa_weight=0.01,
-                            loss_reports=None, auxiliary_reports=None, packed_gdn_metadata=False):
+                            loss_reports=None, auxiliary_reports=None, packed_gdn_metadata=False,
+                            mtp_mask_shift=False):
     if (update_buffer is None) == (runtime is None):
         raise ValueError('provide exactly one of update_buffer or runtime')
     if runtime is not None:
@@ -33,6 +34,12 @@ def flash_next_forward_step(data_iterator, model, *, update_buffer=None, runtime
         valid.append(max(0, min(length, physical - offset)))
         offset += length
     kwargs = {'flash_metadata': {'segment_lengths': lengths, 'valid_lengths': tuple(valid)}}
+    if type(mtp_mask_shift) is not bool:
+        raise ValueError('MTP mask shift must be boolean')
+    if mtp_mask_shift:
+        from .mtp_shift_vectorized import prepare_mtp_shift
+
+        kwargs['mtp_shift'] = prepare_mtp_shift(lengths, tuple(valid), device=device)
     if batch.position_ids is not None:
         kwargs['position_ids'] = batch.position_ids.to(device, non_blocking=True)
     from qwen_sft.megatron.packing import action58_packed_seq_params

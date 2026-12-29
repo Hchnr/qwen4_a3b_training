@@ -4,9 +4,14 @@ This helper is not installed in any model or recipe. The caller must build the
 mask from the same validated packed-document boundaries as the labels and
 embeddings and preserve it unchanged until backward completes.
 """
+from dataclasses import dataclass
+
 import torch
 
 from .mtp import ShiftedMTPInputs
+
+
+_MTP_SHIFT_TOKEN = object()
 
 
 def make_next_input_valid(segment_lengths, valid_lengths, *, device='cpu'):
@@ -22,6 +27,53 @@ def make_next_input_valid(segment_lengths, valid_lengths, *, device='cpu'):
         mask[offset:offset + max(0, real - 1)] = True
         offset += physical
     return mask.to(device=device, non_blocking=False)
+
+
+@dataclass(frozen=True)
+class PreparedMTPShift:
+    """A per-call mask tied to the physical and valid segment geometry."""
+    mask: torch.Tensor
+    segment_lengths: tuple[int, ...]
+    valid_lengths: tuple[int, ...]
+    version: int
+    _identity: int
+    _data_ptr: int
+    _geometry: tuple[tuple[int, ...], tuple[int, ...]]
+    _token: object
+
+
+def prepare_mtp_shift(segment_lengths, valid_lengths, *, device):
+    lengths, valid = tuple(segment_lengths), tuple(valid_lengths)
+    mask = make_next_input_valid(lengths, valid, device=device)
+    if mask.is_inference():
+        raise ValueError('MTP shift mask must use version-tracked tensor storage')
+    return PreparedMTPShift(mask, lengths, valid, mask._version, id(mask), mask.data_ptr(),
+                            (lengths, valid), _MTP_SHIFT_TOKEN)
+
+
+def validate_prepared_mtp_shift(prepared, metadata, *, device, total):
+    """Check batch binding and version without a GPU data readback.
+
+    Ordinary in-place mutation is detected. As with PyTorch saved tensors,
+    mutation through `.data` or a raw device pointer is unsupported.
+    """
+    if not isinstance(metadata, dict) or set(metadata) != {'segment_lengths', 'valid_lengths'}:
+        raise ValueError('invalid, mismatched or modified prepared MTP shift mask')
+    try:
+        lengths, valid = tuple(metadata['segment_lengths']), tuple(metadata['valid_lengths'])
+    except TypeError as exc:
+        raise ValueError('invalid, mismatched or modified prepared MTP shift mask') from exc
+    if (not isinstance(prepared, PreparedMTPShift) or prepared._token is not _MTP_SHIFT_TOKEN
+            or prepared.segment_lengths != lengths or prepared.valid_lengths != valid
+            or prepared._geometry != (prepared.segment_lengths, prepared.valid_lengths)
+            or not isinstance(prepared.mask, torch.Tensor)
+            or prepared.mask.dtype != torch.bool or prepared.mask.device != device
+            or prepared.mask.shape != (total,) or not prepared.mask.is_contiguous()
+            or id(prepared.mask) != prepared._identity or prepared.mask.data_ptr() != prepared._data_ptr
+            or prepared.mask.is_inference()
+            or prepared.mask._version != prepared.version):
+        raise ValueError('invalid, mismatched or modified prepared MTP shift mask')
+    return prepared.mask
 
 
 def shift_mtp_inputs_masked(embeddings, labels, loss_mask, next_input_valid):

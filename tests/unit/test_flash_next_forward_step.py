@@ -58,7 +58,8 @@ def test_forward_step_passes_multimodal_inputs_and_uses_staged_counts(monkeypatc
 
 
 @pytest.mark.parametrize('segments', [(4, 2), ()])
-def test_forward_step_forwards_packed_metadata_and_positions(monkeypatch, segments):
+@pytest.mark.parametrize('mtp_mask_shift', [False, True])
+def test_forward_step_forwards_packed_metadata_and_positions(monkeypatch, segments, mtp_mask_shift):
     batch = SimpleNamespace(input_ids=torch.tensor([[1, 2, 3, 4, 0, 0]]),
                             labels=torch.tensor([[2, 3, 4, 0, 0, 0]]),
                             loss_mask=torch.tensor([[0., 1., 1., 0., 0., 0.]]),
@@ -79,9 +80,15 @@ def test_forward_step_forwards_packed_metadata_and_positions(monkeypatch, segmen
             assert kwargs['flash_metadata'] == {'segment_lengths': (4, 2), 'valid_lengths': (4, 0)}
             assert kwargs['packed_seq_params'] == ((1, 6), (4, 2), True)
             assert kwargs['position_ids'].shape == (3, 1, 6)
+            if mtp_mask_shift:
+                prepared = kwargs['mtp_shift']
+                assert prepared.segment_lengths == (4, 2) and prepared.valid_lengths == (4, 0)
+                assert prepared.mask.tolist() == [True, True, True, False, False, False]
+            else:
+                assert 'mtp_shift' not in kwargs
             loss = self.weight * torch.ones((1, 6))
             return FlashNextLossOutput.create(loss, loss, (self.weight * 0,) * 13, counts.qsa)
     output, loss_fn = flash_next_forward_step(iter([batch]), Model(),
                                               update_buffer=SimpleNamespace(global_counts=counts),
-                                              packed_gdn_metadata=True)
+                                              packed_gdn_metadata=True, mtp_mask_shift=mtp_mask_shift)
     assert loss_fn(output)[1].item() == 2
