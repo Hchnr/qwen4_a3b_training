@@ -25,16 +25,21 @@ that subsequent cleanup succeeded. No same-UID adversary resistance is claimed.
 Existing proof binds neither this changed live source nor its recipe; a new
 explicit, independently reviewed runtime binding is needed before use.
 
-The companion supervisor experiment must independently bind all local rank
-identities to a previously observed, trusted target process tree, verify the
-record and attempt identity, preserve memory-abort precedence and use a strict
-bounded shutdown deadline. It must preserve the authoritative wrapper and peer
-exit codes, failing closed if rank registration or identity cannot be proven.
-That supervisor and launcher wiring are not implemented in this tree. This
-prototype is therefore **not ready to run**.
+`exit_rank_registry.py` implements an experimental pre-marker process-tree
+registry, with test-supplied fake process reads. The separately developed
+`supervisor_grace/exit_grace.py` wraps the fixed supervisor's state logic,
+validating the marker and an injected registry before extending only GPU and
+progress-observer failures; memory abort remains authoritative and the grace
+deadline is fixed. Neither prototype is wired into the launcher or live
+supervisor. A synchronous `/proc` scan in the supervisor could itself stall
+its heartbeat, so safe isolation of this collection and signal/wait exit-code
+handling still need design and validation. This is **not ready to run**.
 
 `PYTHONPATH=src CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 python tests/experimental/test_exit_phase_mock.py` runs four CPU/mock tests;
 they do not launch a real 16-rank process group, Action callback, NCCL, GPU or
-the training launcher. Unit logs and the fixed callback harness belong to the
-associated isolated experiment. No running or shared source is changed.
+the training launcher. The registry has four fake-process tests; the isolated
+supervisor has 19 mock tests, plus one synthetic end-to-end handshake test.
+None establishes real `/proc` ancestry, real GPU observer behavior or real
+signal/exit-code behavior. Unit logs and the fixed callback harness belong to
+the associated isolated experiment. No running or shared source is changed.
