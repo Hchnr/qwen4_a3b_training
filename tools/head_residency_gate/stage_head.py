@@ -33,6 +33,8 @@ def main():
         if part.shape!=chunk.sizes or part.dtype!=torch.bfloat16 or not torch.isfinite(part).all():
             raise ValueError('invalid head chunk')
         weight[start:start+rows].copy_(part)
+        if not torch.equal(weight[start:start+rows].contiguous().view(torch.uint8),part.contiguous().view(torch.uint8)):
+            raise RuntimeError('head DCP chunk copy differs at byte level')
         spans.append([start,start+rows]);del part
     if not spans or spans[-1][1]!=248320:raise ValueError('incomplete head chunks')
     with args.output.open('xb') as f:torch.save(weight,f)

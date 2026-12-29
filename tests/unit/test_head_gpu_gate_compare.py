@@ -70,3 +70,12 @@ def test_unexpected_baseline_exception_is_recorded_and_no_candidate_runs():
     assert result['error_type']=='RuntimeError'
     assert 'out of memory' in result['error'] and 'RuntimeError' in result['traceback']
     assert calls==[False]
+
+
+def test_checkpoint_copy_comparison_catches_negative_zero():
+    same_bytes=gate().same_bytes
+    positive=torch.tensor([0.,1.],dtype=torch.bfloat16)
+    negative=torch.tensor([-0.,1.],dtype=torch.bfloat16)
+    assert torch.equal(positive,negative)
+    assert same_bytes(positive,positive.clone())
+    assert not same_bytes(positive,negative)

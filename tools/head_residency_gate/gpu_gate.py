@@ -53,6 +53,12 @@ def sha(path):
     return h.hexdigest()
 
 
+
+def same_bytes(a,b):
+    return a.shape==b.shape and a.dtype==b.dtype and torch.equal(
+        a.contiguous().view(torch.uint8),b.contiguous().view(torch.uint8))
+
+
 def compare(a,b):
     """Exact full-coordinate L2 and max abs, streaming to bound transient host memory."""
     if a.shape!=b.shape or a.dtype!=b.dtype:raise ValueError('comparison shape/dtype mismatch')
@@ -88,8 +94,10 @@ def run_lane(rank,device,weights,packs,resident,updates,corrupt=False,expected_i
     torch.manual_seed(143);tensor_parallel.model_parallel_cuda_manual_seed(143)
     stage=Model().train()
     with torch.no_grad():stage.language_model.output_layer.weight.copy_(weights)
-    if not torch.equal(stage.language_model.output_layer.weight.detach().cpu(),weights):
+    copied=stage.language_model.output_layer.weight.detach().cpu().contiguous()
+    if not same_bytes(copied,weights):
         raise RuntimeError('real head copy differs from checkpoint')
+    del copied
     enable_masked_head([stage],chunk_rows=4096)
     cfg=SimpleNamespace(transformer_impl='transformer_engine',recompute_granularity='full')
     ddp=SimpleNamespace(reshard_after_forward=True,finalize=lambda:None)
