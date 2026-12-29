@@ -18,7 +18,7 @@ from .mtp import shift_mtp_inputs
 from .qsa_stack import run_layers_with_qsa
 
 
-def _packed_lengths(metadata, packed_seq_params, total):
+def _packed_lengths(metadata, packed_seq_params, total, *, bind_shortcut=False):
     if not isinstance(metadata, dict) or set(metadata) != {'segment_lengths', 'valid_lengths'}:
         raise ValueError('Flash-Next requires explicit physical and valid segment lengths')
     lengths, valid = tuple(metadata['segment_lengths']), tuple(metadata['valid_lengths'])
@@ -38,8 +38,11 @@ def _packed_lengths(metadata, packed_seq_params, total):
     for offsets in (packed_seq_params.cu_seqlens_q, packed_seq_params.cu_seqlens_kv):
         if offsets is None or offsets.detach().cpu().tolist() != expected:
             raise ValueError('packed offsets differ from Flash-Next segment lengths')
-    from .qsa_packed_shortcut import bind_validated_offsets
-    bind_validated_offsets(packed_seq_params, lengths)
+    if type(bind_shortcut) is not bool:
+        raise ValueError('packed QSA shortcut flag must be a boolean')
+    if bind_shortcut:
+        from .qsa_packed_shortcut import bind_validated_offsets
+        bind_validated_offsets(packed_seq_params, lengths)
     return lengths, valid
 
 
@@ -63,7 +66,8 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
             or position_ids.ndim != 3 or tuple(position_ids.shape[:2]) != (3, 1)
             or position_ids.shape[-1] != input_ids.shape[1]):
         raise ValueError('Flash-Next requires batch-one inputs, shifted labels and mRoPE positions')
-    lengths, valid = _packed_lengths(flash_metadata, packed_seq_params, input_ids.shape[1])
+    lengths, valid = _packed_lengths(flash_metadata, packed_seq_params, input_ids.shape[1],
+                                     bind_shortcut=getattr(language, 'flash_qsa_packed_shortcut', False))
     if mtp is None or not getattr(mtp.decoder, 'qsa_auxiliary', False):
         raise ValueError('Flash-Next requires a trainable auxiliary MTP decoder')
     qsa_indices = getattr(language, 'flash_qsa_layer_indices', None)

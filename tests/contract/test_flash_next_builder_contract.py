@@ -65,7 +65,8 @@ def cfg():
                   mrope_section=[1, 1, 0])
 
 
-def test_meta_builder_registers_distinct_trainable_qsa_and_mtp(monkeypatch):
+@pytest.mark.parametrize('enabled', [False, True])
+def test_meta_builder_registers_distinct_trainable_qsa_and_mtp(monkeypatch, enabled):
     calls = []
     monkeypatch.setattr(builder, 'FlashNextQSALayer', QSALayer)
     monkeypatch.setattr(builder, 'FlashNextLanguageModel', Language)
@@ -74,13 +75,20 @@ def test_meta_builder_registers_distinct_trainable_qsa_and_mtp(monkeypatch):
     monkeypatch.setattr(builder, 'logit_dtype_kwarg', lambda *args: {})
     def create_mtp(transformer, *, pg_collection, device, qsa_auxiliary):
         calls.append((transformer, pg_collection, device, qsa_auxiliary))
-        return nn.Linear(2, 2, bias=False, device=device)
+        adapter = nn.Module()
+        adapter.decoder = nn.Module()
+        adapter.decoder.layers = nn.ModuleList([QSALayer().to(device)])
+        return adapter
     monkeypatch.setattr(builder, 'build_mtp_adapter', create_mtp)
     config = cfg()
+    config.qsa_packed_shortcut = enabled
     model = builder.build_flash_next_vl_model(config, 'pg', query_chunk=32)
     assert config.finalized and calls == [(config.transformer, 'pg', torch.device('meta'), True)]
     assert model.language_model.flash_qsa_layer_indices == (3,)
     assert model.language_model.flash_qsa_query_chunk == 32
+    assert model.language_model.flash_qsa_packed_shortcut is enabled
+    assert model.language_model.decoder.layers[3].self_attention._flash_qsa_packed_shortcut is enabled
+    assert model.mtp.decoder.layers[0].self_attention._flash_qsa_packed_shortcut is enabled
     assert all(p.requires_grad for p in model.language_model.decoder.layers[3].self_attention.indexer.parameters())
     assert all(p.device.type == 'meta' for p in model.parameters())
     assert model.vision_model.weight.dtype == torch.bfloat16

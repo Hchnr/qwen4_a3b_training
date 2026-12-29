@@ -120,6 +120,11 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
     baseline_indexer_grads = torch.autograd.grad(baseline.kl_sum, tuple(attention.indexer.parameters()), retain_graph=True)
     bind_validated_offsets(packed, lengths)
     before_calls = attention.indexer.calls
+    disabled = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    assert attention.indexer.calls == before_calls + 1  # default follows the original path
+    torch.testing.assert_close(disabled.kl_sum, baseline.kl_sum, rtol=0, atol=0)
+    attention._flash_qsa_packed_shortcut = True
+    before_calls = attention.indexer.calls
     result = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
     if max(lengths) // 4 <= budget:
         assert attention.indexer.calls == before_calls  # only hard selection was skipped
@@ -155,6 +160,9 @@ def test_flash_vl_layout_validation_binds_shortcut_and_rejects_stale_offsets():
     indexer = SimpleNamespace(compress_ratio=4, block_topk=2)
     config = SimpleNamespace(qsa_force_sparse=False)
     assert _packed_lengths({'segment_lengths': lengths, 'valid_lengths': valid}, packed, 22) == (lengths, valid)
+    assert not all_blocks_selected(packed, lengths, indexer, config)
+    assert _packed_lengths({'segment_lengths': lengths, 'valid_lengths': valid}, packed, 22,
+                           bind_shortcut=True) == (lengths, valid)
     assert all_blocks_selected(packed, lengths, indexer, config)
     packed.cu_seqlens_q.add_(1)
     assert not all_blocks_selected(packed, lengths, indexer, config)

@@ -50,12 +50,17 @@ truncate, replace with synthetic long contexts, or silently discard failures.
 ## Packed QSA prototype
 
 The isolated source branch contains a packed shortcut for main-attention hard
-selection only. `_packed_lengths` first validates every query/key offset and
+selection only. It is disabled by default. The separate
+`flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml` explicitly enables it;
+the enabled setting is included in the run fingerprint and strict snapshot. `_packed_lengths` first validates every query/key offset and
 binds their tensor identity and mutation versions. If all physical segments,
 including padding, satisfy `floor(length / compress_ratio) <= block_topk`,
 with force-sparse disabled, attention can use the all-blocks dense sentinel.
-Changed or unvalidated offsets, a too-long segment or forced sparse mode retain
-the original selection path. The separate differentiable KL indexer and loss
+Ordinary in-place mutation or replacement of offsets, an oversized segment or
+forced sparse mode retain the original selection path. This assumes offsets are
+project-owned and immutable after validation: version counters cannot detect
+`.data` writes or modification through external/raw pointers, so the check is
+not a security or arbitrary-untrusted-tensor boundary. The separate differentiable KL indexer and loss
 always run; no claims about 4K speed or GPU equivalence have been made.
 
 Toy CPU tests compare Megatron-native masked attention with the candidate main

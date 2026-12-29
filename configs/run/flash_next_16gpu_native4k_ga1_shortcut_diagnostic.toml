@@ -1,0 +1,5 @@
+# Opt-in packed QSA hard-selection shortcut; same BF16 real native 4K workload.
+include = ["flash_next_16gpu_native4k_ga1_diagnostic.toml"]
+
+[train]
+qsa_packed_shortcut = true

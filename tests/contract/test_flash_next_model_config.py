@@ -45,6 +45,7 @@ def test_base_conversion_and_fresh_process_restore(base, tmp_path, monkeypatch):
     assert config.transformer.mrope_section == base.transformer.mrope_section
     assert config.vision_config == base.vision_config
     assert config.qsa_query_chunk == 32
+    assert config.qsa_packed_shortcut is False
     data = config.as_dict()
     assert data['_target_'] == 'qwen_sft.megatron.flash_next.model_config.FlashNextVLModelConfig'
     assert data['_builder_'] == 'qwen_sft.megatron.flash_next.builder.FlashNextVLModelBuilder'
@@ -130,3 +131,13 @@ def restore_in_fresh_process(path, run_path):
 
 if __name__ == '__main__' and len(sys.argv) == 4 and sys.argv[1] == '--restore':
     restore_in_fresh_process(sys.argv[2], sys.argv[3])
+
+
+def test_packed_shortcut_config_is_serialized_and_validated(base):
+    register_flash_next_config_targets()
+    enabled = flash_next_config_from_hf(base, query_chunk=32, packed_shortcut=True)
+    restored = FlashNextVLModelConfig.from_dict(enabled.as_dict())
+    assert restored.qsa_packed_shortcut is True
+    for bad in (None, 1, 'true'):
+        with pytest.raises(ValueError, match='boolean'):
+            flash_next_config_from_hf(base, query_chunk=32, packed_shortcut=bad)

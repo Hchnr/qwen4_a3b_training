@@ -178,6 +178,7 @@ class TrainingSettings:
     mtp_loss_weight: float = 0.0
     qsa_kl_weight: float = 0.0
     qsa_query_chunk: int = 64
+    qsa_packed_shortcut: bool = False
     stable_engram_reduction: bool = False
 
 
@@ -193,6 +194,8 @@ class RunSettings:
     def fingerprint(self) -> str:
         settings = asdict(self)
         # Preserve previous run fingerprints unless this numerical change is enabled.
+        if not self.train.qsa_packed_shortcut:
+            del settings["train"]["qsa_packed_shortcut"]
         if not self.train.stable_engram_reduction:
             del settings["train"]["stable_engram_reduction"]
         if self.train.cpu_optimizer_bucket_bytes is None:
@@ -374,6 +377,10 @@ class RunSettings:
             raise ValueError("stable_engram_reduction requires the pinned Flash-Next model")
         if train.stable_engram_reduction and model.freeze_ngram_embeddings:
             raise ValueError("stable_engram_reduction requires a trainable n-gram table")
+        if type(train.qsa_packed_shortcut) is not bool:
+            raise ValueError("qsa_packed_shortcut must be a boolean")
+        if train.qsa_packed_shortcut and not model.is_flash_next:
+            raise ValueError("qsa_packed_shortcut requires the pinned Flash-Next model")
         if data.flash_context_mode not in {"native", "single_4096"}:
             raise ValueError("Unsupported Flash-Next context mode")
         if not model.is_flash_next and (data.flash_context_mode != "native" or train.mtp_loss_weight != 0

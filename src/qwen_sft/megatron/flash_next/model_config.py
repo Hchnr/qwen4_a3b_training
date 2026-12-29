@@ -19,6 +19,7 @@ class FlashNextVLModelConfig(Qwen4ExpVLModelConfig):
     """Bridge model config with an explicit, restorable QSA query chunk."""
 
     qsa_query_chunk: int
+    qsa_packed_shortcut: bool = False
     builder: ClassVar[str] = 'qwen_sft.megatron.flash_next.builder.FlashNextVLModelBuilder'
 
     def __setattr__(self, name, value):
@@ -39,6 +40,8 @@ class FlashNextVLModelConfig(Qwen4ExpVLModelConfig):
     def validate_query_chunk(self):
         if type(self.qsa_query_chunk) is not int or self.qsa_query_chunk < 1:
             raise ValueError('Flash-Next qsa_query_chunk must be a positive integer')
+        if type(self.qsa_packed_shortcut) is not bool:
+            raise ValueError('Flash-Next qsa_packed_shortcut must be a boolean')
 
     def validate(self):
         self.validate_query_chunk()
@@ -58,9 +61,9 @@ def register_flash_next_config_targets():
     target_allowlist.add_exact('qwen_sft.megatron.flash_next.builder.FlashNextVLModelBuilder')
 
 
-def flash_next_config_from_hf(base, *, query_chunk):
+def flash_next_config_from_hf(base, *, query_chunk, packed_shortcut=False):
     """Copy the pinned HF-derived config without mutating its source object."""
     if type(base) is not Qwen4ExpVLModelConfig:
         raise TypeError('expected the pinned Bridge Qwen4ExpVLModelConfig')
     values = deepcopy({field.name: getattr(base, field.name) for field in fields(base) if field.init})
-    return FlashNextVLModelConfig(**values, qsa_query_chunk=query_chunk)
+    return FlashNextVLModelConfig(**values, qsa_query_chunk=query_chunk, qsa_packed_shortcut=packed_shortcut)

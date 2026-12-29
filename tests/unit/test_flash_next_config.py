@@ -99,3 +99,21 @@ def test_frozen_table_mode_is_explicit_and_changes_resume_identity():
     old_frozen = replace(old, model=replace(old.model, freeze_ngram_embeddings=True))
     with pytest.raises(ValueError, match='Unsupported model'):
         old_frozen.validate()
+
+
+def test_packed_qsa_shortcut_is_opt_in_and_part_of_strict_identity():
+    from qwen_sft.train import _run_snapshot
+
+    base = load_run_settings(RUNS / 'flash_next_16gpu_native4k_ga1_diagnostic.toml')
+    enabled = load_run_settings(RUNS / 'flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml')
+    assert base.train.qsa_packed_shortcut is False
+    assert enabled == replace(base, train=replace(base.train, qsa_packed_shortcut=True))
+    assert base.fingerprint == '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d'
+    assert enabled.fingerprint != base.fingerprint
+    assert 'qsa_packed_shortcut' not in _run_snapshot(base, 16)['settings']['train']
+    assert _run_snapshot(enabled, 16)['settings']['train']['qsa_packed_shortcut'] is True
+    with pytest.raises(ValueError, match='boolean'):
+        replace(base, train=replace(base.train, qsa_packed_shortcut=1)).validate()
+    unrelated = load_run_settings(RUNS / 'debug8.toml')
+    with pytest.raises(ValueError, match='requires the pinned Flash-Next model'):
+        replace(unrelated, train=replace(unrelated.train, qsa_packed_shortcut=True)).validate()

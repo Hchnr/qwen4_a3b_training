@@ -50,7 +50,8 @@ def prepare_flash_next_training_config(base, settings, *, init=None, resume_chec
     _validate_flash_next_architecture(base)
     if base.pre_wrap_hooks or base.post_wrap_hooks:
         raise ValueError('Flash-Next setup requires an unmodified HF-derived model config')
-    model = flash_next_config_from_hf(base, query_chunk=settings.train.qsa_query_chunk)
+    model = flash_next_config_from_hf(base, query_chunk=settings.train.qsa_query_chunk,
+                                      packed_shortcut=settings.train.qsa_packed_shortcut)
     t = model.transformer
     model.seq_length = settings.sft.sequence_length
     model.init_model_with_meta_device = False

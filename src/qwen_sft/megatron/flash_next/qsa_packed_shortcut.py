@@ -1,7 +1,9 @@
 """Prove the packed main-attention all-blocks shortcut from validated THD offsets.
 
-The differentiable KL indexer is not skipped. Layout proof is tied to tensor
-identity and mutation versions so a changed offset cannot reuse the proof.
+The differentiable KL indexer is not skipped. The proof assumes the project-owned
+THD offsets are immutable between validation and use. Identity and tensor version
+checks catch ordinary PyTorch in-place changes, but not `.data` or external/raw
+pointer writes. This is not a validation boundary for untrusted tensors.
 """
 
 

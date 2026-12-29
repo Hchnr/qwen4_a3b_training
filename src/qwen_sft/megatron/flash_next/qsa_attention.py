@@ -49,8 +49,9 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
     # including padding segments, has no more complete causal blocks than the
     # budget. The separate differentiable KL indexer in qsa_core_with_aux runs.
     shape_dense = attention._can_skip_indexer(hidden_states, packed_seq_params)
-    packed_dense = not shape_dense and all_blocks_selected(
-        packed_seq_params, segment_lengths, attention.indexer, config)
+    packed_dense = (not shape_dense and getattr(attention, '_flash_qsa_packed_shortcut', False)
+                    and all_blocks_selected(
+        packed_seq_params, segment_lengths, attention.indexer, config))
     selection = (_DENSE_QSA_SELECTION if shape_dense or packed_dense
                  else attention.indexer(hidden_states, rotary_pos_emb, packed_seq_params))
     if getattr(config, 'attention_output_gate', False):

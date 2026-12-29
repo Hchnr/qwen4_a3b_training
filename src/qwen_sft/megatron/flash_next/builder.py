@@ -35,6 +35,9 @@ def build_flash_next_vl_model(config, pg_collection, *, pre_process=None, post_p
         raise ValueError('Flash-Next supplies its own hybrid stack spec')
     if type(query_chunk) is not int or query_chunk < 1:
         raise ValueError('QSA query chunk must be a positive integer')
+    packed_shortcut = getattr(config, 'qsa_packed_shortcut', False)
+    if type(packed_shortcut) is not bool:
+        raise ValueError('QSA packed shortcut must be a boolean')
     config.finalize()
     t = config.transformer
     if (config.params_dtype != torch.bfloat16 or not config.bf16
@@ -73,13 +76,17 @@ def build_flash_next_vl_model(config, pg_collection, *, pre_process=None, post_p
         if not qsa_indices or qsa_indices != expected:
             raise ValueError('constructed QSA layers differ from the attention schedule')
         for index in qsa_indices:
-            language.decoder.layers[index].self_attention.indexer.requires_grad_(True)
+            attention = language.decoder.layers[index].self_attention
+            attention.indexer.requires_grad_(True)
+            attention._flash_qsa_packed_shortcut = packed_shortcut
         language.flash_qsa_layer_indices = qsa_indices
         language.flash_qsa_query_chunk = query_chunk
+        language.flash_qsa_packed_shortcut = packed_shortcut
         language.flash_checkpoint_indices = ()
         language.flash_checkpoint_fn = None
         device = torch.device('meta') if config.init_model_with_meta_device else next(language.parameters()).device
         mtp = build_mtp_adapter(t, pg_collection=pg_collection, device=device, qsa_auxiliary=True)
+        mtp.decoder.layers[0].self_attention._flash_qsa_packed_shortcut = packed_shortcut
         model = FlashNextVLModel(config, language, pg_collection, mtp=mtp)
     model.vision_model.to(dtype=config.params_dtype)
     return model

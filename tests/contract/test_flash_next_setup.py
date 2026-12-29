@@ -128,3 +128,11 @@ def test_rejects_modified_base_before_registering_hooks(base, settings):
             prepare_flash_next_training_config(base, settings, init='checkpoint')
     finally:
         base.pre_wrap_hooks.clear()
+
+
+def test_packed_shortcut_is_explicit_and_restored_from_run_settings(base, settings):
+    for enabled in (False, True):
+        selected = replace(settings, train=replace(settings.train, qsa_packed_shortcut=enabled))
+        model = prepare_flash_next_training_config(base, selected, init=Path('/example/imported'))
+        assert model.qsa_packed_shortcut is enabled
+        assert model.as_dict()['qsa_packed_shortcut'] is enabled
