@@ -1,0 +1,17 @@
+# Experimental same-source diversity diagnostic. No augmentation or truncation.
+# Check source/media availability and sequence budgets on real windows first;
+# a config file is not a training or checkpoint/recovery validation.
+include = ["flash_next_16gpu_2k_frozen_engram.toml"]
+
+[data]
+mode = "fixed_advance"
+fixed_sources = [27, 30, 52]
+max_candidate_skips = 0
+physical_workers = 0
+prefetch_limit = 0
+
+[train]
+global_batch_size = 64
+train_iters = 60
+cpu_optimizer_bucket_bytes = 3221225472
+cpu_optimizer_pageable_master = false

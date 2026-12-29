@@ -72,7 +72,7 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
     registry = build_registry(sources)
     schedule = SourceSchedule([source.ratio for source in sources], seed=data.seed, mode=data.mode,
                               fixed_sources=data.fixed_sources)
-    active = sorted(set(data.fixed_sources)) if data.mode == "fixed" else range(len(sources))
+    active = sorted(set(data.fixed_sources)) if data.mode in ("fixed", "fixed_advance") else range(len(sources))
     cache_dir = data.episode_cache
     metadata_reader = WindowReader(sources, registry=registry, cache_dir=cache_dir)
     runtime.readers.append(metadata_reader)

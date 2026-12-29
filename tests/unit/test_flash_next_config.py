@@ -99,3 +99,13 @@ def test_frozen_table_mode_is_explicit_and_changes_resume_identity():
     old_frozen = replace(old, model=replace(old.model, freeze_ngram_embeddings=True))
     with pytest.raises(ValueError, match='Unsupported model'):
         old_frozen.validate()
+
+
+def test_fixed_advance_recipe_keeps_frozen_model_and_uses_three_sources():
+    settings = load_run_settings(RUNS / 'flash_next_16gpu_2k_fixed_advance_ga4.toml')
+    assert settings.data.mode == 'fixed_advance'
+    assert settings.data.fixed_sources == (27, 30, 52)
+    assert settings.sft.packing and settings.sft.fixed_length_padding
+    assert settings.sft.sequence_length == settings.sft.max_sequence_length == settings.sft.pack_token_budget == 2048
+    assert settings.model.freeze_ngram_embeddings and settings.model.trainable == 'all'
+    assert settings.train.global_batch_size == 64 and settings.gradient_accumulation(16) == 4

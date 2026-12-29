@@ -168,7 +168,8 @@ class TransactionalLoader:
         self._workers = tuple(max(1, count) for count in requested)
         if not isinstance(source_blocks, Mapping):
             source_blocks = dict(enumerate(source_blocks))
-        active_sources = sorted(set(schedule.fixed_sources)) if schedule.mode == "fixed" else range(source_count)
+        active_sources = (sorted(set(schedule.fixed_sources))
+                          if schedule.mode in ("fixed", "fixed_advance") else range(source_count))
         self._sharders = {}
         span_digest = hashlib.sha256()
         for source in active_sources:

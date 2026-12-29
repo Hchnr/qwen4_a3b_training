@@ -352,3 +352,99 @@ def test_fixed_lookahead_prepares_multiple_slots_of_the_same_stream():
         assert len({record["index"] for record in records}) == 1
     finally:
         instance.close()
+
+
+def test_fixed_advance_same_sources_packs_and_resumes_without_repeating_position():
+    schedule = SourceSchedule([4, 7, 3], mode="fixed_advance", fixed_sources=[2, 0, 1])
+    assert [schedule.source_at(i) for i in range(6)] == [2, 0, 1, 2, 0, 1]
+
+    def fetch(candidate):
+        return Fetched((candidate.source, candidate.index),
+                       f"{candidate.source}/{candidate.index}/{candidate.epoch}", 0,
+                       token_count=4)
+
+    def pack(samples):
+        return tuple(sample.batch for sample in samples), {"tokens": sum(s.token_count for s in samples)}
+
+    def run(instance, first, last):
+        output = []
+        for step in range(first, last + 1):
+            for _ in range(3):
+                batch = next(instance)
+                assert len(batch) == 2  # each complete sample is preserved; 2*4 <= 8
+            output.extend(item.to_record() for item in instance.commit_update(step))
+        return output
+
+    args = dict(schedule=schedule, fetch=fetch, source_blocks={i: spans(24) for i in range(3)},
+                pack_token_budget=8, collate=pack)
+    serial = loader(**args)
+    expected = run(serial, 1, 8)
+    serial.close()
+    samples = [sample for record in expected for sample in record["samples"]]
+    for source in range(3):
+        workers = {sample["worker"] for sample in samples if sample["source"] == source}
+        for worker in workers:
+            positions = [sample["position"] for sample in samples
+                         if sample["source"] == source and sample["worker"] == worker]
+            assert positions == list(range(len(positions)))
+        assert len({sample["index"] for sample in samples if sample["source"] == source}) > 1
+
+    threaded = loader(**args, physical_workers=2, prefetch_limit=4)
+    first = run(threaded, 1, 3)
+    snapshot = json.loads(json.dumps(threaded.save_state()))
+    threaded.close()
+    resumed = loader(**args, physical_workers=2, prefetch_limit=4)
+    resumed.restore_state(snapshot)
+    assert first + run(resumed, 4, 8) == expected
+    resumed.close()
+
+
+def test_fixed_advance_rejects_oversize_without_truncation():
+    instance = loader(
+        schedule=SourceSchedule([4, 7, 3], mode="fixed_advance", fixed_sources=[1]),
+        fetch=lambda candidate: Fetched("whole-sample", "sample", 0, token_count=9),
+        pack_token_budget=8, collate=lambda samples: (samples, {}),
+    )
+    try:
+        with pytest.raises(ValueError, match="exceeds pack token budget"):
+            next(instance)
+    finally:
+        instance.close()
+
+
+def test_fixed_advance_world16_shards_and_restarts_across_epoch():
+    schedule = SourceSchedule([4, 7, 3], mode="fixed_advance", fixed_sources=[2, 0, 1])
+    def fetch(candidate):
+        return Fetched((candidate.source, candidate.index),
+                       f"{candidate.source}/{candidate.index}/{candidate.epoch}", 0,
+                       token_count=4)
+    def pack(samples):
+        return tuple(sample.batch for sample in samples), {}
+    def run(instance, first, last):
+        rows = []
+        for step in range(first, last + 1):
+            for _ in range(3):
+                assert len(next(instance)) == 2
+            rows.extend(record.to_record() for record in instance.commit_update(step))
+        return [sample for row in rows for sample in row['samples']]
+    all_samples = []
+    for rank in range(16):
+        args = dict(schedule=schedule, fetch=fetch, source_blocks={i: spans(64) for i in range(3)},
+                    dp_rank=rank, dp_size=16, logical_workers=[0, 0, 0],
+                    pack_token_budget=8, collate=pack)
+        original = loader(**args)
+        first = run(original, 1, 4)
+        state = original.save_state()
+        tail = run(original, 5, 9)
+        original.close()
+        resumed = loader(**args)
+        resumed.restore_state(state)
+        assert run(resumed, 5, 9) == tail
+        resumed.close()
+        all_samples.extend(first + tail)
+    seen = {}
+    for sample in all_samples:
+        identity = (sample['source'], sample['epoch'], sample['index'])
+        assert identity not in seen, (identity, seen.get(identity), sample['rank'])
+        seen[identity] = sample['rank']
+    assert max(sample['epoch'] for sample in all_samples) >= 1

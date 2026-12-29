@@ -384,10 +384,10 @@ class RunSettings:
                 raise ValueError("Invalid strict Flash-Next training configuration")
             if data.flash_context_mode == "single_4096" and (sft.max_sequence_length != 4096 or sft.sequence_length != 4096):
                 raise ValueError("single_4096 requires a 4096-token sample and pack")
-        if data.mode not in {"weighted", "fixed", "coverage"} or data.camera_policy != "causal_first":
+        if data.mode not in {"weighted", "fixed", "fixed_advance", "coverage"} or data.camera_policy != "causal_first":
             raise ValueError("Unsupported source mode or camera policy")
-        if (data.mode == "fixed") != bool(data.fixed_sources):
-            raise ValueError("fixed_sources is required exactly for fixed mode")
+        if (data.mode in {"fixed", "fixed_advance"}) != bool(data.fixed_sources):
+            raise ValueError("fixed_sources is required exactly for fixed source modes")
         if any(not 0 <= index < data.expected_sources for index in data.fixed_sources):
             raise ValueError("Fixed source position is outside the manifest")
         if min(data.max_candidate_skips, data.physical_workers, data.prefetch_limit) < 0:

@@ -33,14 +33,14 @@ class SourceSchedule:
             raise ValueError("source ratios must be positive integers")
         if type(seed) is not int:
             raise ValueError("seed must be an integer")
-        if mode not in ("weighted", "coverage", "fixed"):
+        if mode not in ("weighted", "coverage", "fixed", "fixed_advance"):
             raise ValueError(f"unknown source schedule mode {mode!r}")
-        if mode == "fixed" and not fixed_sources:
-            raise ValueError("fixed mode requires an explicit source sequence")
+        if mode in ("fixed", "fixed_advance") and not fixed_sources:
+            raise ValueError("fixed source modes require an explicit source sequence")
         if any(type(pos) is not int or not 0 <= pos < len(ratios) for pos in fixed_sources):
             raise ValueError("fixed mode source position outside manifest")
-        if fixed_sources and mode != "fixed":
-            raise ValueError("fixed_sources is only valid in fixed mode")
+        if fixed_sources and mode not in ("fixed", "fixed_advance"):
+            raise ValueError("fixed_sources is only valid in fixed source modes")
         self.ratios = tuple(ratios)
         self.seed = seed
         self.mode = mode
@@ -70,7 +70,7 @@ class SourceSchedule:
             if global_id >= len(self.ratios):
                 raise StopIteration
             return global_id
-        if self.mode == "fixed":
+        if self.mode in ("fixed", "fixed_advance"):
             return self.fixed_sources[global_id % len(self.fixed_sources)]
         cycle, offset = divmod(global_id, self.period)
         return self.cycle_order(cycle)[offset]
