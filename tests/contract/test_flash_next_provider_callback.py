@@ -36,7 +36,8 @@ def make_loader(*, ga=3, include_image=True):
 
 def make_dataset(monkeypatch, *, flash=True, ga=3, include_image=True):
     settings = SimpleNamespace(model=SimpleNamespace(text_only=False, is_flash_next=flash),
-                               parallel=SimpleNamespace(tp=1), data=SimpleNamespace(tp_batch_broadcast=False))
+                               parallel=SimpleNamespace(tp=1),
+                               data=SimpleNamespace(tp_batch_broadcast=False, balance_fixed_packs=False))
     dataset = provider.Action58DatasetConfig(settings=settings)
 
     def build(_settings, runtime, *, dp_group):
