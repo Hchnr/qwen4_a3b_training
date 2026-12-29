@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -37,6 +38,7 @@ class DataSettings:
     fixed_pack_reference_dp: int | None = None
     text_path: str | None = None
     text_sha256: str | None = None
+    flash_context_mode: str = "native"
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,11 @@ class ModelSettings:
     @property
     def dense_ffn_positions(self) -> int:
         return self.dense_positions // 2
+
+    @property
+    def is_flash_next(self) -> bool:
+        spec = self.spec
+        return bool(spec and spec.key == "qwen38_flash_next")
 
 
 @dataclass(frozen=True)
@@ -228,6 +235,10 @@ class TrainingSettings:
     torch_fsdp2_vision_units: bool = True
     torch_fsdp2_vision_stack: bool = False
     torch_fsdp2_engram_count_prefetch: bool = False
+    mtp_loss_weight: float = 0.0
+    qsa_kl_weight: float = 0.0
+    qsa_query_chunk: int = 64
+    stable_engram_reduction: bool = False
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -317,6 +328,13 @@ class RunSettings:
             del settings["train"]["reuse_terminal_mixer_output"]
         if self.train.vision_recompute_group_size is None:
             del settings["train"]["vision_recompute_group_size"]
+        # Retain old snapshots and fingerprints for configurations predating Flash Next.
+        if not self.train.stable_engram_reduction:
+            del settings["train"]["stable_engram_reduction"]
+        if not self.model.is_flash_next:
+            del settings["data"]["flash_context_mode"]
+            for name in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
+                del settings["train"][name]
         return settings
 
     @property
@@ -512,6 +530,8 @@ class RunSettings:
         expert_grid = parallel.etp * parallel.ep * parallel.pp
         if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
+        if self.model.is_flash_next and world_size != 16:
+            raise ValueError("Flash-Next production configuration requires 16 ranks")
         if (not self.model.is_dense and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
@@ -526,6 +546,28 @@ class RunSettings:
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if type(train.stable_engram_reduction) is not bool:
+            raise ValueError("stable_engram_reduction must be a boolean")
+        if train.stable_engram_reduction and not model.is_flash_next:
+            raise ValueError("stable_engram_reduction requires the pinned Flash-Next model")
+        if data.flash_context_mode not in {"native", "single_4096"}:
+            raise ValueError("Unsupported Flash-Next context mode")
+        if not model.is_flash_next and (data.flash_context_mode != "native" or train.mtp_loss_weight != 0
+                                        or train.qsa_kl_weight != 0 or train.qsa_query_chunk != 64):
+            raise ValueError("Flash-Next settings require its pinned model")
+        if model.is_flash_next:
+            weights = (train.mtp_loss_weight, train.qsa_kl_weight)
+            if (not model.mtp or model.text_only or model.trainable != "all" or model.freeze_ngram_embeddings
+                    or model.ple_embedding_sharding != "world" or not train.host_engram
+                    or not train.optimizer_cpu_offload or train.optimizer_offload_fraction != 1.0
+                    or train.supervised_output or train.fp8 is not None or train.fp8_param
+                    or (parallel.tp, parallel.pp, parallel.cp, parallel.etp, parallel.ep) != (1, 1, 1, 1, 8)
+                    or not parallel.megatron_fsdp or parallel.megatron_fsdp_version != 2 or parallel.torch_fsdp2
+                    or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in weights)
+                    or type(train.qsa_query_chunk) is not int or train.qsa_query_chunk < 1):
+                raise ValueError("Invalid strict Flash-Next training configuration")
+            if data.flash_context_mode == "single_4096" and (sft.max_sequence_length != 4096 or sft.sequence_length != 4096):
+                raise ValueError("single_4096 requires a 4096-token sample and pack")
         if data.mode not in {"weighted", "fixed", "coverage"} or data.camera_policy != "causal_first":
             raise ValueError("Unsupported source mode or camera policy")
         if (data.mode == "fixed") != bool(data.fixed_sources):
@@ -633,7 +675,7 @@ class RunSettings:
                 raise ValueError("Text SFT requires Qwen4 TP1, a hashed text shard and fixed token packing")
         elif data.text_path or data.text_sha256:
             raise ValueError("Text shards require text_only")
-        if (model.mtp or model.trainable not in {"all", "last_block"}
+        if ((model.mtp and not model.is_flash_next) or model.trainable not in {"all", "last_block"}
                 or type(model.freeze_ngram_embeddings) is not bool
                 or model.freeze_ngram_embeddings != (model.trainable == "last_block")
                 or model.ple_embedding_sharding not in ("ep", "world")

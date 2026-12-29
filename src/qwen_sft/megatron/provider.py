@@ -3,6 +3,7 @@
 import os
 from dataclasses import dataclass, field
 
+import torch
 import torch.distributed as dist
 from megatron.training.datasets.base import DATASET_PROVIDERS, CustomDatasetConfig
 
@@ -50,6 +51,19 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
         if dist.get_process_group_ranks(cpu_group) != dist.get_process_group_ranks(group):
             raise ValueError("Whole-pack balancing requires matching DP CPU and GPU group ranks")
         loader.pack_layout = FixedPackLayout(cpu_group, len(dataset.settings.data.fixed_sources))
+    if dataset.settings.model.is_flash_next:
+        # Flash-Next stages an entire update before Megatron's first forward so
+        # its three loss denominators are known over both GA and ordinary DP.
+        from .flash_next.update_batch import UpdateBatchBuffer
+
+        if dataset.settings.parallel.tp != 1:
+            raise ValueError("Flash-Next update staging requires TP=1")
+        reduction_device = (torch.device("cuda", torch.cuda.current_device())
+                            if dist.get_backend(group) == "nccl" else torch.device("cpu"))
+        buffer = UpdateBatchBuffer(loader, accumulation=loader.grad_accumulation,
+                                   dp_group=group, reduction_device=reduction_device)
+        dataset._runtime.update_buffer = buffer
+        return buffer, None, None
     if dataset.settings.data.tp_batch_broadcast and dataset.settings.parallel.tp > 1:
         from .batch_broadcast import TensorParallelBatchIterator
 

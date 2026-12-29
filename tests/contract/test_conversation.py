@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from qwen_sft.sft.action_text import ActionChunk, CHAT_END_ID
-from qwen_sft.sft.collate import collate_one
+from qwen_sft.sft.collate import collate_microbatch, collate_one
 from qwen_sft.sft.conversation import (
     IGNORE_INDEX,
     IMAGE_TOKEN_ID,
@@ -126,6 +126,63 @@ def test_dense_native_vision_and_label_alignment(env_var, model_name):
     assert pair.lengths.physical == batch.input_ids.shape[-1]
     token_hash = hashlib.sha256(np.asarray(prompt.input_ids, dtype="<i4").tobytes()).hexdigest()
     assert (token_hash, tuple(prompt.image_grid_thw[0].tolist())) == DENSE_PROMPT_GOLDENS[env_var]
+
+
+def test_flash_next_native_vision_and_label_alignment():
+    model = os.environ.get("QWEN38_FLASH_NEXT_HF_PATH")
+    if not model:
+        pytest.skip("set QWEN38_FLASH_NEXT_HF_PATH to exercise the Flash-Next processor")
+    encoder = QwenSFTEncoder.from_pretrained(model)
+    window = _window(3)
+    chunk = ActionChunk(ANSWER, 0, 1)
+    prompt = encoder.encode_prompt(window, chunk)
+    pair = encoder.encode(window, chunk)
+    answer = encoder.tokenizer.encode(ANSWER, add_special_tokens=False) + [CHAT_END_ID]
+    assert pair.input_ids[:pair.lengths.prompt] == prompt.input_ids
+    assert prompt.input_ids.count(CHAT_END_ID) == 1
+    assert prompt.input_ids.count(IMAGE_TOKEN_ID) == prompt.image_tokens
+    assert prompt.image_tokens == int(prompt.image_grid_thw.prod()) // 4
+    assert [x for x in pair.targets if x != IGNORE_INDEX] == answer
+    batch = collate_one(pair)
+    assert batch.labels[batch.loss_mask.bool()].tolist() == answer
+    assert batch.input_ids.shape[-1] == pair.lengths.physical
+    assert not batch.loss_mask[batch.input_ids == IMAGE_TOKEN_ID].any()
+    assert encoder.tokenizer.eos_token_id == CHAT_END_ID
+    assert encoder.tokenizer.pad_token_id == 248044
+
+    # The user-supplied control strings in _window must not become special IDs.
+    assert prompt.input_ids.count(CHAT_END_ID) == 1
+    window.command = "ordinary command"
+    ordinary = encoder.encode(window, chunk)
+    assert ordinary.input_ids.count(CHAT_END_ID) == 2
+
+
+def test_flash_next_single_4096_uses_one_real_image_and_keeps_answer():
+    import torch
+
+    model = os.environ.get("QWEN38_FLASH_NEXT_HF_PATH")
+    if not model:
+        pytest.skip("set QWEN38_FLASH_NEXT_HF_PATH to exercise the Flash-Next processor")
+    encoder = QwenSFTEncoder.from_pretrained(model, max_sequence_length=4096)
+    window, chunk = _window(1), ActionChunk(ANSWER, 0, 1)
+    original = encoder.encode(window, chunk)
+    long, metadata = encoder.encode_single_4096(window, chunk, key="window-1")
+    repeated, repeated_metadata = encoder.encode_single_4096(window, chunk, key="window-1")
+    assert long.lengths.physical == 4096
+    assert long.input_ids == repeated.input_ids and metadata == repeated_metadata
+    assert metadata["context_augmented"] and metadata["context_version"] == "single_4096_v1"
+    assert len(metadata["context_sha256"]) == 64
+    assert torch.equal(long.pixel_values, original.pixel_values)
+    assert torch.equal(long.image_grid_thw, original.image_grid_thw)
+    assert [x for x in long.targets if x != IGNORE_INDEX] == [x for x in original.targets if x != IGNORE_INDEX]
+    batch = collate_one(long)
+    assert batch.input_ids.shape == (1, 4096)
+    packed = collate_microbatch((batch,), padding_length=4096, max_segment_length=4096)
+    assert packed.segment_lengths == (4096,) and packed.padding_tokens == 0
+    assert batch.labels[batch.loss_mask.bool()].tolist()[-1] == CHAT_END_ID
+    assert not batch.loss_mask[batch.input_ids == IMAGE_TOKEN_ID].any()
+    with pytest.raises(ValueError, match="window key"):
+        encoder.encode_single_4096(window, chunk, key="")
 
 
 @pytest.mark.parametrize("views", [1, 2, 3])

@@ -112,10 +112,10 @@ def test_grouped_decoder_replay_preserves_forward_and_backward(monkeypatch, reta
         assert len(checkpoint_calls) == 64 - len(selected)
         if mixers:
             layers[6].self_attention = layers[0].self_attention
-            with pytest.raises(ValueError, match="Expected Qwen3VLSelfAttention at Qwen3.5 decoder position 6"):
+            with pytest.raises(ValueError, match="Expected Qwen3VLSelfAttention at dense Qwen decoder position 6"):
                 configure_qwen35_replay_segments([model], retain_mlps=retain, retain_positions=positions, retain_mixers=mixers)
         layers[1] = Layer()
-        with pytest.raises(ValueError, match="Unexpected Qwen3.5 MLPLayer positions"):
+        with pytest.raises(ValueError, match="Unexpected dense Qwen MLPLayer positions"):
             configure_qwen35_replay_segments([model], retain_mlps=retain, retain_positions=positions, retain_mixers=mixers)
     else:
         assert [layer.calls for layer in layers] == [2] * 56 + [1] * 8

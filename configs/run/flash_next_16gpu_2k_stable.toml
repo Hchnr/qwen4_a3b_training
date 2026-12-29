@@ -1,0 +1,6 @@
+# Experimental stable sender-side Engram reduction. The production recipe
+# guard remains in place pending full-size, DCP and throughput validation.
+include = ["flash_next_16gpu_2k.toml"]
+
+[train]
+stable_engram_reduction = true
