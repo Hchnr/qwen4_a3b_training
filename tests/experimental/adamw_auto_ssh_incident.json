@@ -1,0 +1,13 @@
+{
+  "event": "auto dispatch overlap microbenchmark observation",
+  "remote_host": "root@172.24.142.49",
+  "observed_output_file_creation_mtime_utc": "2026-12-29T18:39:56.444834+00:00",
+  "remote_command": "env CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/flash-adamw-overlap-gpu0.eFo9vBnn/src /share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python /tmp/flash-adamw-overlap-gpu0.eFo9vBnn/tests/experimental/bench_cpu_adamw_overlap.py --mode auto --bucket-mib 64 --buckets 8 --shards 16 --warmup 2 --steps 6 --threads 4 > /tmp/flash-adamw-overlap-gpu0.eFo9vBnn/bench-auto.json",
+  "ssh_exit_code": 255,
+  "ssh_stderr_captured": "",
+  "remote_stdout_file_bytes": 0,
+  "followup_ssh": "success",
+  "followup_exact_benchmark_process": "absent",
+  "followup_nvidia_smi_compute_apps": "none",
+  "conclusion": "No completed measurement; SSH failure alone does not identify root cause or establish a CUDA crash."
+}
