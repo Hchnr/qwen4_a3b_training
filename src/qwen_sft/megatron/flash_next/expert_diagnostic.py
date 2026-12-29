@@ -56,6 +56,12 @@ def _layout_specs(model, layouts, *, ep, experts, trunk_layers, topk):
         config, router = moe.config, moe.router
         if (config.moe_token_dispatcher_type != 'alltoall' or config.num_moe_experts != experts
                 or config.expert_model_parallel_size != ep or router.topk != topk
+                or getattr(config, 'moe_expert_capacity_factor', None) is not None
+                or getattr(config, 'moe_virtual_expert_load_balance', False)
+                or getattr(config, 'moe_single_grouped_weight', False)
+                or getattr(config, 'moe_use_grouped_tensor', False)
+                or getattr(config, 'moe_router_enable_expert_bias', False)
+                or getattr(config, 'moe_router_load_balancing_type', 'none') != 'none'
                 or not isinstance(router, torch.nn.Module) or not isinstance(router.weight, torch.Tensor)
                 or router._forward_hooks or getattr(router, '_qwen_expert_placement', None) is not None):
             raise ValueError(f'{name} router or dispatcher is unsupported')

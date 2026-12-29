@@ -120,6 +120,12 @@ def test_real_interface_shape_and_router_hook_preserve_selection():
     perm = (7, 0, 6, 1, 5, 2, 4, 3)
     specs = _layout_specs(model, {'trunk.0': perm, 'mtp.0': perm}, ep=2, experts=8, trunk_layers=1, topk=2)
     assert len(specs) == 2 and len(specs[0][3][0]) == 4
+    for key, invalid in [('moe_expert_capacity_factor', 1.0), ('moe_virtual_expert_load_balance', True),
+                         ('moe_use_grouped_tensor', True), ('moe_router_enable_expert_bias', True)]:
+        setattr(moe.config, key, invalid)
+        with pytest.raises(ValueError, match='router or dispatcher'):
+            _layout_specs(model, {'trunk.0': perm, 'mtp.0': perm}, ep=2, experts=8, trunk_layers=1, topk=2)
+        delattr(moe.config, key)
     x = torch.randn(3, 2)
     probs, mask = moe.router(x)
     moe.router.register_buffer('_qwen_expert_placement', torch.tensor(perm), persistent=False)
