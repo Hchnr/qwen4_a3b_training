@@ -130,8 +130,9 @@ class FinalPeer:
                     raise ValueError('final marker changed during peer exchange')
                 validate_marker(marker2, run_id=self.run_id, stop_step=self.stop_step,
                                 hostname=hostname, rank_identity_verified=matches2)
-                publish_release(self.output, run_id=self.run_id, marker_sha=digest[0])
                 self.matches, self.accepted_sha = matches2, digest[0]
+                publish_release(self.output, run_id=self.run_id, marker_sha=digest[0])
             except Exception as exc:
+                self.matches, self.accepted_sha = None, None
                 self.error = f'final peer verification failed: {type(exc).__name__}: {exc}'
             return

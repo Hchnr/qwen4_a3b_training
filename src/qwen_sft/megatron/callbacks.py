@@ -748,7 +748,8 @@ class ActionTrainCallback(Callback):
         if self.telemetry is not None and self.telemetry.enabled:
             self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows)
         if self.enable_final_gate:
-            self._diagnostic_final_update = dict(iteration=iteration, skipped=False, loss=loss, grad_norm=grad_norm)
+            self._diagnostic_final_update = dict(iteration=iteration, skipped=bool(context.skipped_iter),
+                                                 loss=loss, grad_norm=grad_norm)
 
     def _record_telemetry(self, loader, iteration, loss, grad_norm, rows):
         telemetry = self.telemetry

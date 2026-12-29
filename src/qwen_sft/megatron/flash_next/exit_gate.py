@@ -31,7 +31,7 @@ class FinalLatch:
         self.armed = False
         self._restore = []
 
-    def arm(self, *, context, loader, buffer, autograd):
+    def arm(self, *, context, loader, buffer, autograd, optimizer_owner=None):
         if self.armed:
             raise RuntimeError('final latch already armed')
         models = context.model
@@ -39,6 +39,8 @@ class FinalLatch:
             raise ValueError('model and optimizer are required')
         targets = [(context.optimizer, 'step'), (loader, 'commit_update'),
                    (buffer, 'begin_update'), (autograd, 'backward'), (autograd, 'grad')]
+        if optimizer_owner is not None and optimizer_owner is not context.optimizer:
+            targets.append((optimizer_owner, 'step'))
         targets.extend((model, 'forward') for model in models)
         if any(not callable(getattr(obj, name, None)) for obj, name in targets):
             raise ValueError('missing required training entry point')
@@ -111,7 +113,7 @@ def _publish(output, record):
 
 
 def finish_world(*, context, callback, run_id, stop_step, distributed, autograd, latch,
-                 output, world=16, local_world=8):
+                 output, world=16, local_world=8, synchronize=None):
     """Gather every rank's validated final update and publish per-node marker.
 
     Called after all other train-end callbacks; failure on any rank produces no
@@ -142,10 +144,14 @@ def finish_world(*, context, callback, run_id, stop_step, distributed, autograd,
         if (getattr(optimizer, 'poisoned', None) is not False
                 or getattr(optimizer, 'pending_global_commit', None) is not False):
             raise ValueError('CPU bucket optimizer is missing, poisoned or uncommitted')
+        if synchronize is not None:
+            if not callable(synchronize):
+                raise ValueError('final synchronization must be callable')
+            synchronize()
         local_rank, actual_local_world = int(os.environ['LOCAL_RANK']), int(os.environ['LOCAL_WORLD_SIZE'])
         if local_rank != rank % local_world or actual_local_world != local_world:
             raise ValueError('rank geometry mismatch')
-        latch.arm(context=context, loader=loader, buffer=buffer, autograd=autograd)
+        latch.arm(context=context, loader=loader, buffer=buffer, autograd=autograd, optimizer_owner=optimizer)
         local = {'error': None, 'rank': rank, 'local_rank': local_rank, 'host': socket.gethostname(),
                  'pid': os.getpid(), 'starttime': proc_start(os.getpid()), 'run_id': run_id,
                  'iteration': stop_step, 'committed': True, 'skipped': False, 'latch_armed': True}
@@ -170,7 +176,7 @@ class FinalCallback:
         import torch.distributed as dist
         record = finish_world(context=context, callback=self.callback, run_id=self.run_id,
                               stop_step=self.stop_step, distributed=dist, autograd=torch.autograd,
-                              latch=self.latch, output=self.output)
+                              latch=self.latch, output=self.output, synchronize=torch.cuda.synchronize)
         wait_for_peer(self.output, self.run_id, timeout=90)
         return record
 

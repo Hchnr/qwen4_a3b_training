@@ -120,7 +120,7 @@ def registered_rank_verifier(registry, *, root_identity):
 class ExitGraceSupervisor:
     """Pure state machine around existing Supervisor object; never sends signals."""
     def __init__(self, guard, *, marker, run_id, stop_step, hostname,
-                 grace_seconds, rank_identity_verified, peer_verified, reader=read_marker):
+                 grace_seconds, rank_identity_verified, peer_verified, peer_digest, reader=read_marker):
         if not isinstance(run_id, str) or re.fullmatch(r'[0-9a-f]{32}', run_id) is None:
             raise ValueError('run_id must be 32 lowercase hexadecimal characters')
         if type(stop_step) is not int or stop_step <= 0:
@@ -128,7 +128,8 @@ class ExitGraceSupervisor:
         if (type(grace_seconds) not in (int, float) or not math.isfinite(grace_seconds)
                 or not 0 < grace_seconds <= 300):
             raise ValueError('grace must be finite and between 0 and 300 seconds')
-        if not callable(rank_identity_verified) or not callable(reader) or not callable(peer_verified):
+        if (not callable(rank_identity_verified) or not callable(reader)
+                or not callable(peer_verified) or not callable(peer_digest)):
             raise ValueError('rank identity, authenticated peer verifier and marker reader required')
         if sorted(w.identity.name for w in guard.watches) != ['gpu', 'memory', 'progress']:
             raise ValueError('requires exactly memory, gpu and progress watches')
@@ -137,6 +138,7 @@ class ExitGraceSupervisor:
         self.grace_ns = int(grace_seconds * 1e9)
         self.rank_identity_verified, self.reader = rank_identity_verified, reader
         self.peer_verified = peer_verified
+        self.peer_digest = peer_digest
         self.deadline, self.accepted_digest = None, None
         self.last_now = None
 
@@ -187,15 +189,16 @@ class ExitGraceSupervisor:
                 return reason
         if self.deadline is not None and now >= self.deadline:
             return 'end-stage grace deadline exceeded'
-        if not failures and self.deadline is None:
-            return None
+        peer_digest = self.peer_digest()
+        if self.deadline is None and peer_digest is None:
+            return failures[0][1] if failures else None
         try:
             marker, digest = self.reader(self.marker)
             # On initial admission verify live or previously registered rank
             # identities. Once admitted, ranks may legitimately exit: retain the
             # bound evidence, but fail closed if marker bytes change.
             if self.accepted_digest is None:
-                if self.peer_verified(digest[0]) is not True:
+                if peer_digest != digest[0] or self.peer_verified(digest[0]) is not True:
                     raise ValueError('peer did not verify the identical final marker')
                 validate_marker(marker, run_id=self.run_id, stop_step=self.stop_step,
                                 hostname=self.hostname, rank_identity_verified=self.rank_identity_verified)

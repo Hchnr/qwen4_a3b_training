@@ -30,7 +30,7 @@ def state():
     def operation(*args, **kwargs): return 'original'
     loader = SimpleNamespace(iteration=2, pending=(), dp_size=2, dp_rank=0, commit_update=operation)
     buffer = SimpleNamespace(loader=loader, batches=(), global_counts=None, begin_update=operation)
-    optimizer = SimpleNamespace(poisoned=False, pending_global_commit=False)
+    optimizer = SimpleNamespace(poisoned=False, pending_global_commit=False, step=operation)
     callback = SimpleNamespace(runtime=SimpleNamespace(loader=loader, update_buffer=buffer),
          _diagnostic_final_update=dict(iteration=2, skipped=False, loss=1., grad_norm=2.),
          _cpu_optimizer_audit=SimpleNamespace(owners=[optimizer], before=None))
@@ -59,7 +59,7 @@ def test_final_latch_and_atomic_marker(tmp_path, monkeypatch):
                             autograd=ag,latch=latch,output=tmp_path,world=2,local_world=1)
         assert result['phase']=='ALL_RANKS_FINAL_LATCHED'
         assert json.loads((tmp_path/'exit_phase_world16.json').read_text()) == result
-        for call in (ctx.optimizer.step,ctx.model[0].forward,cb.runtime.loader.commit_update,
+        for call in (ctx.optimizer.step,ctx.optimizer.optimizer.step,ctx.model[0].forward,cb.runtime.loader.commit_update,
                      cb.runtime.update_buffer.begin_update,ag.backward,ag.grad):
             with pytest.raises(RuntimeError,match='forbidden'): call()
         with pytest.raises(FileExistsError):

@@ -163,9 +163,32 @@ if [ "$stage" = diagnostic ]; then
     control_python=/usr/bin/python3
     token_digest=$(printf '%s' "$peer_token" | sha256sum) || exit 2
     token_digest=${token_digest%% *}
+    final_supervisor_args=()
+    case "${QWEN_FLASH_FINAL_GATE_ENABLE:-0}" in
+      0) [ -z "${QWEN_FLASH_FINAL_GATE_RUN_ID+x}" ] || { echo 'unexpected final gate ID' >&2; exit 2; } ;;
+      1)
+        [ -z "${QWEN_FLASH_FINAL_GATE_RUN_ID+x}" ] || { echo 'unexpected pre-existing final gate ID' >&2; exit 2; }
+        [ "$port" -le 65529 ] || { echo 'final peer port unavailable' >&2; exit 2; }
+        [ -f "$run/diagnostic-peer-token" ] || { echo 'final peer token file missing' >&2; exit 2; }
+        IFS= read -r final_token < "$run/diagnostic-peer-token" || exit 2
+        [ "$final_token" = "$peer_token" ] || { echo 'final peer token identity differs' >&2; exit 2; }
+        unset final_token
+        for file in monitor/final_peer.py monitor/final_grace.py monitor/admission.py; do
+          grep -Fqx -- "$(sha256sum "$file")" source.sha256 || { echo 'final gate source is not pinned' >&2; exit 2; }
+        done
+        cp "$run/monitor/final_peer.py" "$run/monitor/final_grace.py" "$run/monitor/admission.py" "$activity_dir/" || exit 2
+        export QWEN_FLASH_FINAL_GATE_RUN_ID="${token_digest:0:32}"
+        ;;
+      *) echo 'invalid final gate opt-in' >&2; exit 2 ;;
+    esac
     local_output_parent="/tmp/flash-no-save-${token_digest:0:24}"
     mkdir -m 700 "$local_output_parent" || { echo 'node-local output already exists' >&2; exit 2; }
     train_output="$local_output_parent/training"
+    if [ "${QWEN_FLASH_FINAL_GATE_ENABLE:-0}" = 1 ]; then
+      final_supervisor_args=(--final-run-id "$QWEN_FLASH_FINAL_GATE_RUN_ID" --final-output "$train_output"
+        --final-stop-step "$diagnostic_steps" --final-node "$node" --final-peer-host "$master"
+        --final-peer-port "$((port + 6))" --final-token-file "$run/diagnostic-peer-token" --final-grace-seconds 90)
+    fi
     train_args+=(--diagnostic-local-output)
     cp "$run/monitor/node_monitor.py" "$run/monitor/gpu_observer.py" "$run/monitor/local_supervisor.py" \
        "$run/peer_watch.py" "$run/progress_watch.py" "$activity_dir/" || exit 2
@@ -266,7 +289,7 @@ if [ "$stage" = diagnostic ]; then
       --watch "progress:$progress_watch_pid:$progress_start:$progress_events" \
       --target "launcher:$$:$launcher_start" --target "torchrun:$job_pid:$job_start" \
       --abort-file "$activity_dir/memory.abort.json" --stop-file "$activity_dir/supervisor.stop" \
-      --log "$activity_dir/supervisor.jsonl" --stale-seconds 30; }
+      --log "$activity_dir/supervisor.jsonl" --stale-seconds 30 "${final_supervisor_args[@]}"; }
     supervisor_pid=$LOCAL_SUPERVISOR_PID
     supervisor_fd=${LOCAL_SUPERVISOR[0]}
     if ! IFS= read -r -t 30 -u "$supervisor_fd" supervisor_line || [ "$supervisor_line" != healthy ]; then
