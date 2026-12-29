@@ -5,6 +5,7 @@ With NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,TUNING, preserve the CE selection lo
 """
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 import json
@@ -196,7 +197,12 @@ def run(args):
             copied = copy_stream.record_event()
         with torch.cuda.stream(ag_stream):
             ag_stream.wait_event(copied)
-            dist.all_gather_into_tensor(view, local, group=ag_group, async_op=True).wait()
+            trace_range = (
+                torch.cuda.nvtx.range(f"slab_ag_{args.mode}_{lease.ordinal}_{bucket}")
+                if args.nvtx else nullcontext()
+            )
+            with trace_range:
+                dist.all_gather_into_tensor(view, local, group=ag_group, async_op=True).wait()
             ag_done = ag_stream.record_event()
         with torch.cuda.stream(rs_stream):
             rs_stream.wait_event(copied)
@@ -316,6 +322,7 @@ def main():
     parser.add_argument("--timed-pairs", type=int, default=30)
     parser.add_argument("--timeout-seconds", type=int, default=60)
     parser.add_argument("--gemm", action="store_true")
+    parser.add_argument("--nvtx", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.self_test:
