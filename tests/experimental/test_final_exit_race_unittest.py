@@ -50,6 +50,35 @@ class ExitRace(unittest.TestCase):
                         if p.poll() is None: p.terminate()
                     for p in procs: p.wait(timeout=5)
 
+    def test_abort_recorded_while_guard_finishes(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as path:
+            root=Path(path); procs=[]; supervisor=None
+            try:
+                watches=[]
+                for name in ('memory','gpu','progress'):
+                    sample=root/(name+'.jsonl'); sample.write_text('sample\n')
+                    p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)']); procs.append(p)
+                    start,_=proc_identity(p.pid); watches += ['--watch',f'{name}:{p.pid}:{start}:{sample}']
+                targets=[]
+                for name in ('launcher','torchrun'):
+                    p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)']); procs.append(p)
+                    start,_=proc_identity(p.pid); targets += ['--target',f'{name}:{p.pid}:{start}']
+                cmd=[sys.executable,str(ROOT/'tools/experimental/diagnostic_supervision/local_supervisor.py'),
+                     *watches,*targets,'--abort-file',str(root/'abort'),'--stop-file',str(root/'stop'),
+                     '--log',str(root/'log'),'--stale-seconds','30','--interval-seconds','.5']
+                supervisor=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                self.assertEqual(supervisor.stdout.readline(),'healthy\n')
+                (root/'abort').write_text('abort'); procs[-1].terminate(); procs[-1].wait()
+                stdout,stderr=supervisor.communicate(timeout=5)
+                self.assertEqual(supervisor.returncode,1,stderr)
+                record=json.loads((root/'log').read_text().splitlines()[-1])
+                self.assertEqual(record['reason'],'memory guard reported local abort')
+            finally:
+                if supervisor is not None and supervisor.poll() is None: supervisor.terminate(); supervisor.wait()
+                for p in procs:
+                    if p.poll() is None: p.terminate()
+                for p in procs: p.wait(timeout=5)
+
     def test_launcher_propagates_failed_supervisor_after_guard_success(self):
         script=(ROOT/'tools/experimental/diagnostic_supervision/train_node.sh').read_text()
         tail=script[script.rindex('wait "$job_pid"\nrc=$?'):]
