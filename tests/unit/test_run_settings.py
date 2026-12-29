@@ -40,6 +40,19 @@ def test_flash_fsdp_order_audit_is_disabled_by_default():
         replace(base, train=replace(base.train, flash_fsdp_order_audit=1)).validate()
 
 
+def test_flash_allocator_audit_is_disabled_by_default():
+    base = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml")
+    assert not base.train.flash_cuda_allocator_audit
+    selected = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_ga4_allocator_diagnostic.toml")
+    assert selected == replace(base, train=replace(base.train, flash_cuda_allocator_audit=True))
+    assert selected.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match='must be boolean'):
+        replace(base, train=replace(base.train, flash_cuda_allocator_audit=1)).validate()
+    other = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
+    with pytest.raises(ValueError, match='requires Flash-Next'):
+        replace(other, train=replace(other.train, flash_cuda_allocator_audit=True)).validate()
+
+
 def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
     debug, coverage, weighted = [load_run_settings(RUN_CONFIGS / name) for name in (
         "debug8.toml", "coverage8.toml", "weighted8.toml",
@@ -127,6 +140,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     legacy_params = asdict(full)
     del legacy_params["train"]["flash_fsdp_prefetch_elements"]
     del legacy_params["train"]["flash_fsdp_order_audit"]
+    del legacy_params["train"]["flash_cuda_allocator_audit"]
     del legacy_params["data"]["flash_context_mode"]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]

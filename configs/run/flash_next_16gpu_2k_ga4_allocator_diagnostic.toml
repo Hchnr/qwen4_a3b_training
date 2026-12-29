@@ -1,0 +1,6 @@
+# Per-rank CUDA allocator sampling: fresh, node-local no-checkpoint diagnostic.
+# Does not reset allocator statistics or synchronize CUDA.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[train]
+flash_cuda_allocator_audit = true

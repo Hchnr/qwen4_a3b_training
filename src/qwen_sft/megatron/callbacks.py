@@ -208,7 +208,8 @@ class ActionTrainCallback(Callback):
                  expected_cpu_optimizer_pageable_master: bool = False,
                  expected_cpu_optimizer_overlap: bool = False,
                  native_fault_diagnostics: bool = False,
-                 memory_diagnostic: bool = False, flash_fsdp_order_audit: bool = False):
+                 memory_diagnostic: bool = False, flash_fsdp_order_audit: bool = False,
+                 flash_cuda_allocator_audit: bool = False):
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
             raise ValueError('memory diagnostic callback cannot resume')
         self.memory_diagnostic = memory_diagnostic
@@ -216,6 +217,11 @@ class ActionTrainCallback(Callback):
             raise ValueError('FSDP order audit requires a memory diagnostic')
         self.flash_fsdp_order_audit = flash_fsdp_order_audit
         self._flash_fsdp_order_written = False
+        if (type(flash_cuda_allocator_audit) is not bool
+                or (flash_cuda_allocator_audit and not memory_diagnostic)):
+            raise ValueError('CUDA allocator audit requires a memory diagnostic')
+        self.flash_cuda_allocator_audit = flash_cuda_allocator_audit
+        self._cuda_allocator_audit = None
         self.telemetry = telemetry
         if type(native_fault_diagnostics) is not bool:
             raise ValueError('native fault diagnostics must be boolean')
@@ -277,6 +283,11 @@ class ActionTrainCallback(Callback):
         return self.out / 'frozen_engram' / f'iter_{iteration:07d}' / f'{name}.json'
 
     def on_train_start(self, context):
+        if self.flash_cuda_allocator_audit:
+            from .flash_next.allocator_audit import AllocatorAudit
+
+            self._cuda_allocator_audit = AllocatorAudit(self.out, rank=dist.get_rank(),
+                                                        world_size=dist.get_world_size())
         if self.native_fault_diagnostics:
             error = None
             try:
@@ -584,6 +595,8 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        if self._cuda_allocator_audit is not None:
+            self._cuda_allocator_audit.begin(context.train_state.iteration + 1)
         if self._flash_mfu_audit is not None:
             self._flash_mfu_audit.begin(context.train_state.iteration + 1)
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
@@ -633,6 +646,9 @@ class ActionTrainCallback(Callback):
     def on_train_step_end(self, context):
         if self._flash_mfu_audit is not None:
             self._flash_mfu_audit.end()
+        if self._cuda_allocator_audit is not None:
+            self._cuda_allocator_audit.end(context.train_state.iteration + 1,
+                                           successful=not context.skipped_iter and bool(context.loss_dict))
         loader = self.runtime.loader
         if context.skipped_iter or not context.loss_dict or "lm loss" not in context.loss_dict:
             loader.abort()

@@ -23,6 +23,17 @@ def test_fsdp_order_audit_rejects_nonlocal_or_nondiagnostic_entry(tmp_path, monk
         train.main()
 
 
+def test_cuda_allocator_audit_rejects_nondiagnostic_entry(tmp_path, monkeypatch):
+    from qwen_sft import train
+    config = ROOT / 'configs/run/flash_next_16gpu_2k_ga4_allocator_diagnostic.toml'
+    init = tmp_path / 'init'
+    init.mkdir()
+    monkeypatch.setattr('sys.argv', ['train', '--config', str(config), '--out', str(tmp_path / 'out'),
+                                     '--init', str(init), '--no-checkpoint', '--stop-after-step', '1'])
+    with pytest.raises(ValueError, match='CUDA allocator audit requires a fresh node-local'):
+        train.main()
+
+
 def _args(tmp_path):
     init = tmp_path / 'checked-init'
     init.mkdir()
