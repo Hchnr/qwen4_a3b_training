@@ -43,7 +43,8 @@ def main():
     p.add_argument('--port', required=True, type=int)
     p.add_argument('--peer-port', required=True, type=int)
     p.add_argument('--case', required=True, choices=('success', 'skip', 'nan', 'pending', 'disappear',
-                                                       'bad_marker', 'bad_identity', 'term'))
+                                                       'bad_marker', 'bad_identity', 'term',
+                                                       'exit_abort', 'exit_gpu_dead', 'exit_marker'))
     p.add_argument('--run-id', required=True)
     p.add_argument('--token-file', required=True, type=Path)
     p.add_argument('--work', required=True, type=Path)
@@ -106,6 +107,24 @@ def main():
         (args.work/'supervisor.ready').touch()
         if args.case == 'term' and args.node == 1:
             time.sleep(1); guard.terminate()
+        exit_race = args.case in ('exit_abort', 'exit_gpu_dead', 'exit_marker')
+        if exit_race and args.node == 1:
+            # Freeze only this fixture's supervisor *after* peer authentication,
+            # then let all 16 ranks and their owner finish. Inject the fault before
+            # resuming the supervisor: both guard exit and fault are visible in
+            # its same next observation, with no training process affected.
+            deadline = time.monotonic() + 70
+            while not (output/'exit_phase_peer.json').exists():
+                if guard.poll() is not None or sup.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError('final peer not authenticated before injected race')
+                time.sleep(.02)
+            sup.send_signal(signal.SIGSTOP)
+            guard_rc = guard.wait(timeout=40)
+            if guard_rc != 0: raise RuntimeError('guard failed before injected exit race')
+            if args.case == 'exit_abort': (args.work/'memory.abort.json').write_text('injected')
+            if args.case == 'exit_gpu_dead': watchers[1].terminate(); watchers[1].wait(timeout=5)
+            if args.case == 'exit_marker': (output/'exit_phase_world16.json').write_text('{}\n')
+            sup.send_signal(signal.SIGCONT)
         try: guard_rc = guard.wait(timeout=95)
         except subprocess.TimeoutExpired:
             guard.terminate(); guard_rc = guard.wait(timeout=20)
@@ -114,10 +133,12 @@ def main():
             sup.terminate(); sup_rc = sup.wait(timeout=5)
         result_file = args.work/'result.json'
         result = json.loads(result_file.read_text()) if result_file.exists() else None
-        observer_result = cleanup_observers([
-            ('gpu', watchers[1].pid, observer_starts['gpu']),
-            ('progress', watchers[2].pid, observer_starts['progress']),
-        ], owner_pid=os.getpid())
+        roots = [('gpu', watchers[1].pid, observer_starts['gpu']),
+                 ('progress', watchers[2].pid, observer_starts['progress'])]
+        if args.case == 'exit_gpu_dead' and args.node == 1:
+            if watchers[1].poll() is None: raise RuntimeError('fault GPU observer survived')
+            roots = roots[1:]
+        observer_result = cleanup_observers(roots, owner_pid=os.getpid())
         records = [json.loads(s) for s in (args.work/'supervisor.jsonl').read_text().splitlines()]
         marker = (output/'exit_phase_world16.json').exists()
         release = (output/'exit_phase_peer.json').exists()
@@ -128,11 +149,14 @@ def main():
                        observer_cleanup=observer_result)
         if observer_result['status'] != 'CLEAN':
             raise RuntimeError('observer cleanup did not prove a clean process tree')
-        if args.case == 'success':
+        if args.case == 'success' or (exit_race and args.node == 0):
             if (guard_rc != 0 or sup_rc != 0 or not marker or not release
                     or not summary['stale_simulated'] or not result or result.get('status') != 'CLEAN_EXIT_ECHILD'
                     or any('reason' in r for r in records)):
                 raise RuntimeError('successful final-gate scenario failed')
+        elif exit_race:
+            if guard_rc != 0 or sup_rc == 0 or not release or not summary['supervisor_reasons']:
+                raise RuntimeError('concurrent supervision failure was not propagated')
         else:
             if guard_rc == 0 or release:
                 raise RuntimeError('fault scenario was incorrectly released or successful')
@@ -140,6 +164,7 @@ def main():
     except Exception as exc:
         summary['error'] = f'{type(exc).__name__}: {exc}'
     finally:
+        if sup is not None and sup.poll() is None: sup.send_signal(signal.SIGCONT)
         stop_child(guard); stop_child(sup); stop_child(launcher)
         for proc in watchers: stop_child(proc)
         for stream in handles: stream.close()
