@@ -219,3 +219,20 @@ def test_diagnostic_records_baseline_inconclusive_for_microbatch_rng_mismatch(tm
     assert (result['update'], result['slot']) == (0, 0)
     assert result['reference']['0/0/forward'] == 'a'
     assert result['observed']['0/0/forward'] == 'b'
+
+
+def test_summary_reconstructs_global_l2_from_per_tensor_aligned_metrics():
+    root = Path(__file__).resolve().parents[2] / 'tools' / 'vision_group_recompute_gate'
+    spec = importlib.util.spec_from_file_location('vision_group_summary', root / 'summarize_diagnostic.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    def metric(ref_norm, rel):
+        return {'reference_l2': ref_norm, 'relative_l2': rel,
+                'reference_nonfinite': 0, 'candidate_nonfinite': 0,
+                'within_1p5pct_plus_1e-8_rms': False}
+    ref = {'a': metric(3, .1), 'b': metric(4, .2)}
+    trial = {'a': metric(3, .2), 'b': metric(4, .1)}
+    result = module.summarize_group(ref, trial, ['a', 'b'])
+    assert result['whole_relative_l2'] == pytest.approx((.6**2 + .4**2)**.5 / 5)
+    assert result['tensor_delta_relative_l2_vs_BA']['p50'] == pytest.approx(0)
+    assert result['tensor_delta_positive'] == 1
