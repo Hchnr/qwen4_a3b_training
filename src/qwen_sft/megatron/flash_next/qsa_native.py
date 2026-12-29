@@ -125,13 +125,15 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
     ids = selected_blocks_from_native(
         selection, lengths, valid, block_size=indexer.compress_ratio,
         budget=indexer.token_budget // indexer.compress_ratio, device=query.device)
-    from .mfu_runtime import record_qsa, record_qsa_core
+    from .mfu_runtime import record_qsa, record_qsa_core, prepare_qsa_core
     record_qsa(indexer, ids, valid, block_size=indexer.compress_ratio,
                mtp=mtp, query_chunk=query_chunk, query=query)
     core_attention.set_selection(selection)
+    pre_backend = prepare_qsa_core(core_attention, selection, query)
     output = core_attention(query, key, value, attention_mask, attn_mask_type=attn_mask_type,
                             attention_bias=attention_bias, packed_seq_params=packed_seq_params)
-    record_qsa_core(indexer, core_attention, selection, query, key, value, lengths, valid, mtp=mtp)
+    record_qsa_core(indexer, core_attention, selection, query, key, value, lengths, valid, mtp=mtp,
+                    pre_backend=pre_backend)
     features = project_indexer_features(indexer, hidden_states.squeeze(1), freqs[:, 0, 0],
                                         lengths, valid_lengths=valid)
     stats = qsa_kl_loss(features.queries, list(features.keys), query, key, lengths,

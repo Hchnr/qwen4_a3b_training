@@ -85,9 +85,11 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     class Vision(nn.Module):
         def __init__(self):
             super().__init__()
-            self.proj = nn.Linear(3, 4, bias=False)
+            self.patch_embed = nn.Linear(3, 4, bias=False)
+            self.proj = self.patch_embed
+            self.merger = nn.Identity()
         def forward(self, *, hidden_states, grid_thw):
-            return self.proj(hidden_states.to(self.proj.weight.dtype)), None
+            return self.merger(self.patch_embed(hidden_states.to(self.proj.weight.dtype))), None
 
     class VL(nn.Module):
         def __init__(self):
@@ -132,6 +134,42 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     assert model.language_model.output_layer.weight.grad.abs().sum() > 0
     assert all(layer.weight.grad is not None for layer in model.language_model.decoder.layers)
     assert all(p.grad is not None for p in model.mtp.parameters())
+
+    # Compare the real project VL/language forward with the opt-in module
+    # capture enabled. The vision and shared head modules are genuine calls.
+    from qwen_sft.megatron.flash_next.mfu_runtime import FlashRuntimeAudit, capture_forward
+    baseline_grads = {name: parameter.grad.detach().clone() for name, parameter in model.named_parameters()
+                      if parameter.grad is not None}
+    baseline_pixels_grad = pixels.grad.detach().clone()
+    model.zero_grad(set_to_none=True)
+    pixels.grad = None
+    ticks = iter((1., 2.))
+    audit = FlashRuntimeAudit('/unused', 1, rank=0, world_size=1, dp_rank=0, dp_size=1,
+                              synchronize=lambda: None, clock=lambda: next(ticks))
+    audit.begin(1)
+    with capture_forward(audit):
+        sampled = model(ids, labels=labels, pixel_values=pixels, image_grid_thw=torch.ones(1, 3, dtype=torch.long),
+                        packed_seq_params=packed, flash_metadata={'segment_lengths': (8, 8), 'valid_lengths': (8, 7)})
+    audit.end()
+    for x, y in zip((output.ce, output.mtp, *output.qsa_sums),
+                    (sampled.ce, sampled.mtp, *sampled.qsa_sums), strict=True):
+        torch.testing.assert_close(x, y, rtol=0, atol=0)
+    (sampled.ce.sum() + sampled.mtp.sum() + sum(sampled.qsa_sums)).backward()
+    torch.testing.assert_close(pixels.grad, baseline_pixels_grad, rtol=0, atol=0)
+    for name, parameter in model.named_parameters():
+        if name in baseline_grads:
+            torch.testing.assert_close(parameter.grad, baseline_grads[name], rtol=0, atol=0)
+        else:
+            assert parameter.grad is None
+    calls = audit.module_calls
+    assert [call['path'] for call in calls] == ['vision_patch', 'vision_merger', 'lm_head', 'mtp_head']
+    assert [(c['input_shape'], c['output_shape']) for c in calls] == [
+        ([2, 3], [2, 4]), ([2, 4], [2, 4]), ([16, 1, 4], [16, 1, 20]), ([16, 1, 4], [16, 1, 20])]
+    assert [c['head_input_rows_from_call_shape'] for c in calls] == [None, None, 16, 16]
+    assert all(c['recompute'] == 'unknown' and c['capture_scope'] == 'sampled_model_forward' for c in calls)
+    assert not audit.module_observation_errors
+    assert not model.vision_model.patch_embed._forward_hooks and not model.vision_model.merger._forward_hooks
+    assert not model.language_model.output_layer._forward_hooks
 
     with pytest.raises(ValueError, match='image inputs'):
         model(ids, labels=labels, pixel_values=None, image_grid_thw=None,

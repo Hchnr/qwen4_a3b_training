@@ -28,6 +28,38 @@ def capture_forward(audit):
         _active.reset(token)
 
 
+@contextmanager
+def capture_module_calls(owner, specs):
+    """Observe real calls within the sampled forward; never infer from losses.
+
+    Hooks are removed before backward. Consequently checkpoint replay is not
+    observed and grad mode alone is not used to infer recomputation.
+    """
+    audit = _active.get()
+    if audit is None:
+        yield
+        return
+    handles = []
+    try:
+        for attr, label in specs:
+            try:
+                module = getattr(owner, attr)
+                if not isinstance(module, torch.nn.Module):
+                    raise TypeError('target is not a module')
+                def hook(_module, args, kwargs, output, *, _label=label):
+                    try:
+                        audit.observe_module_call(_label, args, kwargs, output)
+                    except Exception as exc:
+                        audit.module_observation_errors.append({'path': _label, 'error_type': type(exc).__name__})
+                handles.append(module.register_forward_hook(hook, with_kwargs=True))
+            except Exception as exc:
+                audit.module_observation_errors.append({'path': label, 'error_type': type(exc).__name__})
+        yield
+    finally:
+        for handle in reversed(handles):
+            handle.remove()
+
+
 def record_qsa(indexer, selected_ids, valid_lengths, *, block_size, mtp, query_chunk, query):
     audit = _active.get()
     if audit is not None:
@@ -35,11 +67,20 @@ def record_qsa(indexer, selected_ids, valid_lengths, *, block_size, mtp, query_c
                           mtp=mtp, query_chunk=query_chunk, query=query)
 
 
-def record_qsa_core(indexer, core, selection, query, key, value, segment_lengths, valid_lengths, *, mtp):
+def prepare_qsa_core(core, selection, query):
+    audit = _active.get()
+    if audit is None:
+        return None
+    from .qsa_backend_audit import classify_control_flow, pinned_contract
+    return classify_control_flow(core, selection, int(query.shape[0]), pinned_contract())
+
+
+def record_qsa_core(indexer, core, selection, query, key, value, segment_lengths, valid_lengths, *, mtp,
+                    pre_backend=None):
     audit = _active.get()
     if audit is not None:
         audit.observe_qsa_core(indexer, core, selection, query, key, value,
-                               segment_lengths, valid_lengths, mtp=mtp)
+                               segment_lengths, valid_lengths, mtp=mtp, pre_backend=pre_backend)
 
 
 class FlashRuntimeAudit:
@@ -68,6 +109,8 @@ class FlashRuntimeAudit:
         self.rows = []
         self.qsa = []
         self.qsa_main = []
+        self.module_calls = []
+        self.module_observation_errors = []
         self.elapsed = None
         self.iteration = iteration
         if iteration % self.interval:
@@ -98,11 +141,35 @@ class FlashRuntimeAudit:
                          'kl_queries': valid_queries, 'kl_candidate_score_cells': candidate_cells,
                          '_selected': selected_total, '_teacher': teacher_total})
 
-    def observe_qsa_core(self, indexer, core, selection, query, key, value, segment_lengths, valid_lengths, *, mtp):
+    def observe_qsa_core(self, indexer, core, selection, query, key, value, segment_lengths, valid_lengths, *, mtp,
+                         pre_backend=None):
         from .qsa_backend_audit import observe_core
         observation = observe_core(core, selection, query, key, value, segment_lengths, valid_lengths, mtp=mtp)
+        if pre_backend is None or observation['backend'] != pre_backend:
+            observation['backend'] = 'unknown'
         observation.update(name=self.qsa_names.get(id(indexer)), microbatch_index=len(self.rows), mtp=mtp)
         self.qsa_main.append(observation)
+
+    def observe_module_call(self, path, args, kwargs, output):
+        def first_tensor(values):
+            return next((value for value in values if isinstance(value, torch.Tensor)), None)
+        input_tensor = first_tensor(args)
+        if input_tensor is None:
+            input_tensor = first_tensor(kwargs.values())
+        output_tensor = first_tensor(output) if isinstance(output, (tuple, list)) else output
+        def shape(tensor):
+            if not isinstance(tensor, torch.Tensor) or any(type(x) is not int for x in tensor.shape):
+                return None
+            return list(tensor.shape)
+        input_shape, output_shape = shape(input_tensor), shape(output_tensor)
+        self.module_calls.append({
+            'path': path, 'microbatch_index': len(self.rows),
+            'capture_scope': 'sampled_model_forward', 'recompute': 'unknown',
+            'grad_enabled': torch.is_grad_enabled(),
+            'input_shape': input_shape, 'output_shape': output_shape,
+            'head_input_rows_from_call_shape': (math.prod(input_shape[:-1])
+                                                 if path in ('lm_head', 'mtp_head') and input_shape else None),
+        })
 
     def observe(self, batch, output):
         if not self.active:
@@ -156,6 +223,8 @@ class FlashRuntimeAudit:
             'microbatches': self.rows, 'router': router_record,
             'qsa_observations': self.qsa,
             'qsa_main_observations': self.qsa_main,
+            'module_calls': self.module_calls,
+            'module_observation_errors': self.module_observation_errors,
             'missing': ['qsa_actual_backend_and_selection', 'qsa_executed_and_useful_geometry',
                         'vision_executed_geometry', 'lm_and_mtp_head_projection_rows',
                         'flops_calibration_and_backward_graph', 'sampling_overhead_validation'],

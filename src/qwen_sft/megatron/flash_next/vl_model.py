@@ -14,6 +14,7 @@ from megatron.core.models.hybrid.hybrid_model import _project_logits, _rotary_em
 from megatron.core.packed_seq_params import resolve_cp_group
 
 from .loss_step import FlashNextLossOutput
+from .mfu_runtime import capture_module_calls
 from .mtp import shift_mtp_inputs
 from .qsa_stack import run_layers_with_qsa
 
@@ -95,8 +96,10 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
                                   rotary_pos_emb=positions, packed_seq_params=packed_seq_params,
                                   segment_lengths=lengths, valid_lengths=valid,
                                   query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
-        main_logits = _project_logits(language, main_hidden, None, None)
-        mtp_logits = _project_logits(language, mtp_hidden, None, None)
+        with capture_module_calls(language, (('output_layer', 'lm_head'),)):
+            main_logits = _project_logits(language, main_hidden, None, None)
+        with capture_module_calls(language, (('output_layer', 'mtp_head'),)):
+            mtp_logits = _project_logits(language, mtp_hidden, None, None)
         ce = language.compute_language_model_loss(labels, main_logits)
         mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
         trunk_count = sum(max(0, n - 3) for n in valid)
@@ -126,7 +129,8 @@ def flash_vl_forward(model, input_ids, *, labels, pixel_values, image_grid_thw,
     embeddings = model.language_model.embedding(input_ids=input_ids, position_ids=None)
     if vision_data is None or not vision_data.numel():
         raise ValueError('no visual features reached the vision model')
-    visual, _ = model.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
+    with capture_module_calls(model.vision_model, (('patch_embed', 'vision_patch'), ('merger', 'vision_merger'))):
+        visual, _ = model.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
     if int(vision_mask.sum().item()) != visual.shape[0] or visual.shape[0] == 0:
         raise ValueError('visual token count differs from the vision encoder output')
     embeddings = embeddings.transpose(0, 1).clone()

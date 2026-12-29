@@ -3,18 +3,23 @@
 This isolated candidate is based on `4d7121f`; the relevant baseline QSA and
 runtime files match the 60-step snapshot. It records extra per-rank microbatch data
 only when the existing `QWEN_FLASH_MFU_INTERVAL` audit is active. The default
-is off and no extra GPU tensor operations or synchronizations are introduced.
+is off and adds a Python/ContextVar call, but no extra GPU tensor operations or
+synchronizations. Its effect on `torch.compile` has not been validated.
 
 The observer runs after the actual QSA core Python call returns. It records
 query/key/value shapes, packed physical rows, input nonpadding/padding rows,
-MTP target rows inferred from valid lengths, and causal pair **upper bounds**
+MTP position-count upper bounds inferred from valid lengths, and causal pair **upper bounds**
 inferred from those lengths. `actual_main_attention_pairs` and
 `executed_kernel_pairs` remain null. The existing QSA-KL selected/teacher
 counts are not reclassified as main-attention pair counts.
 
-Dispatch classification requires the pinned Megatron `qsa.py` SHA256 and
-expected unwrapped methods; any unsupported file, method, selection, config,
-or source read failure becomes `unknown`. Labels mean:
+Dispatch classification requires the pinned Megatron `qsa.py` SHA256, loaded
+method code objects matching a fresh compilation of that source, and unwrapped
+methods; pre- and post-call checks must agree. Any forward hook, changed selection,
+unsupported file, method, selection, config, or source read failure becomes
+`unknown`. This assumes no
+concurrent mutation of configuration/selection or called helper functions.
+Labels are control-flow inference, not proof of GPU kernel execution:
 
 * `dense_core_path`: pinned control flow selected its dense core, whose
   internal GPU backend remains unobserved.

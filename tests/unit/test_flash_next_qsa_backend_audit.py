@@ -6,10 +6,12 @@ import torch
 from qwen_sft.megatron.flash_next import qsa_backend_audit as observer
 
 
-class Core:
+class Core(torch.nn.Module):
     def __init__(self, *, backend='flex', force=False):
+        super().__init__()
         self.sparse_backend = backend
         self.config = NS(qsa_force_sparse=force)
+        self._selection = None
 
     def forward(self): pass
     def _flex_forward(self): pass
@@ -23,41 +25,72 @@ class Sparse:
     def __init__(self, all_selected=False): self.all_selected = all_selected
 
 
-CONTRACT = (Core, Dense, Sparse, (Core.forward, Core._flex_forward, Core._dense_masked_forward))
+_DenseQSASelection = Dense
+_METHODS = (Core.forward, Core._flex_forward, Core._dense_masked_forward)
+CONTRACT = (Core, Dense, Sparse, _METHODS, tuple(method.__code__ for method in _METHODS))
+
+
+def classify(core, selection, rows, contract=CONTRACT):
+    core._selection = selection
+    return observer.classify_control_flow(core, selection, rows, contract)
 
 
 def test_dense_shortcut_and_explicit_dense_masked():
-    assert observer.classify_control_flow(Core(), Dense(), 2048, CONTRACT) == 'dense_core_path'
-    assert observer.classify_control_flow(Core(), Sparse(True), 2048, CONTRACT) == 'dense_core_path'
-    assert observer.classify_control_flow(Core(backend='dense_masked'), Sparse(), 2048, CONTRACT) == 'dense_masked_sdpa_path'
-    assert observer.classify_control_flow(Core(backend='dense_masked', force=True), Sparse(True), 2048, CONTRACT) == 'dense_masked_sdpa_path'
+    assert classify(Core(), Dense(), 2048) == 'dense_core_path'
+    assert classify(Core(), Sparse(True), 2048) == 'dense_core_path'
+    assert classify(Core(backend='dense_masked'), Sparse(), 2048) == 'dense_masked_sdpa_path'
+    assert classify(Core(backend='dense_masked', force=True), Sparse(True), 2048) == 'dense_masked_sdpa_path'
 
 
 def test_flex_fallback_is_unknown_at_2k_and_no_silent_fallback_after_4096():
     core, selection = Core(), Sparse()
-    assert observer.classify_control_flow(core, selection, 2048, CONTRACT) == 'unknown_flex_or_dense_fallback'
-    assert observer.classify_control_flow(core, selection, 4096, CONTRACT) == 'unknown_flex_or_dense_fallback'
-    assert observer.classify_control_flow(core, selection, 4097, CONTRACT) == 'flex_path_returned'
+    assert classify(core, selection, 2048) == 'unknown_flex_or_dense_fallback'
+    assert classify(core, selection, 4096) == 'unknown_flex_or_dense_fallback'
+    assert classify(core, selection, 4097) == 'flex_path_returned'
 
 
 def test_unknown_or_patched_core_fails_closed():
-    assert observer.classify_control_flow(Core(), Sparse(), 5000, None) == 'unknown'
-    assert observer.classify_control_flow(Core(backend='other'), Sparse(), 5000, CONTRACT) == 'unknown'
+    assert classify(Core(), Sparse(), 5000, None) == 'unknown'
+    assert classify(Core(backend='other'), Sparse(), 5000) == 'unknown'
     assert observer.classify_control_flow(object(), Sparse(), 5000, CONTRACT) == 'unknown'
     core = Core()
     core._dense_masked_forward = lambda: None
+    assert classify(core, Sparse(), 5000) == 'unknown'
+    assert classify(Core(force=True), Dense(), 2048) == 'unknown'
+
+
+def test_forward_hooks_and_changed_selection_are_unknown():
+    core, selection = Core(), Sparse()
+    assert classify(core, selection, 5000) == 'flex_path_returned'
+    hook = core.register_forward_pre_hook(lambda *args: None)
+    try:
+        assert classify(core, selection, 5000) == 'unknown'
+    finally:
+        hook.remove()
     assert observer.classify_control_flow(core, Sparse(), 5000, CONTRACT) == 'unknown'
-    assert observer.classify_control_flow(Core(force=True), Dense(), 2048, CONTRACT) == 'unknown'
+
+
+def test_method_code_mutation_after_contract_validation_is_unknown():
+    core, selection = Core(), Sparse()
+    assert classify(core, selection, 5000) == 'flex_path_returned'
+    original = Core.forward.__code__
+    try:
+        Core.forward.__code__ = original.replace(co_stacksize=original.co_stacksize + 1)
+        assert classify(core, selection, 5000) == 'unknown'
+    finally:
+        Core.forward.__code__ = original
 
 
 def test_padding_and_mtp_tail_are_geometry_not_observed_pairs(monkeypatch):
     monkeypatch.setattr(observer, 'pinned_contract', lambda: CONTRACT)
     q, k, v = torch.zeros((8, 4, 16)), torch.zeros((8, 2, 16)), torch.zeros((8, 2, 16))
-    result = observer.observe_core(Core(), Sparse(), q, k, v, (6, 2), (4, 0), mtp=True)
+    core, selection = Core(), Sparse()
+    core._selection = selection
+    result = observer.observe_core(core, selection, q, k, v, (6, 2), (4, 0), mtp=True)
     assert result['backend'] == 'unknown_flex_or_dense_fallback'
     g = result['geometry']
     assert (g['physical_rows'], g['nonpadding_input_rows'], g['padding_rows']) == (8, 4, 4)
-    assert g['mtp_target_rows_from_lengths'] == 3
+    assert g['mtp_positions_upper_bound_from_lengths'] == 3
     assert g['causal_pairs_upper_bound_from_nonpadding_lengths'] == 10
     assert g['causal_pairs_upper_bound_from_physical_lengths'] == 24
     assert g['actual_main_attention_pairs'] is None and g['executed_kernel_pairs'] is None
@@ -65,9 +98,28 @@ def test_padding_and_mtp_tail_are_geometry_not_observed_pairs(monkeypatch):
 
 
 def test_disabled_observer_never_reads_contract(monkeypatch):
-    from qwen_sft.megatron.flash_next.mfu_runtime import record_qsa_core
+    from qwen_sft.megatron.flash_next.mfu_runtime import prepare_qsa_core, record_qsa_core
     monkeypatch.setattr(observer, 'observe_core', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('should not run')))
+    monkeypatch.setattr(observer, 'pinned_contract', lambda: (_ for _ in ()).throw(AssertionError('should not run')))
+    assert prepare_qsa_core(None, None, None) is None
     record_qsa_core(None, None, None, None, None, None, (), (), mtp=False)
+
+
+def test_hook_removed_during_forward_cannot_make_backend_known(tmp_path, monkeypatch):
+    from qwen_sft.megatron.flash_next.mfu_runtime import FlashRuntimeAudit, capture_forward, prepare_qsa_core, record_qsa_core
+    monkeypatch.setattr(observer, 'pinned_contract', lambda: CONTRACT)
+    audit = FlashRuntimeAudit(tmp_path, 1, rank=0, world_size=1, dp_rank=0, dp_size=1,
+                              synchronize=lambda: None, clock=lambda: 1.)
+    audit.begin(1)
+    core, selection = Core(), Sparse()
+    core._selection = selection
+    q = torch.zeros((4097, 1, 1))
+    hook = core.register_forward_pre_hook(lambda *a: None)
+    with capture_forward(audit):
+        before = prepare_qsa_core(core, selection, q)
+        hook.remove()  # It may have removed itself during the real forward.
+        record_qsa_core(object(), core, selection, q, q, q, (4097,), (4097,), mtp=False, pre_backend=before)
+    assert before == 'unknown' and audit.qsa_main[0]['backend'] == 'unknown'
 
 
 def test_enabled_sample_records_main_geometry_but_remains_incomplete(tmp_path, monkeypatch):
@@ -101,6 +153,21 @@ def test_pinned_source_is_recognized_or_safely_unknown():
         assert contract is not None
     else:
         assert contract is None
+
+
+def test_loaded_method_bytecode_change_fails_closed(monkeypatch):
+    from types import FunctionType
+    from megatron.bridge.models.qwen.qwen4_exp.modeling import qsa
+    if observer.pinned_contract() is None:
+        return
+    original = qsa.QSACoreAttention.forward
+    altered = original.__code__.replace(co_stacksize=original.__code__.co_stacksize + 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(qsa.QSACoreAttention, 'forward', FunctionType(altered, original.__globals__))
+        observer.pinned_contract.cache_clear()
+        assert observer.pinned_contract() is None
+    observer.pinned_contract.cache_clear()
+    assert observer.pinned_contract() is not None
 
 
 def test_real_pinned_dense_core_dispatch_is_identified_without_wrapping():
