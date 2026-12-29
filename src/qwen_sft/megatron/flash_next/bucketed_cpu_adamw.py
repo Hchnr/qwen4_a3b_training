@@ -133,7 +133,12 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
                 self.peak_staging_bytes = self._staging.numel() * 4
                 self.allocated_bytes['grad_staging'] = self.peak_staging_bytes
                 self._record('staging_allocated', staging_bytes=self.peak_staging_bytes, pinned=pinned)
-            self._record('bucket_updates_start')
+            thread_fields = {}
+            if requested_threads is not None:
+                verify_actual_threads(requested_threads, torch)
+                thread_fields = {'diagnostic_omp_requested': requested_threads,
+                                 'diagnostic_omp_actual': torch.get_num_threads()}
+            self._record('bucket_updates_start', **thread_fields)
         except Exception as exc:
             error = exc
         if self.synchronize_preflight:

@@ -68,7 +68,7 @@ def verify_source(audit, target, expected_sha):
     bucket = 'src/qwen_sft/megatron/flash_next/bucketed_cpu_adamw.py'
     added_omp = 'src/qwen_sft/megatron/flash_next/diagnostic_threads.py'
     original_bucket_sha = 'e9d585069d85d882df3ba895710da01b3ee6f5194486171630cbb1ba4734cf40'
-    target_bucket_sha = 'edf1e2dc615b8138614530f30a2be3d47cb893e084175624877fca692d6d1d63'
+    target_bucket_sha = 'f6cb9aeaf05132e19926f6110980fe1fb571773321e5d3db693ab91213900208'
     added_omp_sha = 'f3d6260493fb91b861846d9173b9d757adb3150d34e805bf1132fa6e36f039e3'
     original_train_sha = '2321ebc7682d3b71fbc49faab49c05189efb3d05ccb231c6f3fd3eefb20d898f'
     target_train_sha = '25ef3a57ecb380a97afca8eee60b2b25f34cff4af082eadfdada6e1ab12e48de'

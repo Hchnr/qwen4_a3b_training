@@ -54,20 +54,26 @@ def main():
                                        eps=1e-8, bucket_bytes=16, synchronize_preflight=True)
             require_world_failure(opt.step, 'preflight failed across WORLD')
             assert torch.equal(parameter.detach(), before) and not opt.state and not opt.poisoned
-        os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS'] = '2'
-        os.environ['OMP_NUM_THREADS'] = '2'
-        torch.set_num_threads(2)
-        parameter = Shard(torch.tensor([1., 2., 3., 4.], dtype=torch.bfloat16))
-        parameter.grad = torch.ones(4, dtype=torch.float32)
-        opt = BucketedCPUShardAdamW([parameter], lr=.01, weight_decay=.1, betas=(.9,.95),
-                                   eps=1e-8, bucket_bytes=16, synchronize_preflight=True)
-        opt.step()
-        assert opt.pending_global_commit and not opt.poisoned and opt.state[parameter]['step'].item() == 1
-        opt.confirm_global_commit()
-        assert not opt.pending_global_commit
+        for threads in (2, 8):
+            os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS'] = str(threads)
+            os.environ['OMP_NUM_THREADS'] = str(threads)
+            torch.set_num_threads(threads)
+            parameter = Shard(torch.tensor([1., 2., 3., 4.], dtype=torch.bfloat16))
+            parameter.grad = torch.ones(4, dtype=torch.float32)
+            events = []
+            opt = BucketedCPUShardAdamW([parameter], lr=.01, weight_decay=.1, betas=(.9,.95),
+                                       eps=1e-8, bucket_bytes=16, synchronize_preflight=True,
+                                       progress=events.append)
+            opt.step()
+            assert opt.pending_global_commit and not opt.poisoned and opt.state[parameter]['step'].item() == 1
+            recorded = [e for e in events if e['phase'] == 'bucket_updates_start']
+            assert len(recorded) == 1 and recorded[0]['diagnostic_omp_requested'] == threads
+            assert recorded[0]['diagnostic_omp_actual'] == torch.get_num_threads() == threads
+            opt.confirm_global_commit()
+            assert not opt.pending_global_commit
         (root/f'rank{rank}.json').write_text(json.dumps({'rank':rank,'identity_match':'PASS',
             'identity_mismatch_world':'PASS','actual_mismatch_world':'PASS',
-            'environment_mismatch_world':'PASS','valid_update':'PASS',
+            'environment_mismatch_world':'PASS','valid_update':'PASS', 'recorded_thread_counts':[2,8],
             'limitations':['two CPU/Gloo ranks, synthetic shards, not FSDP or WORLD16']})+'\n')
         dist.barrier()
     finally:
