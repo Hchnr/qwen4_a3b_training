@@ -40,7 +40,7 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
         )
 
 
-def enable_gdn_flashqla(models):
+def enable_gdn_flashqla(models, *, strided_gate=False):
     """Install FlashQLA after the native GDN projection and replay hooks."""
     from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
     from megatron.core.jit import jit_fuser
@@ -64,7 +64,11 @@ def enable_gdn_flashqla(models):
             != (16, 32, 128, 128)
         ):
             raise ValueError("FlashQLA requires the stateless, normalized, unfused Qwen3.5-9B TE GDN core")
+        if strided_gate and (
+            not mixer.config.gdn_gated_output_norm_fusion or mixer.activation not in ("silu", "swish")
+        ):
+            raise ValueError("FlashQLA strided gate requires native fused RMSNorm and SiLU")
         core = FlashQLAGatedDeltaNetAttention().train(mixer.training)
         mixer.core_attention = mixer.gated_delta_rule = core
-        mixer._prepare_input_for_gated_delta_rule = partial(prepare, mixer, l2norm)
+        mixer._prepare_input_for_gated_delta_rule = partial(prepare, mixer, l2norm, strided_gate=strided_gate)
     return models

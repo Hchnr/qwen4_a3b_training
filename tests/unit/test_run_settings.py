@@ -913,6 +913,18 @@ def test_strided_gate_requires_triton_output():
         replace(candidate, train=replace(candidate.train, fused_gdn_input=True)).validate()
 
 
+def test_qwen35_strided_gate_requires_flashqla_and_native_fused_norm():
+    prefix = "qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn8_vgroup3"
+    base = load_run_settings(RUN_CONFIGS / f"{prefix}_validate24.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{prefix}_strided_gate_validate24.toml")
+    assert candidate == replace(base, train=replace(base.train, strided_gdn_gate=True))
+    assert candidate.fingerprint != base.fingerprint
+    for updates in ({"gdn_flashqla": False}, {"gdn_norm_fusion": False},
+                    {"triton_gdn_output": True}, {"fused_gdn_layout": True}):
+        with pytest.raises(ValueError, match="Qwen3.5 strided gate"):
+            replace(candidate, train=replace(candidate.train, **updates)).validate()
+
+
 def test_fused_gdn_layout_requires_strided_gate():
     base = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_stride.toml")
     candidate = load_run_settings(RUN_CONFIGS / "qwen4_16gpu_tulu_12k_layout.toml")

@@ -412,3 +412,51 @@ def test_cuda_native_gdn_projections_and_all_sharded_gradients(tmp_path, monkeyp
             check_pair(layer, "cuda", 4096, gemm_log=calls)
     finally:
         dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires native BF16 fused GDN output norm")
+def test_cuda_flashqla_strided_gate_and_native_fused_norm():
+    from megatron.core.fusions.fused_gated_norm import fused_gated_norm
+    from megatron.core.jit import jit_fuser
+    from megatron.core.ssm.gated_delta_net.common import l2norm
+    from qwen_sft.megatron.gdn_gva import _prepare_grouped_inputs
+
+    tokens = 16_128
+    generator = torch.Generator(device="cuda").manual_seed(159)
+
+    def randn(*shape):
+        return torch.randn(shape, generator=generator, device="cuda", dtype=torch.bfloat16)
+
+    projected = randn(1, tokens, 12_352)
+    conv = randn(1, tokens, 8192)
+    recurrence = randn(1, tokens, 32, 128)
+    weight = randn(128).mul_(0.01)
+    dy = torch.zeros_like(recurrence)
+    dy[:, 4096:8192].normal_(generator=generator)
+    scales = torch.zeros(32, device="cuda", dtype=torch.float32)
+
+    def compute_gates(log_scale, bias, _batch, _seq_len, beta, alpha):
+        decay = -log_scale.exp() * torch.nn.functional.softplus(alpha.float() + bias)
+        return decay, {"beta": beta.float().sigmoid()}
+
+    mixer = SimpleNamespace(num_key_heads=16, num_value_heads=32, key_head_dim=128, value_head_dim=128,
+                            qk_dim_local_tp=2048, v_dim_local_tp=4096, _compute_gates=compute_gates)
+    prepare = jit_fuser(_prepare_grouped_inputs)
+
+    def run(strided_gate):
+        projection = projected.detach().requires_grad_()
+        x = recurrence.detach().requires_grad_()
+        w = weight.detach().requires_grad_()
+        _, z, beta, alpha = projection.split((8192, 4096, 32, 32), dim=-1)
+        gate = prepare(mixer, l2norm, conv, z.view(1, tokens, 32, 128), scales, scales,
+                       1, tokens, beta, alpha, strided_gate=strided_gate)["gate"]
+        assert torch._C._is_alias_of(gate, projection) == strided_gate
+        assert gate.stride(1) == (12_352 if strided_gate else 4096)
+        output = fused_gated_norm(x, gate, w, 1e-6, True)
+        grads = torch.autograd.grad(output, (x, projection, w), grad_outputs=dy)
+        return (output.detach(), *grads)
+
+    expected = run(False)
+    actual = run(True)
+    for got, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, ref, atol=0, rtol=0)

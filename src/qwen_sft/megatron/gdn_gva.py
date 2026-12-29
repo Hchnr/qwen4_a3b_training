@@ -4,7 +4,7 @@ from functools import partial
 
 
 def _prepare_grouped_inputs(module, normalize, qkv, gate, A_log_local_cp, dt_bias_local_cp,
-                            batch, seq_len, *gate_feats, cp_size_headwise=1):
+                            batch, seq_len, *gate_feats, cp_size_headwise=1, strided_gate=False):
     if cp_size_headwise != 1:
         raise ValueError("Grouped GDN input preparation expects CP1")
     qk, value = qkv.split((2 * module.qk_dim_local_tp, module.v_dim_local_tp), dim=-1)
@@ -14,7 +14,7 @@ def _prepare_grouped_inputs(module, normalize, qkv, gate, A_log_local_cp, dt_bia
     decay, gates = module._compute_gates(A_log_local_cp, dt_bias_local_cp, batch, seq_len, *gate_feats)
     return {
         "q": query.contiguous(), "k": key.contiguous(), "v": value.contiguous(),
-        "g": decay.contiguous(), "gate": gate.contiguous(), **gates,
+        "g": decay.contiguous(), "gate": gate if strided_gate else gate.contiguous(), **gates,
     }
 
 

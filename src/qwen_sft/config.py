@@ -745,10 +745,15 @@ class RunSettings:
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
         if type(train.fused_gdn_layout) is not bool or (train.fused_gdn_layout and not train.strided_gdn_gate):
             raise ValueError("Fused GDN layout requires strided gate preparation")
-        if type(train.strided_gdn_gate) is not bool or (train.strided_gdn_gate and (
-            not train.triton_gdn_output or train.fused_gdn_input
-        )):
-            raise ValueError("Strided gate requires Triton GDN output and native input preparation")
+        if type(train.strided_gdn_gate) is not bool:
+            raise ValueError("Strided gate requires a boolean")
+        if train.strided_gdn_gate:
+            if model.is_qwen35:
+                if (not train.gdn_flashqla or not train.gdn_norm_fusion
+                        or train.triton_gdn_output or train.fused_gdn_layout):
+                    raise ValueError("Qwen3.5 strided gate requires FlashQLA and native fused GDN output norm")
+            elif not train.triton_gdn_output or train.fused_gdn_input:
+                raise ValueError("Strided gate requires Triton GDN output and native input preparation")
         if train.reuse_gdn_state and model.is_qwen35:
             if (not train.fla_grouped_value_heads or not parallel.torch_fsdp2 or not sft.packing
                     or not train.activation_recompute or train.decoder_recompute_layers == 0):
