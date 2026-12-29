@@ -5,9 +5,26 @@ from unittest.mock import patch
 
 
 @contextmanager
+def flash_next_eager_chunked_ce_boundary():
+    """Keep the opt-in recomputing CE outside the compiled language graph.
+
+    Its custom backward calls ``requires_grad_`` and ``autograd.grad``, which
+    the pinned Dynamo cannot capture.  This boundary does not change the CE,
+    skip labels or suppress its autograd; it only makes the break explicit.
+    """
+    import torch
+    from .flash_next import chunked_ce
+
+    original = chunked_ce.chunked_native_ce
+    with patch.object(chunked_ce, "chunked_native_ce", torch.compiler.disable(original)):
+        yield
+
+
+@contextmanager
 def megatron_compiler_boundaries(
     *, tensor_parallel: bool = False, qwen4: bool = True, torch_fsdp2: bool = False,
     overlap_shared_expert: bool = False, flex_dispatcher: bool = False,
+    flash_next_eager_chunked_ce: bool = False,
 ):
     import torch
     from megatron.core import utils
@@ -39,6 +56,8 @@ def megatron_compiler_boundaries(
                      torch.compiler.disable(GatedDeltaNet.pre_gated_delta_rule)),
         rng_boundary,
     ):
+        if flash_next_eager_chunked_ce:
+            model_boundaries.enter_context(flash_next_eager_chunked_ce_boundary())
         if qwen4:
             from megatron.bridge.models.qwen.qwen4_exp.modeling import gated_residual, vl_model
             from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher

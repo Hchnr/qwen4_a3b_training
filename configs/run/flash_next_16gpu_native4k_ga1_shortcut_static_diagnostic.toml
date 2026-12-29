@@ -1,0 +1,9 @@
+# EXPERIMENTAL, local/no-save diagnostic only. The static request does not
+# guarantee a single captured graph; 4K QSA, MTP and FSDP must be validated.
+include = ["flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml"]
+
+[train]
+compile = true
+flash_compile_static = true
+flash_compile_eager_chunked_ce = true
+compile_vision = false

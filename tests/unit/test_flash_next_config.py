@@ -117,3 +117,22 @@ def test_packed_qsa_shortcut_is_opt_in_and_part_of_strict_identity():
     unrelated = load_run_settings(RUNS / 'debug8.toml')
     with pytest.raises(ValueError, match='requires the pinned Flash-Next model'):
         replace(unrelated, train=replace(unrelated.train, qsa_packed_shortcut=True)).validate()
+
+
+def test_static_compile_flags_are_persisted_only_when_enabled():
+    from qwen_sft.train import _run_snapshot
+
+    base = load_run_settings(RUNS / 'flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml')
+    candidate = load_run_settings(RUNS / 'flash_next_16gpu_native4k_ga1_shortcut_static_diagnostic.toml')
+    before = _run_snapshot(base, 16)['settings']['train']
+    after = _run_snapshot(candidate, 16)['settings']['train']
+    assert 'flash_compile_static' not in before
+    assert 'flash_compile_eager_chunked_ce' not in before
+    assert after['flash_compile_static'] is True
+    assert after['flash_compile_eager_chunked_ce'] is True
+    assert candidate.fingerprint != base.fingerprint
+
+    old = load_run_settings(RUNS / 'debug8.toml')
+    old_train = _run_snapshot(old, 8)['settings']['train']
+    assert 'flash_compile_static' not in old_train
+    assert 'flash_compile_eager_chunked_ce' not in old_train

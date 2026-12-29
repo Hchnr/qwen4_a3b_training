@@ -15,6 +15,16 @@ FLASH_NEXT_DISTRIBUTED_TIMEOUT_MINUTES = 24 * 60
 FLASH_NEXT_DISTRIBUTED_TIMEOUT_SECONDS_AFTER_INIT = 6 * 60 * 60
 
 
+def _make_compile_hook(settings):
+    """Preserve legacy compile behavior unless Flash-Next static is selected."""
+    from .compile import compile_model
+
+    kwargs = {"vision": settings.train.compile_vision}
+    if (settings.parallel.torch_fsdp2 and not settings.model.is_dense) or settings.train.flash_compile_static:
+        kwargs["dynamic"] = False
+    return partial(compile_model, **kwargs)
+
+
 def freeze_unused_vision(models):
     for model in models:
         model.vision_model.requires_grad_(False)
@@ -393,12 +403,5 @@ def build_recipe(
         if not dense:
             cfg = configure_qwen4_torch_fsdp2_config(cfg)
     if train.compile:
-        from .compile import compile_model
-
-        compile_kwargs = {"vision": train.compile_vision}
-        if settings.parallel.torch_fsdp2 and not dense:
-            compiler = partial(compile_model, dynamic=False, **compile_kwargs)
-        else:
-            compiler = partial(compile_model, **compile_kwargs)
-        cfg.model.pre_wrap_hooks.append(compiler)
+        cfg.model.pre_wrap_hooks.append(_make_compile_hook(settings))
     return cfg

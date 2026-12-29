@@ -52,6 +52,10 @@ def _run_snapshot(settings, world_size: int) -> dict:
     # Preserve the settings representation of existing runs when the new
     # numerical mode is disabled; enabled runs must record it for strict resume.
     serialized_settings = asdict(settings)
+    if not settings.train.flash_compile_static:
+        del serialized_settings["train"]["flash_compile_static"]
+    if not settings.train.flash_compile_eager_chunked_ce:
+        del serialized_settings["train"]["flash_compile_eager_chunked_ce"]
     if not settings.train.qsa_packed_shortcut:
         del serialized_settings["train"]["qsa_packed_shortcut"]
     if not settings.train.stable_engram_reduction:
@@ -272,6 +276,7 @@ def main() -> None:
                 torch_fsdp2=parallel.torch_fsdp2,
                 overlap_shared_expert=settings.train.overlap_shared_expert,
                 flex_dispatcher=cfg.model.transformer.moe_token_dispatcher_type == "flex",
+                flash_next_eager_chunked_ce=settings.train.flash_compile_eager_chunked_ce,
             )
         hyper_connections = nullcontext()
         if settings.train.compile_hyper_connections:
