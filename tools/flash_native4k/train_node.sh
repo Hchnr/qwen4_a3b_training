@@ -237,7 +237,12 @@ if [ "$stage" = diagnostic ]; then
     printf '%s\n' "$activity_dir" > "$node_dir/local-control-path"
     printf '%s\n' "$local_output_parent" > "$node_dir/local-training-path"
 fi
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+diagnostic_omp_threads=${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS:-2}
+case "$diagnostic_omp_threads" in 2|8) ;; *) echo 'diagnostic OMP threads must be 2 or 8' >&2; exit 2 ;; esac
+if [ -n "${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS:-}" ] && [ "$diagnostic_native4k" != 1 ]; then
+    echo 'diagnostic OMP thread override requires a native 4K diagnostic' >&2; exit 2
+fi
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS="$diagnostic_omp_threads" OPENBLAS_NUM_THREADS=1
 export PYTHONPATH="$run/src:/tmp/qwen4-kickoff-megatron" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1
 ulimit -c 0 || { echo 'cannot disable core dumps for diagnostic run' >&2; exit 2; }

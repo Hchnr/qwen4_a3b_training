@@ -165,6 +165,14 @@ def main() -> None:
     if settings.train.qsa_packed_shortcut and (diagnostic is None or not diagnostic.local_output
                                                or diagnostic.stop_step != 60 or ce_chunk_rows != 64):
         raise ValueError('strict packed QSA requires the 60-step local chunked-CE diagnostic')
+    from qwen_sft.megatron.flash_next.diagnostic_threads import requested_diagnostic_threads
+
+    diagnostic_threads = requested_diagnostic_threads()
+    if diagnostic_threads is not None and (not settings.model.is_flash_next or diagnostic is None
+                                           or not diagnostic.local_output
+                                           or diagnostic.stop_step != 60 or ce_chunk_rows != 64
+                                           or settings.sft.sequence_length != 4096):
+        raise ValueError('diagnostic OMP threads require the 60-step local 4K chunked-CE diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -195,6 +203,12 @@ def main() -> None:
     if ce_chunk_rows is not None:
         # The existing WORLD identity gate compares the complete snapshot.
         snapshot['flash_chunked_ce_rows'] = ce_chunk_rows
+    if diagnostic_threads is not None:
+        import torch
+        from qwen_sft.megatron.flash_next.diagnostic_threads import verify_actual_threads
+
+        verify_actual_threads(diagnostic_threads, torch)
+        snapshot['flash_diagnostic_omp_threads'] = diagnostic_threads
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
