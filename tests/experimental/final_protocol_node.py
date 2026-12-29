@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SUPPORT = ROOT / 'tools/experimental/diagnostic_supervision'
 sys.path.insert(0, str(SUPPORT))
 from local_supervisor import Identity, proc_identity, safe_sigterm
+from observer_cleanup import cleanup as cleanup_observers
 
 TICK = '''
 import pathlib, sys, time
@@ -62,6 +63,8 @@ def main():
                           f'--master-addr={args.master}', f'--master-port={args.port}', '--max-restarts=0']}
     (args.work/'config.json').write_text(json.dumps(config))
     handles, watchers = [], []
+    observer_starts = {}
+    original_registry = None
     guard = sup = launcher = None
     summary = {'case': args.case, 'node': args.node, 'status': 'INCOMPLETE'}
     try:
@@ -76,6 +79,7 @@ def main():
         sup_command = ['/usr/bin/python3', str(SUPPORT/'local_supervisor.py')]
         for name, proc in zip(('memory', 'gpu', 'progress'), watchers, strict=True):
             start, _ = proc_identity(proc.pid)
+            observer_starts[name] = start
             sup_command += ['--watch', f'{name}:{proc.pid}:{start}:{args.work/name}.jsonl']
         for name, proc in (('launcher', launcher), ('torchrun', guard)):
             start, _ = proc_identity(proc.pid)
@@ -95,6 +99,7 @@ def main():
             time.sleep(.05)
         registry_path = args.work/'rank-identities.json'
         registry = json.loads(registry_path.read_text())
+        original_registry = json.loads(json.dumps(registry))
         if args.case == 'bad_identity' and args.node == 1:
             registry['ranks']['7']['starttime'] += 1
             registry_path.write_text(json.dumps(registry))
@@ -109,13 +114,20 @@ def main():
             sup.terminate(); sup_rc = sup.wait(timeout=5)
         result_file = args.work/'result.json'
         result = json.loads(result_file.read_text()) if result_file.exists() else None
+        observer_result = cleanup_observers([
+            ('gpu', watchers[1].pid, observer_starts['gpu']),
+            ('progress', watchers[2].pid, observer_starts['progress']),
+        ], owner_pid=os.getpid())
         records = [json.loads(s) for s in (args.work/'supervisor.jsonl').read_text().splitlines()]
         marker = (output/'exit_phase_world16.json').exists()
         release = (output/'exit_phase_peer.json').exists()
         summary.update(guard_rc=guard_rc, supervisor_rc=sup_rc, guard_result=result,
                        marker=marker, peer_release=release,
                        supervisor_reasons=[r['reason'] for r in records if 'reason' in r],
-                       stale_simulated=(args.work/'simulate-observer-stale').exists())
+                       stale_simulated=(args.work/'simulate-observer-stale').exists(),
+                       observer_cleanup=observer_result)
+        if observer_result['status'] != 'CLEAN':
+            raise RuntimeError('observer cleanup did not prove a clean process tree')
         if args.case == 'success':
             if (guard_rc != 0 or sup_rc != 0 or not marker or not release
                     or not summary['stale_simulated'] or not result or result.get('status') != 'CLEAN_EXIT_ECHILD'
@@ -133,8 +145,8 @@ def main():
         for stream in handles: stream.close()
         survivors = []
         registry_path = args.work/'rank-identities.json'
-        if registry_path.exists():
-            registry = json.loads(registry_path.read_text())
+        if original_registry is not None or registry_path.exists():
+            registry = original_registry or json.loads(registry_path.read_text())
             for row in registry.get('ranks', {}).values():
                 current = proc_identity(row['pid'])
                 if current is not None and current[0] == row['starttime']:

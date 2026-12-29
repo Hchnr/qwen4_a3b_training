@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/experimental/diagnostic_supervision'))
 import final_peer
+import observer_cleanup
 from final_grace import ExitGraceSupervisor, read_marker
 from local_supervisor import Identity, Supervisor, Watch, safe_sigterm
 
@@ -296,3 +297,71 @@ finally:
         except subprocess.TimeoutExpired: guard.kill(); guard.wait(timeout=5)
     for pid in rank_pids:
         with pytest.raises(ProcessLookupError): os.kill(pid, 0)
+
+
+def test_real_observer_trees_are_frozen_and_reaped(tmp_path):
+    from local_supervisor import proc_identity
+    source = '''
+import os,pathlib,signal,subprocess,sys,time
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
+def term(*_):
+ if child.poll() is None: child.terminate()
+ child.wait(timeout=5)
+ raise SystemExit(0)
+signal.signal(signal.SIGTERM,term)
+p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.tmp'); t.write_text(str(child.pid)); os.replace(t,p)
+while True: time.sleep(1)
+'''
+    roots, children = [], []
+    try:
+        for name in ('gpu', 'progress'):
+            path = tmp_path/f'{name}.pid'
+            root = subprocess.Popen([sys.executable, '-c', source, str(path)])
+            roots.append(root)
+            deadline = time.monotonic()+5
+            while not path.exists() and time.monotonic()<deadline: time.sleep(.02)
+            children.append(int(path.read_text()))
+        identities = [(name, proc.pid, proc_identity(proc.pid)[0])
+                      for name, proc in zip(('gpu', 'progress'), roots, strict=True)]
+        result = observer_cleanup.cleanup(identities, owner_pid=os.getpid(), drain_seconds=5)
+        assert result['status'] == 'CLEAN', result
+        assert len(result['captured']) == 4
+        for proc in roots: assert proc.wait(timeout=5) == 0
+        for pid in children:
+            with pytest.raises(ProcessLookupError): os.kill(pid, 0)
+    finally:
+        for proc in roots:
+            if proc.poll() is None: proc.terminate()
+        for proc in roots:
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait(timeout=5)
+
+
+def test_simulated_d_state_is_cleanup_incomplete(monkeypatch):
+    def capture(pid, start, parent):
+        return {'pid': pid, 'start': start, 'ppid': parent, 'fd': os.open('/dev/null', os.O_RDONLY)}
+    monkeypatch.setattr(observer_cleanup, 'capture', capture)
+    monkeypatch.setattr(observer_cleanup, 'freeze', lambda record, timeout: None)
+    monkeypatch.setattr(observer_cleanup, 'send', lambda record, sig: None)
+    monkeypatch.setattr(observer_cleanup, 'child_pids', lambda pid: set())
+    monkeypatch.setattr(observer_cleanup, 'info', lambda pid: {'state': 'D', 'start': pid+100, 'ppid': 1})
+    result = observer_cleanup.cleanup([('gpu', 10, 110), ('progress', 11, 111)],
+                                       owner_pid=1, drain_seconds=.01)
+    assert result['status'] == 'INCOMPLETE'
+    assert len(result['unresolved']) == 2
+    assert all(row['state'] == 'D' for row in result['unresolved'])
+
+
+def test_observer_wrong_starttime_is_incomplete_and_unsignalled():
+    from local_supervisor import proc_identity
+    procs = [subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']) for _ in range(2)]
+    try:
+        starts = [proc_identity(proc.pid)[0] for proc in procs]
+        result = observer_cleanup.cleanup([('gpu', procs[0].pid, starts[0] + 1),
+                                           ('progress', procs[1].pid, starts[1])], owner_pid=os.getpid())
+        assert result['status'] == 'INCOMPLETE'
+        assert all(proc.poll() is None for proc in procs)
+    finally:
+        for proc in procs:
+            if proc.poll() is None: proc.terminate()
+        for proc in procs: proc.wait(timeout=5)

@@ -69,15 +69,42 @@ finish() {
             exit 1
         fi
     fi
+    observer_cleanup_attempted=0
+    observer_cleanup_clean=0
+    if [ "${QWEN_FLASH_FINAL_GATE_ENABLE:-0}" = 1 ] && [ "$guard_launched" = 1 ] \
+       && [ -n "$activity_dir" ] && [ -n "$gpu_observer_pid" ] && [ -n "$progress_watch_pid" ] \
+       && [ -n "${gpu_start:-}" ] && [ -n "${progress_start:-}" ]; then
+        # The rank guard has already proved its descendant tree empty above.
+        # Stop the supervisor and peer monitor before freezing their observers.
+        : > "$activity_dir/supervisor.stop"
+        if [ -n "$supervisor_pid" ]; then kill -TERM "$supervisor_pid" 2>/dev/null || true; wait "$supervisor_pid" 2>/dev/null || true; supervisor_pid=; fi
+        if [ -n "$peer_watch_pid" ]; then kill -TERM "$peer_watch_pid" 2>/dev/null || true; wait "$peer_watch_pid" 2>/dev/null || true; peer_watch_pid=; fi
+        observer_cleanup_attempted=1
+        if "$control_python" "$activity_dir/observer_cleanup.py" --owner-pid "$$" \
+            --root "gpu:$gpu_observer_pid:$gpu_start" --root "progress:$progress_watch_pid:$progress_start" \
+            --result "$activity_dir/observer-cleanup.json"; then
+            observer_cleanup_clean=1
+        else
+            printf '%s\n' 'INCOMPLETE: observer identity or descendant cleanup unproven' >&2
+            rc=1
+        fi
+    fi
     if [ "$stage" = diagnostic ] && [ -n "$activity_dir" ]; then
         : > "$activity_dir/supervisor.stop"
         : > "$activity_dir/memory.stop"
         : > "$activity_dir/gpu.stop"
     fi
-    if [ -n "$progress_watch_pid" ]; then kill -TERM "$progress_watch_pid" 2>/dev/null || true; wait "$progress_watch_pid" 2>/dev/null || true; fi
+    if [ -n "$progress_watch_pid" ]; then
+        if [ "$observer_cleanup_attempted" = 0 ]; then kill -TERM "$progress_watch_pid" 2>/dev/null || true; wait "$progress_watch_pid" 2>/dev/null || true
+        elif [ "$observer_cleanup_clean" = 1 ]; then wait "$progress_watch_pid" 2>/dev/null || true
+        fi
+    fi
     if [ -n "$peer_watch_pid" ]; then kill -TERM "$peer_watch_pid" 2>/dev/null || true; wait "$peer_watch_pid" 2>/dev/null || true; fi
     if [ -n "$supervisor_pid" ]; then kill -TERM "$supervisor_pid" 2>/dev/null || true; wait "$supervisor_pid" 2>/dev/null || true; fi
     if [ -n "$gpu_observer_pid" ]; then
+      if [ "$observer_cleanup_attempted" = 1 ]; then
+        if [ "$observer_cleanup_clean" = 1 ]; then wait "$gpu_observer_pid" 2>/dev/null || true; fi
+      else
         for _ in {1..15}; do
             if ! kill -0 "$gpu_observer_pid" 2>/dev/null; then break; fi
             sleep 1
@@ -88,6 +115,7 @@ finish() {
             kill -TERM "$gpu_observer_pid" 2>/dev/null || true
         fi
         wait "$gpu_observer_pid" 2>/dev/null || true
+      fi
     fi
     if [ -n "$monitor_pid" ]; then
         if [ "$stage" != diagnostic ]; then touch "$run/$stage-monitor-node$node.stop"; fi
@@ -173,10 +201,11 @@ if [ "$stage" = diagnostic ]; then
         IFS= read -r final_token < "$run/diagnostic-peer-token" || exit 2
         [ "$final_token" = "$peer_token" ] || { echo 'final peer token identity differs' >&2; exit 2; }
         unset final_token
-        for file in monitor/final_peer.py monitor/final_grace.py monitor/admission.py; do
+        for file in monitor/final_peer.py monitor/final_grace.py monitor/admission.py monitor/observer_cleanup.py; do
           grep -Fqx -- "$(sha256sum "$file")" source.sha256 || { echo 'final gate source is not pinned' >&2; exit 2; }
         done
-        cp "$run/monitor/final_peer.py" "$run/monitor/final_grace.py" "$run/monitor/admission.py" "$activity_dir/" || exit 2
+        cp "$run/monitor/final_peer.py" "$run/monitor/final_grace.py" "$run/monitor/admission.py" \
+           "$run/monitor/observer_cleanup.py" "$activity_dir/" || exit 2
         export QWEN_FLASH_FINAL_GATE_RUN_ID="${token_digest:0:32}"
         ;;
       *) echo 'invalid final gate opt-in' >&2; exit 2 ;;

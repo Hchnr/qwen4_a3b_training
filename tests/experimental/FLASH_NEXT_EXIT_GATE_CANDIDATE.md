@@ -32,6 +32,13 @@ and all other failures retain the original termination path. Actual launcher
 and child exit codes and descendant cleanup remain required for success; the
 marker is never itself a successful exit or checkpoint.
 
+After the rank guard proves its tree empty, the opt-in launcher uses
+`observer_cleanup.py` to freeze the two identified GPU/progress observer trees,
+enumerate their children and send TERM through pidfds bound to PID/starttime.
+An unknown identity, a surviving D-state task or any unreaped descendant
+produces `INCOMPLETE` and a nonzero launcher exit. It does not pretend a D-state
+kernel task can be forcibly reaped. Training-period monitoring is unchanged.
+
 The path is activated only by the isolated experimental launcher's explicit
 `QWEN_FLASH_FINAL_GATE_ENABLE=1` with the run's unique private token and source
 manifest; defaults retain the original strict supervisor. The callback's
@@ -54,7 +61,8 @@ Validation completed on CPU only:
   unchanged strict training-period behavior, marker/rank identity failures,
   authenticated peer success and mismatch, marker-bound release, finite
   deadline, memory abort, CUDA synchronization failure and local invalid state.
-  These tests use fake training and do not reproduce an actual D-state kernel.
+  Observer cleanup was tested with real owned subprocess trees and a simulated
+  D-state. These tests use fake training and do not reproduce an actual D-state kernel.
 
 The two-node WORLD16 fake-rank driver (`final_protocol_controller.py`,
 `final_protocol_node.py`, `final_protocol_fake_rank.py`) is prepared but has not
