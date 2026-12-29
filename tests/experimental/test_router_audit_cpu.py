@@ -127,6 +127,80 @@ class RouterAuditTests(unittest.TestCase):
             subject._router_record(loader, 1)
         self.assertTrue(loader.aborted)
 
+    def test_two_real_tokens_cannot_cancel_a_missing_assignment(self):
+        subject, modules = make_subject()
+        valid = torch.tensor([[True, True, False]] * 8)
+        compensated = valid.clone()
+        compensated[0, 1] = False
+        compensated[2, 2] = True
+        # Row 0 and row 2 are both useful in trunk and MTP. Both the
+        # physical and useful totals still equal topk * tokens.
+        for _ in range(2):
+            for module in modules:
+                subject._count_routes(module, (), {}, (None, compensated))
+        loader = Loader()
+        with self.assertRaisesRegex(RuntimeError, 'malformed rows'):
+            subject._router_record(loader, 1)
+        self.assertTrue(loader.aborted)
+
+    def test_compact_duplicate_expert_id_rejected(self):
+        subject, modules = make_subject()
+        compact = torch.tensor([[0, 1]] * 8, dtype=torch.int64)
+        compact[0] = torch.tensor([0, 0])
+        for _ in range(2):
+            for module in modules:
+                subject._count_routes(module, (), {}, (None, compact))
+        loader = Loader()
+        with self.assertRaisesRegex(RuntimeError, 'malformed rows'):
+            subject._router_record(loader, 1)
+        self.assertTrue(loader.aborted)
+
+    def test_recompute_and_disabled_observer_do_not_record(self):
+        subject, modules = make_subject()
+        valid = torch.tensor([[True, True, False]] * 8)
+        with patch.dict(namespace, {'is_activation_recomputing': lambda: True}):
+            subject._count_routes(modules[0], (), {}, (None, valid))
+        subject._observe_routers = False
+        subject._count_routes(modules[0], (), {}, (None, valid))
+        self.assertEqual(subject._router_counts['trunk.0'], [])
+
+    def test_49_layers_ga4_record_matches_reference(self):
+        subject, _ = make_subject()
+        keys = [*(f'trunk.{i}' for i in range(48)), 'mtp.0']
+        modules = [type('Router', (), {'config': SimpleNamespace(num_moe_experts=32), 'topk': 10})()
+                   for _ in keys]
+        subject._router_topk = dict.fromkeys(keys, 10)
+        subject._router_keys = dict(zip(modules, keys, strict=True))
+        subject._router_counts = {key: [] for key in keys}
+        segments = [(4, 5, 7), (3, 8, 5), (5, 6, 5), (1, 10, 5)]
+        batches = [SimpleNamespace(input_ids=torch.zeros((1, 16)),
+                                   lengths=SimpleNamespace(physical=11 if idx else 9),
+                                   segment_lengths=parts)
+                   for idx, parts in enumerate(segments)]
+        subject.runtime.update_buffer = SimpleNamespace(cursor=4, batches=batches)
+        loader = Loader()
+        loader.grad_accumulation = 4
+        loader.pending = [SimpleNamespace(trace={'sequence_length': 16}) for _ in range(4)]
+        generator = torch.Generator().manual_seed(291)
+        expected = {key: [0] * 32 for key in keys}
+        for batch in batches:
+            for key, module in zip(keys, modules, strict=True):
+                indices = torch.rand((16, 32), generator=generator).topk(10, dim=1).indices
+                routing = torch.zeros((16, 32), dtype=torch.bool).scatter_(1, indices, True)
+                subject._count_routes(module, (), {}, (None, routing))
+                for expert, count in enumerate(routing.sum(dim=0).tolist()):
+                    expected[key][expert] += count
+        layers = subject._router_record(loader, 1)['layers']
+        self.assertEqual([item['layer'] for item in layers], keys)
+        for layer in layers:
+            key = layer['layer']
+            useful = 42 if key != 'mtp.0' else 34
+            self.assertEqual(layer['expert_counts'], expected[key])
+            self.assertEqual(layer['actual_assignments'], 16 * 4 * 10)
+            self.assertEqual(layer['useful_tokens'], useful)
+            self.assertEqual(layer['useful_assignments'], useful * 10)
+            self.assertEqual(layer['omitted_assignments'], 0)
+
     def test_missing_microbatch_aborts(self):
         subject, modules = make_subject()
         valid = torch.tensor([[True, True, False]] * 8)

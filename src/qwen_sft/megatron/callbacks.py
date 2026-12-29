@@ -534,8 +534,18 @@ class ActionTrainCallback(Callback):
         # physical shape fixed while excluding padding and MTP document tails.
         assignments = routing_map if routing_map.dtype == torch.bool else routing_map.ge(0)
         useful_assignments = (assignments & useful.unsqueeze(1)).sum(dtype=torch.int64)
+        # Aggregate totals alone can hide a dropped assignment on one token
+        # compensated by an extra assignment on another. Validate each row on
+        # device and transfer only the count of malformed rows with the other
+        # audit statistics. Boolean maps are already unique by construction;
+        # compact IDs additionally need a duplicate-expert check.
+        malformed = assignments.sum(dim=1).ne(module.topk)
+        if routing_map.dtype != torch.bool:
+            ordered = routing_map.sort(dim=1).values
+            malformed |= (ordered[:, 1:] == ordered[:, :-1]).any(dim=1)
         self._router_counts[layer].append((routing_map.shape[0], counts,
-                                           useful.sum(dtype=torch.int64), useful_assignments))
+                                           useful.sum(dtype=torch.int64), useful_assignments,
+                                           malformed.sum(dtype=torch.int64)))
 
     def _router_record(self, loader, iteration: int) -> dict:
         expected_lengths = [record.trace.get("physical_sequence_length", record.trace["sequence_length"])
@@ -554,9 +564,9 @@ class ActionTrainCallback(Callback):
         ]).reshape(len(self._router_topk), ga, -1).sum(dim=1)
         flash_layers = [layer for layer in self._router_topk if isinstance(layer, str)]
         useful_tensor = (torch.stack([
-            torch.stack([torch.stack((item[2], item[3])) for item in self._router_counts[layer]]).sum(dim=0)
+            torch.stack([torch.stack((item[2], item[3], item[4])) for item in self._router_counts[layer]]).sum(dim=0)
             for layer in flash_layers
-        ]) if flash_layers else counts_tensor.new_empty((0, 2)))
+        ]) if flash_layers else counts_tensor.new_empty((0, 3)))
         # One transfer covers both expert counts and the Flash-Next useful
         # counts; validation below still checks every layer before commit.
         packed = torch.cat((counts_tensor.flatten(), useful_tensor.flatten())).cpu().tolist()
@@ -576,10 +586,12 @@ class ActionTrainCallback(Callback):
                 "omitted_assignments": expected - actual,
             }
             if isinstance(layer, str):
-                useful_tokens, useful_assignments = next(useful_values), next(useful_values)
-                if actual != expected or useful_assignments != useful_tokens * topk:
+                useful_tokens, useful_assignments, malformed_rows = (
+                    next(useful_values), next(useful_values), next(useful_values)
+                )
+                if actual != expected or useful_assignments != useful_tokens * topk or malformed_rows:
                     loader.abort()
-                    raise RuntimeError(f"Flash-Next router {layer} omitted expert assignments")
+                    raise RuntimeError(f"Flash-Next router {layer} omitted expert assignments or produced malformed rows")
                 entry.update(useful_tokens=useful_tokens, useful_assignments=useful_assignments)
             layers.append(entry)
         return {
