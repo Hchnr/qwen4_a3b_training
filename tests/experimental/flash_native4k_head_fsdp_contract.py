@@ -6,6 +6,9 @@ model cannot establish the 180B recipe's capacity, correctness or throughput.
 """
 import argparse
 import gc
+import faulthandler
+from datetime import timedelta
+import time
 import json
 import os
 from pathlib import Path
@@ -53,11 +56,29 @@ class SharedPair(torch.nn.Module):
         return ce, mtp_ce
 
 
+def stage(rank, name):
+    print(f'RANK={rank} MONOTONIC={time.monotonic():.6f} STAGE={name}', flush=True)
+
+
 def tensor_stats(a, b):
     x, y = a.float(), b.float()
     diff = (x - y).abs()
     return {'max_abs': float(diff.max()), 'mean_abs': float(diff.mean()),
             'reference_max_abs': float(x.abs().max())}
+
+
+def complete_consensus(status_group, output, report, rank, timeout_seconds=120):
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / f'rank{rank}.local.json').open('x') as out:
+        json.dump(report, out, indent=2); out.write('\n')
+    stage(rank, 'local_report_written')
+    # Work.wait timeout applies independently on either rank, including when
+    # rank 0 never enters the Gloo collective.
+    dist.barrier(group=status_group, async_op=True).wait(timeout=timedelta(seconds=timeout_seconds))
+    report['status'] = 'BARRIER_RETURNED'
+    with (output / f'rank{rank}.json').open('x') as out:
+        json.dump(report, out, indent=2); out.write('\n')
+    stage(rank, 'local_barrier_returned')
 
 
 def main():
@@ -77,8 +98,11 @@ def main():
         raise ValueError('requires one explicitly allocated two-GPU node')
     device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
     torch.cuda.set_device(device)
-    dist.init_process_group('nccl')
+    faulthandler.dump_traceback_later(60, repeat=True)
+    dist.init_process_group('nccl', device_id=device, timeout=timedelta(seconds=180))
     try:
+        stage(rank, 'initialized')
+        status_group = dist.new_group(ranks=[0, 1], backend='gloo', timeout=timedelta(seconds=120))
         groups = [dist.new_group(ranks=[r], backend='nccl') for r in range(2)]
         language = Language(groups[rank])
         mesh = init_device_mesh('cuda',(2,))
@@ -110,6 +134,8 @@ def main():
         if args.case == 'fallback_empty':
             assert all(x is None for x in selections.values()) if rank == 0 else all(x.count==0 for x in selections.values())
         def one(compact):
+            prefix = 'compact' if compact else 'baseline'
+            stage(rank, prefix + ':start')
             gc.collect(); torch.cuda.empty_cache(); dist.barrier()
             head = SharedPair(args.hidden, args.vocab, device, language)
             with torch.no_grad(): head.output_layer.weight.copy_(weight_cpu.to(device))
@@ -126,10 +152,13 @@ def main():
             torch.cuda.synchronize(); dist.barrier()
             torch.cuda.reset_peak_memory_stats(device)
             before = torch.cuda.memory_allocated(device)
+            stage(rank, prefix + ':forward_start')
             ce,mtp_ce=head(main,mtp,labels,mtp_labels,selections if compact else None)
             counts=torch.tensor([mask.sum(),mtp_mask.sum()],device=device);dist.all_reduce(counts)
             total = (ce * mask).sum()/counts[0] + .1 * (mtp_ce * mtp_mask).sum()/counts[1]
+            stage(rank, prefix + ':backward_start')
             total.backward();context.finish_grad_sync()
+            stage(rank, prefix + ':backward_finished')
             torch.cuda.synchronize(); dist.barrier()
             memory = {'before_bytes': before, 'peak_allocated_bytes': torch.cuda.max_memory_allocated(device),
                       'peak_reserved_bytes': torch.cuda.max_memory_reserved(device)}
@@ -139,41 +168,46 @@ def main():
             coeff=min(1.,1e-6/(float(norm)+1e-6));assert coeff<1
             weight_grad.mul_(coeff);torch.cuda.synchronize()
             before_grad=weight_grad.detach().cpu().clone()
+            stage(rank, prefix + ':optimizer_start')
             optimizer.step();dist.barrier();optimizer.confirm_global_commit();sync_model_weights_from_main_weights(params);torch.cuda.synchronize()
+            stage(rank, prefix + ':optimizer_finished')
             state=optimizer.state[params[0]]
             output = {'ce': ce.detach().cpu(), 'mtp_ce': mtp_ce.detach().cpu(),
                       'total': total.detach().cpu(), 'main_grad': main.grad.cpu(),
                       'mtp_grad': mtp.grad.cpu(), 'weight_grad': before_grad, 'memory': memory,
                       'weight': params[0].to_local().detach().cpu().clone(),
                       'master': state['master_param'].clone(), 'm': state['exp_avg'].clone(),
-                      'v': state['exp_avg_sq'].clone(), 'step':state['step'].clone()}
+                      'v': state['exp_avg_sq'].clone(), 'step':state['step'].clone(),
+                      'norm': norm.detach().cpu(), 'clip': torch.tensor(coeff)}
             del head, main, mtp, labels, mtp_labels, mask, mtp_mask, ce, mtp_ce, total, optimizer, params, context
-            torch.cuda.synchronize(); gc.collect(); torch.cuda.empty_cache(); dist.barrier()
+            torch.cuda.synchronize(); gc.collect(); torch.cuda.empty_cache()
+            stage(rank, prefix + ':final_barrier_enter')
+            dist.barrier()
+            stage(rank, prefix + ':final_barrier_done')
             return output
 
         baseline, candidate = one(False), one(True)
-        print(f'RANK={rank} BOTH_RUNS_DONE', flush=True)
+        stage(rank, 'both_runs_done')
         comparisons = {}
-        for key in ('ce', 'mtp_ce', 'total', 'main_grad', 'mtp_grad', 'weight_grad', 'weight', 'master', 'm', 'v', 'step'):
-            print(f'RANK={rank} COMPARE_START={key}', flush=True)
+        for key in ('ce', 'mtp_ce', 'total', 'main_grad', 'mtp_grad', 'weight_grad', 'weight', 'master', 'm', 'v', 'step', 'norm', 'clip'):
+            stage(rank, f'compare_start:{key}')
             if key == 'ce': baseline[key], candidate[key] = baseline[key][mask_cpu.bool()], candidate[key][mask_cpu.bool()]
             if key == 'mtp_ce': baseline[key], candidate[key] = baseline[key][mtp_mask_cpu.bool()], candidate[key][mtp_mask_cpu.bool()]
             comparisons[key] = tensor_stats(baseline[key], candidate[key]) if baseline[key].numel() else {'max_abs':0.,'mean_abs':0.,'reference_max_abs':0.}
-            tol = {'rtol': 0.02, 'atol': 0.002} if key.endswith('_grad') else {'rtol': 1e-5, 'atol': 1e-5}
+            atol = {'main_grad': 1e-6, 'mtp_grad': 1e-7, 'weight_grad': 1e-10, 'm': 1e-10, 'v': 1e-15}.get(key, 1e-5)
+            tol = {'rtol': 0.02 if key.endswith('_grad') else 1e-5, 'atol': atol}
             torch.testing.assert_close(baseline[key], candidate[key], **tol)
-            print(f'RANK={rank} COMPARE_DONE={key}', flush=True)
+            stage(rank, f'compare_done:{key}')
         report = {'rank': rank, 'world': 2, 'kind': 'SYNTHETIC_MEGATRON_FSDP_V2_NCCL_NOT_FULL_MODEL',
                   'sequence': args.sequence, 'vocab': args.vocab, 'hidden':args.hidden, 'slots': args.slots, 'case':args.case,
                   'selections': {k: None if v is None else v.count for k,v in selections.items()},
                   'baseline_memory': baseline['memory'], 'compact_memory': candidate['memory'],
-                  'comparisons': comparisons, 'status': 'PASS'}
-        args.output.mkdir(parents=True, exist_ok=True)
-        path = args.output / f'rank{rank}.json'
-        with path.open('x') as out: json.dump(report, out, indent=2); out.write('\n')
-        print(f'RANK={rank} REPORT_WRITTEN', flush=True)
-        dist.barrier()
-        print(f'FSDP2_NCCL_CE_GATE_RANK_{rank}_PASS', flush=True)
+                  'comparisons': comparisons, 'status': 'LOCAL_COMPARISONS_OK'}
+        # A bounded CPU Gloo barrier gates the local reports. The
+        # runner accepts PASS only if both ranks exit successfully and report.
+        complete_consensus(status_group, args.output, report, rank)
     finally:
+        faulthandler.cancel_dump_traceback_later()
         dist.destroy_process_group()
 
 

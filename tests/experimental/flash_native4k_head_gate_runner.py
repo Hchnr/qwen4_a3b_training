@@ -2,6 +2,11 @@
 import fcntl,json,os,signal,socket,subprocess,sys,time
 from pathlib import Path
 
+def reports_valid(reports, case):
+ return (len(reports)==2 and {r.get('rank') for r in reports}=={0,1}
+         and all(r.get('status')=='BARRIER_RETURNED' and r.get('case')==case and r.get('world')==2 for r in reports))
+
+
 root=Path('/tmp/flash-native4k-head-fsdp-gate-1230-v4'); out=Path(sys.argv[1])
 if not out.is_absolute() or not out.is_relative_to('/tmp') or out.exists():raise ValueError('fresh local output required')
 locks=[];p=None
@@ -17,7 +22,7 @@ try:
  if any(row.split(',')[0].strip() in {g[i][0] for i in (0,1)} for row in apps if row.strip()):raise RuntimeError('GPU0/1 have compute apps')
  out.mkdir(mode=0o700)
  python='/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
- env={**os.environ,'CUDA_VISIBLE_DEVICES':'0,1','OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONPATH':f'{root}/src:/tmp/qwen4-kickoff-megatron'}
+ env={**os.environ,'CUDA_VISIBLE_DEVICES':'0,1','GLOO_SOCKET_IFNAME':'lo','OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONPATH':f'{root}/src:/tmp/qwen4-kickoff-megatron'}
  results=[]
  for case in ('mixed','fallback_empty','boundary'):
   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -33,10 +38,16 @@ try:
     try:p.wait(timeout=30)
     except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
     raise
-  results.append({'case':case,'rc':rc})
-  if rc:break
+  reports = []
+  for rank in (0, 1):
+   path=out/case/f'rank{rank}.json'
+   if path.is_file():
+    with path.open() as f: reports.append(json.load(f))
+  valid = reports_valid(reports, case)
+  results.append({'case':case,'rc':rc,'both_rank_reports_pass':valid})
+  if rc or not valid:break
  (out/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
- if any(r['rc'] for r in results):raise SystemExit(1)
+ if len(results)!=3 or any(r['rc'] or not r['both_rank_reports_pass'] for r in results):raise SystemExit(1)
 finally:
  if p is not None and p.poll() is None:
   os.killpg(p.pid,signal.SIGTERM);p.wait()
