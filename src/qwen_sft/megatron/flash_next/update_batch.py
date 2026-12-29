@@ -77,24 +77,37 @@ class UpdateBatchBuffer:
         self.cursor = 0
         self.global_counts = None
         self.start_iteration = None
+        from .stage_profile import StageProfiler
+        self._stage_profile = StageProfiler.from_environment()
 
     def begin_update(self):
         if self.global_counts is not None or self.batches:
             raise RuntimeError('previous update has not finished')
         error = None
         batches, counts = [], []
+        profile = self._stage_profile
+        if profile is not None:
+            profile.begin(self.loader.iteration + 1)
         try:
             if self.loader.pending:
                 raise RuntimeError('loader already has pending batches')
             for _ in range(self.accumulation):
+                if profile is not None:
+                    profile.microbatch('fetch_started_ns')
                 batch = next(self.loader)
+                if profile is not None:
+                    profile.microbatch('fetch_finished_ns')
                 if (batch.pixel_values.numel() == 0 or batch.image_grid_thw.numel() == 0
                         or batch.image_grid_thw.ndim != 2 or batch.image_grid_thw.shape[1] != 3
                         or not bool((batch.image_grid_thw > 0).all())):
                     raise ValueError('each training microbatch must contain image inputs')
                 batches.append(batch)
+                if profile is not None:
+                    profile.microbatch('validation_finished_ns')
                 counts.append(batch_loss_counts(batch, trunk_qsa_layers=self.trunk_qsa_layers,
                                                 block_size=self.block_size))
+                if profile is not None:
+                    profile.microbatch('count_finished_ns')
         except Exception as exc:
             error = exc
         vector = torch.zeros(3 + self.trunk_qsa_layers + 1, dtype=torch.int64, device=self.device)
@@ -102,9 +115,15 @@ class UpdateBatchBuffer:
         if error is None:
             for count in counts:
                 vector[1:] += torch.tensor((count.ce, count.mtp, *count.qsa), dtype=torch.int64, device=self.device)
+        if profile is not None:
+            profile.mark('reduce_started_ns')
         if dist.is_initialized():
             dist.all_reduce(vector, op=dist.ReduceOp.SUM, group=self.dp_group)
+        if profile is not None:
+            profile.mark('reduce_returned_ns')
         values = vector.cpu().tolist()
+        if profile is not None:
+            profile.mark('host_result_ns')
         if values[0] or values[1] == 0:
             self.loader.abort()
             raise RuntimeError('update staging failed or has no global supervised tokens') from error
@@ -112,6 +131,8 @@ class UpdateBatchBuffer:
         self.cursor = 0
         self.global_counts = LossCounts(values[1], values[2], tuple(values[3:]))
         self.start_iteration = self.loader.iteration
+        if profile is not None:
+            profile.mark('staging_finished_ns')
         return self.global_counts
 
     def __iter__(self):
@@ -123,6 +144,8 @@ class UpdateBatchBuffer:
         if self.cursor == len(self.batches):
             raise RuntimeError('all staged batches have already been consumed')
         batch = self.batches[self.cursor]
+        if self._stage_profile is not None:
+            self._stage_profile.consumed(self.cursor)
         self.cursor += 1
         return batch
 
@@ -131,6 +154,8 @@ class UpdateBatchBuffer:
             raise RuntimeError('all staged batches must be consumed before finishing')
         if self.loader.pending or self.loader.iteration != self.start_iteration + 1:
             raise RuntimeError('loader update must be committed before finishing')
+        if self._stage_profile is not None:
+            self._stage_profile.finish()
         self.batches, self.cursor, self.global_counts = (), 0, None
         self.start_iteration = None
 
