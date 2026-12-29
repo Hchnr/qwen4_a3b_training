@@ -7,7 +7,8 @@ exercise real TE, QSA, router, FSDP, Inductor, GPU or throughput. The
 `--vectorized-mtp-shift` mode now uses the candidate's per-batch prepared mask;
 an earlier exploratory measurement used a test-only global, which was removed.
 
-With physical length 16 and four successive segment geometries `8+8`, `8+8`,
+With physical length 16, torch checkpoint stand-ins on two trunk layers and
+the MTP layer, and four successive segment geometries `8+8`, `8+8`,
 `15+1`, `8+8`, eager and compiled losses, all toy parameter gradients and
 pixels gradients matched bitwise in both modes. `dynamic=False/fullgraph=False`
 produced the following *new* FX graphs per invocation:
@@ -15,7 +16,7 @@ produced the following *new* FX graphs per invocation:
 | mode | first geometry | repeat | new geometry | original geometry |
 | --- | ---: | ---: | ---: | ---: |
 | existing MTP shift | 7 | 0 | 1 | 0 |
-| `torch.compiler.disable` around packed validation only | 7 | 0 | 1 | 0 |
+| `torch.compiler.disable` around packed validation only (earlier probe without MTP replay) | 7 | 0 | 1 | 0 |
 | vectorized MTP shift with per-batch prepared mask | 7 | 0 | 0 | 0 |
 
 A `TORCH_LOGS=graph_breaks,recompiles` run shows the extra existing-shift graph
@@ -74,4 +75,6 @@ Raw diagnostic artifacts on the controller are `/tmp/flash-next-compile-probe-12
 `/tmp/flash-next-compile-probe-boundary-1230.json`, and
 `/tmp/flash-next-compile-probe-vectorized-1230.json`,
 `/tmp/flash-next-compile-probe-integrated-final-1230.json`, and
-`/tmp/flash-next-mtp-real-batch-1230.json`.
+`/tmp/flash-next-mtp-real-batch-1230.json`,
+`/tmp/flash-next-compile-probe-replay-baseline.json`, and
+`/tmp/flash-next-compile-probe-replay-mask.json`.
