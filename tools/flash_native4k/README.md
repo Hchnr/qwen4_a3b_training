@@ -1,0 +1,47 @@
+# Native 4K diagnostic preparation
+
+Status: CPU unit-tested configuration and audit tooling only. No 4K real data,
+proof preflight, GPU, numerical gradient equivalence or throughput has been tested.
+The prior 2K GA audit does not validate this changed 4K workload. Do not begin
+while another training run uses the two nodes.
+
+`resolved.py` checks all resolved settings relative to the measured 2K GA4 run.
+Native fixed Action58, BF16, fixed 4096 padding, packing, full samples and frozen
+Engram are retained. GA1 tests GBS16 and GA2 tests GBS32; neither has the same
+update trajectory as GA4. The pinned Megatron QSA indexer independently freezes
+its parameters because hard selection is detached; QSA attention remains
+trainable. This is a baseline implementation limitation, not an Engram-only
+parameter freeze claim.
+
+Run `run_cpu_audit_node.sh` concurrently on both nodes, separately for the 2K GA4
+and the 4K GA1 configurations, choosing unique ports and output directories.
+Set `FLASH_NATIVE4K_PYTHON` and `FLASH_MEGATRON_CHECKOUT` to the pinned runtime
+and checkout. The script hides GPUs, uses 16 CPU/Gloo ranks and preserves per-rank
+JSONL including complete failure traceback; it reads actual data so run only
+when resources and I/O are available. Collect both nodes' rank00–15 files into
+separate base and candidate directories, then run `compare_audits.py --base ...
+--candidate ...`. It validates individual sample identity, input/label/mask and
+pixels/grid, segment boundaries and CE/MTP/QSA counts. It compares the common
+per-rank sample prefix; it does not prove complete data coverage, gradient
+identity, training performance or model correctness.
+
+Run `proof_check.py --config ... --init ... --proof ... --ga 1` on each node
+with the pinned environment after the current run ends. It checks source import
+proof and no-save recipe, separately from the new data audit. A successful
+import proof alone does not validate 4K data. Rebuild source manifests, perform
+fresh resource/peer admissions and verify the 4K data before a GPU run. Existing
+measured GA4 `train_node.sh` rejects 4K config; its GA2 gate is tied to the old
+2K audit. Do not reuse that gate as 4K evidence or bypass it. Prepare a new guarded
+4K launcher and evidence bundle before running.
+
+The QSA indexer shape-only bypass applies up to 2051 physical positions for
+budget 2048 and compression 4. A 4096 physical pack exercises the indexer even
+if real segments are short, so 2K runtime QSA and estimated FLOPs cannot establish
+4K behavior. Record the actual backend and optimizer, host memory, all GPU memory
+and allocation retries. 4K has not been shown to fit; 2K rank0 recorded peak
+61,315 MiB allocated and 78,296 MiB reserved out of 81,559 MiB. Reserved includes
+reusable cache, so it cannot prove either success or OOM. GA2 stages twice as many
+4K CPU microbatches per update as GA1; verify both host pressure and data bounds.
+Never substitute physical throughput or simulated packing for measured effective
+MFU. Sequence budget errors abort with identity and full exception chain: never
+truncate, replace with synthetic long contexts, or silently discard failures.
