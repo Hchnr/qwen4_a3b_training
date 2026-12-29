@@ -49,10 +49,25 @@ def _run_snapshot(settings, world_size: int) -> dict:
             packages[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
             packages[name] = None
+    # Preserve the settings representation of existing runs when the new
+    # numerical mode is disabled; enabled runs must record it for strict resume.
+    serialized_settings = asdict(settings)
+    if not settings.train.stable_engram_reduction:
+        del serialized_settings["train"]["stable_engram_reduction"]
+    if settings.train.cpu_optimizer_bucket_bytes is None:
+        del serialized_settings["train"]["cpu_optimizer_bucket_bytes"]
+    if not settings.train.cpu_optimizer_pageable_master:
+        del serialized_settings["train"]["cpu_optimizer_pageable_master"]
+    if not settings.model.is_flash_next:
+        del serialized_settings["data"]["flash_context_mode"]
+        for name in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
+            del serialized_settings["train"][name]
     # Normalize TOML lists and tuples before comparing with the saved JSON snapshot.
     return {
-        "settings": json.loads(json.dumps(asdict(settings))), "config_sha256": settings.fingerprint,
+        "settings": json.loads(json.dumps(serialized_settings)), "config_sha256": settings.fingerprint,
         "world_size": world_size,
+        **({"frozen_engram_lookup_group": "dedicated_world"}
+           if settings.model.is_flash_next and settings.model.freeze_ngram_embeddings else {}),
         **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
         "gradient_accumulation": settings.gradient_accumulation(settings.ordinary_dp_size(world_size)),
         "megatron_revision": MEGATRON_REVISION, "packages": packages,
@@ -61,7 +76,7 @@ def _run_snapshot(settings, world_size: int) -> dict:
     }
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -69,11 +84,21 @@ def parse_args():
     source.add_argument("--init", type=Path, help="Bridge-imported and checked VL weights")
     source.add_argument("--resume", type=Path, help="Resume this run from its latest completed iteration")
     source.add_argument("--validate-config", action="store_true", help="Check the pinned native recipe without CUDA")
+    parser.add_argument("--import-proof", type=Path, help="Independent Flash-Next fresh-import proof")
+    parser.add_argument("--validate-world-size", type=int, help="World size to use for configuration validation")
     stop = parser.add_mutually_exclusive_group()
     stop.add_argument("--stop-after-save", type=int)
     stop.add_argument("--stop-after-step", type=int)
     parser.add_argument("--no-checkpoint", action="store_true", help="Measure a fresh run without writing checkpoints")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.import_proof is not None and args.init is None:
+        parser.error("--import-proof requires --init")
+    if args.validate_world_size is not None:
+        if not args.validate_config:
+            parser.error("--validate-world-size requires --validate-config")
+        if args.validate_world_size < 1:
+            parser.error("--validate-world-size must be positive")
+    return args
 
 
 def main() -> None:
@@ -90,15 +115,21 @@ def main() -> None:
         raise ValueError("Strict resume requires the original path for --out and --resume")
     if args.no_checkpoint and (args.resume or args.stop_after_save is not None):
         raise ValueError("--no-checkpoint cannot be used with --resume or --stop-after-save")
+    if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None:
+        raise ValueError('bounded CPU optimizer requires checkpoint and progress output')
     if args.init and not args.init.is_dir():
         raise FileNotFoundError(args.init)
+    if settings.model.is_flash_next and args.init and args.import_proof is None:
+        raise ValueError("Flash-Next fresh training requires --import-proof")
+    if args.import_proof and (not settings.model.is_flash_next or not args.import_proof.is_file()):
+        raise ValueError("--import-proof must be an existing Flash-Next proof file")
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
-    world_size = minimum_world_size if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
+    world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
     snapshot = _run_snapshot(settings, world_size)
     checkout = _verify_megatron()
@@ -111,7 +142,7 @@ def main() -> None:
     from qwen_sft.megatron.recipe import build_recipe
 
     if args.validate_config:
-        cfg = build_recipe(settings, out)
+        cfg = build_recipe(settings, out, validate_only=True)
         if args.no_checkpoint:
             cfg.checkpoint.save = None
         cfg.validate()
@@ -148,11 +179,10 @@ def main() -> None:
             from megatron.training.api import pretrain
 
         from qwen_sft.megatron.callbacks import ActionTrainCallback
-        from qwen_sft.megatron.step import action_vl_forward_step
         from qwen_sft.telemetry import TrainingTelemetry
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
-                           resume_iteration=iteration, stop_iteration=stop)
+                           resume_iteration=iteration, stop_iteration=stop, import_proof=args.import_proof)
         if args.no_checkpoint:
             cfg.checkpoint.save = None
         runtime = cfg.data.dataset._runtime
@@ -183,27 +213,49 @@ def main() -> None:
 
             optimizer_boundaries = cpu_offload_copy_bounds()
         host_engram = nullcontext()
-        if settings.train.host_engram:
+        if settings.train.host_engram and not (settings.model.is_flash_next and settings.model.freeze_ngram_embeddings):
             from qwen_sft.megatron.host_engram_training import host_engram_training
 
-            host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp)
+            host_engram = host_engram_training(native_fsdp=parallel.megatron_fsdp,
+                                               zero_weight_decay=settings.model.is_flash_next)
         telemetry = TrainingTelemetry(out, snapshot, model=settings.model, rank=rank)
         try:
             loss_reports = []
+            auxiliary_reports = [] if settings.model.is_flash_next else None
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
                 from qwen_sft.megatron.provider import check_tensor_parallel_batch
 
                 batch_check = partial(check_tensor_parallel_batch, runtime, parallel.tp)
-            forward_step = partial(
-                action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
-                supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
-                packed_gdn_metadata=settings.train.packed_gdn_metadata,
-            )
+            if settings.model.is_flash_next:
+                from qwen_sft.megatron.flash_next.forward_step import flash_next_forward_step
+
+                forward_step = partial(
+                    flash_next_forward_step, runtime=runtime, loss_reports=loss_reports,
+                    auxiliary_reports=auxiliary_reports,
+                    mtp_weight=settings.train.mtp_loss_weight, qsa_weight=settings.train.qsa_kl_weight,
+                    packed_gdn_metadata=settings.train.packed_gdn_metadata,
+                )
+            else:
+                from qwen_sft.megatron.step import action_vl_forward_step
+
+                forward_step = partial(
+                    action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                    supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
+                    packed_gdn_metadata=settings.train.packed_gdn_metadata,
+                )
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
-                telemetry=telemetry,
+                telemetry=telemetry, auxiliary_reports=auxiliary_reports,
+                expect_frozen_engram=settings.model.is_flash_next and settings.model.freeze_ngram_embeddings,
+                expect_dedicated_frozen_lookup_group=(
+                    settings.model.is_flash_next and settings.model.freeze_ngram_embeddings),
+                expect_cpu_shard_optimizer=settings.model.is_flash_next and settings.train.optimizer_cpu_offload,
+                expected_cpu_optimizer_bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
+                expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
+                flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
+                                    if settings.model.is_flash_next else 0),
             )
             replay = nullcontext()
             if settings.train.replay_moe_tail:

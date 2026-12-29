@@ -9,6 +9,18 @@ from types import SimpleNamespace
 import pytest
 
 
+def _distributed_env(**settings):
+    env = {**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1',
+           'STABLE_ENGRAM_BACKWARD': '0', **settings}
+    for key in tuple(env):
+        if key.startswith(('PET_', 'TORCHELASTIC_')) or key in {
+            'RANK', 'WORLD_SIZE', 'LOCAL_RANK', 'LOCAL_WORLD_SIZE', 'GROUP_RANK',
+            'ROLE_RANK', 'ROLE_WORLD_SIZE', 'MASTER_ADDR', 'MASTER_PORT',
+        }:
+            env.pop(key)
+    return env
+
+
 @pytest.mark.parametrize("deduplicate", (False, True))
 @pytest.mark.parametrize("prefetch", (False, True))
 def test_trainable_ep_lookup_matches_unsharded_embedding(deduplicate, prefetch):
@@ -16,9 +28,18 @@ def test_trainable_ep_lookup_matches_unsharded_embedding(deduplicate, prefetch):
     subprocess.run([
         sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
         str(Path(__file__).resolve()),
-    ], env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
-            "DEDUPLICATE_ENGRAM_REQUESTS": str(int(deduplicate)),
-            "PREFETCH_ENGRAM_COUNTS": str(int(prefetch))}, check=True, timeout=90)
+    ], env=_distributed_env(DEDUPLICATE_ENGRAM_REQUESTS=str(int(deduplicate)),
+                           PREFETCH_ENGRAM_COUNTS=str(int(prefetch))), check=True, timeout=90)
+
+
+@pytest.mark.parametrize("prefetch", (False, True))
+def test_stable_deduplicated_ep_lookup_matches_unsharded_embedding(prefetch):
+    pytest.importorskip("torch")
+    subprocess.run([
+        sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+        str(Path(__file__).resolve()),
+    ], env=_distributed_env(DEDUPLICATE_ENGRAM_REQUESTS="1", STABLE_ENGRAM_BACKWARD="1",
+                           PREFETCH_ENGRAM_COUNTS=str(int(prefetch))), check=True, timeout=90)
 
 
 @pytest.mark.parametrize("deduplicate, count", [(True, 9), (True, -1), (False, -1)])
@@ -123,6 +144,10 @@ def _run_distributed():
             _observe_training_rows=lambda rows: observed_rows.append(rows.tolist()),
             _qwen_sft_deduplicate_requests=deduplicate,
         )
+        if os.environ.get("STABLE_ENGRAM_BACKWARD") == "1":
+            from qwen_sft.megatron.stable_engram_select import set_stable_engram_reduction
+
+            set_stable_engram_reduction(embedding, True)
         boundaries = torch.tensor([0, 1])
         packed = SimpleNamespace(qkv_format="thd", cu_seqlens_q_padded=None, cu_seqlens_q=boundaries)
         ple = SimpleNamespace(ple_embedding=SimpleNamespace(ngram_embedding=embedding))

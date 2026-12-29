@@ -35,11 +35,68 @@ def keep_last_block(models):
     return models
 
 
+def _validate_flash_next_architecture(model) -> None:
+    """Validate the pinned Bridge description before installing any training hooks."""
+    t = model.transformer
+    actual = {
+        "builder": model.get_builder_cls().__name__,
+        "vocab_size": model.vocab_size,
+        "vision_depth": model.vision_config.get("depth") if model.vision_config else None,
+        "layers": t.num_layers,
+        "hidden": t.hidden_size,
+        "attention_heads": t.num_attention_heads,
+        "query_groups": t.num_query_groups,
+        "kv_channels": t.kv_channels,
+        "experts": t.num_moe_experts,
+        "topk": t.moe_router_topk,
+        "expert_width": t.moe_ffn_hidden_size,
+        "shared_width": t.moe_shared_expert_intermediate_size,
+        "mhc_streams": t.mhc_num_residual_streams,
+        "mhc_rank": t.mhc_gated_residual_rank,
+        "mhc_variant": t.mhc_variant,
+        "core_mhc": t.enable_mhc_connections,
+        "ple_layers": tuple(t.ple_layer_ids or ()),
+        "index_heads": t.qsa_indexer_n_heads,
+        "index_kv_heads": t.qsa_indexer_kv_heads,
+        "index_head_dim": t.qsa_indexer_head_dim,
+        "index_budget": t.qsa_indexer_budget,
+        "index_compress_ratio": t.qsa_indexer_compress_ratio,
+        "native_mtp_layers": t.mtp_num_layers,
+        "tied_embeddings": model.share_embeddings_and_output_weights,
+    }
+    expected = {
+        "builder": "Qwen4ExpVLModelBuilder", "vocab_size": 248320, "vision_depth": 27,
+        "layers": 48, "hidden": 2560, "attention_heads": 24, "query_groups": 2,
+        "kv_channels": 256, "experts": 512, "topk": 10, "expert_width": 640,
+        "shared_width": 640, "mhc_streams": 4, "mhc_rank": 320,
+        "mhc_variant": "gated_residual", "core_mhc": False, "ple_layers": (2,),
+        "index_heads": 4, "index_kv_heads": 1, "index_head_dim": 128,
+        "index_budget": 2048, "index_compress_ratio": 4, "native_mtp_layers": None,
+        "tied_embeddings": False,
+    }
+    bad = {key: (actual[key], value) for key, value in expected.items() if actual[key] != value}
+    frequency = t.linear_attention_freq
+    if isinstance(frequency, int) and not isinstance(frequency, bool) and frequency > 0:
+        frequency = [int((i + 1) % frequency != 0) for i in range(48)]
+    if frequency != [1, 1, 1, 0] * 12:
+        bad["linear_attention_freq"] = (frequency, [1, 1, 1, 0] * 12)
+    if not t.mrope_section:
+        bad["mrope_section"] = (t.mrope_section, "nonempty")
+    if bad:
+        raise ValueError(f"Bridge selected an unexpected Flash-Next architecture: {bad}")
+
+
 def _configure_architecture(model, settings: RunSettings) -> None:
     transformer = model.transformer
     builder = model.get_builder_cls().__name__
     if not model.vision_config or model.vocab_size != 248_320 or not transformer.mrope_section:
         raise ValueError("Bridge did not select the pinned multimodal architecture")
+    if settings.model.is_flash_next:
+        _validate_flash_next_architecture(model)
+        raise NotImplementedError(
+            "Flash-Next training is not implemented: project MTP, QSA indexer loss and "
+            "trainable Engram integration must be completed and validated before training"
+        )
     if settings.model.is_dense:
         spec = model_spec(settings.model.hf_revision)
         if (builder != "Qwen35VLModelBuilder" or transformer.num_moe_experts is not None
@@ -117,7 +174,8 @@ def _configure_architecture(model, settings: RunSettings) -> None:
 def build_recipe(
     settings: RunSettings, out: Path, *, init: Path | None = None,
     resume_checkpoint: Path | None = None, resume_iteration: int | None = None,
-    stop_iteration: int | None = None,
+    stop_iteration: int | None = None, import_proof: Path | None = None,
+    validate_only: bool = False,
 ):
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.common.recipes.common import _pretrain_common
@@ -135,7 +193,24 @@ def build_recipe(
     model = AutoBridge.from_hf_pretrained(
         model_path, text_only=False, local_files_only=True, trust_remote_code=not dense,
     ).get_model_config()
-    _configure_architecture(model, settings)
+    if settings.model.is_flash_next:
+        from .flash_next.setup import prepare_flash_next_training_config
+
+        if not settings.model.freeze_ngram_embeddings:
+            raise ValueError('Flash-Next production training currently requires the frozen Engram mode')
+        if not validate_only and init is not None and import_proof is None:
+            raise ValueError('Flash-Next fresh training requires an independent import proof')
+        if validate_only and (init is not None or resume_checkpoint is not None or import_proof is not None):
+            raise ValueError('validation-only setup cannot load a checkpoint')
+        model = prepare_flash_next_training_config(
+            model, settings, init=Path('/validation-only') if validate_only else init,
+            resume_checkpoint=resume_checkpoint, import_proof=import_proof,
+            dedicated_frozen_lookup_group=True,
+        )
+    else:
+        if import_proof is not None:
+            raise ValueError('import proof is only supported for Flash-Next')
+        _configure_architecture(model, settings)
     transformer = model.transformer
     cfg.model = model
     cfg.model.seq_length = settings.sft.sequence_length
@@ -241,6 +316,10 @@ def build_recipe(
     cfg.rerun_state_machine.rerun_mode = "disabled"
     cfg.logger.log_interval = 1
     cfg.logger.tensorboard_dir = None
+    if settings.model.is_flash_next:
+        # Megatron's generic model FLOP estimate omits Flash-Next components.
+        cfg.logger.log_throughput = False
+        cfg.logger.log_throughput_to_tensorboard = False
 
     checkpoint_dir = str(out / "checkpoints")
     cfg.checkpoint.save = checkpoint_dir
@@ -252,13 +331,14 @@ def build_recipe(
     cfg.checkpoint.load = str(resume_checkpoint) if resume_checkpoint is not None else None
     cfg.checkpoint.ckpt_step = resume_iteration
     if settings.parallel.megatron_fsdp or settings.parallel.torch_fsdp2:
-        from .fsdp import prepare_fsdp_model
+        if not settings.model.is_flash_next:
+            from .fsdp import prepare_fsdp_model
 
-        cfg.model.pre_wrap_hooks.append(partial(
-            prepare_fsdp_model, init=init, has_engram=not dense,
-            trainable_engram=settings.model.trainable == "all" and not dense,
-            host_engram=train.host_engram,
-        ))
+            cfg.model.pre_wrap_hooks.append(partial(
+                prepare_fsdp_model, init=init, has_engram=not dense,
+                trainable_engram=settings.model.trainable == "all" and not dense,
+                host_engram=train.host_engram,
+            ))
         transformer.perform_initialization = False
         cfg.optimizer.use_distributed_optimizer = False
         cfg.checkpoint.pretrained_checkpoint = None

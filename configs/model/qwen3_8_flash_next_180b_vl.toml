@@ -1,0 +1,18 @@
+[model]
+hf_path = "/share-mixed/project/eai_pwm/models/Qwen3.8-Flash-Next--de4b8e4"
+hf_revision = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
+text_only = false
+trainable = "all"
+freeze_ngram_embeddings = false
+ple_embedding_sharding = "world"
+mtp = true
+
+[parallel]
+tp = 1
+pp = 1
+cp = 1
+etp = 1
+ep = 8
+megatron_fsdp = true
+megatron_fsdp_version = 2
+torch_fsdp2 = false

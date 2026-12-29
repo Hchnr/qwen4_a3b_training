@@ -69,7 +69,11 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     if host_engram and ((config.checkpoint.save and not config.checkpoint.save_optim)
                         or (config.checkpoint.load and not config.checkpoint.load_optim)):
         raise ValueError("FSDP Host Engram checkpoints require the FP32 CPU optimizer state")
-    cpu_optimizer = _fsdp_cpu_adamw(config.checkpoint, dense=settings.model.is_dense) if cpu_owners else nullcontext()
+    cpu_optimizer = (_fsdp_cpu_adamw(
+        config.checkpoint, dense=settings.model.is_dense,
+        bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
+        pageable_master=settings.train.cpu_optimizer_pageable_master,
+    ) if cpu_owners else nullcontext())
     owned_engram = (
         _trainable_engram_sharding() if cpu_owners and not (settings.model.is_dense or host_engram) else nullcontext()
     )
@@ -98,9 +102,15 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         elif settings.parallel.torch_fsdp2 and settings.train.torch_fsdp2_forward_prefetch:
             stack.enter_context(_torch_fsdp2_dense_forward_prefetch())
         if settings.model.ple_embedding_sharding == "world":
-            from .ep_ngram import world_engram_rows
+            if settings.model.is_flash_next:
+                from .flash_next.host_init import world_engram_cpu_initialization
 
-            stack.enter_context(world_engram_rows())
+                # Megatron initializes WORLD inside pretrain(), before model construction.
+                stack.enter_context(world_engram_cpu_initialization(defer_distributed_init=True))
+            else:
+                from .ep_ngram import world_engram_rows
+
+                stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks)
 
@@ -350,7 +360,7 @@ def _torch_fsdp2_global_shard_norm():
     return patch.object(optimizer, "get_grad_norm_fp32", norm)
 
 
-def _fsdp_cpu_adamw(checkpoint, *, dense):
+def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False):
     from megatron.core import optimizer
 
     from .fsdp_optimizer import (
@@ -370,8 +380,18 @@ def _fsdp_cpu_adamw(checkpoint, *, dense):
         legacy = f"optimizer.{QWEN4_CPU_ADAMW_OWNER_KEY}."
         if not any(key.startswith(current) for key in state_keys) and any(key.startswith(legacy) for key in state_keys):
             load_owner_key = QWEN4_CPU_ADAMW_OWNER_KEY
+    kwargs = {}
+    if bucket_bytes is not None:
+        from .flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
+        from .flash_next.optimizer_progress import optimizer_progress_writer
+
+        progress = optimizer_progress_writer(checkpoint.save)
+        kwargs = {'optimizer_factory': partial(BucketedCPUShardAdamW, bucket_bytes=bucket_bytes,
+                                              pageable_master=pageable_master, progress=progress,
+                                              synchronize_preflight=True),
+                  'enforce_global_finite': True}
     adapter = make_cpu_fsdp_optimizer(
-        optimizer.FullyShardedOptimizer, owner_key=owner_key, load_owner_key=load_owner_key,
+        optimizer.FullyShardedOptimizer, owner_key=owner_key, load_owner_key=load_owner_key, **kwargs,
     )
     return patch.object(optimizer, "FullyShardedOptimizer", adapter)
 
@@ -440,8 +460,8 @@ def _ple_restore_local_rows(module, state, prefix, *_):
 
 
 @torch.no_grad()
-def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False, host_engram=False):
-    """Load torch_dist weights before wrapping and register any EP-owned rows."""
+def load_unwrapped_init_checkpoint(models, init):
+    """Strictly load a torch_dist init into the materialized, unwrapped model."""
     from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
     from megatron.core import dist_checkpointing, parallel_state
 
@@ -456,6 +476,15 @@ def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False,
         model.load_state_dict(loaded["model"], strict=True)
         if torch.distributed.get_rank() == 0:
             print(f"Loaded Bridge weights into the unwrapped model from {checkpoint}", flush=True)
+    return models
+
+
+@torch.no_grad()
+def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False, host_engram=False,
+                       frozen_host_engram=False):
+    """Load torch_dist weights before wrapping and register any EP-owned rows."""
+    model, = models
+    load_unwrapped_init_checkpoint(models, init)
 
     if not has_engram:
         return models
@@ -466,7 +495,13 @@ def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False,
     local_shape = (embedding.local_num_embeddings, embedding.embedding_dim)
     if embedding.weight.requires_grad != trainable_engram or embedding.weight.shape != local_shape:
         raise ValueError("Qwen4 EP row shard layout differs from its Megatron-FSDP training mode")
-    if host_engram:
+    if frozen_host_engram and (host_engram or trainable_engram):
+        raise ValueError('frozen host Engram cannot use trainable host ownership')
+    if frozen_host_engram:
+        from .host_engram import enable_frozen_host_engram
+
+        enable_frozen_host_engram(models)
+    elif host_engram:
         from .host_engram import enable_host_engram
 
         # DCP restores the FP32 optimizer storage in place before model load.
@@ -476,7 +511,7 @@ def prepare_fsdp_model(models, *, init, has_engram=True, trainable_engram=False,
         local_weight = embedding.weight.detach()
         del embedding.weight
         embedding.register_buffer("weight", local_weight)
-    device_type = "cpu" if host_engram else "cuda"
+    device_type = "cpu" if host_engram or frozen_host_engram else "cuda"
     embedding.ple_checkpoint_mesh = DeviceMesh.from_group(embedding.ep_group, device_type, mesh_dim_names=("ep",))
     embedding.register_state_dict_post_hook(_ple_checkpoint_view)
     embedding.register_load_state_dict_pre_hook(_ple_restore_local_rows)
