@@ -196,6 +196,7 @@ class TrainingSettings:
     torch_fsdp2_retain_dense_layers: int = 0
     torch_fsdp2_accumulate_dense_layers: int = 0
     torch_fsdp2_accumulate_output_layer: bool = False
+    torch_fsdp2_retain_output_parameters: bool = False
     torch_fsdp2_accumulate_vision_layers: bool = False
     torch_fsdp2_retain_expert_layers: int = 0
     torch_fsdp2_accumulate_expert_gradients: bool = False
@@ -225,6 +226,8 @@ class TrainingSettings:
             omit |= {"vision_dp_when_cp"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
+        if not self.torch_fsdp2_retain_output_parameters:
+            omit |= {"torch_fsdp2_retain_output_parameters"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.torch_fsdp2_direct_fc2_positions:
@@ -272,6 +275,8 @@ class RunSettings:
             del settings["train"]["vision_balance_spill_all_gather"]
         if not self.train.vision_dp_when_cp:
             del settings["train"]["vision_dp_when_cp"]
+        if not self.train.torch_fsdp2_retain_output_parameters:
+            del settings["train"]["torch_fsdp2_retain_output_parameters"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
@@ -943,6 +948,19 @@ class RunSettings:
             not model.is_qwen35 or not parallel.torch_fsdp2 or train.precision != "bf16" or train.fp8 is not None
         )):
             raise ValueError("Output layer accumulation requires Qwen3.5 BF16 Torch FSDP2")
+        retain_output = train.torch_fsdp2_retain_output_parameters
+        if type(retain_output) is not bool or (retain_output and not (
+            model.is_qwen35 and not model.text_only and model.trainable == "all" and parallel.torch_fsdp2
+            and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+            and train.precision == "bf16" and train.fp8 is None and not train.optimizer_cpu_offload
+            and train.torch_fsdp2_adam_master_remainders and train.torch_fsdp2_single_weight_all_gather
+            and train.skip_masked_head_backward_unshard and train.masked_head_chunk_rows == 4096
+            and not train.torch_fsdp2_accumulate_output_layer and not train.dp_vocabulary_head
+            and not train.torch_fsdp2_keep_params and train.torch_fsdp2_forward_reshard_size is None
+            and data.mode == "fixed" and sft.fixed_length_padding and sft.sequence_length == 16128
+            and train.global_batch_size == 32 and train.micro_batch_size == 1
+        )):
+            raise ValueError("Retained output parameters require the guarded Qwen3.5 BF16 fixed 16128 GA4 recipe")
         accumulate_vision = train.torch_fsdp2_accumulate_vision_layers
         if type(accumulate_vision) is not bool or (accumulate_vision and (
             not model.is_qwen35 or model.text_only or not parallel.torch_fsdp2

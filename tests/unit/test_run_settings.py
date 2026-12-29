@@ -277,6 +277,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_hybrid_shard"]
     del legacy_params["train"]["torch_fsdp2_retain_dense_layers"]
     del legacy_params["train"]["torch_fsdp2_accumulate_dense_layers"], legacy_params["train"]["torch_fsdp2_accumulate_output_layer"]
+    del legacy_params["train"]["torch_fsdp2_retain_output_parameters"]
     del legacy_params["train"]["torch_fsdp2_vision_stack"]
     del legacy_params["train"]["torch_fsdp2_accumulate_vision_layers"]
     del legacy_params["train"]["torch_fsdp2_retain_expert_layers"]
@@ -1247,3 +1248,23 @@ def test_qwen35_visionstack_direct_head_four_gdn_preset_is_single_variable():
     ))
     assert base.gradient_accumulation(8) == candidate.gradient_accumulation(8) == 4
     assert base.sft.sequence_length == candidate.sft.sequence_length == 16128
+
+
+def test_guarded_output_parameter_residency_is_explicit_and_scoped():
+    stem='qwen35_bf16_16128_g32_flashqla_core24_lrope_visionstack_headag_attn8'
+    base=load_run_settings(RUN_CONFIGS/f'{stem}_validate24.toml')
+    candidate=load_run_settings(RUN_CONFIGS/f'{stem}_paramresident_validate24.toml')
+    assert not base.train.torch_fsdp2_retain_output_parameters
+    assert 'torch_fsdp2_retain_output_parameters' not in base.snapshot_dict()['train']
+    assert candidate == replace(base,train=replace(base.train,torch_fsdp2_retain_output_parameters=True))
+    assert candidate.gradient_accumulation(8)==4 and candidate.fingerprint!=base.fingerprint
+    for broken in (
+        replace(candidate,train=replace(candidate.train,torch_fsdp2_retain_output_parameters=1)),
+        replace(candidate,train=replace(candidate.train,torch_fsdp2_accumulate_output_layer=True)),
+        replace(candidate,train=replace(candidate.train,skip_masked_head_backward_unshard=False)),
+        replace(candidate,train=replace(candidate.train,torch_fsdp2_adam_master_remainders=False)),
+        replace(candidate,train=replace(candidate.train,optimizer_cpu_offload=True)),
+        replace(candidate,train=replace(candidate.train,global_batch_size=16)),
+        replace(candidate,parallel=replace(candidate.parallel,tp=2)),
+    ):
+        with pytest.raises(ValueError):broken.validate()

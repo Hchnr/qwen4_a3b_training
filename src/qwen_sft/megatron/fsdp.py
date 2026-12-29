@@ -80,7 +80,19 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         from .loss_validation import MaskedLossValidation
 
         loss_validation = MaskedLossValidation()
+    guards=[]
+    retain_output=settings.train.torch_fsdp2_retain_output_parameters
+    if retain_output:
+        raise RuntimeError("Guarded head residency integration is disabled pending native optimizer and Gloo validation")
+    if retain_output:
+        checkpoint=config.checkpoint
+        if (checkpoint.save is not None or checkpoint.load is not None or config.validation.eval_iters != 0
+                or str(config.rerun_state_machine.rerun_mode) != "disabled"):
+            raise ValueError("Retained output parameters forbid checkpoint, validation and rerun")
     with ExitStack() as stack:
+        if retain_output:
+            from .head_residency_integration import guarded_training_entry
+            stack.enter_context(guarded_training_entry(guards))
         if config.checkpoint.load:
             stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
             if config.checkpoint.ckpt_format == "torch_dcp":
@@ -105,7 +117,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         elif settings.parallel.torch_fsdp2 and (
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
-            or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
+            or settings.train.torch_fsdp2_accumulate_output_layer or retain_output or settings.train.defer_output_backward_prefetch
             or settings.train.skip_masked_head_backward_unshard or settings.train.dp_vocabulary_head
             or settings.train.torch_fsdp2_copy_engine_all_gather
             or settings.train.torch_fsdp2_single_weight_all_gather or settings.train.torch_fsdp2_direct_fc2_positions
@@ -114,6 +126,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
                 accumulate_layers=settings.train.torch_fsdp2_accumulate_dense_layers,
                 accumulate_output=settings.train.torch_fsdp2_accumulate_output_layer,
+                retain_output_parameters_sync=retain_output, guard_registry=guards if retain_output else None,
                 accumulate_vision=settings.train.torch_fsdp2_accumulate_vision_layers,
                 vision_stack=settings.train.torch_fsdp2_vision_stack,
                 defer_output_prefetch=settings.train.defer_output_backward_prefetch,
@@ -276,9 +289,12 @@ class _ParameterOnlyResidencyGuard:
         self.failed=True
         raise RuntimeError(f'parameter-only residency guard: {reason}')
 
+    @torch.compiler.disable
     def before(self, module, _args):
         from megatron.core.num_microbatches_calculator import get_num_microbatches
         if self.failed:self._fail('previous sequence failed; rebuild model')
+        transaction=getattr(self,'training_transaction',None)
+        if transaction is not None:transaction.before_forward()
         if self.in_step:self._fail('optimizer step did not complete; rebuild model')
         if self.ready:self._fail('completed GA4 must be consumed by optimizer')
         if not module.training or not torch.is_grad_enabled():self._fail('eval/no_grad is unsupported')
@@ -400,7 +416,7 @@ def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
     copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
-    direct_fc2_positions=(), retain_output_parameters_sync=False,
+    direct_fc2_positions=(), retain_output_parameters_sync=False, guard_registry=None,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -484,6 +500,7 @@ def _torch_fsdp2_dense_schedule(
                 module.register_forward_pre_hook(guard.before)
                 module.register_forward_hook(guard.after, always_call=True)
                 module._q35_parameter_only_residency_guard=guard
+                if guard_registry is not None:guard_registry.append(guard)
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
         if dp_vocabulary_head:
