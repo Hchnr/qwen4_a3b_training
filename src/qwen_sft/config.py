@@ -138,6 +138,7 @@ class TrainingSettings:
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
+    flash_supervised_head_slots: int = 0
     fused_wgrad: bool = False
     fused_expert_activation: bool = False
     moe_use_grouped_tensor: bool = False
@@ -230,6 +231,8 @@ class RunSettings:
             del settings["train"]["optimizer_release_cache"]
         if not self.train.supervised_output:
             del settings["train"]["supervised_output"]
+        if not self.train.flash_supervised_head_slots:
+            del settings["train"]["flash_supervised_head_slots"]
         if not self.train.fused_wgrad:
             del settings["train"]["fused_wgrad"]
         if not self.train.reuse_gdn_state:
@@ -478,6 +481,10 @@ class RunSettings:
             raise ValueError("te_fused_cross_entropy must be a boolean")
         if type(train.supervised_output) is not bool:
             raise ValueError("supervised_output must be a boolean")
+        if (type(train.flash_supervised_head_slots) is not int or train.flash_supervised_head_slots < 0
+                or (train.flash_supervised_head_slots and (not model.is_flash_next or not sft.fixed_length_padding
+                    or train.flash_supervised_head_slots > sft.sequence_length))):
+            raise ValueError("flash_supervised_head_slots requires fixed-length Flash-Next and a valid slot count")
         if train.supervised_output and (model.is_dense or not sft.packing):
             raise ValueError("supervised_output requires packed Qwen4 training")
         if type(train.fused_wgrad) is not bool:

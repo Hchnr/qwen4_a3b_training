@@ -129,6 +129,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["joint_hc_projection"]
     del legacy_params["train"]["fused_hc_grad"]
     del legacy_params["train"]["supervised_output"]
+    del legacy_params["train"]["flash_supervised_head_slots"]
     del legacy_params["train"]["fused_wgrad"]
     del legacy_params["train"]["moe_use_grouped_tensor"]
     del legacy_params["train"]["replay_moe_tail"]

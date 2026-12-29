@@ -20,7 +20,8 @@ from .qsa_stack import run_layers_with_qsa
 
 
 def _packed_lengths(metadata, packed_seq_params, total):
-    if not isinstance(metadata, dict) or set(metadata) != {'segment_lengths', 'valid_lengths'}:
+    if (not isinstance(metadata, dict) or set(metadata) not in
+            ({'segment_lengths', 'valid_lengths'}, {'segment_lengths', 'valid_lengths', 'supervised_heads'})):
         raise ValueError('Flash-Next requires explicit physical and valid segment lengths')
     lengths, valid = tuple(metadata['segment_lengths']), tuple(metadata['valid_lengths'])
     if (not lengths or len(lengths) != len(valid)
@@ -96,12 +97,24 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
                                   rotary_pos_emb=positions, packed_seq_params=packed_seq_params,
                                   segment_lengths=lengths, valid_lengths=valid,
                                   query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
-        with capture_module_calls(language, (('output_layer', 'lm_head'),)):
-            main_logits = _project_logits(language, main_hidden, None, None)
-        with capture_module_calls(language, (('output_layer', 'mtp_head'),)):
-            mtp_logits = _project_logits(language, mtp_hidden, None, None)
-        ce = language.compute_language_model_loss(labels, main_logits)
-        mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+        heads = flash_metadata.get('supervised_heads')
+        if heads is None:
+            with capture_module_calls(language, (('output_layer', 'lm_head'),)):
+                main_logits = _project_logits(language, main_hidden, None, None)
+            with capture_module_calls(language, (('output_layer', 'mtp_head'),)):
+                mtp_logits = _project_logits(language, mtp_hidden, None, None)
+            ce = language.compute_language_model_loss(labels, main_logits)
+            mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+        else:
+            if not isinstance(heads, dict) or set(heads) != {'main', 'mtp'}:
+                raise ValueError('invalid supervised head metadata')
+            from .supervised_heads import project_masked_losses
+            with capture_module_calls(language, (('output_layer', 'lm_head'),)):
+                ce = project_masked_losses(language, main_hidden, labels, heads['main'],
+                                           project_logits=_project_logits)
+            with capture_module_calls(language, (('output_layer', 'mtp_head'),)):
+                mtp_ce = project_masked_losses(language, mtp_hidden, shifted.labels.unsqueeze(0), heads['mtp'],
+                                               project_logits=_project_logits)
         trunk_count = sum(max(0, n - 3) for n in valid)
         mtp_count = sum(max(0, n - 4) for n in valid)
         return FlashNextLossOutput.create(

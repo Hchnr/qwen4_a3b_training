@@ -689,6 +689,8 @@ class ActionTrainCallback(Callback):
                     raise RuntimeError("Invalid auxiliary loss report") from exc
                 report.update(mtp_loss_sum=values[0], mtp_loss_tokens=mtp_tokens,
                               qsa_loss_sums=values[1:], qsa_loss_queries=list(qsa_queries))
+                if 'head_execution' in auxiliary:
+                    report['head_execution'] = auxiliary['head_execution']
         router_record = self._router_record(loader, iteration) if self._observe_routers else None
         self._observe_routers = False
         self._router_counts.clear()

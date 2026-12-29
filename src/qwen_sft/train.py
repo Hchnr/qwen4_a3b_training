@@ -249,6 +249,7 @@ def main() -> None:
                     auxiliary_reports=auxiliary_reports,
                     mtp_weight=settings.train.mtp_loss_weight, qsa_weight=settings.train.qsa_kl_weight,
                     packed_gdn_metadata=settings.train.packed_gdn_metadata,
+                    supervised_head_slots=settings.train.flash_supervised_head_slots,
                 )
             else:
                 from qwen_sft.megatron.step import action_vl_forward_step
