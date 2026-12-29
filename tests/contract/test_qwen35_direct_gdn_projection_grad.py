@@ -15,7 +15,7 @@ def _compare_split_conv(seq_idx, reference_conv, forward_kernel, backward_kernel
     def randn(*shape):
         return torch.randn(shape, generator=generator, device=device, dtype=torch.bfloat16)
 
-    projected = randn(1, tokens, 12_352)
+    projected = randn(tokens, 1, 12_352)
     weight = randn(8192, 4)
     grads = (randn(1, tokens, 8192), randn(1, tokens, 4096), randn(1, tokens, 32), randn(1, tokens, 32))
     dx_views = []
@@ -30,7 +30,7 @@ def _compare_split_conv(seq_idx, reference_conv, forward_kernel, backward_kernel
 
     def run(split_conv):
         inputs = projected.detach().requires_grad_(), weight.detach().requires_grad_()
-        result = split_conv(*inputs)
+        result = split_conv(inputs[0].transpose(0, 1), inputs[1])
         for gate in result[1:]:
             assert torch._C._is_alias_of(gate, inputs[0])
         used = slice(None) if gate_grads else slice(1)
@@ -41,6 +41,7 @@ def _compare_split_conv(seq_idx, reference_conv, forward_kernel, backward_kernel
     actual = run(lambda p, w: _ProjectedCausalConv.apply(p, w, seq_idx, forward_kernel, tracked_backward))
     for got, expected in zip((*actual[0], actual[1], actual[2]), (*ref[0], ref[1], ref[2]), strict=True):
         assert torch.equal(got.detach().view(torch.int16), expected.detach().view(torch.int16))
+    assert actual[1].is_contiguous()
     assert len(dx_views) == 1 and torch._C._is_alias_of(dx_views[0], actual[1])
 
 
