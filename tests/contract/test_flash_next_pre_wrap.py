@@ -89,6 +89,42 @@ def test_verified_fresh_path_replays_before_wrapping_and_never_loads_twice(group
     assert not calls and not hasattr(embedding, '_frozen_host_engram_owner')
 
 
+def test_placement_requires_active_no_save_and_follows_replay_before_wrap(group, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from qwen_sft.megatron import fsdp
+    from qwen_sft.megatron.flash_next import expert_diagnostic, fresh_replay
+    from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic, forbid_checkpoint_publication
+
+    model, embedding = make_model(group)
+    embedding.weight.requires_grad_(False)
+    embedding._qwen_sft_frozen_engram = True
+    placement, digest = tmp_path / 'layout.json', 'f' * 64
+    diagnostic = MemoryDiagnostic(output=tmp_path / 'out', init=tmp_path / 'init', proof=tmp_path / 'proof',
+                                  stop_step=1, local_output=True, expert_placement=placement,
+                                  expert_placement_sha256=digest)
+    calls = []
+    monkeypatch.setattr(fresh_replay, 'replay_verified_fresh_init',
+                        lambda models, **kw: calls.append('replay') or models)
+    monkeypatch.setattr(expert_diagnostic, 'install_diagnostic_placement',
+                        lambda models, *_args: calls.append('placement') or models)
+    monkeypatch.setattr(fsdp, 'prepare_fsdp_model', lambda models, **kw: calls.append('wrap') or models)
+    kwargs = dict(init='checkpoint', require_verified_import=True, verified_import_proof='proof',
+                  verified_import_source='source', expected_frozen_engram=True,
+                  expert_placement=(placement, digest))
+    with pytest.raises(ValueError, match='active guarded'):
+        prepare_flash_next_fsdp_model([model], **kwargs)
+    assert calls == []
+    original = lambda: None
+    training = SimpleNamespace(**{name: original for name in (
+        'save_checkpoint', 'save_checkpoint_and_time', 'save_grads', 'save_activations',
+        'save_tokens_per_expert', 'save_dgrads')})
+    dcp = SimpleNamespace(save=original, save_state_dict=original)
+    callback = SimpleNamespace(publish_completion=original)
+    with forbid_checkpoint_publication(training, dcp, callback, diagnostic=diagnostic):
+        prepare_flash_next_fsdp_model([model], **kwargs)
+    assert calls == ['replay', 'placement', 'wrap']
+
+
 def test_verified_import_gate_does_not_block_native_resume(group, monkeypatch):
     from qwen_sft.megatron import fsdp
 

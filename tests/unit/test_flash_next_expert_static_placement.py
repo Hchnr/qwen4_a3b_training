@@ -144,6 +144,19 @@ def _run_distributed(rank, rendezvous):
             weights = [[torch.nn.Parameter(torch.tensor([float(2 * rank + i)])) for i in range(2)]]
             redistribute_experts('trunk.3', weights, permutation, ep_group=dist.group.WORLD)
             assert [int(p.item()) for p in weights[0]] == permutation[rank * 2:rank * 2 + 2]
+        weights = [[torch.nn.Parameter(torch.tensor([float(2 * rank + i)])) for i in range(2)]]
+        old = [p.detach().clone() for p in weights[0]]
+        real_stack = torch.stack
+        def fail_stack(*_args, **_kwargs):
+            raise RuntimeError('injected allocation failure')
+        if rank == 1:
+            torch.stack = fail_stack
+        try:
+            with pytest.raises(RuntimeError, match='staging allocation failed'):
+                redistribute_experts('trunk.4', weights, list(range(8)), ep_group=dist.group.WORLD)
+        finally:
+            torch.stack = real_stack
+        assert all(torch.equal(a, b) for a, b in zip(weights[0], old, strict=True))
     finally:
         dist.destroy_process_group()
 
@@ -152,4 +165,4 @@ def test_world4_ep2_edp2_migration_and_global_preflight(tmp_path: Path):
     if not dist.is_gloo_available():
         pytest.skip('Gloo unavailable')
     mp.start_processes(_run_distributed, args=(str(tmp_path / 'rendezvous'),), nprocs=4, join=True,
-                       start_method='fork')
+                       start_method='spawn')

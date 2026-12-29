@@ -98,9 +98,18 @@ def parse_args(argv=None):
                         help="Non-resumable fresh Flash-Next diagnostic; never writes a checkpoint")
     parser.add_argument("--diagnostic-local-output", action="store_true",
                         help="Use independently created node-local /tmp output for a no-save diagnostic")
+    parser.add_argument("--diagnostic-expert-placement", type=Path,
+                        help="Explicit expert layout file for a non-resumable no-checkpoint diagnostic")
+    parser.add_argument("--diagnostic-expert-placement-sha256",
+                        help="Exact lowercase SHA256 of the expert layout file")
     args = parser.parse_args(argv)
     if args.import_proof is not None and args.init is None:
         parser.error("--import-proof requires --init")
+    if bool(args.diagnostic_expert_placement) != bool(args.diagnostic_expert_placement_sha256):
+        parser.error("expert placement requires both the layout file and its SHA256")
+    if args.diagnostic_expert_placement and not (args.memory_diagnostic and args.no_checkpoint
+                                                  and args.diagnostic_local_output):
+        parser.error("expert placement requires node-local --memory-diagnostic --no-checkpoint")
     if args.validate_world_size is not None:
         if not args.validate_config:
             parser.error("--validate-world-size requires --validate-config")
@@ -177,6 +186,8 @@ def main() -> None:
         snapshot['native_fault_diagnostics'] = True
     if diagnostic is not None and diagnostic.local_output:
         snapshot['diagnostic_output_mode'] = 'node-local'
+    if diagnostic is not None and diagnostic.expert_placement_sha256 is not None:
+        snapshot['diagnostic_expert_placement_sha256'] = diagnostic.expert_placement_sha256
     if diagnostic_mfu is not None:
         snapshot['diagnostic_mfu'] = diagnostic_mfu
     checkout = _verify_megatron()
@@ -192,6 +203,10 @@ def main() -> None:
         cfg = build_recipe(settings, out, validate_only=True)
         if args.no_checkpoint:
             cfg.checkpoint.save = None
+        if diagnostic is not None and diagnostic.expert_placement_sha256 is not None:
+            from qwen_sft.megatron.flash_next.memory_diagnostic import configure_expert_placement
+
+            configure_expert_placement(cfg, diagnostic)
         cfg.validate()
         print(json.dumps({
             **snapshot, "megatron_checkout": str(checkout),
@@ -206,6 +221,11 @@ def main() -> None:
         if diagnostic is not None:
             (out / 'DIAGNOSTIC_NOT_RESUMABLE').write_text(
                 'Fresh memory diagnostic only; no checkpoint, completion, or resume.\n')
+            if diagnostic.expert_placement is not None:
+                contents = diagnostic.expert_placement.read_bytes()
+                if hashlib.sha256(contents).hexdigest() != diagnostic.expert_placement_sha256:
+                    raise ValueError('expert placement file changed before diagnostic output creation')
+                (out / 'expert_placement.json').write_bytes(contents)
     lock = (out / "run.lock").open("a") if rank == 0 else nullcontext()
     with lock as file:
         if file is not None:

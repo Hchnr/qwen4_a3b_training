@@ -92,7 +92,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             from . import callbacks as callbacks_module
             from .flash_next.memory_diagnostic import forbid_checkpoint_publication
 
-            stack.enter_context(forbid_checkpoint_publication(native_training, dcp, callbacks_module))
+            stack.enter_context(forbid_checkpoint_publication(native_training, dcp, callbacks_module,
+                                                              diagnostic=diagnostic))
         if config.checkpoint.load:
             stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
             if config.checkpoint.ckpt_format == "torch_dcp":

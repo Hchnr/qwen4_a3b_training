@@ -153,8 +153,23 @@ def redistribute_experts(layer_name: str, tensors: Sequence[Sequence[torch.Tenso
     if len(send_flat) != local or sorted(recv_slots) != list(range(local)):
         raise AssertionError('internal migration plan is not a bijection')
     for group in tensors:
-        send = torch.stack([group[i].detach() for i in send_flat])
-        receive = torch.empty_like(send)
+        # Allocate the WORLD status scalar before the large staging buffers so
+        # an ordinary rank-local allocation error can be communicated before
+        # any EP rank enters all_to_all. A poisoned CUDA context or process
+        # death still requires the external job supervisor and timeout.
+        failure = torch.zeros(1, dtype=torch.int32, device=group[0].device)
+        send, receive, error = None, None, None
+        try:
+            send = torch.stack([group[i].detach() for i in send_flat])
+            receive = torch.empty_like(send)
+            if group[0].device.type == 'cuda':
+                torch.cuda.synchronize(group[0].device)
+        except Exception as exc:
+            error = exc
+            failure.fill_(1)
+        dist.all_reduce(failure, op=dist.ReduceOp.MAX)
+        if failure.item():
+            raise RuntimeError(f'expert placement staging allocation failed on WORLD: {error}')
         dist.all_to_all_single(receive, send, output_split_sizes=recv_sizes,
                                input_split_sizes=send_sizes, group=ep_group)
         for slot, source in zip(recv_slots, receive.unbind(0), strict=True):

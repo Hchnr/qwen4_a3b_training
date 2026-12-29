@@ -66,7 +66,8 @@ def _validate_model(models, expected_world_size, expected_engram_geometry, init,
 def prepare_flash_next_fsdp_model(models, *, init, expected_world_size=None, expected_engram_geometry=None,
                                   require_verified_import=False, expected_stable_engram_reduction=None,
                                   expected_frozen_engram=False, dedicated_frozen_lookup_group=False,
-                                  verified_import_proof=None, verified_import_source=None):
+                                  verified_import_proof=None, verified_import_source=None,
+                                  expert_placement=None):
     """Validate all WORLD ranks before loading unwrapped weights and offloading the table.
 
     Every WORLD rank must enter this hook. A preflight failure leaves the model
@@ -86,6 +87,13 @@ def prepare_flash_next_fsdp_model(models, *, init, expected_world_size=None, exp
             raise ValueError('dedicated frozen lookup group must be boolean')
         if dedicated_frozen_lookup_group and not expected_frozen_engram:
             raise ValueError('dedicated frozen lookup group requires a frozen Engram table')
+        if expert_placement is not None and not (require_verified_import and init is not None
+                                                  and expected_frozen_engram):
+            raise ValueError('expert placement requires verified fresh initialization and frozen Engram')
+        if expert_placement is not None:
+            from .memory_diagnostic import require_active_expert_placement
+
+            require_active_expert_placement(expert_placement)
     except Exception as exc:
         error = exc
     StreamedPLEQwen4Bridge._synchronize_preflight(error)
@@ -99,6 +107,10 @@ def prepare_flash_next_fsdp_model(models, *, init, expected_world_size=None, exp
         replay_verified_fresh_init(models, checkpoint=init, source=verified_import_source,
                                    proof_path=verified_import_proof)
         init = None  # The verified replay already performed the strict load.
+    if expert_placement is not None:
+        from .expert_diagnostic import install_diagnostic_placement
+
+        install_diagnostic_placement(models, *expert_placement)
     if dedicated_frozen_lookup_group:
         from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
         from .frozen_lookup_group import install_frozen_engram_lookup_group

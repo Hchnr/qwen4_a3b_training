@@ -1,6 +1,8 @@
 """Fresh, non-resumable Flash-Next bounded-optimizer memory diagnostic only."""
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import os
@@ -9,6 +11,7 @@ import socket
 from unittest.mock import patch
 
 MAX_DIAGNOSTIC_STEPS = 128
+_ACTIVE_DIAGNOSTIC = ContextVar('flash_next_active_memory_diagnostic', default=None)
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,8 @@ class MemoryDiagnostic:
     proof: Path
     stop_step: int
     local_output: bool = False
+    expert_placement: Path | None = None
+    expert_placement_sha256: str | None = None
 
     @classmethod
     def from_args(cls, args, settings):
@@ -54,7 +59,19 @@ class MemoryDiagnostic:
         if ((creator and output.exists())
                 or output.is_relative_to(init) or init.is_relative_to(output)):
             raise ValueError('memory diagnostic output must be new and disjoint from init')
-        return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step, local_output=local_output)
+        placement = getattr(args, 'diagnostic_expert_placement', None)
+        placement_sha = getattr(args, 'diagnostic_expert_placement_sha256', None)
+        if (placement is None) != (placement_sha is None):
+            raise ValueError('expert placement requires its explicit SHA256')
+        if placement is not None:
+            if not local_output:
+                raise ValueError('expert placement requires node-local diagnostic output')
+            from .expert_diagnostic import read_placement
+
+            placement = Path(placement).resolve(strict=True)
+            read_placement(placement, placement_sha)
+        return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step, local_output=local_output,
+                   expert_placement=placement, expert_placement_sha256=placement_sha)
 
     def validate_runtime(self, config, callbacks):
         settings = config.data.dataset.settings
@@ -68,6 +85,8 @@ class MemoryDiagnostic:
                 or not settings.train.optimizer_cpu_offload or settings.train.cpu_optimizer_bucket_bytes is None
                 or settings.train.flash_streaming_dcp):
             raise ValueError('memory diagnostic runtime differs from its guarded settings')
+        if self.expert_placement is not None:
+            _check_configured_expert_placement(config, self)
         if isinstance(callbacks, list):
             if (len(callbacks) != 1 or not getattr(callbacks[0], 'memory_diagnostic', False)
                     or callbacks[0].out.resolve() != self.output):
@@ -80,6 +99,49 @@ class MemoryDiagnostic:
                 raise ValueError('diagnostic MFU requires node-local output')
             validate_diagnostic_window_callbacks(callbacks, output=self.output, stop_step=self.stop_step,
                                                  manager_type=CallbackManager)
+
+
+def _placement_hook(config):
+    from .pre_wrap import prepare_flash_next_fsdp_model
+
+    matches = [(i, hook) for i, hook in enumerate(config.model.pre_wrap_hooks)
+               if isinstance(hook, partial) and hook.func is prepare_flash_next_fsdp_model]
+    if len(matches) != 1:
+        raise ValueError('expert placement requires exactly one guarded Flash-Next pre-wrap hook')
+    return matches[0]
+
+
+def _check_configured_expert_placement(config, diagnostic):
+    _index, hook = _placement_hook(config)
+    expected = (diagnostic.expert_placement, diagnostic.expert_placement_sha256)
+    init, proof = hook.keywords.get('init'), hook.keywords.get('verified_import_proof')
+    if (not diagnostic.local_output or config.checkpoint.save is not None or config.checkpoint.load is not None
+            or hook.keywords.get('expert_placement') != expected
+            or init is None or Path(init).resolve() != diagnostic.init
+            or not hook.keywords.get('require_verified_import')
+            or proof is None or Path(proof).resolve() != diagnostic.proof):
+        raise ValueError('expert placement requires matching verified fresh no-checkpoint diagnostic')
+
+
+def configure_expert_placement(config, diagnostic):
+    if (not isinstance(diagnostic, MemoryDiagnostic) or diagnostic.expert_placement is None
+            or diagnostic.expert_placement_sha256 is None or not diagnostic.local_output
+            or config.checkpoint.save is not None or config.checkpoint.load is not None):
+        raise ValueError('expert placement is restricted to a fresh node-local no-checkpoint diagnostic')
+    index, hook = _placement_hook(config)
+    if 'expert_placement' in hook.keywords:
+        raise ValueError('expert placement pre-wrap hook is already configured')
+    config.model.pre_wrap_hooks[index] = partial(hook.func, *hook.args,
+        **{**hook.keywords, 'expert_placement': (diagnostic.expert_placement, diagnostic.expert_placement_sha256)})
+    _check_configured_expert_placement(config, diagnostic)
+
+
+def require_active_expert_placement(expert_placement):
+    diagnostic = _ACTIVE_DIAGNOSTIC.get()
+    if (not isinstance(diagnostic, MemoryDiagnostic) or not diagnostic.local_output
+            or diagnostic.expert_placement is None
+            or expert_placement != (diagnostic.expert_placement, diagnostic.expert_placement_sha256)):
+        raise ValueError('expert placement requires the active guarded no-checkpoint diagnostic')
 
 
 def _no_checkpoint(*_args, **_kwargs):
@@ -123,7 +185,7 @@ def verify_local_diagnostic_world(models, *, snapshot, init, proof, output):
 
 
 @contextmanager
-def forbid_checkpoint_publication(training, dcp, callbacks_module):
+def forbid_checkpoint_publication(training, dcp, callbacks_module, *, diagnostic=None):
     """Reject the pinned save entry points even if a caller triggers an unexpected path."""
     with ExitStack() as stack:
         for module, name in ((training, 'save_checkpoint'), (training, 'save_checkpoint_and_time'),
@@ -132,4 +194,8 @@ def forbid_checkpoint_publication(training, dcp, callbacks_module):
                              (dcp, 'save'), (dcp, 'save_state_dict'),
                              (callbacks_module, 'publish_completion')):
             stack.enter_context(patch.object(module, name, _no_checkpoint))
-        yield
+        token = _ACTIVE_DIAGNOSTIC.set(diagnostic)
+        try:
+            yield
+        finally:
+            _ACTIVE_DIAGNOSTIC.reset(token)
