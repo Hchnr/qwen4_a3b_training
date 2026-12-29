@@ -204,7 +204,11 @@ class ActionTrainCallback(Callback):
                  expect_frozen_engram: bool = False, expect_dedicated_frozen_lookup_group: bool = False,
                  expect_cpu_shard_optimizer: bool = False, flash_mfu_interval: int = 0,
                  expected_cpu_optimizer_bucket_bytes: int | None = None,
-                 expected_cpu_optimizer_pageable_master: bool = False):
+                 expected_cpu_optimizer_pageable_master: bool = False,
+                 memory_diagnostic: bool = False):
+        if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
+            raise ValueError('memory diagnostic callback cannot resume')
+        self.memory_diagnostic = memory_diagnostic
         self.telemetry = telemetry
         self._telemetry_step_started = None
         if type(flash_mfu_interval) is not int or flash_mfu_interval < 0:
@@ -795,6 +799,8 @@ class ActionTrainCallback(Callback):
                                       megatron_tflops_per_gpu=throughput)
 
     def on_checkpoint_saved(self, context):
+        if self.memory_diagnostic:
+            raise RuntimeError('memory diagnostic forbids checkpoint completion')
         loader = self.runtime.loader
         buffer = getattr(self.runtime, "update_buffer", None)
         iteration = context.durable_iteration

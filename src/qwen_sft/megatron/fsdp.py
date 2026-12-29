@@ -59,6 +59,13 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     )
     provider.is_distributed = True
     settings = config.data.dataset.settings
+    diagnostic = getattr(config.data.dataset._runtime, '_memory_diagnostic', None)
+    if diagnostic is not None:
+        from .flash_next.memory_diagnostic import MemoryDiagnostic
+
+        if not isinstance(diagnostic, MemoryDiagnostic):
+            raise ValueError('invalid memory diagnostic policy')
+        diagnostic.validate_runtime(config, callbacks)
     torch_fsdp2_qwen4 = settings.parallel.torch_fsdp2 and not settings.model.is_dense
     if torch_fsdp2_qwen4 and (config.checkpoint.save or config.checkpoint.load):
         raise ValueError("Qwen4 Torch FSDP2 benchmarking requires fresh initialization and --no-checkpoint")
@@ -73,12 +80,19 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         config.checkpoint, dense=settings.model.is_dense,
         bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
         pageable_master=settings.train.cpu_optimizer_pageable_master,
+        diagnostic_output=None if diagnostic is None else diagnostic.output,
     ) if cpu_owners else nullcontext())
     owned_engram = (
         _trainable_engram_sharding() if cpu_owners and not (settings.model.is_dense or host_engram) else nullcontext()
     )
     token_normalization = _torch_fsdp2_token_normalization() if settings.parallel.torch_fsdp2 else nullcontext()
     with ExitStack() as stack:
+        if diagnostic is not None:
+            import megatron.training.training as native_training
+            from . import callbacks as callbacks_module
+            from .flash_next.memory_diagnostic import forbid_checkpoint_publication
+
+            stack.enter_context(forbid_checkpoint_publication(native_training, dcp, callbacks_module))
         if config.checkpoint.load:
             stack.enter_context(patch.object(dcp, "load", partial(_load_fsdp_metadata, dcp.load)))
             if config.checkpoint.ckpt_format == "torch_dcp":
@@ -360,7 +374,7 @@ def _torch_fsdp2_global_shard_norm():
     return patch.object(optimizer, "get_grad_norm_fp32", norm)
 
 
-def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False):
+def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False, diagnostic_output=None):
     from megatron.core import optimizer
 
     from .fsdp_optimizer import (
@@ -385,7 +399,7 @@ def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=Fal
         from .flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
         from .flash_next.optimizer_progress import optimizer_progress_writer
 
-        progress = optimizer_progress_writer(checkpoint.save)
+        progress = optimizer_progress_writer(checkpoint.save, diagnostic_output=diagnostic_output)
         kwargs = {'optimizer_factory': partial(BucketedCPUShardAdamW, bucket_bytes=bucket_bytes,
                                               pageable_master=pageable_master, progress=progress,
                                               synchronize_preflight=True),

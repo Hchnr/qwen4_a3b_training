@@ -7,10 +7,13 @@ import time
 import torch.distributed as dist
 
 
-def optimizer_progress_writer(checkpoint_directory):
-    if checkpoint_directory is None:
+def optimizer_progress_writer(checkpoint_directory, *, diagnostic_output=None):
+    if checkpoint_directory is None and diagnostic_output is None:
         raise ValueError('bounded CPU optimizer requires an output checkpoint directory')
-    directory = Path(checkpoint_directory).parent / 'cpu_optimizer_events'
+    if checkpoint_directory is not None and diagnostic_output is not None:
+        raise ValueError('diagnostic progress cannot share checkpoint output')
+    directory = (Path(diagnostic_output) if diagnostic_output is not None
+                 else Path(checkpoint_directory).parent) / 'cpu_optimizer_events'
 
     def record(event):
         if not dist.is_initialized():
