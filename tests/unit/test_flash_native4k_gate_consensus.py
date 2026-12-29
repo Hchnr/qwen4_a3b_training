@@ -65,7 +65,7 @@ def test_cpu_comparisons_check_real_head_shard_dimensions_and_masks():
 
     # Exercise the exact comparison loop with synthetic CPU tensors matching the
     # prior gate's 4K sequence and the 32,768 x 128 head sharded over two ranks.
-    scope = {'torch': torch, 'stage': lambda *_: None}
+    scope = {'torch': torch, 'os': os, 'stage': lambda *_: None}
     exec(extracted(EXPERIMENTAL / 'flash_native4k_head_fsdp_contract.py',
                    {'tensor_stats', 'compare_outputs'}), scope)
     torch.set_num_threads(2)

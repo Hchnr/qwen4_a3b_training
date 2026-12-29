@@ -60,23 +60,45 @@ def stage(rank, name):
     print(f'RANK={rank} MONOTONIC={time.monotonic():.6f} STAGE={name}', flush=True)
 
 
-def tensor_stats(a, b):
-    x, y = a.float(), b.float()
+def tensor_stats(a, b, *, progress=lambda _: None):
+    progress('float_a_start')
+    x = a.float()
+    progress('float_a_done')
+    y = b.float()
+    progress('float_b_done')
     diff = (x - y).abs()
-    return {'max_abs': float(diff.max()), 'mean_abs': float(diff.mean()),
-            'reference_max_abs': float(x.abs().max())}
+    progress('diff_done')
+    maximum = float(diff.max())
+    progress('max_done')
+    mean = float(diff.mean())
+    progress('mean_done')
+    reference_maximum = float(x.abs().max())
+    progress('reference_max_done')
+    return {'max_abs': maximum, 'mean_abs': mean, 'reference_max_abs': reference_maximum}
 
 
-def compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank):
+def compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank, debug_dir=None):
     comparisons = {}
     for key in ('ce', 'mtp_ce', 'total', 'main_grad', 'mtp_grad', 'weight_grad', 'weight', 'master', 'm', 'v', 'step', 'norm', 'clip'):
         stage(rank, f'compare_start:{key}')
         if key == 'ce': baseline[key], candidate[key] = baseline[key][mask_cpu.bool()], candidate[key][mask_cpu.bool()]
         if key == 'mtp_ce': baseline[key], candidate[key] = baseline[key][mtp_mask_cpu.bool()], candidate[key][mtp_mask_cpu.bool()]
-        comparisons[key] = tensor_stats(baseline[key], candidate[key]) if baseline[key].numel() else {'max_abs':0.,'mean_abs':0.,'reference_max_abs':0.}
+        a, b = baseline[key], candidate[key]
+        if key == 'weight':
+            for name, tensor in (('reference', a), ('candidate', b)):
+                stage(rank, f'weight_{name}:type={type(tensor).__module__}.{type(tensor).__qualname__},device={tensor.device},shape={tuple(tensor.shape)},stride={tuple(tensor.stride())},dtype={tensor.dtype},contiguous={tensor.is_contiguous()}')
+            stage(rank, f'cpu_threads={torch.get_num_threads()},interop={torch.get_num_interop_threads()},affinity={sorted(os.sched_getaffinity(0))}')
+            if debug_dir is not None:
+                debug_dir.mkdir(parents=True, exist_ok=True)
+                stage(rank, 'weight_dump_start')
+                torch.save({'reference': a, 'candidate': b}, debug_dir / f'rank{rank}-weight.pt')
+                stage(rank, 'weight_dump_done')
+        comparisons[key] = tensor_stats(a, b, progress=lambda name: stage(rank, f'{key}:stats:{name}')) if a.numel() else {'max_abs':0.,'mean_abs':0.,'reference_max_abs':0.}
+        stage(rank, f'compare_stats_done:{key}')
         atol = {'main_grad': 1e-6, 'mtp_grad': 1e-7, 'weight_grad': 1e-10, 'm': 1e-10, 'v': 1e-15}.get(key, 1e-5)
         tol = {'rtol': 0.02 if key.endswith('_grad') else 1e-5, 'atol': atol}
-        torch.testing.assert_close(baseline[key], candidate[key], **tol)
+        stage(rank, f'assert_close_start:{key}')
+        torch.testing.assert_close(a, b, **tol)
         stage(rank, f'compare_done:{key}')
     return comparisons
 
@@ -202,7 +224,7 @@ def main():
 
         baseline, candidate = one(False), one(True)
         stage(rank, 'both_runs_done')
-        comparisons = compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank)
+        comparisons = compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank, args.output)
         report = {'rank': rank, 'world': 2, 'kind': 'SYNTHETIC_MEGATRON_FSDP_V2_NCCL_NOT_FULL_MODEL',
                   'sequence': args.sequence, 'vocab': args.vocab, 'hidden':args.hidden, 'slots': args.slots, 'case':args.case,
                   'selections': {k: None if v is None else v.count for k,v in selections.items()},
