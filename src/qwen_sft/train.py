@@ -58,8 +58,6 @@ def _run_snapshot(settings, world_size: int) -> dict:
         del serialized_settings["train"]["cpu_optimizer_bucket_bytes"]
     if not settings.train.cpu_optimizer_pageable_master:
         del serialized_settings["train"]["cpu_optimizer_pageable_master"]
-    if not settings.train.flash_cpu_adamw_overlap:
-        del serialized_settings["train"]["flash_cpu_adamw_overlap"]
     if not settings.train.flash_streaming_dcp:
         del serialized_settings["train"]["flash_streaming_dcp"]
     if not settings.model.is_flash_next:
@@ -70,6 +68,10 @@ def _run_snapshot(settings, world_size: int) -> dict:
     return {
         "settings": json.loads(json.dumps(serialized_settings)), "config_sha256": settings.fingerprint,
         "world_size": world_size,
+        **({"qsa_dense_implicit": __import__(
+               'qwen_sft.megatron.flash_next.qsa_native', fromlist=['dense_implicit_enabled']
+           ).dense_implicit_enabled()}
+           if settings.model.is_flash_next and 'QWEN_FLASH_QSA_DENSE_IMPLICIT' in os.environ else {}),
         **({"frozen_engram_lookup_group": "dedicated_world"}
            if settings.model.is_flash_next and settings.model.freeze_ngram_embeddings else {}),
         **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
@@ -156,10 +158,12 @@ def main() -> None:
                               'interval': 1}
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
+    if settings.model.is_flash_next:
+        from qwen_sft.megatron.flash_next.qsa_native import dense_implicit_enabled
+        if dense_implicit_enabled() and (diagnostic is None or not diagnostic.local_output):
+            raise ValueError('QSA implicit dense experiment requires node-local no-save diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
         raise ValueError('bounded CPU optimizer requires checkpoint and progress output')
-    if settings.train.flash_cpu_adamw_overlap and (diagnostic is None or not args.no_checkpoint):
-        raise ValueError('experimental CPU AdamW overlap requires --memory-diagnostic --no-checkpoint')
     if args.resume and (out / 'DIAGNOSTIC_NOT_RESUMABLE').exists():
         raise ValueError('memory diagnostic outputs cannot be resumed')
     if args.init and not args.init.is_dir():
@@ -316,7 +320,6 @@ def main() -> None:
                 expect_cpu_shard_optimizer=settings.model.is_flash_next and settings.train.optimizer_cpu_offload,
                 expected_cpu_optimizer_bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
                 expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
-                expected_cpu_optimizer_overlap=settings.train.flash_cpu_adamw_overlap,
                 native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))

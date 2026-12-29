@@ -35,7 +35,7 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
                 valid_lengths: list[int] | tuple[int, ...] | None = None, block_size: int = 4,
                 budget_blocks: int = 512, query_chunk: int = 64, mtp: bool = False,
                 attention_scale: float | None = None, record_selections: bool = False,
-                selected_block_ids: list[torch.Tensor] | None = None) -> QSAKLLoss:
+                selected_block_ids: list[torch.Tensor] | None = None, dense_implicit: bool = False) -> QSAKLLoss:
     """Compute the unnormalized KL over true queries in packed documents.
 
     ``index_q`` is [T,index_heads,index_dim] and ``index_keys`` contains one
@@ -83,6 +83,11 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
         raise ValueError("Q/K tensors must use floating-point dtype")
     if attention_scale is not None and (not math.isfinite(attention_scale) or attention_scale <= 0):
         raise ValueError("attention scale must be positive and finite")
+    if type(dense_implicit) is not bool:
+        raise ValueError("dense_implicit must be bool")
+    if dense_implicit and (selected_block_ids is not None or record_selections
+                           or any(real // block_size > budget_blocks for real in valid)):
+        raise ValueError("implicit dense selection requires all real blocks within budget")
     if selected_block_ids is not None:
         if len(selected_block_ids) != len(lengths):
             raise ValueError("one selected block tensor is required per segment")
@@ -126,7 +131,11 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
             scores = scores.relu().sum(1) / math.sqrt(index_dim)
             block_ids = torch.arange(max_candidates, device=device)
             candidate_mask = block_ids.unsqueeze(0) < candidates.unsqueeze(1)
-            if selected_block_ids is None:
+            if dense_implicit:
+                # Shape-only dense sentinel: every causally visible block is selected.
+                selected = torch.arange(n_select, device=device).expand(stop - start, -1)
+                selected_valid = selected < candidates.unsqueeze(1)
+            elif selected_block_ids is None:
                 masked_scores = scores.detach().masked_fill(~candidate_mask, -torch.inf)
                 # Stable ties pick lower block IDs in the testing fallback.
                 selected = torch.argsort(masked_scores, dim=1, descending=True, stable=True)[:, :n_select]

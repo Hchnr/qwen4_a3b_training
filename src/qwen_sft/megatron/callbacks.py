@@ -205,7 +205,6 @@ class ActionTrainCallback(Callback):
                  expect_cpu_shard_optimizer: bool = False, flash_mfu_interval: int = 0,
                  expected_cpu_optimizer_bucket_bytes: int | None = None,
                  expected_cpu_optimizer_pageable_master: bool = False,
-                 expected_cpu_optimizer_overlap: bool = False,
                  native_fault_diagnostics: bool = False,
                  memory_diagnostic: bool = False):
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
@@ -245,7 +244,6 @@ class ActionTrainCallback(Callback):
             raise ValueError('bounded optimizer audit requires a CPU shard optimizer')
         self.expected_cpu_optimizer_bucket_bytes = expected_cpu_optimizer_bucket_bytes
         self.expected_cpu_optimizer_pageable_master = expected_cpu_optimizer_pageable_master
-        self.expected_cpu_optimizer_overlap = expected_cpu_optimizer_overlap
         self._cpu_optimizer_audit = None
         self.expect_frozen_engram = expect_frozen_engram
         if type(expect_dedicated_frozen_lookup_group) is not bool:
@@ -381,8 +379,7 @@ class ActionTrainCallback(Callback):
 
                 self._cpu_optimizer_audit = CPUOptimizerAudit(
                     context.optimizer, expected_bucket_bytes=self.expected_cpu_optimizer_bucket_bytes,
-                    expected_pageable_master=self.expected_cpu_optimizer_pageable_master,
-                    expected_overlap=self.expected_cpu_optimizer_overlap)
+                    expected_pageable_master=self.expected_cpu_optimizer_pageable_master)
                 parameter_counts['cpu_optimizer'] = {
                     'wrapper_class': 'CPUFullyShardedOptimizer',
                     'optimizer_class': type(self._cpu_optimizer_audit.owners[0]).__name__,
