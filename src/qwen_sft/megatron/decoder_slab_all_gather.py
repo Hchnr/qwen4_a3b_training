@@ -187,6 +187,32 @@ def _owner_layout(layer, shard_group):
     return group, tuple(layout)
 
 
+
+def _close_decoder_slabs(pool, groups, slabs, windows, ag_group, device):
+    pool.check_drained()
+    if any(group._all_gather_result is not None for group in groups):
+        raise RuntimeError("Native FSDP still owns a decoder slab result at teardown")
+    torch.cuda.synchronize(device)
+    dist.barrier(group=ag_group, device_ids=[device.index])
+
+    slab_ptrs = {slab.data_ptr() for slab in slabs}
+    for group in groups:
+        # Native forward prefetch may still retain an already-consumed result
+        # in its shared comm context solely to delay freeing the allocation.
+        state = group.comm_ctx.all_gather_state
+        if state is not None and state.all_gather_result.all_gather_output.data_ptr() in slab_ptrs:
+            group.comm_ctx.all_gather_state = None
+
+    # Dropping both the tensors and handles deregisters the NCCL windows.
+    # The communicator must still be valid and all ranks must have stopped
+    # reading and writing these windows.
+    pool.slots.clear()
+    windows.clear()
+    slabs.clear()
+    dist.barrier(group=ag_group, device_ids=[device.index])
+    dist.destroy_process_group(ag_group)
+
+
 @contextmanager
 def decoder_slab_all_gather(layers, shard_group):
     """Keep registration and copy-out leases alive across the native training call."""
@@ -226,10 +252,14 @@ def decoder_slab_all_gather(layers, shard_group):
     early_stop = None
     try:
         symm_mem.set_backend("NCCL")
+        # Use the unpooled branch of pinned symm_mem.empty: dropping a cached
+        # tensor does not retire the registration while its pool owns the block.
         for _ in range(2):
-            slab = symm_mem.empty(max(sizes), dtype=torch.bfloat16, device=device)
-            slabs.append(slab)
-            windows.append(symm_mem.rendezvous(slab, group=ag_group))
+            slabs.append(symm_mem._SymmetricMemory.empty_strided_p2p(
+                (max(sizes),), (1,), torch.bfloat16, device,
+            ))
+            windows.append(symm_mem.rendezvous(slabs[-1], group=ag_group))
+        slab_bytes = slabs[0].numel() * slabs[0].element_size()
         pool = _SlabPool(slabs, sizes, lambda: torch.cuda.current_stream(device))
         with ExitStack() as stack:
             for owner, (layer, group) in enumerate(zip(layers, groups)):
@@ -241,15 +271,12 @@ def decoder_slab_all_gather(layers, shard_group):
                 if exc.code not in (0, None):
                     raise
                 early_stop = exc
-            pool.check_drained()
-            torch.cuda.synchronize(device)
-            dist.barrier(group=ag_group, device_ids=[device.index])
-            dist.destroy_process_group(ag_group)
-            print("decoder_slab_all_gather " + json.dumps({
-                "rank": dist.get_rank(),
-                "owner_launches": pool.launches,
-                "slab_bytes_each": slabs[0].numel() * slabs[0].element_size(),
-            }), flush=True)
+        _close_decoder_slabs(pool, groups, slabs, windows, ag_group, device)
+        print("decoder_slab_all_gather " + json.dumps({
+            "rank": dist.get_rank(),
+            "owner_launches": pool.launches,
+            "slab_bytes_each": slab_bytes,
+        }), flush=True)
     except BaseException:
         # Do not free registered storage under in-flight peer writes or enter
         # another collective after an error. The launcher terminates this attempt.

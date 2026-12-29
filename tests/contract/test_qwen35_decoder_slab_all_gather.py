@@ -6,6 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+import weakref
 
 import pytest
 import torch
@@ -97,6 +98,60 @@ def test_slab_consumer_events_and_identity():
     assert fourth.data_ptr() == second.data_ptr()
     pool.consume(0, fourth)
     pool.check_drained()
+
+
+
+def test_teardown_waits_for_leases_and_deregisters_before_destroy(monkeypatch):
+    calls = []
+    slabs = [torch.empty(32, dtype=torch.bfloat16) for _ in range(2)]
+    slab_refs = [weakref.ref(tensor) for tensor in slabs]
+    stream = Mock()
+    pool = slab._SlabPool(slabs, (32,), lambda: stream)
+    selected = SimpleNamespace(_all_gather_result=None, comm_ctx=SimpleNamespace(all_gather_state=None))
+    other_state = SimpleNamespace(all_gather_result=SimpleNamespace(all_gather_output=torch.zeros(32)))
+    other = SimpleNamespace(_all_gather_result=None, comm_ctx=SimpleNamespace(all_gather_state=other_state))
+    groups = (selected, other)
+    group = object()
+    device = torch.device("cpu")
+
+    class Window:
+        def __del__(self):
+            calls.append("deregister")
+
+    windows = [Window(), Window()]
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _: calls.append("synchronize"))
+    monkeypatch.setattr(dist, "barrier", lambda **_: calls.append("barrier"))
+
+    def destroy(comm):
+        assert comm is group
+        assert not windows and not slabs and not pool.slots
+        assert all(ref() is None for ref in slab_refs)
+        calls.append("destroy")
+
+    monkeypatch.setattr(dist, "destroy_process_group", destroy)
+    first = pool.allocate(0, (32,), torch.bfloat16, device)
+    pool.launch(0, first)
+    with pytest.raises(RuntimeError, match="leases still outstanding"):
+        slab._close_decoder_slabs(pool, groups, slabs, windows, group, device)
+    assert not calls and all(ref() is not None for ref in slab_refs)
+    pool.consume(0, first)
+    selected.comm_ctx.all_gather_state = SimpleNamespace(
+        all_gather_result=SimpleNamespace(all_gather_output=first),
+    )
+    del first
+    second = pool.allocate(0, (32,), torch.bfloat16, device)
+    pool.launch(0, second)
+    pool.consume(0, second)
+    selected._all_gather_result = SimpleNamespace(all_gather_output=second)
+    del second
+    with pytest.raises(RuntimeError, match="Native FSDP still owns"):
+        slab._close_decoder_slabs(pool, groups, slabs, windows, group, device)
+    assert not calls and len(windows) == len(slabs) == 2
+    selected._all_gather_result = None
+    slab._close_decoder_slabs(pool, groups, slabs, windows, group, device)
+    assert calls == ["synchronize", "barrier", "deregister", "deregister", "barrier", "destroy"]
+    assert selected.comm_ctx.all_gather_state is None
+    assert other.comm_ctx.all_gather_state is other_state
 
 
 class _CPUStream:
