@@ -109,3 +109,26 @@ def test_bf16_ulp_statistics_and_original_tolerance():
     assert result['relative_l2'] > 0 and not result['passed']
     with pytest.raises(AssertionError):
         torch.testing.assert_close(reference[:2], candidate[:2], rtol=1e-5, atol=1e-5)
+
+
+def test_numerical_failure_is_reported_by_both_ranks(tmp_path):
+    source = EXPERIMENTAL / 'flash_native4k_head_fsdp_contract.py'
+    worker = tmp_path / 'failure_vote_worker.py'
+    worker.write_text('''import ast, json, os, sys, time\nfrom pathlib import Path\nfrom datetime import timedelta\nimport torch\nimport torch.distributed as dist\nsrc=Path(sys.argv[1]); output=Path(sys.argv[2])\nbody=[n for n in ast.parse(src.read_text()).body if isinstance(n, ast.FunctionDef) and n.name in ("stage", "complete_consensus")]\nexec(compile(ast.Module(body=body,type_ignores=[]),str(src),"exec"),globals())\nrank=int(os.environ["RANK"])\ndist.init_process_group("gloo",timeout=timedelta(seconds=10))\ntry:\n local_pass = rank != 0\n vote = torch.tensor([int(local_pass)],dtype=torch.int32)\n dist.all_reduce(vote, op=dist.ReduceOp.MIN)\n complete_consensus(dist.group.WORLD, output, {"rank":rank,"world":2,"case":"mixed","status":"LOCAL_COMPARISONS_DONE","local_pass":local_pass,"global_pass":bool(vote.item())}, rank, timeout_seconds=3)\nfinally:\n dist.destroy_process_group()\nif not vote.item(): sys.exit(3)\n''')
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    result = subprocess.run(
+        [sys.executable, '-m', 'torch.distributed.run', '--nnodes=1', '--node-rank=0', '--nproc-per-node=2',
+         '--master-addr=127.0.0.1', f'--master-port={port}', str(worker), str(source), str(tmp_path / 'out')],
+        env={**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1'},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode != 0
+    reports = [json.loads((tmp_path / f'out/rank{rank}.json').read_text()) for rank in (0, 1)]
+    assert [r['local_pass'] for r in reports] == [False, True]
+    assert all(r['global_pass'] is False for r in reports)
+    scope = {}
+    exec(extracted(EXPERIMENTAL / 'flash_native4k_head_gate_runner.py', {'reports_valid', 'reports_complete'}), scope)
+    assert scope['reports_complete'](reports, 'mixed')
+    assert not scope['reports_valid'](reports, 'mixed')
