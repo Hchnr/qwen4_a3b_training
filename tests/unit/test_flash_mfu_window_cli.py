@@ -56,7 +56,7 @@ def _fixture(tmp_path):
     log.write_text('iteration 3/ 20 | elapsed time per iteration (ms): 1000.0 | number of skipped iterations: 0 | number of nan iterations: 0\n')
     return Namespace(first=3, last=3, ga=2, world=2, ranks_per_node=2, seqlen=4,
                      node_training=[str(training)], model_config=str(model), weight_shapes=str(weights),
-                     log=str(log), peak=989., engram_mode='frozen'), training
+                     log=str(log), peak=989., engram_mode='frozen', window_json=None), training
 
 
 def test_ga_aggregation_and_validation(tmp_path):
@@ -91,3 +91,24 @@ def test_missing_microbatch_fails_closed(tmp_path):
     path.write_text(path.read_text().splitlines()[0] + '\n')
     with pytest.raises(ValueError, match='trace slots'):
         run(args)
+
+
+def test_coordinator_window_is_bound_to_rank_and_steps(tmp_path):
+    args, _ = _fixture(tmp_path)
+    path = tmp_path / 'candidate.json'
+    candidate = {'timing_scope': 'coordinator_monotonic_encloses_all_ranks_and_updates',
+                 'first_iteration': 3, 'last_iteration': 3, 'world_size': 2,
+                 'completed_updates_per_rank': 1, 'coordinator_start_ns': 5,
+                 'coordinator_end_ns': 2_000_000_005,
+                 'status': 'PROVISIONAL_REQUIRES_ZERO_LAUNCHER_EXIT_AND_16_RANK_TRACES'}
+    path.write_text(json.dumps(candidate))
+    args.window_json = str(path)
+    with patch('tools.estimate_flash_mfu_window.estimate', lambda *args, **kwargs: {}):
+        result = run(args)
+    assert result['useful_tokens_per_second'] == 6
+    assert result['log_interval_seconds'] == 1
+    candidate['last_iteration'] = 4
+    path.write_text(json.dumps(candidate))
+    with patch('tools.estimate_flash_mfu_window.estimate', lambda *args, **kwargs: {}):
+        with pytest.raises(ValueError, match='incompatible'):
+            run(args)

@@ -138,14 +138,30 @@ def run(args):
             timings[step] = ms
     if set(timings) != set(range(args.first, args.last + 1)):
         raise ValueError('missing Megatron interval timings')
-    seconds = sum(timings.values()) / 1000
+    log_seconds = sum(timings.values()) / 1000
+    timing_scope = 'sum of printed rank-last Megatron interval times, not a coordinated monotonic window'
+    seconds = log_seconds
+    if args.window_json:
+        candidate = json.loads(read(args.window_json))
+        if (candidate.get('timing_scope') != 'coordinator_monotonic_encloses_all_ranks_and_updates'
+                or candidate.get('first_iteration') != args.first or candidate.get('last_iteration') != args.last
+                or candidate.get('world_size') != args.world
+                or candidate.get('completed_updates_per_rank') != args.last - args.first + 1
+                or candidate.get('status') not in ('REQUIRES_BINDING_TO_COMMITTED_RANK_TRACES',
+                                                    'PROVISIONAL_REQUIRES_ZERO_LAUNCHER_EXIT_AND_16_RANK_TRACES')):
+            raise ValueError('coordinator window is incompatible with requested rank and iteration window')
+        start, end = candidate.get('coordinator_start_ns'), candidate.get('coordinator_end_ns')
+        if type(start) is not int or type(end) is not int or start < 0 or end <= start:
+            raise ValueError('invalid coordinator monotonic timing bounds')
+        seconds = (end - start) / 1e9
+        timing_scope = 'provisional coordinator monotonic window, including boundary barriers'
     work = {'layers': [dict(totals[f'trunk.{i}']) for i in range(len(kinds))], 'mtp': dict(totals['mtp.0']),
             'vision': dict(vision), 'lm_head_tokens': observed['nonpadding'], 'mtp_head_tokens': observed['mtp_useful']}
     result = estimate(model, shapes, work, world_size=args.world, peak_bf16_tflops=args.peak,
                       seconds=seconds, engram_trainable=args.engram_mode == 'trainable')
     result.update(kind='ASSUMPTION_BASED_ESTIMATE_NOT_AUDITED', window=[args.first, args.last],
-                  ga=args.ga, seqlen=args.seqlen, timing_ms=timings,
-                  timing='sum of printed rank-last Megatron interval times, not a coordinated monotonic window',
+                  ga=args.ga, seqlen=args.seqlen, timing_ms=timings, log_interval_seconds=log_seconds,
+                  timing=timing_scope,
                   observed=dict(observed), useful_tokens_per_second=observed['nonpadding'] / seconds,
                   heads='assumed useful trunk and MTP rows; not observed head projection work',
                   qsa_geometry='assumed useful document geometry; not observed selected pairs or GPU FLOPs',
@@ -163,6 +179,7 @@ def main():
     parser.add_argument('--model-config', required=True)
     parser.add_argument('--weight-shapes', required=True)
     parser.add_argument('--log', required=True, help='Megatron training log with interval timing and skip/NaN')
+    parser.add_argument('--window-json', help='optional provisional coordinator window candidate.json')
     parser.add_argument('--first', type=int, required=True)
     parser.add_argument('--last', type=int, required=True)
     parser.add_argument('--ga', type=int, required=True)

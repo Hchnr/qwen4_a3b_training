@@ -45,7 +45,7 @@ def test_ga4_aggregation_matches_four_ga1_steps(tmp_path):
     log.write_text('iteration 1/ 1 | elapsed time per iteration (ms): 1000.0 | number of skipped iterations: 0 | number of nan iterations: 0\n')
     common = dict(model_config=str(source / 'model' / 'config.json'),
                   weight_shapes=str(source / 'model' / 'weight_shapes.json'), world=16,
-                  ranks_per_node=8, seqlen=2048, peak=989., engram_mode='frozen')
+                  ranks_per_node=8, seqlen=2048, peak=989., engram_mode='frozen', window_json=None)
     baseline = run(Namespace(**common, node_training=[str(source/'node0'), str(source/'node1')],
                              log=str(source/'node1'/'train.log'), first=5, last=8, ga=1))
     combined = run(Namespace(**common, node_training=[str(x) for x in nodes],
