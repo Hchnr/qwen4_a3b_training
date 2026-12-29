@@ -16,6 +16,7 @@ from qwen_sft.data.windows import Drop, WindowReader
 from qwen_sft.sft.action_text import select_chunk
 from qwen_sft.sft.collate import collate_microbatch, collate_one
 from qwen_sft.sft.conversation import QwenSFTEncoder
+from trace_select import select_training_rows
 
 
 def main():
@@ -40,18 +41,15 @@ def main():
                  vision_token_budget=sft.vision_token_budget,reserved_answer_tokens=sft.reserved_answer_tokens,
                  max_sequence_length=sft.max_sequence_length)
     cached={};packs=[]
+    rows=select_training_rows(args.trace_dir,args.iteration)
     try:
         for rank in range(2):
-            trace=args.trace_dir/f'dp_rank_{rank:05d}.jsonl'
-            rows=[json.loads(line) for line in trace.open() if json.loads(line)['iteration']==args.iteration]
-            rows=sorted(rows,key=lambda x:x['execution_microbatch'])
-            if len(rows)!=4 or [x['execution_microbatch'] for x in rows]!=list(range(4)):
-                raise ValueError(f'invalid GA4 rank {rank} trace')
-            for row in rows:
+            for slot in range(4):
+                trace,row=rows[(rank,slot)]
                 if row['execution_rank']!=rank:raise ValueError('unexpected execution rank')
                 encoded=[]
                 for sample in row['samples']:
-                    key=(sample['source'],sample['index'],sample['epoch'],sample['chunk'],
+                    key=(sample['key'],sample['source'],sample['index'],sample['epoch'],sample['chunk'],
                          sample['input_ids_hash'],sample['labels_hash'],sample['mask_hash'],sample['pixels_hash'],
                          tuple(tuple(x) for x in sample['grid']))
                     if key not in cached:
@@ -68,6 +66,9 @@ def main():
                         for field in ('input_ids_hash','labels_hash','mask_hash','pixels_hash','grid','sequence_length'):
                             if seen[field]!=sample[field]:raise ValueError(f'sample {field} mismatch')
                         cached[key]=batch
+                    seen=_batch_trace(cached[key])
+                    for field in ('input_ids_hash','labels_hash','mask_hash','pixels_hash','grid','sequence_length'):
+                        if seen[field]!=sample[field]:raise ValueError(f'cached sample {field} mismatch')
                     encoded.append(cached[key])
                 packed=collate_microbatch(encoded,padding_length=16128,max_segment_length=sft.max_sequence_length,
                                           precompute_mrope=False,pack_segment_alignment=data.pack_segment_alignment,
