@@ -1,0 +1,5 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core24_lrope_visionstack_headag_attn8_vgroup3_validate24.toml"]
+
+[train]
+strided_gdn_gate = true
+dynamo_recompile_limit = 16
