@@ -205,7 +205,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
 
             flashqla_hook = enable_gdn_flashqla
             if settings.train.strided_gdn_gate:
-                flashqla_hook = partial(enable_gdn_flashqla, strided_gate=True)
+                flashqla_hook = partial(
+                    enable_gdn_flashqla, strided_gate=True,
+                    fused_qk_backward=settings.train.fused_flashqla_qk_backward,
+                )
             model.pre_wrap_hooks.append(flashqla_hook)
         if settings.train.gdn_norm_fusion:
             transformer.gdn_gated_output_norm_fusion = True

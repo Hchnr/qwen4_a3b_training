@@ -11,6 +11,10 @@ from .gdn_gva import _prepare_grouped_inputs
 class FlashQLAGatedDeltaNetAttention(nn.Module):
     """Adapt the native GDN core interface to the packed FlashQLA training path."""
 
+    def __init__(self, *, fused_qk_backward=False):
+        super().__init__()
+        self.fused_qk_backward = fused_qk_backward
+
     @torch.compiler.disable
     def forward(
         self, q, k, v, g, beta, initial_state=None, output_final_state=False,
@@ -21,7 +25,13 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
             or cu_seqlens is None or cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2
             or cu_seqlens.dtype != torch.int32 or cu_seqlens.device != q.device
         ):
-            raise ValueError("FlashQLA GDN requires native packed offsets and externally normalized Q/K")
+            raise ValueError("FlashQLA GDN requires native packed offsets and no incoming recurrence state")
+        if self.fused_qk_backward:
+            from .gdn_flashqla_qk import packed_flashqla_grouped_qk
+
+            if k is not None:
+                raise ValueError("Fused FlashQLA QK backward expects the combined raw QK tensor")
+            return packed_flashqla_grouped_qk(q, v, g.float(), beta.float(), cu_seqlens, self.training), None
         if (
             not q.is_cuda or q.ndim != 4 or q.size(0) != 1 or q.shape[2:] != (16, 128)
             or k.shape != q.shape or v.shape != (*q.shape[:2], 32, 128)
@@ -40,7 +50,7 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
         )
 
 
-def enable_gdn_flashqla(models, *, strided_gate=False):
+def enable_gdn_flashqla(models, *, strided_gate=False, fused_qk_backward=False):
     """Install FlashQLA after the native GDN projection and replay hooks."""
     from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
     from megatron.core.jit import jit_fuser
@@ -48,6 +58,8 @@ def enable_gdn_flashqla(models, *, strided_gate=False):
     from megatron.core.ssm.gated_delta_net.common import l2norm
 
     model, = models
+    if fused_qk_backward and torch.cuda.get_device_capability() != (9, 0):
+        raise ValueError("Fused FlashQLA QK backward requires the pinned SM90 backend")
     mixers = [module for module in model.language_model.modules() if type(module) is GatedDeltaNet]
     if len(mixers) != 24:
         raise ValueError(f"Expected the 24 Qwen3.5-9B GatedDeltaNet layers, found {len(mixers)}")
@@ -68,7 +80,9 @@ def enable_gdn_flashqla(models, *, strided_gate=False):
             not mixer.config.gdn_gated_output_norm_fusion or mixer.activation not in ("silu", "swish")
         ):
             raise ValueError("FlashQLA strided gate requires native fused RMSNorm and SiLU")
-        core = FlashQLAGatedDeltaNetAttention().train(mixer.training)
+        core = FlashQLAGatedDeltaNetAttention(fused_qk_backward=fused_qk_backward).train(mixer.training)
         mixer.core_attention = mixer.gated_delta_rule = core
-        mixer._prepare_input_for_gated_delta_rule = partial(prepare, mixer, l2norm, strided_gate=strided_gate)
+        mixer._prepare_input_for_gated_delta_rule = partial(
+            prepare, mixer, l2norm, strided_gate=strided_gate, packed_qk_backward=fused_qk_backward,
+        )
     return models

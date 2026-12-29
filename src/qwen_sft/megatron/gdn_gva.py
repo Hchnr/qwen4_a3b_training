@@ -4,16 +4,23 @@ from functools import partial
 
 
 def _prepare_grouped_inputs(module, normalize, qkv, gate, A_log_local_cp, dt_bias_local_cp,
-                            batch, seq_len, *gate_feats, cp_size_headwise=1, strided_gate=False):
+                            batch, seq_len, *gate_feats, cp_size_headwise=1, strided_gate=False,
+                            packed_qk_backward=False):
     if cp_size_headwise != 1:
         raise ValueError("Grouped GDN input preparation expects CP1")
     qk, value = qkv.split((2 * module.qk_dim_local_tp, module.v_dim_local_tp), dim=-1)
     qk = qk.reshape(batch, seq_len, 2 * module.num_key_heads, module.key_head_dim)
-    query, key = normalize(qk.contiguous()).chunk(2, dim=2)
+    if packed_qk_backward:
+        # The selected FlashQLA adapter owns normalization so autograd can
+        # return both input gradients in a single QK tensor.
+        query, key = qk.contiguous(), None
+    else:
+        query, key = normalize(qk.contiguous()).chunk(2, dim=2)
+        query, key = query.contiguous(), key.contiguous()
     value = value.reshape(batch, seq_len, module.num_value_heads, module.value_head_dim)
     decay, gates = module._compute_gates(A_log_local_cp, dt_bias_local_cp, batch, seq_len, *gate_feats)
     return {
-        "q": query.contiguous(), "k": key.contiguous(), "v": value.contiguous(),
+        "q": query, "k": key, "v": value.contiguous(),
         "g": decay.contiguous(), "gate": gate if strided_gate else gate.contiguous(), **gates,
     }
 
