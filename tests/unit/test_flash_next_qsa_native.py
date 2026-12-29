@@ -150,3 +150,6 @@ def test_qsa_sampling_preserves_actual_forward_and_gradient(tmp_path):
     for x, y in zip(bg, sg, strict=True):
         torch.testing.assert_close(x, y, rtol=0, atol=0)
     assert len(audit.qsa) == 1 and audit.qsa[0]['kl_queries'] == sampled.valid_queries
+    assert len(audit.qsa_main) == 1 and audit.qsa_main[0]['backend'] == 'unknown'
+    assert audit.qsa_main[0]['geometry']['physical_rows'] == 20
+    assert audit.qsa_main[0]['geometry']['actual_main_attention_pairs'] is None

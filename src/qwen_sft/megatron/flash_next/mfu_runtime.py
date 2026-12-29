@@ -35,6 +35,13 @@ def record_qsa(indexer, selected_ids, valid_lengths, *, block_size, mtp, query_c
                           mtp=mtp, query_chunk=query_chunk, query=query)
 
 
+def record_qsa_core(indexer, core, selection, query, key, value, segment_lengths, valid_lengths, *, mtp):
+    audit = _active.get()
+    if audit is not None:
+        audit.observe_qsa_core(indexer, core, selection, query, key, value,
+                               segment_lengths, valid_lengths, mtp=mtp)
+
+
 class FlashRuntimeAudit:
     def __init__(self, out, interval, *, rank, world_size, dp_rank, dp_size, synchronize=None, clock=None):
         if type(interval) is not int or interval < 1:
@@ -60,6 +67,7 @@ class FlashRuntimeAudit:
             raise RuntimeError('previous audit step not finished')
         self.rows = []
         self.qsa = []
+        self.qsa_main = []
         self.elapsed = None
         self.iteration = iteration
         if iteration % self.interval:
@@ -89,6 +97,12 @@ class FlashRuntimeAudit:
                          'indexer_input_rows': query.shape[0], 'valid_lengths': list(valid_lengths),
                          'kl_queries': valid_queries, 'kl_candidate_score_cells': candidate_cells,
                          '_selected': selected_total, '_teacher': teacher_total})
+
+    def observe_qsa_core(self, indexer, core, selection, query, key, value, segment_lengths, valid_lengths, *, mtp):
+        from .qsa_backend_audit import observe_core
+        observation = observe_core(core, selection, query, key, value, segment_lengths, valid_lengths, mtp=mtp)
+        observation.update(name=self.qsa_names.get(id(indexer)), microbatch_index=len(self.rows), mtp=mtp)
+        self.qsa_main.append(observation)
 
     def observe(self, batch, output):
         if not self.active:
@@ -141,6 +155,7 @@ class FlashRuntimeAudit:
             'timing_boundary': 'CUDA synchronized callback step start before staging to callback step end after optimizer',
             'microbatches': self.rows, 'router': router_record,
             'qsa_observations': self.qsa,
+            'qsa_main_observations': self.qsa_main,
             'missing': ['qsa_actual_backend_and_selection', 'qsa_executed_and_useful_geometry',
                         'vision_executed_geometry', 'lm_and_mtp_head_projection_rows',
                         'flops_calibration_and_backward_graph', 'sampling_overhead_validation'],
