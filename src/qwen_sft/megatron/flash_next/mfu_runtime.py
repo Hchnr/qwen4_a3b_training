@@ -45,11 +45,23 @@ def capture_module_calls(owner, specs):
     scope, origin_thread = object(), threading.get_ident()
     scope_token = _module_scope.set(scope)
     try:
+        targets = []
         for attr, label in specs:
             try:
                 module = getattr(owner, attr)
                 if not isinstance(module, torch.nn.Module):
                     raise TypeError('target is not a module')
+                targets.append((module, label))
+            except Exception as exc:
+                audit.module_observation_errors.append({'path': label, 'error_type': type(exc).__name__})
+        for module, label in targets:
+            if sum(candidate is module for candidate, _ in targets) > 1:
+                audit.module_observation_errors.append({'path': label, 'error_type': 'AliasedModule'})
+                continue
+            if sum(candidate_label == label for _, candidate_label in targets) > 1:
+                audit.module_observation_errors.append({'path': label, 'error_type': 'AmbiguousLabel'})
+                continue
+            try:
                 state = {'depth': 0, 'reentered': False}
                 def belongs():
                     return (_active.get() is audit and _module_scope.get() is scope
@@ -59,6 +71,8 @@ def capture_module_calls(owner, specs):
                         return
                     if _state['depth']:
                         _state['reentered'] = True
+                    else:
+                        _state['reentered'] = False
                     _state['depth'] += 1
                 def hook(_module, args, kwargs, output, *, _label=label, _state=state):
                     if not belongs():

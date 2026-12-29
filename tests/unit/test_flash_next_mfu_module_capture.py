@@ -113,6 +113,55 @@ def test_reentrant_same_module_is_marked_ambiguous_and_not_counted(tmp_path):
     assert not head._forward_hooks and not head._forward_pre_hooks
 
 
+def test_valid_call_after_reentrant_call_is_counted(tmp_path):
+    class Recursive(torch.nn.Module):
+        def forward(self, x, depth):
+            return self(x, depth - 1) if depth else x * 2
+    audit, head = _audit(tmp_path), Recursive()
+    with capture_forward(audit), capture_module_calls(NS(output_layer=head), (('output_layer', 'lm_head'),)):
+        head(torch.ones((2, 3)), 1)
+        head(torch.ones((5, 3)), 0)
+    assert audit.module_observation_errors == [{'path': 'lm_head', 'error_type': 'ReentrantInvocation'}]
+    call, = audit.module_calls
+    assert call['path'] == 'lm_head' and call['input_shape'] == [5, 3]
+
+
+def test_aliased_vision_modules_are_not_double_counted(tmp_path):
+    audit = _audit(tmp_path)
+    shared, independent = torch.nn.Identity(), torch.nn.Linear(3, 4)
+    owner = NS(patch_embed=shared, merger=shared, output_layer=independent)
+    with capture_forward(audit), capture_module_calls(
+            owner, (('patch_embed', 'vision_patch'), ('merger', 'vision_merger'), ('output_layer', 'lm_head'))):
+        shared(torch.ones((2, 3)))
+        independent(torch.ones((5, 3)))
+    assert audit.module_observation_errors == [
+        {'path': 'vision_patch', 'error_type': 'AliasedModule'},
+        {'path': 'vision_merger', 'error_type': 'AliasedModule'}]
+    call, = audit.module_calls
+    assert call['path'] == 'lm_head' and call['input_shape'] == [5, 3]
+    assert not shared._forward_pre_hooks and not shared._forward_hooks
+    batch = NS(input_ids=torch.ones((1, 4)), loss_mask=torch.tensor([[0., 1., 1., 0.]]),
+               lengths=NS(physical=3), segment_lengths=(3, 1), pixel_values=torch.ones((4, 8)),
+               image_grid_thw=torch.tensor([[1, 2, 2]]))
+    audit.observe(batch, NS(ce=torch.ones((1, 4)), mtp=torch.ones((1, 4)), qsa_queries=(0,) * 13))
+    audit.end()
+    payload = audit.commit([NS(to_record=lambda: {'global_id': 0, 'sequence_length': 3, 'supervised_tokens': 2})], None)
+    assert payload['status'] == 'INCOMPLETE' and 'vision_executed_geometry' in payload['missing']
+    assert len(payload['module_observation_errors']) == 2
+
+
+def test_duplicate_labels_on_distinct_modules_are_rejected(tmp_path):
+    audit = _audit(tmp_path)
+    owner = NS(first=torch.nn.Identity(), second=torch.nn.Identity())
+    with capture_forward(audit), capture_module_calls(owner, (('first', 'lm_head'), ('second', 'lm_head'))):
+        owner.first(torch.ones((2, 3)))
+        owner.second(torch.ones((5, 3)))
+    assert not audit.module_calls
+    assert audit.module_observation_errors == [
+        {'path': 'lm_head', 'error_type': 'AmbiguousLabel'},
+        {'path': 'lm_head', 'error_type': 'AmbiguousLabel'}]
+
+
 def test_nested_capture_scopes_do_not_cross_label_shared_head(tmp_path):
     audit, head = _audit(tmp_path), torch.nn.Linear(3, 4)
     owner = NS(output_layer=head)

@@ -18,7 +18,10 @@ not construct complete executed-geometry records or acceptance-ready MFU.
 Hooks accept observations only for their original audit, nested capture scope
 and thread, so a different thread or nested scope cannot reuse the label.
 Same-module reentrant calls within one scope are rejected as ambiguous and
-produce an observation error, not a count. The collector assumes the desired
+produce an observation error, not a count; a subsequent independent call can
+still be observed. If two requested attributes resolve to the same module,
+neither alias is counted and both are reported as `AliasedModule`. Repeated
+labels on distinct modules are also rejected as `AmbiguousLabel`. The collector assumes the desired
 module call itself runs on the installing thread; calls delegated to another
 thread are deliberately unobserved and must be treated as missing.
 
@@ -37,4 +40,4 @@ labels differ, and reentrant checkpoint grad mode is not misclassified. These
 include cross-thread copied contexts, nested scopes, and same-module recursion;
 they are dependency-stub tests, not real pinned-Megatron or GPU/FSDP validation.
 The local harness and output are `/tmp/flash-next-qsa-shapes-host.wOFqmZVJ/run.py`
-and `final3.log`; this is a small custom runner, not a pytest invocation.
+and `final5.log`; this is a small custom runner, not a pytest invocation.
