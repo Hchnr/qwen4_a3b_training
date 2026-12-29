@@ -46,6 +46,11 @@ def _validate(optimizer, buckets, staging):
         raise ValueError('exactly two staging buffers are required')
     if not buckets:
         return None
+    if type(optimizer) is not torch.optim.AdamW or any(
+        group.get('fused') is not True or group.get('differentiable', False)
+        or group.get('capturable', False) for group in optimizer.param_groups
+    ):
+        raise ValueError('overlap requires ordinary fused PyTorch CPU AdamW')
     if not all(t.device.type == 'cpu' and t.dtype == torch.float32 and t.is_contiguous()
                and t.is_pinned() and t.ndim == 1 for t in staging):
         raise ValueError('staging buffers must be contiguous pinned CPU FP32 vectors')
