@@ -204,7 +204,9 @@ class AsyncGPUSampler:
                         self._signal_owned_group(signal.SIGKILL)
                     error = 'GPU query timed out'
                 return [], error
-            if rc != 0:
+            if self.terminating:
+                error = 'GPU query timed out'
+            elif rc != 0:
                 error = f'GPU query worker exited {rc}'
             elif age > self.max_age:
                 error = 'GPU query result too old'

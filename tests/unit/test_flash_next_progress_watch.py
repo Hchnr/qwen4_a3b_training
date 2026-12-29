@@ -451,3 +451,18 @@ def test_real_supervisor_heartbeats_continue_and_gpu_guard_stays_fail_closed(tmp
         for p in children:
             try: p.wait(timeout=5)
             except subprocess.TimeoutExpired: p.kill();p.wait(timeout=5)
+
+
+def test_gpu_result_after_timeout_is_rejected():
+    result={'gpu':[{'index':0,'uuid':'GPU-A','own_pids':[100],'shared':False,'utilization_percent':99}], 'error':None}
+    script=('import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(.35);'
+            'print('+repr(json.dumps(result))+')')
+    sampler=watch.AsyncGPUSampler((0,), query_deadline=.1,
+        command_factory=lambda _indices,_pids:[sys.executable,'-c',script])
+    try:
+        sampler.sample({(100,1)});time.sleep(.2)
+        assert sampler.sample({(100,1)}) == ([], 'GPU query timed out')
+        time.sleep(.25)
+        assert sampler.sample({(100,1)}) == ([], 'GPU query timed out')
+    finally:
+        sampler.close()

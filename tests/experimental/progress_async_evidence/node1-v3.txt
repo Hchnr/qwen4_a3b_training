@@ -1,0 +1,8 @@
+2026-12-29T18:37:26Z
+job-7c3019b9-453e-4d8b-8cf6-21aa25efb70a-worker-0
+Python 3.12.3
+7e2950fdaf0a06484b0952c09cef74efe6e93ea80a115528b2658d09db4e086f  tools/flash_next_progress_watch.py
+5447c5c58b0301dd13587e4eeee7b8f482c3d2338a7b99b4e24948e91a0457a6  tests/unit/test_flash_next_progress_watch.py
+dcf7349b40cd7d9ca4e15e2df2a8b42268bc159c47cd4fc3a5467815653d5abb  tests/unit/fixtures/flash_next_local_supervisor.py
+........................                                                 [100%]
+24 passed in 10.05s
