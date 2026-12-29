@@ -392,6 +392,8 @@ class RunSettings:
             raise ValueError("Fixed source position is outside the manifest")
         if min(data.max_candidate_skips, data.physical_workers, data.prefetch_limit) < 0:
             raise ValueError("Worker, prefetch and skip limits must be nonnegative")
+        if data.mode == "fixed_advance" and data.max_candidate_skips != 0:
+            raise ValueError("fixed_advance requires a zero candidate skip budget")
         if bool(data.physical_workers) != bool(data.prefetch_limit):
             raise ValueError("Threaded prefetch requires both physical_workers and prefetch_limit")
         if type(data.tp_batch_broadcast) is not bool:

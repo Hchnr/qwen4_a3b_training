@@ -144,6 +144,8 @@ class TransactionalLoader:
         for value in (max_candidate_skips, physical_workers, prefetch_limit):
             if type(value) is not int or value < 0:
                 raise ValueError("skip budget, physical workers and prefetch limit must be nonnegative integers")
+        if schedule.mode == "fixed_advance" and max_candidate_skips != 0:
+            raise ValueError("fixed_advance requires a zero candidate skip budget")
         if bool(physical_workers) != bool(prefetch_limit):
             raise ValueError("threaded prefetch requires both physical_workers and prefetch_limit")
         if wall_clock_replacement:

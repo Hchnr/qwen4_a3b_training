@@ -109,3 +109,10 @@ def test_fixed_advance_recipe_keeps_frozen_model_and_uses_three_sources():
     assert settings.sft.sequence_length == settings.sft.max_sequence_length == settings.sft.pack_token_budget == 2048
     assert settings.model.freeze_ngram_embeddings and settings.model.trainable == 'all'
     assert settings.train.global_batch_size == 64 and settings.gradient_accumulation(16) == 4
+
+
+def test_fixed_advance_rejects_nonzero_skip_budget():
+    settings = load_run_settings(RUNS / 'flash_next_16gpu_2k_fixed_advance_ga4.toml')
+    invalid = replace(settings, data=replace(settings.data, max_candidate_skips=1))
+    with pytest.raises(ValueError, match='fixed_advance requires a zero candidate skip budget'):
+        invalid.validate()

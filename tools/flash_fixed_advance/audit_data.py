@@ -29,7 +29,19 @@ def digest(tensor):
     return h.hexdigest()
 
 
-def check_pack(batch, delivered, sequence_length):
+def check_sample_metadata(sample, chunk_rows):
+    """Require a complete selected action chunk and no skipped candidates."""
+    if sample.get('skips') != []:
+        raise ValueError('fixed_advance sample has skipped candidates')
+    chunk = sample.get('chunk')
+    if type(chunk_rows) is not int or chunk_rows < 1 or type(chunk) is not int or chunk < 0:
+        raise ValueError('invalid selected action chunk identity')
+    start = chunk * chunk_rows
+    if sample.get('requested_rows') != [start, start + chunk_rows - 1]:
+        raise ValueError('action chunk identity differs from requested rows')
+
+
+def check_pack(batch, delivered, sequence_length, chunk_rows):
     if tuple(batch.input_ids.shape) != (1, sequence_length):
         raise ValueError('physical padding length differs from config')
     samples = [s.to_record() for s in delivered.samples]
@@ -38,6 +50,7 @@ def check_pack(batch, delivered, sequence_length):
     cursor = pixels = grids = 0
     ce = mtp = trunk = mtp_qsa = 0
     for sample in samples:
+        check_sample_metadata(sample, chunk_rows)
         length = sample['sequence_length']
         if length <= 0:
             raise ValueError('invalid sample length')
@@ -117,7 +130,8 @@ def main():
                     records = []
                     for i in range(ga):
                         batch = next(buffer)
-                        records.append(check_pack(batch, loader.pending[i], settings.sft.sequence_length))
+                        records.append(check_pack(batch, loader.pending[i], settings.sft.sequence_length,
+                                                  settings.sft.chunk_rows))
                     loader.commit_update(step)
                     buffer.finish_update()
                     return {'step': step, 'packs': records,

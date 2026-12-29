@@ -3,9 +3,25 @@
 `data.mode = "fixed_advance"` cycles the selected source list, while advancing each
 rank/source/worker cursor through deterministically sharded windows. It does not
 turn on weighted-mode image augmentation, memoize the repeated fixed-mode samples,
-skip media errors, or truncate oversized sequences. The 2K config rejects a
+skip media errors, or truncate oversized sequences; the mode requires a zero skip
+budget. The 2K config rejects a
 sample that exceeds the encoder or pack budget. This is a different data workload
 from the repeating fixed benchmark; GPU timings and MFU must be reported separately.
+
+An Action58 window is not used with all its action rows: the existing act128-v1
+task chooses one nonempty two-row action chunk per window, and the prompt requests
+exactly those row indices. The chosen chunk rotates deterministically by epoch.
+The encoder then processes that complete prompt and answer with token truncation
+disabled; oversized examples fail. The real-data audit checks the encoded sample
+hashes and image patches survive packing unchanged, checks the requested chunk
+identity, and rejects recorded skips. It does not independently reconstruct the
+action text from the raw window or prove coverage of all other action chunks.
+
+Epoch progress is local to each rank/source/worker stream, not a synchronized
+global pass. Ranks can enter the next epoch at different times when episode
+lengths or packing differ. The same source/window index may therefore recur in
+different epochs on different ranks before every rank finishes its prior epoch;
+the disjointness audit checks source/epoch/index identity, not global-pass coverage.
 
 The data-only audit needs the same source/config on each node and an idle resource
 window: it performs real media decoding, requires host memory, and does not run a

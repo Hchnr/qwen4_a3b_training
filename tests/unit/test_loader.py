@@ -376,7 +376,7 @@ def test_fixed_advance_same_sources_packs_and_resumes_without_repeating_position
         return output
 
     args = dict(schedule=schedule, fetch=fetch, source_blocks={i: spans(24) for i in range(3)},
-                pack_token_budget=8, collate=pack)
+                pack_token_budget=8, collate=pack, max_candidate_skips=0)
     serial = loader(**args)
     expected = run(serial, 1, 8)
     serial.close()
@@ -403,11 +403,26 @@ def test_fixed_advance_rejects_oversize_without_truncation():
     instance = loader(
         schedule=SourceSchedule([4, 7, 3], mode="fixed_advance", fixed_sources=[1]),
         fetch=lambda candidate: Fetched("whole-sample", "sample", 0, token_count=9),
-        pack_token_budget=8, collate=lambda samples: (samples, {}),
+        pack_token_budget=8, collate=lambda samples: (samples, {}), max_candidate_skips=0,
     )
     try:
         with pytest.raises(ValueError, match="exceeds pack token budget"):
             next(instance)
+    finally:
+        instance.close()
+
+
+def test_fixed_advance_rejects_skip_budget_and_does_not_skip_fetch_failure():
+    schedule = SourceSchedule([4, 7, 3], mode="fixed_advance", fixed_sources=[1])
+    def failed_fetch(candidate):
+        raise SkipCandidate("missing_media")
+    with pytest.raises(ValueError, match="zero candidate skip budget"):
+        loader(schedule=schedule, fetch=failed_fetch, max_candidate_skips=1)
+    instance = loader(schedule=schedule, fetch=failed_fetch, max_candidate_skips=0)
+    try:
+        with pytest.raises(RuntimeError, match="candidate skip budget exhausted \\(missing_media\\)"):
+            next(instance)
+        assert instance.pending == ()
     finally:
         instance.close()
 
@@ -431,7 +446,7 @@ def test_fixed_advance_world16_shards_and_restarts_across_epoch():
     for rank in range(16):
         args = dict(schedule=schedule, fetch=fetch, source_blocks={i: spans(64) for i in range(3)},
                     dp_rank=rank, dp_size=16, logical_workers=[0, 0, 0],
-                    pack_token_budget=8, collate=pack)
+                    pack_token_budget=8, collate=pack, max_candidate_skips=0)
         original = loader(**args)
         first = run(original, 1, 4)
         state = original.save_state()
@@ -448,3 +463,25 @@ def test_fixed_advance_world16_shards_and_restarts_across_epoch():
         assert identity not in seen, (identity, seen.get(identity), sample['rank'])
         seen[identity] = sample['rank']
     assert max(sample['epoch'] for sample in all_samples) >= 1
+
+
+def test_fixed_advance_epoch_is_per_rank_and_cross_epoch_repeats_are_possible():
+    # A long episode at rank 4 and single-window episodes elsewhere make a
+    # fast rank enter epoch 1 while rank 4 is still consuming epoch 0.
+    blocks = [(0, 40), *((39 + i, 1) for i in range(1, 16))]
+    schedule = SourceSchedule([1], seed=42, mode="fixed_advance", fixed_sources=[0])
+    def fetch(candidate):
+        return Fetched(candidate, f"{candidate.epoch}:{candidate.index}", 0)
+    by_rank = []
+    for rank in range(16):
+        instance = TransactionalLoader(schedule, {0: blocks}, fetch, dp_rank=rank, dp_size=16,
+                                       grad_accumulation=1, fingerprints={'data': 'synthetic'})
+        first = next(instance)
+        instance.commit_update(1)
+        second = next(instance)
+        instance.commit_update(2)
+        instance.close()
+        by_rank.append((first, second))
+    assert (by_rank[4][0].epoch, by_rank[4][0].index) == (0, 0)
+    assert (by_rank[3][1].epoch, by_rank[3][1].index) == (1, 0)
+    assert by_rank[4][1].epoch == 0
