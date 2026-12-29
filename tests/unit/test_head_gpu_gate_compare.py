@@ -20,3 +20,53 @@ def test_full_coordinate_comparator_and_negative_controls():
     assert not compare(torch.tensor([float('nan'),2.,3.]),x)['pass']
     with pytest.raises(ValueError,match='shape/dtype'):compare(x[:1],x)
     with pytest.raises(ValueError,match='shape/dtype'):compare(x.double(),x)
+
+
+def test_initial_and_microbatch_rng_mismatch_are_classified_before_candidate():
+    g=gate()
+    calls=[]
+    def execute(resident, updates, **kw):
+        calls.append(resident)
+        if len(calls)==2:
+            g.check_lane_value('rng',{'cuda':'a'},{'cuda':'b'}, {'step':1,'slot':2},bool)
+        return {'0/1/head_shard_grad':torch.ones(3)}, {'initial_sha256':'init','rng':{}}
+    result=g.evaluate_lanes({'rank':0},execute,bool)
+    assert calls==[False,False]
+    assert result['status']=='INCONCLUSIVE_BASELINE'
+    assert result['hard_mismatch']['kind']=='rng'
+    assert result['hard_mismatch']['coordinate']=={'step':1,'slot':2}
+    def initial_mismatch(resident,updates,**kw):
+        g.check_lane_value('initial_rank_agreement','a','b',None,bool)
+    result=g.evaluate_lanes({'rank':0},initial_mismatch,bool)
+    assert result['status']=='INCONCLUSIVE_BASELINE'
+    assert result['hard_mismatch']['kind']=='initial_rank_agreement'
+
+
+def test_candidate_mismatch_and_real_shard_corruption_are_fail_closed():
+    g=gate();calls=[]
+    def good_or_corrupt(resident,updates,**kw):
+        calls.append((resident,updates,kw.get('corrupt',False)))
+        value=torch.zeros(3) if kw.get('corrupt') else torch.ones(3)
+        return {'0/1/head_shard_grad':value},{'initial_sha256':'init','rng':{}}
+    result=g.evaluate_lanes({'rank':0},good_or_corrupt,bool)
+    assert result['status']=='PASS_LOCAL'
+    assert not result['negative_control']['pass']
+    assert calls==[(False,3,False),(False,3,False),(True,3,False),(True,1,True)]
+    def wrong_candidate(resident,updates,**kw):
+        if resident:g.check_lane_value('rng','a','b',{'step':0,'slot':1},bool)
+        return {'0/1/head_shard_grad':torch.ones(3)},{'initial_sha256':'init','rng':{}}
+    result=g.evaluate_lanes({'rank':0},wrong_candidate,bool)
+    assert result['status']=='FAIL_CANDIDATE_HARD_ERROR'
+    assert result['hard_mismatch']['coordinate']=={'step':0,'slot':1}
+
+
+def test_unexpected_baseline_exception_is_recorded_and_no_candidate_runs():
+    g=gate();calls=[]
+    def execute(resident,updates,**kw):
+        calls.append(resident)
+        raise RuntimeError('CUDA out of memory while running baseline')
+    result=g.evaluate_lanes({'rank':1},execute,bool)
+    assert result['status']=='HARD_ERROR_BASELINE'
+    assert result['error_type']=='RuntimeError'
+    assert 'out of memory' in result['error'] and 'RuntimeError' in result['traceback']
+    assert calls==[False]
