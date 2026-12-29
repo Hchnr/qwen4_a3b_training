@@ -38,6 +38,8 @@ try:
  (out/'source-hashes.json').write_text(json.dumps(hashes,indent=2,sort_keys=True)+'\n')
  python='/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
  env={**os.environ,'CUDA_VISIBLE_DEVICES':'0,1','GLOO_SOCKET_IFNAME':'lo','OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'1','HF_HUB_OFFLINE':'1','TRANSFORMERS_OFFLINE':'1','PYTHONPATH':f'{root}/src:/tmp/qwen4-kickoff-megatron'}
+ control=os.environ.get('QWEN_FLASH_HEAD_CONTROL', 'candidate')
+ if control not in ('candidate','aa'):raise ValueError('invalid head contract control')
  results=[]
  for case in ('mixed','fallback_empty','boundary'):
   with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -45,6 +47,7 @@ try:
        '--nproc-per-node=2','--master-addr=127.0.0.1',f'--master-port={port}',
        str(root/'tests/experimental/flash_native4k_head_fsdp_contract.py'),
        '--out',str(out/case),'--sequence','4096','--slots','2048','--vocab','32768','--hidden','128','--case',case]
+  if control == 'aa':cmd.append('--control-aa')
   with (out/f'{case}.log').open('wb') as log:
    p=subprocess.Popen(cmd,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
    try:rc=p.wait(timeout=600)
@@ -59,7 +62,8 @@ try:
    if path.is_file():
     with path.open() as f: reports.append(json.load(f))
   valid = reports_valid(reports, case)
-  complete = reports_complete(reports, case)
+  complete = reports_complete(reports, case) and all(r.get('variant') == ('dense_AA' if control == 'aa' else 'supervised_candidate') for r in reports)
+  valid = valid and complete
   results.append({'case':case,'rc':rc,'both_rank_reports_pass':valid,'both_rank_reports_complete':complete})
   # A fully reported numerical failure is not a crash; continue testing the
   # fallback and boundary cases, while preserving the failing final status.

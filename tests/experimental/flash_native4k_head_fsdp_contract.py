@@ -146,6 +146,7 @@ def main():
     parser.add_argument('--hidden', type=int, default=128)
     parser.add_argument('--slots', type=int, default=2048)
     parser.add_argument('--case', choices=('mixed','fallback_empty','boundary'), default='mixed')
+    parser.add_argument('--control-aa', action='store_true', help='run dense baseline twice with identical inputs')
     args = parser.parse_args()
     if (dist.is_initialized() or args.sequence < 8 or args.sequence % 4 or args.vocab < 8
             or min(args.hidden, args.slots) < 1 or args.slots > args.sequence):
@@ -243,7 +244,7 @@ def main():
             stage(rank, prefix + ':final_barrier_done')
             return output
 
-        baseline, candidate = one(False), one(True)
+        baseline, candidate = one(False), one(not args.control_aa)
         stage(rank, 'both_runs_done')
         comparisons = compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank, args.output)
         local_pass = all(item['passed'] for item in comparisons.values())
@@ -252,7 +253,7 @@ def main():
         dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=status_group)
         global_pass = bool(votes.item())
         stage(rank, f'all_rank_vote_done:{global_pass}')
-        report = {'rank': rank, 'world': 2, 'kind': 'SYNTHETIC_MEGATRON_FSDP_V2_NCCL_NOT_FULL_MODEL',
+        report = {'rank': rank, 'world': 2, 'variant': 'dense_AA' if args.control_aa else 'supervised_candidate', 'kind': 'SYNTHETIC_MEGATRON_FSDP_V2_NCCL_NOT_FULL_MODEL',
                   'sequence': args.sequence, 'vocab': args.vocab, 'hidden':args.hidden, 'slots': args.slots, 'case':args.case,
                   'selections': {k: None if v is None else v.count for k,v in selections.items()},
                   'baseline_memory': baseline['memory'], 'compact_memory': candidate['memory'],
