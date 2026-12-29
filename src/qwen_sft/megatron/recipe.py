@@ -318,6 +318,10 @@ def build_recipe(
         # NCCL can allocate its device buffers outside PyTorch's allocator.
         cfg.train.empty_unused_memory_level = int(train.optimizer_release_cache)
     cfg.ddp.overlap_grad_reduce = False
+    if train.flash_fsdp_prefetch_elements is not None:
+        # MFSDP v2 consumes this as a forward/backward successor budget in
+        # parameter elements; whole units may exceed it.
+        cfg.ddp.suggested_communication_unit_size = train.flash_fsdp_prefetch_elements
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
     cfg.scheduler.lr_decay_iters = train.train_iters

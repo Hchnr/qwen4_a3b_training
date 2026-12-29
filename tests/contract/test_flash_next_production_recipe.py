@@ -1,5 +1,6 @@
 """Exercise the real HF-derived configuration and the production hook path."""
 from pathlib import Path
+from dataclasses import replace
 
 import pytest
 
@@ -35,3 +36,15 @@ def test_real_recipe_uses_only_one_checked_frozen_preparation_for_fresh_and_resu
     assert fresh.model.pre_wrap_hooks[-1].keywords['verified_import_proof'] == tmp_path / 'proof'
     assert resume.model.pre_wrap_hooks[-1].keywords['init'] is None
     assert resume.checkpoint.load == str(tmp_path / 'resume')
+
+
+@pytest.mark.parametrize('prefetch', [None, 0, 128_000_000, 350_000_000])
+def test_real_recipe_propagates_explicit_mfsdp_prefetch(tmp_path, prefetch):
+    settings = load_run_settings(CONFIG)
+    if not Path(settings.model.hf_path).exists():
+        pytest.skip('pinned HF model assets are unavailable')
+    settings = replace(settings, train=replace(settings.train, flash_fsdp_prefetch_elements=prefetch))
+    settings.validate()
+    cfg = build_recipe(settings, tmp_path, init=tmp_path / 'initial', import_proof=tmp_path / 'proof')
+    assert cfg.ddp.suggested_communication_unit_size == prefetch
+    cfg.validate()

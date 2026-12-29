@@ -136,6 +136,8 @@ class TrainingSettings:
     cpu_optimizer_bucket_bytes: int | None = None
     cpu_optimizer_pageable_master: bool = False
     flash_cpu_adamw_overlap: bool = False
+    # MFSDP v2 prefetch budget in parameter elements; None preserves its native default.
+    flash_fsdp_prefetch_elements: int | None = None
     flash_streaming_dcp: bool = False
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
@@ -202,6 +204,8 @@ class RunSettings:
             del settings["train"]["cpu_optimizer_pageable_master"]
         if not self.train.flash_cpu_adamw_overlap:
             del settings["train"]["flash_cpu_adamw_overlap"]
+        if self.train.flash_fsdp_prefetch_elements is None:
+            del settings["train"]["flash_fsdp_prefetch_elements"]
         if not self.train.flash_streaming_dcp:
             del settings["train"]["flash_streaming_dcp"]
         if not self.model.is_flash_next:
@@ -366,6 +370,12 @@ class RunSettings:
             raise ValueError('pageable CPU master requires bounded optimizer staging')
         if type(train.flash_cpu_adamw_overlap) is not bool:
             raise ValueError('flash_cpu_adamw_overlap must be boolean')
+        prefetch = train.flash_fsdp_prefetch_elements
+        if prefetch is not None and (type(prefetch) is not int or prefetch < 0):
+            raise ValueError('flash_fsdp_prefetch_elements must be a nonnegative integer or None')
+        if prefetch is not None and not (model.is_flash_next and parallel.megatron_fsdp
+                                          and parallel.megatron_fsdp_version == 2):
+            raise ValueError('flash_fsdp_prefetch_elements requires Flash-Next Megatron FSDP v2')
         if train.flash_cpu_adamw_overlap and (bucket is None or train.cpu_optimizer_pageable_master):
             raise ValueError('flash_cpu_adamw_overlap requires a bounded optimizer and pinned masters')
         if bucket is not None and not (model.is_flash_next and model.freeze_ngram_embeddings

@@ -11,6 +11,25 @@ from qwen_sft.config import load_run_settings
 RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
 
 
+def test_flash_prefetch_is_explicit_nonnegative_and_fingerprinted():
+    base = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml")
+    assert base.train.flash_fsdp_prefetch_elements is None
+    fingerprints = {base.fingerprint}
+    for value in (0, 128_000_000, 350_000_000):
+        selected = replace(base, train=replace(base.train, flash_fsdp_prefetch_elements=value))
+        selected.validate()
+        fingerprints.add(selected.fingerprint)
+        from_file = load_run_settings(RUN_CONFIGS / f"flash_next_16gpu_2k_ga4_prefetch{value}_diagnostic.toml")
+        assert from_file == selected
+    assert len(fingerprints) == 4
+    for value in (-1, True, 0.1, "1"):
+        with pytest.raises(ValueError, match='flash_fsdp_prefetch_elements'):
+            replace(base, train=replace(base.train, flash_fsdp_prefetch_elements=value)).validate()
+    other = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
+    with pytest.raises(ValueError, match='requires Flash-Next'):
+        replace(other, train=replace(other.train, flash_fsdp_prefetch_elements=1)).validate()
+
+
 def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
     debug, coverage, weighted = [load_run_settings(RUN_CONFIGS / name) for name in (
         "debug8.toml", "coverage8.toml", "weighted8.toml",
@@ -96,6 +115,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["flash_fsdp_prefetch_elements"]
     del legacy_params["data"]["flash_context_mode"]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]

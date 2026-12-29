@@ -1,0 +1,6 @@
+# Experimental MFSDP v2 prefetch budget, measured in parameter elements.
+# Fresh no-checkpoint diagnostic; full units can exceed this budget.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[train]
+flash_fsdp_prefetch_elements = 0
