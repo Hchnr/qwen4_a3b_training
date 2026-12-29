@@ -79,3 +79,15 @@ def test_checkpoint_copy_comparison_catches_negative_zero():
     assert torch.equal(positive,negative)
     assert same_bytes(positive,positive.clone())
     assert not same_bytes(positive,negative)
+
+
+def test_direct_gather_counter_accepts_native_keyword_call():
+    g=gate();counts={'direct_head_ag':0};calls=[]
+    def native(comm,output_tensor,input_tensor,group,async_op=False):
+        calls.append((comm,output_tensor,input_tensor,group,async_op));return 'work'
+    direct=g.make_direct_counter(native,counts,head_numel=6)
+    out=torch.zeros(6);inp=torch.ones(3)
+    assert direct('comm',output_tensor=out,input_tensor=inp,group='group',async_op=True)=='work'
+    assert counts['direct_head_ag']==1 and calls[0][1] is out and calls[0][-1] is True
+    assert direct('comm',torch.zeros(2),inp,'group')=='work'
+    assert counts['direct_head_ag']==1

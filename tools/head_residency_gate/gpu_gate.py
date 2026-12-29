@@ -85,6 +85,13 @@ def check_lane_value(kind, expected, observed, coordinate, distributed_any):
         raise GateMismatch({'kind':kind,'coordinate':coordinate,'expected':expected,'observed':observed})
 
 
+def make_direct_counter(native,counts,head_numel=248320*4096):
+    def direct(comm,output_tensor,input_tensor,group,async_op=False):
+        if output_tensor.numel()==head_numel:counts['direct_head_ag']+=1
+        return native(comm,output_tensor,input_tensor,group,async_op=async_op)
+    return direct
+
+
 def run_lane(rank,device,weights,packs,resident,updates,corrupt=False,expected_initial=None,expected_rng=None):
     import torch.distributed as dist
     from megatron.core import tensor_parallel
@@ -136,10 +143,7 @@ def run_lane(rank,device,weights,packs,resident,updates,corrupt=False,expected_i
                     counts['direct_head_copy_out']+=1
             return installed_copy_out(result,params,group)
         native_ag,native_rs=dist.all_gather_into_tensor,dist.reduce_scatter_tensor
-        native_direct=_OutputAllGather.__call__
-        def direct(comm,output,*args,**kw):
-            if output.numel()==248320*4096:counts['direct_head_ag']+=1
-            return native_direct(comm,output,*args,**kw)
+        direct=make_direct_counter(_OutputAllGather.__call__,counts)
         def ag(output,*args,**kw):
             if output.numel()==248320*4096:counts['ag']+=1
             return native_ag(output,*args,**kw)
