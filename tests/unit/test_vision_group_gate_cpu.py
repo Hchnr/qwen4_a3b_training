@@ -114,7 +114,7 @@ def test_multiseed_diagnostic_runs_all_lanes_despite_failed_baseline(tmp_path, m
     gate = _load_gate(monkeypatch)
     calls = []
     def fake_run(rank, provider, weights, other_weights, images, group, updates,
-                 static_compile, pixel_grads, seed, expected_initial=None):
+                 static_compile, pixel_grads, seed, expected_initial=None, expected_rng=None):
         index = len(calls) % 4
         calls.append((seed, group))
         initial = f'initial-{seed}'
@@ -140,7 +140,7 @@ def test_multiseed_diagnostic_stops_immediately_on_nonfinite(tmp_path, monkeypat
     gate = _load_gate(monkeypatch)
     calls = []
     def fake_run(rank, provider, weights, other_weights, images, group, updates,
-                 static_compile, pixel_grads, seed, expected_initial=None):
+                 static_compile, pixel_grads, seed, expected_initial=None, expected_rng=None):
         calls.append(group)
         value = 1.0 if len(calls) == 1 else float('nan')
         return {'0/grad/tensor': torch.tensor([value])}, {'rng': 1}, 'initial', []
@@ -163,7 +163,7 @@ def test_multiseed_diagnostic_stops_on_rng_mismatch(tmp_path, monkeypatch):
     gate = _load_gate(monkeypatch)
     calls = []
     def fake_run(rank, provider, weights, other_weights, images, group, updates,
-                 static_compile, pixel_grads, seed, expected_initial=None):
+                 static_compile, pixel_grads, seed, expected_initial=None, expected_rng=None):
         calls.append(group)
         return {'0/grad/tensor': torch.tensor([1.0])}, {'rng': len(calls) == 1}, 'initial', []
     monkeypatch.setattr(gate, '_run', fake_run)
@@ -178,3 +178,44 @@ def test_multiseed_diagnostic_stops_on_rng_mismatch(tmp_path, monkeypatch):
     assert result['status'] == 'HARD_ERROR_RNG_MISMATCH'
     assert result['failed_lane'] == 'B'
     assert set(result['rng']) == {'A', 'B'}
+
+
+def test_per_microbatch_rng_detects_mismatch_and_records_coordinate(monkeypatch):
+    gate = _load_gate(monkeypatch)
+    monkeypatch.setattr(gate, '_distributed_any', lambda value: value)
+    reference = {'0/0/forward/0/before': 'f0', '0/0/replay/0/after': 'r0',
+                 '0/0/future_samples': 'p0', '0/1/forward': 'next'}
+    gate._verify_microbatch_rng(dict(reference), reference, 0, 0)
+    observed = dict(reference, **{'0/0/future_samples': 'different'})
+    with pytest.raises(gate.RNGMismatch) as error:
+        gate._verify_microbatch_rng(observed, reference, 0, 0)
+    assert (error.value.update, error.value.slot) == (0, 0)
+    assert error.value.reference['0/0/future_samples'] == 'p0'
+    assert error.value.observed['0/0/future_samples'] == 'different'
+    assert '0/1/forward' not in error.value.reference
+
+
+def test_diagnostic_records_baseline_inconclusive_for_microbatch_rng_mismatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    gate = _load_gate(monkeypatch)
+    calls = []
+    def fake_run(rank, provider, weights, other_weights, images, group, updates,
+                 static_compile, pixel_grads, seed, expected_initial=None, expected_rng=None):
+        calls.append(group)
+        if len(calls) == 2:
+            assert expected_rng == {'0/0/forward': 'a'}
+            raise gate.RNGMismatch(0, 0, {'0/0/forward': 'a'}, {'0/0/forward': 'b'})
+        return {'0/grad/tensor': torch.tensor([1.0])}, {'0/0/forward': 'a'}, 'initial', []
+    monkeypatch.setattr(gate, '_run', fake_run)
+    monkeypatch.setattr(gate, '_distributed_any', lambda value: value)
+    args = SimpleNamespace(scratch=tmp_path, seeds=(143, 144, 145), updates=3,
+                           static_compile=True, pixel_grads=False, layers=3,
+                           layout='small', fixture_sha256='fixture')
+    with pytest.raises(gate.RNGMismatch):
+        gate._diagnostic(args, 0, None, [], {}, None)
+    assert calls == [1, 1]
+    result = json.loads((tmp_path / 'rank-0-seed-143.json').read_text())
+    assert result['status'] == 'INCONCLUSIVE_BASELINE_RNG'
+    assert (result['update'], result['slot']) == (0, 0)
+    assert result['reference']['0/0/forward'] == 'a'
+    assert result['observed']['0/0/forward'] == 'b'

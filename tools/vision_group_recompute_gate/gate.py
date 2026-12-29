@@ -224,7 +224,22 @@ def _step_optimizer(optim,records):
     return norm
 
 
-def _run(rank,provider,weights,other_weights,images,group,updates,static_compile,pixel_grads,seed,expected_initial=None):
+class RNGMismatch(RuntimeError):
+    def __init__(self, update, slot, reference, observed):
+        super().__init__(f'cross-lane RNG mismatch at update={update}, slot={slot}')
+        self.update=update;self.slot=slot;self.reference=reference;self.observed=observed
+
+
+def _verify_microbatch_rng(rng, expected_rng, update, slot):
+    if expected_rng is None:return
+    prefix=f'{update}/{slot}/'
+    reference={key:value for key,value in expected_rng.items() if key.startswith(prefix)}
+    observed={key:value for key,value in rng.items() if key.startswith(prefix)}
+    if _distributed_any(reference!=observed):
+        raise RNGMismatch(update,slot,reference,observed)
+
+
+def _run(rank,provider,weights,other_weights,images,group,updates,static_compile,pixel_grads,seed,expected_initial=None,expected_rng=None):
     import torch.distributed as dist
     from megatron.core import tensor_parallel
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -283,6 +298,7 @@ def _run(rank,provider,weights,other_weights,images,group,updates,static_compile
                 raise RuntimeError(f'nonfinite gradient at update={update}, slot={slot}')
             rng[f'{update}/{slot}/backward']=_rng_digest()
             rng[f'{update}/{slot}/future_samples']=_future_rng_probe()
+            _verify_microbatch_rng(rng,expected_rng,update,slot)
             outcomes[f'{update}/{slot}/output']=output.detach().cpu().clone()
             if pixel_grads:
                 if pixels.grad is None:raise RuntimeError('missing optional pixel gradient')
@@ -350,8 +366,17 @@ def _diagnostic(args,rank,provider,weights,other_weights,images):
         lane_order=[]
         for lane,group in (('A',1),('B',1),('C',3),('D',3)):
             print(json.dumps({'event':'diagnostic_lane_start','rank':rank,'seed':seed,'lane':lane,'group':group}),flush=True)
-            outcome,rng,initial_seen,calls=_run(rank,provider,weights,other_weights,images,group,args.updates,
-                                                args.static_compile,args.pixel_grads,seed,initial)
+            try:
+                outcome,rng,initial_seen,calls=_run(rank,provider,weights,other_weights,images,group,args.updates,
+                                                    args.static_compile,args.pixel_grads,seed,initial,rngs.get('A'))
+            except RNGMismatch as exc:
+                path=args.scratch/f'rank-{rank}-seed-{seed}.json'
+                with path.open('x') as f:
+                    json.dump({'status':'INCONCLUSIVE_BASELINE_RNG' if lane=='B' else 'HARD_ERROR_RNG_MISMATCH',
+                               'seed':seed,'rank':rank,'failed_lane':lane,'lane_order':lane_order+[lane],
+                               'update':exc.update,'slot':exc.slot,'reference':exc.reference,
+                               'observed':exc.observed,'completed_rng':rngs},f,indent=2,allow_nan=False)
+                raise
             if initial is None:initial=initial_seen
             lanes[lane]=outcome;rngs[lane]=rng;orders[lane]=calls;lane_order.append(lane)
             nonfinite=_distributed_any(_tensors_have_nonfinite(outcome.values()))
