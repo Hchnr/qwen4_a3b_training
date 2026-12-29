@@ -35,9 +35,10 @@ def check_collectives(slabs, shard_group, gather_group, reduce_group, device):
     order = _DecoderReduceOrder(_EXPECTED_BUCKETS)
     paths = [_DecoderReduceScatter(i, order, shard_group, reduce_group)
              for i in range(len(_EXPECTED_BUCKETS))]
-    op_cases = [(dist.ReduceOp.AVG, 1 / world), (dist.ReduceOp.SUM, 1),
-                (dist._make_nccl_premul_sum(0.25), 0.25)]
-    for cycle, (op, scale) in enumerate(op_cases):
+    # The pinned BF16 NCCL PREMUL_SUM returned zero on both groups for a
+    # nonzero exact case. The scoped router rejects it before launch.
+    op_cases = [("avg", dist.ReduceOp.AVG, 1 / world), ("sum", dist.ReduceOp.SUM, 1)]
+    for cycle, (name, op, scale) in enumerate(op_cases):
         for index in reversed(range(len(paths))):
             size = _EXPECTED_BUCKETS[index] // world
             slot = (cycle * len(paths) + index) % len(slabs)
@@ -47,6 +48,14 @@ def check_collectives(slabs, shard_group, gather_group, reduce_group, device):
             expected_rs = torch.empty(size, dtype=torch.bfloat16, device=device)
             output = torch.empty_like(expected_rs)
             reference = torch.empty_like(expected_rs)
+            if cycle == 0 and index == len(paths) - 1:
+                try:
+                    paths[index](output, gradients.flatten(), shard_group, dist._make_nccl_premul_sum(0.25))
+                except RuntimeError as error:
+                    if "requires native AVG or SUM" not in str(error):
+                        raise
+                else:
+                    raise RuntimeError("The BF16 PREMUL_SUM rejection missed the negative control")
             # Distinct peer, destination and tail values detect a wrong shard
             # and verify the end of every actual Qwen3.5 payload.
             for peer in range(world):
@@ -75,11 +84,14 @@ def check_collectives(slabs, shard_group, gather_group, reduce_group, device):
             if not torch.equal(receive.view(world, size), expected_ag):
                 raise RuntimeError(f"CE AllGather failed on rank {rank}, owner {index}")
             if not torch.equal(output, reference) or not torch.equal(output, expected_rs):
-                raise RuntimeError(f"ReduceScatter contents or scale changed on rank {rank}, owner {index}")
+                samples = [tensor[[0, size // 2, size - 17, size - 1]].tolist()
+                           for tensor in (output, reference, expected_rs)]
+                raise RuntimeError(f"ReduceScatter {name} mismatch on rank {rank}, owner {index}: "
+                                   f"capped/native/expected samples are {samples}")
             if torch.equal(output * 2, expected_rs):
                 raise RuntimeError("The wrong-scale negative control was not detected")
     order.check_drained()
-    if order.launches != [3] * len(paths):
+    if order.launches != [len(op_cases)] * len(paths):
         raise RuntimeError(f"Unexpected ReduceScatter coverage {order.launches}")
 
 
@@ -118,8 +130,8 @@ def main():
     dist.destroy_process_group(gather_group)
     dist.destroy_process_group(shard_group)
     print(json.dumps({"rank": rank, "status": "PASS", "max_ctas": args.ctas,
-                      "all_gathers": 9, "routed_reduce_scatters": 9,
-                      "reference_reduce_scatters": 9}), flush=True)
+                      "all_gathers": 6, "routed_reduce_scatters": 6,
+                      "reference_reduce_scatters": 6, "premul_sum_rejected": True}), flush=True)
 
 
 if __name__ == "__main__":

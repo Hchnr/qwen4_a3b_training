@@ -44,7 +44,7 @@ def test_resize_and_order_fail_closed_and_forward_op_unchanged():
     later = rs._DecoderReduceScatter(0, order, source, target)
     input_tensor = torch.empty(32, dtype=torch.bfloat16)
     output_tensor = torch.empty(16, dtype=torch.bfloat16)
-    op = dist._make_nccl_premul_sum(0.25)
+    op = dist.ReduceOp.AVG
     with patch.object(DefaultReduceScatter, "__call__", new_callable=Mock) as native:
         with pytest.raises(RuntimeError, match="order changed"):
             later(output_tensor, input_tensor, source, op)
@@ -54,6 +54,8 @@ def test_resize_and_order_fail_closed_and_forward_op_unchanged():
             first(output_tensor, input_tensor[:16], source, op)
         with pytest.raises(RuntimeError, match="group or payload"):
             first(output_tensor, input_tensor, source, op, async_op=True)
+        with pytest.raises(RuntimeError, match="native AVG or SUM"):
+            first(output_tensor, input_tensor, source, dist._make_nccl_premul_sum(0.25))
         native.assert_not_called()
         first(output_tensor, input_tensor, source, op)
         native.assert_called_once_with(output_tensor, input_tensor, target, op, False)
@@ -163,8 +165,8 @@ def _cpu_worker(rank, rendezvous):
             model = _ToyModel().bfloat16()
             for module in (model.vision, *model.units, model.head, model):
                 fully_shard(module, mesh=mesh, reshard_after_forward=True)
-                # Gloo uses SUM with FSDP's native postdivide. NCCL AVG and
-                # PREMUL_SUM routing are verified separately.
+                # Gloo uses SUM with FSDP's native postdivide. NCCL AVG is
+                # verified in the CUDA transport gate.
                 module.set_force_sum_reduction_for_comms(True)
             for index, unit in enumerate(model.units[1:], 1):
                 unit.set_modules_to_backward_prefetch([model.units[index - 1]])

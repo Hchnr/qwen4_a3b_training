@@ -42,6 +42,8 @@ class _DecoderReduceScatter(DefaultReduceScatter):
 
     def __call__(self, output_tensor, input_tensor, group, op, async_op=False):
         self.order.check(self.owner)
+        if op not in (dist.ReduceOp.AVG, dist.ReduceOp.SUM):
+            raise RuntimeError("Decoder BF16 ReduceScatter requires native AVG or SUM")
         if (group is not self.shard_group or async_op
                 or output_tensor.ndim != 1 or input_tensor.ndim != 1
                 or output_tensor.dtype != torch.bfloat16 or input_tensor.dtype != output_tensor.dtype
@@ -50,7 +52,7 @@ class _DecoderReduceScatter(DefaultReduceScatter):
                 or input_tensor.numel() != self.order.sizes[self.owner]
                 or input_tensor.numel() != self.world_size * output_tensor.numel()):
             raise RuntimeError("Unexpected native BF16 decoder ReduceScatter group or payload")
-        # Preserve FSDP's stream, reduction op (AVG, PREMUL_SUM or SUM), and
+        # Preserve FSDP's stream, reduction op (AVG or SUM), and
         # post-reduction scaling. The default synchronous call waits the work
         # on the caller stream, allowing FSDP to record its usual completion event.
         result = super().__call__(output_tensor, input_tensor, self.reduce_group, op, async_op)
