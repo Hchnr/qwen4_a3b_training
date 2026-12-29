@@ -204,6 +204,7 @@ class TrainingSettings:
     reuse_terminal_mixer_output: bool = False
     decoder_recompute_gdn_only: bool = False
     vision_recompute_layers: int | None = None
+    vision_recompute_group_size: int | None = None
     decoder_recompute_layers: int | None = None
     decoder_recompute_group_size: int | None = None
     overlap_cpu_optimizer_d2h_h2d: bool = False
@@ -219,6 +220,7 @@ class TrainingSettings:
     torch_fsdp2_adam_master_remainders: bool = False
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_copy_engine_all_gather: bool = False
+    torch_fsdp2_decoder_slab_all_gather: bool = False
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_forward_prefetch: bool = False
     defer_output_backward_prefetch: bool = False
@@ -232,12 +234,16 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        if self.vision_recompute_group_size is None:
+            omit |= {"vision_recompute_group_size"}
         if not self.vision_balance_spill_all_gather:
             omit |= {"vision_balance_spill_all_gather"}
         if not self.vision_dp_when_cp:
             omit |= {"vision_dp_when_cp"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
+        if not self.torch_fsdp2_decoder_slab_all_gather:
+            omit |= {"torch_fsdp2_decoder_slab_all_gather"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.vision_layer_cudagraphs:
@@ -285,6 +291,8 @@ class RunSettings:
             del settings["train"]["vision_dp_when_cp"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
+        if not self.train.torch_fsdp2_decoder_slab_all_gather:
+            del settings["train"]["torch_fsdp2_decoder_slab_all_gather"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
             del settings["train"]["torch_fsdp2_single_weight_all_gather"]
         if self.train.dynamo_recompile_limit is None:
@@ -307,6 +315,8 @@ class RunSettings:
             del settings["train"]["gdn_input_replay_positions"]
         if not self.train.reuse_terminal_mixer_output:
             del settings["train"]["reuse_terminal_mixer_output"]
+        if self.train.vision_recompute_group_size is None:
+            del settings["train"]["vision_recompute_group_size"]
         return settings
 
     @property
@@ -752,10 +762,15 @@ class RunSettings:
             raise ValueError("fused_wgrad requires the Qwen4 native DDP gradient buffers")
         if type(train.fused_gdn_layout) is not bool or (train.fused_gdn_layout and not train.strided_gdn_gate):
             raise ValueError("Fused GDN layout requires strided gate preparation")
-        if type(train.strided_gdn_gate) is not bool or (train.strided_gdn_gate and (
-            not train.triton_gdn_output or train.fused_gdn_input
-        )):
-            raise ValueError("Strided gate requires Triton GDN output and native input preparation")
+        if type(train.strided_gdn_gate) is not bool:
+            raise ValueError("Strided gate requires a boolean")
+        if train.strided_gdn_gate:
+            if model.is_qwen35:
+                if (not train.gdn_flashqla or not train.gdn_norm_fusion
+                        or train.triton_gdn_output or train.fused_gdn_layout):
+                    raise ValueError("Qwen3.5 strided gate requires FlashQLA and native fused GDN output norm")
+            elif not train.triton_gdn_output or train.fused_gdn_input:
+                raise ValueError("Strided gate requires Triton GDN output and native input preparation")
         if train.reuse_gdn_state and model.is_dense:
             if (not train.fla_grouped_value_heads or not parallel.torch_fsdp2 or not sft.packing
                     or not train.activation_recompute or train.decoder_recompute_layers == 0):
@@ -921,6 +936,15 @@ class RunSettings:
             or reshard_size is not None
         )):
             raise ValueError("Copy-engine all-gather requires dense Qwen3.5/Qwen3.8 BF16 Torch FSDP2 with DP-only sharding")
+        slab_gather = train.torch_fsdp2_decoder_slab_all_gather
+        if type(slab_gather) is not bool or slab_gather and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+            and train.fp8 is None and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+            and data.mode == "fixed" and sft.packing and sft.fixed_length_padding and reshard_size is None
+            and not (copy_engine or train.torch_fsdp2_accumulate_dense_layers
+                or train.torch_fsdp2_forward_prefetch or train.torch_fsdp2_keep_params or train.compile_vlm)
+        ):
+            raise ValueError("Decoder slab all-gather requires the fixed Qwen3.5 BF16 native DP-only decoder schedule")
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:
@@ -1089,6 +1113,23 @@ class RunSettings:
             or type(vision_layers) is not int or not 0 <= vision_layers <= 27
         ):
             raise ValueError("vision_recompute_layers requires BF16 VL training and 0 to 27 vision blocks")
+        vision_group = train.vision_recompute_group_size
+        if vision_group is not None and (
+            type(vision_group) is not int or vision_group not in (1, 3, 9, 27)
+            or not model.is_qwen35 or model.text_only or model.trainable != "all"
+            or train.precision != "bf16" or train.fp8 is not None or train.fp8_param
+            or not parallel.torch_fsdp2 or parallel.megatron_fsdp
+            or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
+            or not train.activation_recompute or vision_layers is not None
+            or not train.torch_fsdp2_vision_stack or not train.torch_fsdp2_accumulate_vision_layers
+            or not data.balance_fixed_packs or not sft.packing or not sft.fixed_length_padding
+            or train.global_batch_size != 32 or train.micro_batch_size != 1
+            or train.optimizer_cpu_offload or train.vision_layer_cudagraphs or train.compile_vlm
+        ):
+            raise ValueError(
+                "vision_recompute_group_size requires a divisor of 27 (1, 3, 9, 27) and Qwen3.5 BF16 "
+                "full-parameter FSDP2 multimodal uniform vision recomputation with GA4/DP8 fixed-pack recipe"
+            )
         layers = train.decoder_recompute_layers
         if layers is not None:
             max_layers = model.dense_positions if model.is_dense else 40

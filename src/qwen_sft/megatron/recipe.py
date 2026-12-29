@@ -61,6 +61,23 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             transformer.recompute_granularity = model.vision_recompute_granularity = "full"
             transformer.recompute_method = model.vision_recompute_method = "uniform"
             transformer.recompute_num_layers = model.vision_recompute_num_layers = 1
+            vision_group = settings.train.vision_recompute_group_size
+            if vision_group is not None:
+                # Fail closed against another checkpoint/architecture whose
+                # local stack would leave an incomplete final checkpoint group.
+                vision_config = model.vision_config
+                depth = (vision_config.get("depth") if isinstance(vision_config, dict)
+                         else getattr(vision_config, "depth", None))
+                deepstack = (vision_config.get("deepstack_visual_indexes", ()) if isinstance(vision_config, dict)
+                             else getattr(vision_config, "deepstack_visual_indexes", ()))
+                if (type(depth) is not int or depth != 27 or type(vision_group) is not int
+                        or vision_group not in (1, 3, 9, 27) or depth % vision_group
+                        or settings.train.vision_recompute_layers is not None or deepstack):
+                    raise ValueError("vision_recompute_group_size requires exactly 27 uniformly grouped vision blocks and empty deepstack")
+                model.vision_recompute_num_layers = vision_group
+                from .vision_group_recompute import validate_vision_recompute_group
+
+                model.pre_wrap_hooks.append(partial(validate_vision_recompute_group, group_size=vision_group))
             # Core's HybridBlock counts mixer and FFN positions separately.
             replay_positions = settings.train.decoder_recompute_layers
             group_size = settings.train.decoder_recompute_group_size
@@ -185,7 +202,10 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         if settings.train.gdn_flashqla:
             from .gdn_flashqla import enable_gdn_flashqla
 
-            model.pre_wrap_hooks.append(enable_gdn_flashqla)
+            flashqla_hook = enable_gdn_flashqla
+            if settings.train.strided_gdn_gate:
+                flashqla_hook = partial(enable_gdn_flashqla, strided_gate=True)
+            model.pre_wrap_hooks.append(flashqla_hook)
         if settings.train.gdn_norm_fusion:
             transformer.gdn_gated_output_norm_fusion = True
         if settings.train.fused_residual_rmsnorm:

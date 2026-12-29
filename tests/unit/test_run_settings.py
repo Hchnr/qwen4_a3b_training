@@ -233,6 +233,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["vision_dp_when_cp"]
     del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
+    del legacy_params["train"]["torch_fsdp2_decoder_slab_all_gather"]
     del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
     del legacy_params["train"]["attention_core_recompute_positions"]
@@ -303,6 +304,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["packed_gdn_metadata"]
     del legacy_params["train"]["fused_gdn_input"]
     del legacy_params["train"]["vision_recompute_layers"], legacy_params["train"]["decoder_recompute_layers"]
+    del legacy_params["train"]["vision_recompute_group_size"]
     del legacy_params["train"]["decoder_retain_mlp_layers"], legacy_params["train"]["decoder_retain_mlp_positions"]
     del legacy_params["train"]["recompute_retained_swiglu"], legacy_params["train"]["recompute_retained_ffn_norm"]
     del legacy_params["train"]["decoder_recompute_gdn_only"]
@@ -893,6 +895,18 @@ def test_strided_gate_requires_triton_output():
     assert base.fingerprint != candidate.fingerprint
     with pytest.raises(ValueError, match="Strided gate"):
         replace(candidate, train=replace(candidate.train, fused_gdn_input=True)).validate()
+
+
+def test_qwen35_strided_gate_requires_flashqla_and_native_fused_norm():
+    prefix = "qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn8_vgroup3"
+    base = load_run_settings(RUN_CONFIGS / f"{prefix}_validate24.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{prefix}_strided_gate_validate24.toml")
+    assert candidate == replace(base, train=replace(base.train, strided_gdn_gate=True))
+    assert candidate.fingerprint != base.fingerprint
+    for updates in ({"gdn_flashqla": False}, {"gdn_norm_fusion": False},
+                    {"triton_gdn_output": True}, {"fused_gdn_layout": True}):
+        with pytest.raises(ValueError, match="Qwen3.5 strided gate"):
+            replace(candidate, train=replace(candidate.train, **updates)).validate()
 
 
 def test_fused_gdn_layout_requires_strided_gate():
