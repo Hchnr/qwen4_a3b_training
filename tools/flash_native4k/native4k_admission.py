@@ -55,22 +55,51 @@ def tree_names(root, path, suffix):
 
 
 def verify_source(audit, target, expected_sha):
+    """Verify the complete original data audit and exactly one CE patch.
+
+    This gate permits only the pinned CE plus OMP diagnostic diff. All other Python and
+    TOML source files remain byte-identical to the original 4K audit.
+    """
     source = audit / 'source'
     entries = manifest(source / 'source.sha256', expected_sha)
+    changed = 'src/qwen_sft/megatron/flash_next/vl_model.py'
+    added = 'src/qwen_sft/megatron/flash_next/chunked_ce.py'
+    train = 'src/qwen_sft/train.py'
+    bucket = 'src/qwen_sft/megatron/flash_next/bucketed_cpu_adamw.py'
+    added_omp = 'src/qwen_sft/megatron/flash_next/diagnostic_threads.py'
+    original_bucket_sha = 'e9d585069d85d882df3ba895710da01b3ee6f5194486171630cbb1ba4734cf40'
+    target_bucket_sha = 'edf1e2dc615b8138614530f30a2be3d47cb893e084175624877fca692d6d1d63'
+    added_omp_sha = 'f3d6260493fb91b861846d9173b9d757adb3150d34e805bf1132fa6e36f039e3'
+    original_train_sha = '2321ebc7682d3b71fbc49faab49c05189efb3d05ccb231c6f3fd3eefb20d898f'
+    target_train_sha = '25ef3a57ecb380a97afca8eee60b2b25f34cff4af082eadfdada6e1ab12e48de'
+    original_sha = 'e0d3bc8cdddbec0e4223aa56a2ac2519337029289f622b3c0f589ff5a887626c'
+    changed_sha = 'cabe44909ccd885dd8ee9de08b8e506c484e5c9a6b5fba70318c52b7f9f1a9db'
+    added_sha = '347da2dfa3032c9d6af1b88421f9ba99c02e59ef86fd078641a523b0fe5b6ca0'
     required = set()
     for subtree, suffix in (('configs', '.toml'), ('src/qwen_sft', '.py')):
         names = tree_names(source, subtree, suffix)
-        if not names or names != tree_names(target, subtree, suffix):
+        expected_target = names | ({added, added_omp} if subtree == 'src/qwen_sft' else set())
+        if not names or expected_target != tree_names(target, subtree, suffix):
             raise ValueError(f'source file set differs: {subtree}')
         required.update(names)
     required.add('tools/flash_native4k/audit_data.py')
-    if not required.issubset(entries):
-        raise ValueError('source manifest lacks audited training or data code')
+    if (not required.issubset(entries) or entries.get(changed) != original_sha
+        or entries.get(train) != original_train_sha or entries.get(bucket) != original_bucket_sha
+        or added in entries or added_omp in entries):
+        raise ValueError('source manifest lacks audited source or has wrong pinned CE baseline')
     for rel in required:
-        for root in (source, target):
-            p = root / rel
-            if p.is_symlink() or not p.is_file() or digest(p) != entries[rel]:
-                raise ValueError(f'audit/target source differs: {rel}')
+        source_path, target_path = source / rel, target / rel
+        expected_target = (changed_sha if rel == changed else target_train_sha if rel == train
+                           else target_bucket_sha if rel == bucket else entries[rel])
+        if (source_path.is_symlink() or not source_path.is_file() or digest(source_path) != entries[rel]
+            or target_path.is_symlink() or not target_path.is_file() or digest(target_path) != expected_target):
+            raise ValueError(f'audit/target source differs: {rel}')
+    p = target / added
+    if p.is_symlink() or not p.is_file() or digest(p) != added_sha:
+        raise ValueError('candidate chunked CE source differs from pinned patch')
+    p = target / added_omp
+    if p.is_symlink() or not p.is_file() or digest(p) != added_omp_sha:
+        raise ValueError('candidate OMP source differs from pinned patch')
 
 
 def load_node(audit, phase, node, expected_sha):
