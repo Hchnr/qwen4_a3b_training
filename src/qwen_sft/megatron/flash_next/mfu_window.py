@@ -1,11 +1,9 @@
-"""Coordinator-bracketed multi-rank timing primitive for a steady-step window.
+"""Opt-in coordinator-bracketed timing for a steady-step window.
 
-This file is an isolated primitive, not wired into the active training job.
-Caller must invoke begin_step before *any* work for that iteration and invoke
-end_step only after the complete successful optimizer update and its callback
-have finished on that rank. All ranks must use the same WORLD barrier and step
-range; torchrun's group timeout/abort handles rank failures. The caller must
-persist rank-zero result after the closing barrier and bind it to actual traces.
+The diagnostic integration surrounds the existing step callback and closes
+the interval at the following step's start. It publishes only a provisional
+candidate after all train-end callbacks, which must be checked against both
+launcher exits and all rank traces. No timing record by itself establishes MFU.
 """
 from collections.abc import Callable
 import time
@@ -84,7 +82,7 @@ class DistributedCoordinatorWindow:
     immutable run/config hashes and rank traces still need external validation.
     """
     def __init__(self, *, first, last, output, session, sync, group=None, defer_close=False,
-                 diagnostic_timing=False):
+                 defer_publication=False):
         import os
         import torch.distributed as dist
         from pathlib import Path
@@ -95,16 +93,19 @@ class DistributedCoordinatorWindow:
             raise ValueError('timing group must be WORLD')
         if not isinstance(session, str) or not session.strip():
             raise ValueError('session must be a nonempty run-unique string')
-        if type(defer_close) is not bool:
-            raise ValueError('defer_close must be boolean')
+        if type(defer_close) is not bool or type(defer_publication) is not bool:
+            raise ValueError('defer_close and defer_publication must be boolean')
+        if defer_publication and not defer_close:
+            raise ValueError('diagnostic publication requires next-step closure')
         self.dist, self.group = dist, group
         self.rank, self.world_size = dist.get_rank(group), dist.get_world_size(group)
         self.output, self.session, self.pid = Path(output), session, os.getpid()
         self._prepared = False
         self._defer_close = defer_close
-        if type(diagnostic_timing) is not bool:
-            raise ValueError('diagnostic_timing must be boolean')
-        self._diagnostic_timing = diagnostic_timing
+        self._defer_publication = defer_publication
+        self._closed = False
+        self._candidate = None
+        self._finalized = False
         self._last_committed = False
         self._timer = CoordinatorWindow(rank=self.rank, world_size=self.world_size, first=first, last=last,
                                         sync=sync, barrier=lambda: dist.barrier(group=group))
@@ -151,7 +152,11 @@ class DistributedCoordinatorWindow:
             if not self._last_committed:
                 raise RuntimeError('last update did not commit')
             self._last_committed = False
-            return self._publish(self._timer.end_step(self._timer.last, successful=True))
+            result = self._timer.end_step(self._timer.last, successful=True)
+            if self._defer_publication:
+                self._closed, self._candidate = True, result
+                return None
+            return self._publish(result)
         if iteration == self._timer.first and not self._prepared:
             self._prepare()
         self._timer.begin_step(iteration)
@@ -165,20 +170,29 @@ class DistributedCoordinatorWindow:
             return None
         return self._publish(self._timer.end_step(iteration, successful=successful))
 
-    def _publish(self, result):
+    def finalize_diagnostic(self):
+        """Publish only a provisional candidate after every train-end callback."""
+        self._check_process()
+        if not self._defer_publication or not self._closed or self._finalized:
+            raise RuntimeError('diagnostic window did not close exactly once')
+        self._timer.sync()
+        self.dist.barrier(group=self.group)
+        self._finalized = True
+        if self.rank == 0:
+            if self._candidate is None:
+                raise RuntimeError('coordinator timing is missing')
+            return self._publish(self._candidate, provisional=True)
+        return None
+
+    def _publish(self, result, *, provisional=False):
         import json
         import os
         import tempfile
         if result is None:
             return None
         result['session'] = self.session
-        if self._diagnostic_timing:
-            result.update(mode='MEMORY_DIAGNOSTIC_NON_RESUMABLE', mfu=None,
-                          mfu_status='INCOMPLETE_WORKLOAD_GEOMETRY',
-                          timing_scope='diagnostic_first_callback_start_to_following_step_callback_start',
-                          timing_boundary_note=('Megatron calls next_train_iterator before the start callback; '
-                                                'first-step iterator hook is excluded and the following-step '
-                                                'iterator hook is included. WORLD synchronization is included.'))
+        if provisional:
+            result['status'] = 'PROVISIONAL_REQUIRES_ZERO_LAUNCHER_EXIT_AND_16_RANK_TRACES'
         # Exclusive hard link makes a fully fsynced record visible atomically.
         # A crash before link leaves only a STARTED claim and/or a temp file.
         temp_path = None
@@ -190,7 +204,7 @@ class DistributedCoordinatorWindow:
                 stream.write('\n')
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.link(temp_path, self.output / 'result.json')
+            os.link(temp_path, self.output / ('candidate.json' if provisional else 'result.json'))
             fd = os.open(self.output, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(fd)
@@ -209,13 +223,14 @@ class WindowCallbacks:
     and post-step work following the last measured update remain in the time.
     Evaluation/checkpoint costs should be controlled by the measured recipe.
     """
-    def __init__(self, callback, *, first, last, out, session, timer_factory=None):
+    def __init__(self, callback, *, first, last, out, session, timer_factory=None,
+                 diagnostic_stop_step=None):
         from pathlib import Path
         self.callback, self.first, self.last = callback, first, last
         self.out, self.session = Path(out), session
-        self.diagnostic_timing = False
         self.timer_factory = timer_factory or DistributedCoordinatorWindow
         self.timer = None
+        self.diagnostic_stop_step = diagnostic_stop_step
 
     def before_step(self, context):
         iteration = context.train_state.iteration + 1
@@ -230,10 +245,10 @@ class WindowCallbacks:
             if (dist.get_world_size() != 16 or loader.dp_size != 16
                     or loader.dp_rank != dist.get_rank()):
                 raise RuntimeError('timing requires unreplicated WORLD16 data parallelism')
-            options = {'diagnostic_timing': True} if self.diagnostic_timing else {}
             self.timer = self.timer_factory(first=self.first, last=self.last,
                 output=self.out / 'flash_mfu_window' / self.session, session=self.session,
-                sync=torch.cuda.synchronize, defer_close=True, **options)
+                sync=torch.cuda.synchronize, defer_close=True,
+                **({'defer_publication': True} if self.diagnostic_stop_step is not None else {}))
         self.timer.begin_step(iteration)
 
     def after_step(self, context):
@@ -243,8 +258,14 @@ class WindowCallbacks:
                 raise RuntimeError('timed update finished without its start')
             self.timer.end_step(iteration, successful=not context.skipped_iter)
 
+    def after_train(self, context):
+        if (self.diagnostic_stop_step is None or self.timer is None
+                or context.train_state.iteration != self.diagnostic_stop_step):
+            raise RuntimeError('diagnostic did not finish its requested training horizon')
+        return self.timer.finalize_diagnostic()
 
-def window_from_environment(environ, *, callback, out, settings, resume_iteration):
+
+def window_from_environment(environ, *, callback, out, settings, resume_iteration, diagnostic_stop_step=None):
     """Parse explicit opt-in; return None for unchanged default behavior."""
     import re
     spec = environ.get('QWEN_FLASH_MFU_WINDOW')
@@ -262,7 +283,10 @@ def window_from_environment(environ, *, callback, out, settings, resume_iteratio
     if (last - first + 1 < 50 or first <= (resume_iteration or 0)
             or last >= settings.train.train_iters):
         raise ValueError('MFU window requires 50 future steps and a following step for full closure')
-    return WindowCallbacks(callback, first=first, last=last, out=out, session=session)
+    if diagnostic_stop_step is not None and (type(diagnostic_stop_step) is not int or last >= diagnostic_stop_step):
+        raise ValueError('diagnostic MFU window needs a following step before diagnostic exit')
+    return WindowCallbacks(callback, first=first, last=last, out=out, session=session,
+                           diagnostic_stop_step=diagnostic_stop_step)
 
 
 def install_window_callbacks(callback, window, manager_type):
@@ -273,4 +297,42 @@ def install_window_callbacks(callback, window, manager_type):
     manager.register('on_train_step_start', window.before_step)
     manager.add(callback)
     manager.register('on_train_step_end', window.after_step)
+    if window.diagnostic_stop_step is not None:
+        manager.register('on_train_end', window.after_train)
     return manager
+
+
+def validate_diagnostic_window_callbacks(callbacks, *, output, stop_step, manager_type):
+    """Accept only the exact pinned manager composition around one action callback."""
+    from pathlib import Path
+    if type(callbacks) is not manager_type:
+        raise ValueError('diagnostic MFU requires the pinned callback manager')
+    starts = callbacks.list_callbacks('on_train_step_start')
+    ends = callbacks.list_callbacks('on_train_step_end')
+    if len(starts) != 2 or len(ends) != 2:
+        raise ValueError('diagnostic MFU requires exactly one start/end timing hook')
+    window = getattr(starts[0], '__self__', None)
+    if (type(window) is not WindowCallbacks or starts[0] != window.before_step
+            or ends[-1] != window.after_step):
+        raise ValueError('diagnostic MFU callback ordering is invalid')
+    action = window.callback
+    if (not getattr(action, 'memory_diagnostic', False)
+            or getattr(action, 'flash_mfu_interval', None) != 1
+            or Path(action.out).resolve() != Path(output).resolve()
+            or Path(window.out).resolve() != Path(output).resolve()
+            or type(stop_step) is not int or window.last >= stop_step
+            or window.diagnostic_stop_step != stop_step):
+        raise ValueError('diagnostic MFU callback or following-step boundary is invalid')
+    reference = manager_type()
+    reference.add(action)
+    for event in callbacks.events:
+        expected = reference.list_callbacks(event)
+        if event == 'on_train_step_start':
+            expected = [window.before_step, *expected]
+        elif event == 'on_train_step_end':
+            expected = [*expected, window.after_step]
+        elif event == 'on_train_end':
+            expected = [*expected, window.after_train]
+        if callbacks.list_callbacks(event) != expected:
+            raise ValueError(f'diagnostic MFU has unexpected or reordered callback: {event}')
+    return action, window

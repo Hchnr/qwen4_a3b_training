@@ -1,8 +1,9 @@
 """Opt-in, rank-local Flash-Next workload observations; never an MFU estimate.
 
-Only observations made at existing forward/callback boundaries are recorded.
-QSA selection/backend, vision executed activations and FLOP calibration remain
-unavailable; consequently even a complete set of rank files is INCOMPLETE.
+Observations are made at existing forward/callback boundaries. The native
+dense attention child can be observed, but sparse Flex versus its possible
+masked-dense fallback remains unresolved. Observed shapes/counts are not a
+calibrated FLOP model; every rank file remains INCOMPLETE.
 """
 import json
 import math
@@ -28,11 +29,49 @@ def capture_forward(audit):
         _active.reset(token)
 
 
-def record_qsa(indexer, selected_ids, valid_lengths, *, block_size, mtp, query_chunk, query):
+def record_qsa(indexer, selected_ids, valid_lengths, *, block_size, mtp, query_chunk, query, selection=None):
     audit = _active.get()
     if audit is not None:
-        audit.observe_qsa(indexer, selected_ids, valid_lengths, block_size=block_size,
-                          mtp=mtp, query_chunk=query_chunk, query=query)
+        return audit.observe_qsa(indexer, selected_ids, valid_lengths, block_size=block_size,
+                                 mtp=mtp, query_chunk=query_chunk, query=query, selection=selection)
+
+
+@contextmanager
+def observe_core_backend(record, core):
+    """Observe the dense child actually called; sparse fallback remains unknown.
+
+    No native core method or global backend is replaced. A sparse call could
+    fall back internally from Flex to dense masked, so absence of this hook is
+    deliberately not reported as a specific sparse backend.
+    """
+    child = getattr(core, 'dense_core_attention', None)
+    if record is None or not callable(getattr(child, 'register_forward_hook', None)):
+        yield
+        return
+    calls = []
+    handle = child.register_forward_hook(lambda _module, _args, _output: calls.append(1))
+    try:
+        yield
+    except BaseException:
+        record['main_attention_backend'] = 'FAILED'
+        raise
+    else:
+        record['main_attention_backend'] = 'DENSE_CORE_OBSERVED' if len(calls) == 1 else 'SPARSE_OR_UNKNOWN'
+        record['dense_core_calls'] = len(calls)
+    finally:
+        handle.remove()
+
+
+def record_vision(vision_input, grid_thw, vision_output):
+    audit = _active.get()
+    if audit is not None:
+        audit.observe_vision(vision_input, grid_thw, vision_output)
+
+
+def record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits):
+    audit = _active.get()
+    if audit is not None:
+        audit.observe_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
 
 
 class FlashRuntimeAudit:
@@ -60,6 +99,8 @@ class FlashRuntimeAudit:
             raise RuntimeError('previous audit step not finished')
         self.rows = []
         self.qsa = []
+        self.vision = []
+        self.heads = []
         self.elapsed = None
         self.iteration = iteration
         if iteration % self.interval:
@@ -68,14 +109,26 @@ class FlashRuntimeAudit:
         self.started = self._clock()
         self.active = True
 
-    def observe_qsa(self, indexer, selected_ids, valid_lengths, *, block_size, mtp, query_chunk, query):
+    def observe_qsa(self, indexer, selected_ids, valid_lengths, *, block_size, mtp, query_chunk, query,
+                    selection=None):
         """Count native KL selection in bounded chunks, retaining only GPU scalars."""
         selected_total = torch.zeros((), dtype=torch.int64, device=query.device)
         teacher_total = torch.zeros_like(selected_total)
+        main_selected_total = torch.zeros_like(selected_total)
+        main_visible_total = torch.zeros_like(selected_total)
         candidate_cells = 0
+        useful_candidate_pairs = 0
         valid_queries = 0
         for real, ids in zip(valid_lengths, selected_ids, strict=True):
             end = max(0, real - int(mtp))
+            complete, remainder = divmod(end, block_size)
+            # Sum floor((position + 1) / block_size) over real useful queries.
+            useful_candidate_pairs += (block_size * complete * (complete - 1) // 2
+                                       + complete * (remainder + 1))
+            chosen = ids[:end].ge(0).sum(dim=1, dtype=torch.int64)
+            positions = torch.arange(end, device=query.device, dtype=torch.int64)
+            main_selected_total = main_selected_total + chosen.sum()
+            main_visible_total = main_visible_total + (chosen * block_size + (positions + 1) % block_size).sum()
             valid_queries += max(0, end - block_size + 1)
             for start in range(block_size - 1, end, query_chunk):
                 stop = min(end, start + query_chunk)
@@ -84,11 +137,36 @@ class FlashRuntimeAudit:
                 selected_total = selected_total + chosen.sum()
                 teacher_total = teacher_total + (chosen * block_size + (positions + 1) % block_size).sum()
                 candidate_cells += (stop - start) * (stop // block_size)
-        self.qsa.append({'name': self.qsa_names.get(id(indexer)), 'microbatch_index': len(self.rows), 'mtp': bool(mtp),
+        row = {'name': self.qsa_names.get(id(indexer)), 'microbatch_index': len(self.rows), 'mtp': bool(mtp),
                          'block_size': block_size,
                          'indexer_input_rows': query.shape[0], 'valid_lengths': list(valid_lengths),
+                         'selection_type': type(selection).__name__ if selection is not None else None,
+                         'selection_all_selected': getattr(selection, 'all_selected', None),
+                         'main_attention_backend': 'UNOBSERVED',
+                         'useful_main_queries': sum(max(0, n - int(mtp)) for n in valid_lengths),
+                         'useful_candidate_block_pairs_from_lengths': useful_candidate_pairs,
                          'kl_queries': valid_queries, 'kl_candidate_score_cells': candidate_cells,
-                         '_selected': selected_total, '_teacher': teacher_total})
+                         '_selected': selected_total, '_teacher': teacher_total,
+                         '_main_selected': main_selected_total, '_main_visible': main_visible_total}
+        self.qsa.append(row)
+        return row
+
+    def observe_vision(self, vision_input, grid_thw, vision_output):
+        if not all(isinstance(t, torch.Tensor) for t in (vision_input, grid_thw, vision_output)):
+            raise TypeError('vision observations require actual tensor inputs and outputs')
+        self.vision.append({'microbatch_index': len(self.rows), 'input_shape': list(vision_input.shape),
+                            'input_dtype': str(vision_input.dtype), 'output_shape': list(vision_output.shape),
+                            'output_dtype': str(vision_output.dtype), 'output_requires_grad': vision_output.requires_grad,
+                            '_grid_thw': grid_thw.detach().clone()})
+
+    def observe_heads(self, main_hidden, mtp_hidden, main_logits, mtp_logits):
+        tensors = (main_hidden, mtp_hidden, main_logits, mtp_logits)
+        if not all(isinstance(t, torch.Tensor) for t in tensors):
+            raise TypeError('head observations require actual input and output tensors')
+        names = ('main_hidden', 'mtp_hidden', 'main_logits', 'mtp_logits')
+        self.heads.append({'microbatch_index': len(self.rows),
+                           **{name: {'shape': list(t.shape), 'dtype': str(t.dtype),
+                                     'requires_grad': t.requires_grad} for name, t in zip(names, tensors, strict=True)}})
 
     def observe(self, batch, output):
         if not self.active:
@@ -115,11 +193,16 @@ class FlashRuntimeAudit:
             if not math.isfinite(self.elapsed) or self.elapsed <= 0:
                 raise ValueError('invalid sampled step duration')
             if self.qsa:
-                values = torch.stack([torch.stack((item.pop('_selected'), item.pop('_teacher')))
+                values = torch.stack([torch.stack((item.pop('_selected'), item.pop('_teacher'),
+                                                   item.pop('_main_selected'), item.pop('_main_visible')))
                                       for item in self.qsa]).cpu().tolist()
-                for item, (selected, teacher) in zip(self.qsa, values, strict=True):
+                for item, (selected, teacher, main_selected, main_visible) in zip(self.qsa, values, strict=True):
                     item['kl_selected_block_pairs'] = selected
                     item['kl_teacher_token_pairs'] = teacher
+                    item['useful_main_selected_block_pairs'] = main_selected
+                    item['useful_main_visible_token_pairs'] = main_visible
+            for item in self.vision:
+                item['grid_thw'] = item.pop('_grid_thw').cpu().tolist()
 
     def commit(self, records, router_record):
         if not self.active:
@@ -141,6 +224,7 @@ class FlashRuntimeAudit:
             'timing_boundary': 'CUDA synchronized callback step start before staging to callback step end after optimizer',
             'microbatches': self.rows, 'router': router_record,
             'qsa_observations': self.qsa,
+            'vision_observations': self.vision, 'head_observations': self.heads,
             'missing': ['qsa_actual_backend_and_selection', 'qsa_executed_and_useful_geometry',
                         'vision_executed_geometry', 'lm_and_mtp_head_projection_rows',
                         'flops_calibration_and_backward_graph', 'sampling_overhead_validation'],
@@ -271,4 +355,202 @@ def aggregate_rank_records(records, *, iteration, world_size):
             result['qsa_kl_layers'] = qsum
         else:
             result['missing'] = sorted(set(result['missing']) | {'qsa_layer_observations'})
+        observed, missing_observed = _aggregate_forward_observations(by_rank)
+        result.update(observed)
+        result['missing'] = sorted(set(result['missing']) | missing_observed)
+    return result
+
+
+def _aggregate_forward_observations(by_rank):
+    """Aggregate only complete, consistent observations, never fill in gaps."""
+    # Per-frame attention geometry is derived from the grid supplied to the
+    # pinned vision model (which constructs one sequence per image frame).
+    vision = {'raw_patch_rows': 0, 'vision_output_rows': 0, 'frames': 0,
+              'frame_attention_pairs_from_grid': 0}
+    heads = {'main_projected_rows': 0, 'mtp_projected_rows': 0}
+    qnames = [f'trunk.{i}' for i in range(3, 48, 4)] + ['mtp.0']
+    qsa = {name: {'useful_queries': 0, 'useful_candidate_block_pairs_from_lengths': 0,
+                  'useful_selected_block_pairs': 0,
+                  'useful_visible_token_pairs': 0, 'dense_core_observed': 0,
+                  'sparse_or_unknown': 0} for name in qnames}
+    vision_ok = heads_ok = qsa_ok = True
+
+    def by_slot(items, expected):
+        if not isinstance(items, list):
+            return None
+        slots = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError('forward observation must be an object')
+            slot = item.get('microbatch_index')
+            if type(slot) is not int or slot < 0 or slot >= expected or slot in slots:
+                raise ValueError('duplicate or invalid forward observation slot')
+            slots[slot] = item
+        return slots if set(slots) == set(range(expected)) else None
+
+    def shape(value):
+        if (not isinstance(value, list) or not value
+                or any(type(x) is not int or x < 1 for x in value)):
+            raise ValueError('invalid observed tensor shape')
+        return value
+
+    for record in by_rank.values():
+        ga = record['gradient_accumulation']
+        vs = by_slot(record.get('vision_observations'), ga)
+        hs = by_slot(record.get('head_observations'), ga)
+        if vs is None:
+            vision_ok = False
+        if hs is None:
+            heads_ok = False
+        for i, row in enumerate(record['microbatches']):
+            if vs is not None:
+                v = vs[i]
+                grid = v.get('grid_thw')
+                if (not isinstance(grid, list) or not grid or grid != row['image_grid_thw']
+                        or any(not isinstance(g, list) or len(g) != 3
+                               or any(type(x) is not int or x < 1 for x in g) for g in grid)):
+                    raise ValueError('observed vision grid differs from staged input')
+                input_shape, output_shape = shape(v['input_shape']), shape(v['output_shape'])
+                patches = sum(t * h * w for t, h, w in grid)
+                if input_shape != row['pixel_input_shape'] or input_shape[0] != patches:
+                    raise ValueError('observed vision input differs from staged patches')
+                if v['output_requires_grad'] is not True:
+                    raise ValueError('observed vision output is not trainable')
+                vision['raw_patch_rows'] += patches
+                vision['vision_output_rows'] += output_shape[0]
+                vision['frames'] += sum(g[0] for g in grid)
+                vision['frame_attention_pairs_from_grid'] += sum(t * (h * w) ** 2 for t, h, w in grid)
+            if hs is not None:
+                h = hs[i]
+                values = {}
+                for name in ('main_hidden', 'mtp_hidden', 'main_logits', 'mtp_logits'):
+                    item = h.get(name)
+                    if not isinstance(item, dict) or item.get('requires_grad') is not True:
+                        raise ValueError('observed head input/output is absent or detached')
+                    dims = shape(item.get('shape'))
+                    if len(dims) != 3 or dims[0] * dims[1] != row['physical_tokens']:
+                        raise ValueError('observed head projection rows differ from staged batch')
+                    values[name] = dims
+                if (values['main_hidden'][:2] != values['main_logits'][:2]
+                        or values['mtp_hidden'][:2] != values['mtp_logits'][:2]):
+                    raise ValueError('observed head input/output geometry differs')
+                heads['main_projected_rows'] += math.prod(values['main_logits'][:-1])
+                heads['mtp_projected_rows'] += math.prod(values['mtp_logits'][:-1])
+        seen = set()
+        for item in record.get('qsa_observations', []):
+            path = item.get('name') or ''
+            trunk = re.search(r'(?:^|\.)language_model\.decoder\.layers\.(\d+)\.self_attention\.indexer$', path)
+            mtp = re.search(r'(?:^|\.)mtp\.decoder\.layers\.0\.self_attention\.indexer$', path)
+            name = f'trunk.{int(trunk.group(1))}' if trunk else ('mtp.0' if mtp else None)
+            mb = item.get('microbatch_index')
+            if name not in qsa or type(mb) is not int or mb not in range(ga) or (mb, name) in seen:
+                qsa_ok = False
+                continue
+            seen.add((mb, name))
+            fields = ('useful_main_queries', 'useful_main_selected_block_pairs',
+                      'useful_main_visible_token_pairs', 'main_attention_backend', 'selection_type', 'valid_lengths',
+                      'dense_core_calls', 'useful_candidate_block_pairs_from_lengths')
+            if any(key not in item or item[key] is None for key in fields):
+                qsa_ok = False
+                continue
+            valid = item['valid_lengths']
+            if (not isinstance(valid, list) or not valid or any(type(x) is not int or x < 0 for x in valid)
+                    or sum(valid) != record['microbatches'][mb]['nonpadding_tokens']):
+                raise ValueError('QSA valid lengths differ from staged input')
+            counts = [item[key] for key in fields[:3]]
+            if any(type(x) is not int or x < 0 for x in counts):
+                raise ValueError('invalid QSA main-attention count')
+            queries, selected, visible = counts
+            expected = [max(0, n - int(name == 'mtp.0')) for n in valid]
+            block = item['block_size']
+            candidate = item['useful_candidate_block_pairs_from_lengths']
+            if type(candidate) is not int or candidate < 0:
+                raise ValueError('invalid QSA candidate pair count')
+            if (type(block) is not int or block < 1 or queries != sum(expected)
+                    or not selected * block <= visible <= selected * block + queries * (block - 1)
+                    or visible > sum(n * (n + 1) // 2 for n in expected)):
+                raise ValueError('inconsistent QSA main-attention geometry')
+            derived = sum(block * (n // block) * (n // block - 1) // 2
+                          + (n // block) * (n % block + 1) for n in expected)
+            if candidate != derived or selected > candidate:
+                raise ValueError('QSA candidate pairs disagree with valid lengths')
+            backend = item['main_attention_backend']
+            if backend not in ('DENSE_CORE_OBSERVED', 'SPARSE_OR_UNKNOWN'):
+                qsa_ok = False
+                continue
+            calls = item['dense_core_calls']
+            if type(calls) is not int or calls < 0:
+                raise ValueError('invalid dense core call count')
+            if (backend == 'DENSE_CORE_OBSERVED' and calls != 1) or (backend == 'SPARSE_OR_UNKNOWN' and calls != 0):
+                qsa_ok = False
+                continue
+            if (backend == 'DENSE_CORE_OBSERVED' and item['selection_type'] != '_DenseQSASelection'
+                    and item.get('selection_all_selected') is not True):
+                raise ValueError('dense core is inconsistent with the recorded selection')
+            qsa[name]['useful_queries'] += queries
+            qsa[name]['useful_candidate_block_pairs_from_lengths'] += candidate
+            qsa[name]['useful_selected_block_pairs'] += selected
+            qsa[name]['useful_visible_token_pairs'] += visible
+            qsa[name]['dense_core_observed' if backend == 'DENSE_CORE_OBSERVED' else 'sparse_or_unknown'] += 1
+        if len(seen) != len(qnames) * ga:
+            qsa_ok = False
+    result, missing = {}, set()
+    if vision_ok:
+        result['observed_vision'] = vision
+    else:
+        missing.add('vision_forward_observations')
+    if heads_ok:
+        result['observed_heads'] = heads
+    else:
+        missing.add('head_forward_observations')
+    if qsa_ok:
+        result['observed_qsa_main_layers'] = qsa
+    else:
+        missing.add('qsa_main_forward_observations')
+    return result, missing
+
+
+def runtime_to_trace_audits(records, *, iteration, world_size):
+    """Translate complete dense-path observations to the existing useful-work schema.
+
+    This is not FLOP calibration or MFU acceptance. Head useful rows and MTP
+    tail exclusion are derived from staged valid lengths; actual head projection
+    shapes and all selected token pairs are separately observed. Physical
+    execution details remain unavailable, so no execution subrecord is emitted.
+    """
+    records = list(records)
+    summary = aggregate_rank_records(records, iteration=iteration, world_size=world_size)
+    required = ('observed_vision', 'observed_heads', 'observed_qsa_main_layers')
+    if any(key not in summary for key in required):
+        raise ValueError('incomplete forward observations cannot form workload records')
+    if any(layer['sparse_or_unknown'] for layer in summary['observed_qsa_main_layers'].values()):
+        raise ValueError('unresolved sparse attention backend cannot form dense-path workload records')
+    result = []
+    for record in sorted(records, key=lambda item: item['rank']):
+        vision = {v['microbatch_index']: v for v in record['vision_observations']}
+        qsa_by_slot = {i: {} for i in range(record['gradient_accumulation'])}
+        for q in record['qsa_observations']:
+            path = q['name']
+            trunk = re.search(r'(?:^|\.)language_model\.decoder\.layers\.(\d+)\.self_attention\.indexer$', path)
+            name = f'trunk.{int(trunk.group(1))}' if trunk else 'mtp.0'
+            qsa_by_slot[q['microbatch_index']][name] = q
+        batches = []
+        for slot, row in enumerate(record['microbatches']):
+            v = vision[slot]
+            selected = qsa_by_slot[slot]
+            mtp = selected['mtp.0']['useful_main_queries']
+            qsa = {name: {'indexer_tokens': q['useful_main_queries'],
+                          'attention_pairs': q['useful_main_visible_token_pairs'],
+                          'candidate_block_pairs': q['useful_candidate_block_pairs_from_lengths'],
+                          'selected_block_pairs': q['useful_main_selected_block_pairs'],
+                          'teacher_token_pairs': q['kl_teacher_token_pairs']}
+                   for name, q in selected.items()}
+            batches.append({'global_id': row['global_id'], 'mtp_tokens': mtp,
+                            'lm_head_tokens': row['nonpadding_tokens'], 'mtp_head_tokens': mtp,
+                            'vision_forwards': 1,
+                            'vision': {'grid': v['grid_thw'], 'raw_patches': v['input_shape'][0],
+                                       'merged_tokens': v['output_shape'][0]}, 'qsa': qsa})
+        result.append({'schema_version': 1, 'rank': record['rank'], 'iteration': iteration,
+                       'microbatches': batches,
+                       'provenance': 'observed dense QSA, visual tensors and head shapes; useful rows derived from valid lengths'})
     return result

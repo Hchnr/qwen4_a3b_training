@@ -97,6 +97,8 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
                                   query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
         main_logits = _project_logits(language, main_hidden, None, None)
         mtp_logits = _project_logits(language, mtp_hidden, None, None)
+        from .mfu_runtime import record_heads
+        record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
         ce = language.compute_language_model_loss(labels, main_logits)
         mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
         trunk_count = sum(max(0, n - 3) for n in valid)
@@ -127,6 +129,8 @@ def flash_vl_forward(model, input_ids, *, labels, pixel_values, image_grid_thw,
     if vision_data is None or not vision_data.numel():
         raise ValueError('no visual features reached the vision model')
     visual, _ = model.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
+    from .mfu_runtime import record_vision
+    record_vision(vision_data, grid_thw, visual)
     if int(vision_mask.sum().item()) != visual.shape[0] or visual.shape[0] == 0:
         raise ValueError('visual token count differs from the vision encoder output')
     embeddings = embeddings.transpose(0, 1).clone()

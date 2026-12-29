@@ -100,10 +100,6 @@ def parse_args(argv=None):
                         help="Non-resumable fresh Flash-Next diagnostic; never writes a checkpoint")
     parser.add_argument("--diagnostic-local-output", action="store_true",
                         help="Use independently created node-local /tmp output for a no-save diagnostic")
-    parser.add_argument("--memory-diagnostic-timing", action="store_true",
-                        help="EXPERIMENTAL: time a complete diagnostic window; never publishes MFU")
-    parser.add_argument("--diagnostic-exit-grace", action="store_true",
-                        help="EXPERIMENTAL: publish WORLD16 exit-phase evidence, not completion")
     args = parser.parse_args(argv)
     if args.import_proof is not None and args.init is None:
         parser.error("--import-proof requires --init")
@@ -143,15 +139,21 @@ def main() -> None:
     if args.no_checkpoint and (args.resume or args.stop_after_save is not None):
         raise ValueError("--no-checkpoint cannot be used with --resume or --stop-after-save")
     diagnostic = None
+    diagnostic_mfu = None
     if args.memory_diagnostic:
         from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic
 
         diagnostic = MemoryDiagnostic.from_args(args, settings)
-        if (not args.memory_diagnostic_timing and
-                ('QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ)):
-            raise ValueError('memory diagnostic does not support MFU window callbacks')
-    elif args.memory_diagnostic_timing or args.diagnostic_exit_grace:
-        raise ValueError('diagnostic timing or exit grace requires --memory-diagnostic')
+        if 'QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ:
+            from qwen_sft.megatron.flash_next.mfu_window import window_from_environment
+
+            if not diagnostic.local_output or os.environ.get('QWEN_FLASH_MFU_INTERVAL') != '1':
+                raise ValueError('diagnostic MFU window requires node-local output and per-step sampling')
+            candidate = window_from_environment(os.environ, callback=None, out=out,
+                                                settings=settings, resume_iteration=None,
+                                                diagnostic_stop_step=diagnostic.stop_step)
+            diagnostic_mfu = {'window': [candidate.first, candidate.last], 'session': candidate.session,
+                              'interval': 1}
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -179,11 +181,8 @@ def main() -> None:
         snapshot['native_fault_diagnostics'] = True
     if diagnostic is not None and diagnostic.local_output:
         snapshot['diagnostic_output_mode'] = 'node-local'
-    if diagnostic is not None and diagnostic.timing:
-        first, last, session = diagnostic.timing_spec
-        snapshot['diagnostic_timing'] = {'first': first, 'last': last, 'session': session}
-    if diagnostic is not None and diagnostic.exit_phase_run_id is not None:
-        snapshot['diagnostic_exit_phase_run_id'] = diagnostic.exit_phase_run_id
+    if diagnostic_mfu is not None:
+        snapshot['diagnostic_mfu'] = diagnostic_mfu
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
@@ -331,9 +330,9 @@ def main() -> None:
                 )
 
                 window = window_from_environment(os.environ, callback=callback, out=out,
-                                                 settings=settings, resume_iteration=iteration)
-                if diagnostic is not None and diagnostic.timing:
-                    window.diagnostic_timing = True
+                                                 settings=settings, resume_iteration=iteration,
+                                                 diagnostic_stop_step=(diagnostic.stop_step
+                                                                       if diagnostic_mfu is not None else None))
                 callbacks = install_window_callbacks(callback, window, CallbackManager)
             replay = nullcontext()
             if settings.train.replay_moe_tail:
