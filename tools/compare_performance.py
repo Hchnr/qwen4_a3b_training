@@ -51,7 +51,7 @@ _PREFETCH_FIELDS = frozenset({"physical_workers", "prefetch_limit", "tp_batch_br
 _PERFORMANCE_TRAIN_FIELDS = frozenset({
     "compile", "dynamo_recompile_limit", "compile_hyper_connections", "activation_recompute", "vision_recompute_group_size", "decoder_recompute_layers",
     "decoder_recompute_group_size", "decoder_recompute_gdn_only", "decoder_retain_mlp_layers", "decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions", "gdn_core_recompute_positions", "reuse_terminal_mixer_output", "recompute_retained_swiglu", "recompute_retained_ffn_norm",
-    "ddp_bf16_grad_buffer", "ddp_overlap_communication", "vision_dp_when_cp",
+    "ddp_bf16_grad_buffer", "ddp_overlap_communication", "vision_dp_when_cp", "torch_fsdp2_decoder_all_gather_max_ctas",
     "cache_mlp_fc2_replay", "supervised_output", "fused_wgrad", "host_engram", "moe_ncclep", "moe_flex_dispatcher", "overlap_expert_wgrad",
     "packed_gdn_metadata", "packed_gdn_cuda_conv", "fused_gdn_input", "fused_language_absolute_rope", "gdn_flashqla", "reuse_gdn_state",
     "vision_flash_attention", "vision_fa3", "cut_cross_entropy", "head_ce_chunk_rows", "masked_head_chunk_rows",
