@@ -60,7 +60,7 @@ class _Model(nn.Module):
                                    packed_seq_params=SimpleNamespace(action58_head_loss_mask=mask))
 
 
-def _rank(rank, root):
+def _rank(rank, root, param_only=False):
     import torch.distributed as dist
     from torch.distributed.device_mesh import DeviceMesh
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -81,7 +81,8 @@ def _rank(rank, root):
             with ExitStack() as stack:
                 stack.enter_context(_torch_fsdp2_dense_schedule(
                     forward_prefetch=False, accumulate_layers=0, accumulate_vision=False,
-                    accumulate_output=resident, skip_masked_head_backward_unshard=True,
+                    accumulate_output=resident and not param_only, retain_output_parameters_sync=resident and param_only,
+                    skip_masked_head_backward_unshard=True,
                     single_weight_all_gather=True, defer_output_prefetch=True))
                 stack.enter_context(patch.object(native.DeviceMesh, 'from_group', return_value=mesh))
                 wrapper=native.TorchFullyShardedDataParallel(cfg, ddp, model, process_group=dist.group.WORLD)
@@ -104,6 +105,10 @@ def _rank(rank, root):
                                              (f'{step}/{slot}/input_grad',x.grad.clone())))
                         group,=head._get_fsdp_state()._fsdp_param_groups
                         assert group.is_unsharded == (resident and slot < 3), (resident,step,slot)
+                        if resident and param_only:
+                            fsdp_param,=group.fsdp_params
+                            assert group.reduce_grads and fsdp_param.sharded_param.grad is not None
+                            if slot < 3:assert fsdp_param.unsharded_param.grad is None
                     observations.extend((f'{step}/grad/{name}',p.grad.to_local().clone())
                                         for name,p in wrapper.named_parameters() if p.grad is not None)
                     optim.step()
@@ -121,7 +126,7 @@ def _rank(rank, root):
             repeated,rc=run(False)
             actual,ac=run(True)
         assert bc==(12,12) and rc==bc,(bc,rc)
-        assert ac==(3,3),ac
+        assert ac==((3,12) if param_only else (3,3)),ac
         assert len(actual)==len(baseline)
         def compare(lane,trial):
             out={};bad=[]
@@ -159,3 +164,12 @@ def test_masked_direct_head_residency_ga4_contract(tmp_path):
     if not torch.distributed.is_gloo_available():
         pytest.skip('requires Gloo')
     torch.multiprocessing.spawn(_rank,args=(str(tmp_path),),nprocs=2)
+
+
+@pytest.mark.skipif(os.environ.get('Q35_HEAD_PARAM_ONLY_GA4_GATE') != '1', reason='explicit two-rank experimental parameter-only gate')
+def test_masked_direct_head_param_only_ga4_contract(tmp_path):
+    if not torch.__version__.startswith('2.12.0a0+0291f960b6'):
+        pytest.skip('requires pinned FSDP2')
+    pytest.importorskip('megatron.core.distributed.torch_fully_sharded_data_parallel')
+    if not torch.distributed.is_gloo_available():pytest.skip('requires Gloo')
+    torch.multiprocessing.spawn(_rank,args=(str(tmp_path),True),nprocs=2)

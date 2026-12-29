@@ -240,7 +240,7 @@ def _torch_fsdp2_node_mesh(parallel_state):
     return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
 
 
-def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_units=()):
+def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_units=(), resident_sync_units=()):
     from megatron.core.num_microbatches_calculator import get_num_microbatches
 
     microbatch = 0
@@ -255,6 +255,9 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_unit
                 model.set_requires_all_reduce(final)
             for unit in resident_units:
                 unit.set_requires_gradient_sync(final, recurse=False)
+                unit.set_reshard_after_backward(final, recurse=False)
+            for unit in resident_sync_units:
+                unit.set_requires_gradient_sync(True, recurse=False)
                 unit.set_reshard_after_backward(final, recurse=False)
 
     module.register_forward_pre_hook(set_sync)
@@ -340,7 +343,7 @@ def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
     copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
-    direct_fc2_positions=(),
+    direct_fc2_positions=(), retain_output_parameters_sync=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -402,19 +405,23 @@ def _torch_fsdp2_dense_schedule(
         if accumulate_layers > len(layers):
             raise ValueError(f"Requested {accumulate_layers} resident sublayers but decoder has {len(layers)}")
         resident = layers[-accumulate_layers:] if accumulate_layers else []
-        if accumulate_output:
+        if accumulate_output and retain_output_parameters_sync:
+            raise ValueError('Output parameters cannot use both residency schedules')
+        if accumulate_output or retain_output_parameters_sync:
             from torch.distributed.fsdp import FSDPModule
 
             head = model.language_model.output_layer
             if model.language_model.share_embeddings_and_output_weights or not isinstance(head, FSDPModule):
                 raise ValueError("Output layer accumulation requires an untied, separately wrapped FSDP2 head")
-            resident.append(head)
+            if accumulate_output:resident.append(head)
+        sync_resident=[head] if retain_output_parameters_sync else []
         if accumulate_vision:
             resident.extend([model.vision_model.decoder] if vision_stack else model.vision_model.decoder.layers)
-        if resident:
-            for layer in resident:
+        if resident or sync_resident:
+            for layer in (*resident, *sync_resident):
                 layer.set_reshard_after_forward(False, recurse=False)
-            _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident)
+            _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident,
+                                              resident_sync_units=sync_resident)
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
         if dp_vocabulary_head:
