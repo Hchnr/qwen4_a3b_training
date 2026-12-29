@@ -83,7 +83,8 @@ class DistributedCoordinatorWindow:
     must use a new path and a new measurement. This is not authentication;
     immutable run/config hashes and rank traces still need external validation.
     """
-    def __init__(self, *, first, last, output, session, sync, group=None, defer_close=False):
+    def __init__(self, *, first, last, output, session, sync, group=None, defer_close=False,
+                 diagnostic_timing=False):
         import os
         import torch.distributed as dist
         from pathlib import Path
@@ -101,6 +102,9 @@ class DistributedCoordinatorWindow:
         self.output, self.session, self.pid = Path(output), session, os.getpid()
         self._prepared = False
         self._defer_close = defer_close
+        if type(diagnostic_timing) is not bool:
+            raise ValueError('diagnostic_timing must be boolean')
+        self._diagnostic_timing = diagnostic_timing
         self._last_committed = False
         self._timer = CoordinatorWindow(rank=self.rank, world_size=self.world_size, first=first, last=last,
                                         sync=sync, barrier=lambda: dist.barrier(group=group))
@@ -168,6 +172,13 @@ class DistributedCoordinatorWindow:
         if result is None:
             return None
         result['session'] = self.session
+        if self._diagnostic_timing:
+            result.update(mode='MEMORY_DIAGNOSTIC_NON_RESUMABLE', mfu=None,
+                          mfu_status='INCOMPLETE_WORKLOAD_GEOMETRY',
+                          timing_scope='diagnostic_first_callback_start_to_following_step_callback_start',
+                          timing_boundary_note=('Megatron calls next_train_iterator before the start callback; '
+                                                'first-step iterator hook is excluded and the following-step '
+                                                'iterator hook is included. WORLD synchronization is included.'))
         # Exclusive hard link makes a fully fsynced record visible atomically.
         # A crash before link leaves only a STARTED claim and/or a temp file.
         temp_path = None
@@ -202,6 +213,7 @@ class WindowCallbacks:
         from pathlib import Path
         self.callback, self.first, self.last = callback, first, last
         self.out, self.session = Path(out), session
+        self.diagnostic_timing = False
         self.timer_factory = timer_factory or DistributedCoordinatorWindow
         self.timer = None
 
@@ -218,9 +230,10 @@ class WindowCallbacks:
             if (dist.get_world_size() != 16 or loader.dp_size != 16
                     or loader.dp_rank != dist.get_rank()):
                 raise RuntimeError('timing requires unreplicated WORLD16 data parallelism')
+            options = {'diagnostic_timing': True} if self.diagnostic_timing else {}
             self.timer = self.timer_factory(first=self.first, last=self.last,
                 output=self.out / 'flash_mfu_window' / self.session, session=self.session,
-                sync=torch.cuda.synchronize, defer_close=True)
+                sync=torch.cuda.synchronize, defer_close=True, **options)
         self.timer.begin_step(iteration)
 
     def after_step(self, context):

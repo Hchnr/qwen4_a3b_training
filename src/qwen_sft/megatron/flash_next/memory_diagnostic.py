@@ -18,6 +18,8 @@ class MemoryDiagnostic:
     proof: Path
     stop_step: int
     local_output: bool = False
+    timing: bool = False
+    timing_spec: tuple | None = None
 
     @classmethod
     def from_args(cls, args, settings):
@@ -54,7 +56,19 @@ class MemoryDiagnostic:
         if ((creator and output.exists())
                 or output.is_relative_to(init) or init.is_relative_to(output)):
             raise ValueError('memory diagnostic output must be new and disjoint from init')
-        return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step, local_output=local_output)
+        timing = bool(getattr(args, 'memory_diagnostic_timing', False))
+        timing_spec = None
+        if timing:
+            if not local_output:
+                raise ValueError('diagnostic timing requires node-local diagnostic output')
+            from .mfu_window import window_from_environment
+            window = window_from_environment(os.environ, callback=None, out=output,
+                                             settings=settings, resume_iteration=None)
+            if window is None or window.last >= args.stop_after_step:
+                raise ValueError('diagnostic timing needs a complete window and a following step before stop')
+            timing_spec = (window.first, window.last, window.session)
+        return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step,
+                   local_output=local_output, timing=timing, timing_spec=timing_spec)
 
     def validate_runtime(self, config, callbacks):
         settings = config.data.dataset.settings
@@ -68,6 +82,29 @@ class MemoryDiagnostic:
                 or not settings.train.optimizer_cpu_offload or settings.train.cpu_optimizer_bucket_bytes is None
                 or settings.train.flash_streaming_dcp):
             raise ValueError('memory diagnostic runtime differs from its guarded settings')
+        if self.timing:
+            from megatron.training.callbacks import CallbackManager
+            from qwen_sft.megatron.callbacks import ActionTrainCallback
+            from .mfu_window import DistributedCoordinatorWindow, WindowCallbacks, install_window_callbacks
+
+            if type(callbacks) is not CallbackManager:
+                raise ValueError('diagnostic timing requires the pinned callback manager')
+            starts = callbacks.list_callbacks('on_train_step_start')
+            if len(starts) != 2:
+                raise ValueError('diagnostic timing requires exactly one window and one action callback')
+            window = getattr(starts[0], '__self__', None)
+            action = getattr(starts[1], '__self__', None)
+            if (type(window) is not WindowCallbacks or type(action) is not ActionTrainCallback
+                    or window.callback is not action or not window.diagnostic_timing
+                    or window.out.resolve() != self.output or window.timer is not None
+                    or window.timer_factory is not DistributedCoordinatorWindow
+                    or (window.first, window.last, window.session) != self.timing_spec
+                    or window.last >= self.stop_step):
+                raise ValueError('invalid diagnostic timing callback combination')
+            expected = install_window_callbacks(action, window, CallbackManager)
+            if any(callbacks.list_callbacks(event) != expected.list_callbacks(event) for event in expected.events):
+                raise ValueError('diagnostic callback manager contains unexpected or reordered callbacks')
+            callbacks = [action]
         if (len(callbacks) != 1 or not getattr(callbacks[0], 'memory_diagnostic', False)
                 or callbacks[0].out.resolve() != self.output):
             raise ValueError('memory diagnostic requires a guarded training callback')

@@ -98,6 +98,8 @@ def parse_args(argv=None):
                         help="Non-resumable fresh Flash-Next diagnostic; never writes a checkpoint")
     parser.add_argument("--diagnostic-local-output", action="store_true",
                         help="Use independently created node-local /tmp output for a no-save diagnostic")
+    parser.add_argument("--memory-diagnostic-timing", action="store_true",
+                        help="EXPERIMENTAL: time a complete diagnostic window; never publishes MFU")
     args = parser.parse_args(argv)
     if args.import_proof is not None and args.init is None:
         parser.error("--import-proof requires --init")
@@ -141,8 +143,11 @@ def main() -> None:
         from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic
 
         diagnostic = MemoryDiagnostic.from_args(args, settings)
-        if 'QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ:
+        if (not args.memory_diagnostic_timing and
+                ('QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ)):
             raise ValueError('memory diagnostic does not support MFU window callbacks')
+    elif args.memory_diagnostic_timing:
+        raise ValueError('diagnostic timing requires --memory-diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -168,6 +173,9 @@ def main() -> None:
         snapshot['native_fault_diagnostics'] = True
     if diagnostic is not None and diagnostic.local_output:
         snapshot['diagnostic_output_mode'] = 'node-local'
+    if diagnostic is not None and diagnostic.timing:
+        first, last, session = diagnostic.timing_spec
+        snapshot['diagnostic_timing'] = {'first': first, 'last': last, 'session': session}
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
@@ -315,6 +323,8 @@ def main() -> None:
 
                 window = window_from_environment(os.environ, callback=callback, out=out,
                                                  settings=settings, resume_iteration=iteration)
+                if diagnostic is not None and diagnostic.timing:
+                    window.diagnostic_timing = True
                 callbacks = install_window_callbacks(callback, window, CallbackManager)
             replay = nullcontext()
             if settings.train.replay_moe_tail:
