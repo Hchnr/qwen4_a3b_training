@@ -7,11 +7,28 @@ module does not register hooks, patch upstream, or enable the training recipe.
 """
 
 from dataclasses import dataclass
+import os
 
 import torch
 
 from .qsa_indexer import project_indexer_features
 from .qsa_loss import qsa_kl_loss
+
+
+_DENSE_MODE = None
+
+def dense_implicit_enabled():
+    """Opt-in mode is fixed at first read and included in run snapshots."""
+    global _DENSE_MODE
+    value = os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT', '0')
+    if value not in ('0', '1'):
+        raise ValueError('QWEN_FLASH_QSA_DENSE_IMPLICIT must be 0 or 1')
+    enabled = value == '1'
+    if _DENSE_MODE is None:
+        _DENSE_MODE = enabled
+    elif _DENSE_MODE != enabled:
+        raise RuntimeError('QSA dense implicit mode cannot change within a process')
+    return enabled
 
 
 @dataclass(frozen=True)
@@ -122,6 +139,11 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
         raise ValueError('expected the native per-token absolute RoPE frequencies')
     if indexer.token_budget % indexer.compress_ratio:
         raise ValueError('indexer budget must contain complete blocks')
+    # Exact upstream singleton required: never infer dense selection from length.
+    dense_implicit = False
+    if dense_implicit_enabled():
+        from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import _DENSE_QSA_SELECTION
+        dense_implicit = selection is _DENSE_QSA_SELECTION
     ids = selected_blocks_from_native(
         selection, lengths, valid, block_size=indexer.compress_ratio,
         budget=indexer.token_budget // indexer.compress_ratio, device=query.device)
@@ -137,6 +159,8 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
     stats = qsa_kl_loss(features.queries, list(features.keys), query, key, lengths,
                         valid_lengths=valid, block_size=indexer.compress_ratio,
                         budget_blocks=indexer.token_budget // indexer.compress_ratio,
-                        query_chunk=query_chunk, mtp=mtp, selected_block_ids=list(ids),
+                        query_chunk=query_chunk, mtp=mtp,
+                        selected_block_ids=None if dense_implicit else list(ids),
+                        dense_implicit=dense_implicit,
                         attention_scale=getattr(core_attention, 'softmax_scale', None))
     return QSACoreResult(output, stats.loss_sum, stats.valid_queries, stats.pruned_queries)
