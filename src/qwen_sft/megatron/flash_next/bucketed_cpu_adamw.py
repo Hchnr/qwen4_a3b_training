@@ -90,6 +90,13 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
                 raise RuntimeError('partial bucket update: reload the last complete checkpoint')
             if closure is not None:
                 raise ValueError('CPU AdamW does not support a step closure')
+            from .diagnostic_threads import requested_diagnostic_threads, verify_actual_threads
+
+            requested_threads = requested_diagnostic_threads()
+            if requested_threads is not None:
+                if not self.synchronize_preflight:
+                    raise RuntimeError('diagnostic OMP threads require WORLD optimizer preflight')
+                verify_actual_threads(requested_threads, torch)
             for group in self.param_groups:
                 for parameter in group['params']:
                     local = _local(parameter)
