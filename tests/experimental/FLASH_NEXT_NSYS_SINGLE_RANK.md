@@ -1,9 +1,10 @@
 # Nsight 单 rank 采集候选
 
 仅供后续**新建** no-save 诊断；当前 16 卡进程不能附加。CPU 假进程已在
-master 验证 Nsight 2026.2 session、日志边界、start/stop 和目标退出码，
-`CUDA_VISIBLE_DEVICES=''`，未触碰 GPU。真实 CUDA、torchrun、FSDP、两节点
-supervisor、异常处理和 profiler 扰动仍未验证，必须先在空闲 GPU 做两卡 tiny。
+master 验证 Nsight 2026.2 session、日志边界、start/stop 和目标退出码；
+另有单 H100 CUDA smoke 捕获 kernel、memcpy 并验证 TERM，详见
+`nsys_smoke/README.md`。torchrun、FSDP、两节点 supervisor、故障联动和
+profiler 扰动仍未验证，必须先在空闲 GPU 做两卡 tiny。
 
 现有 iteration 日志位于 worker，建议选该节点全局 rank15 捕获，其他 rank 直接
 exec 相同训练命令。快照必须包含这两个脚本、源码与 hash；如同时启用 MoE NVTX
@@ -54,7 +55,7 @@ Nsight 2026.2 的 trace 种类须在 launch 时设定，`nsys start` 不接受
 的 CPU 范围相加当整步关键路径，也不应跨节点直接相减时间戳。Profiler 运行
 结果不能替代相同配方无 profiler 的 MFU；报告 GPU 内存、时长和扰动。
 
-单元测试覆盖选 rank、参数不经 shell、日志半行、过期身份、start 超时、
-memcpy 和 kernel 并集/裁边；CPU 假进程覆盖真实 session，GPU kernel 与完整
-训练均未覆盖。下一步 GPU tiny 验证 actual CUDA trace、仅一个 rank 被捕获、
-退出码、监控/故障传播、memory 与 profiler overhead，再决定是否进入 180B。
+单元测试覆盖选 rank、参数不经 shell、日志半行、过期身份、start 超时及
+memcpy/kernel 并集/裁边。单 H100 验证了单进程 CUDA trace，完整训练未覆盖；
+下一步用两卡 tiny 验证仅一个 rank 被捕获、退出码、监控/故障传播、memory 与
+profiler overhead，再决定是否进入 180B。
