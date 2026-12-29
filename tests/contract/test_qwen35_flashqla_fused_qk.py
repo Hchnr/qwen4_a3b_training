@@ -268,3 +268,137 @@ def test_real_layout_and_independent_fp32_flashqla_gate():
         _benchmark(inputs, cu, dense)
         del inputs, sparse, dense
     _check_fp32_reference()
+
+
+@pytest.mark.skipif(os.environ.get("QWEN_FLASHQLA_FUSED_QK_FSDP_GATE") != "1",
+                    reason="explicit two-H100 native FSDP2 gate")
+def test_two_rank_native_gdn_checkpoints_and_fp32_adam(tmp_path):
+    from functools import partial
+
+    from megatron.core.jit import jit_fuser
+    from megatron.core.ssm.gated_delta_net.common import l2norm
+    from megatron.core.transformer.spec_utils import build_module
+    from torch import distributed as dist, nn
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from transformer_engine.pytorch.optimizers import FusedAdam
+
+    from qwen_sft.megatron.ffn_norm_replay import configure_projection_norm_replay, ffn_norm_replay
+    from qwen_sft.megatron.gdn_conv import packed_gdn_cuda_convolution
+    from qwen_sft.megatron.gdn_core_recompute import _forward
+    from qwen_sft.megatron.gdn_flashqla import FlashQLAGatedDeltaNetAttention
+    from qwen_sft.megatron.gdn_gva import _prepare_grouped_inputs
+    from qwen_sft.megatron.packed_gdn import _resolve_packed_offsets
+    from qwen_sft.megatron.packing import action58_packed_seq_params
+    from test_qwen35_gdn_core_recompute import build_spec
+
+    assert int(os.environ["WORLD_SIZE"]) == torch.cuda.device_count() == 2
+    rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(rank)
+    assert torch.cuda.get_device_capability(rank) == (9, 0)
+    device = torch.device("cuda", rank)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    dist.init_process_group("nccl", device_id=device)
+    try:
+        groups = [dist.new_group([peer]) for peer in range(2)]
+        mesh = init_device_mesh("cuda", (2,))
+        provider, cfg, pg = build_spec(
+            tmp_path, "cuda", recipe=_RUNS / f"{_RECIPE}_validate24.toml", model_group=groups[rank],
+        )
+
+        class TwoGDNLayers(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mixers = nn.ModuleList()
+
+            def forward(self, x, pack):
+                for mixer in self.mixers:
+                    output, bias = mixer(x, attention_mask=None, packed_seq_params=pack)
+                    assert bias is None
+                    x = x + output
+                return x
+
+        def prepare(candidate):
+            torch.manual_seed(3092)
+            model = TwoGDNLayers()
+            for position in (0, 2):
+                layer = build_module(provider.hybrid_stack_spec().submodules.gdn_layer, config=cfg,
+                                     layer_number=position + 1, pg_collection=pg)
+                mixer = layer.self_attention
+                mixer.core_attention = mixer.gated_delta_rule = FlashQLAGatedDeltaNetAttention(
+                    fused_qk_backward=candidate,
+                )
+                mixer._prepare_input_for_gated_delta_rule = partial(
+                    jit_fuser(_prepare_grouped_inputs), mixer, l2norm, strided_gate=True,
+                    packed_qk_backward=candidate,
+                )
+                mixer._resolve_cu_seqlens = partial(_resolve_packed_offsets, mixer._resolve_cu_seqlens)
+                mixer.forward = partial(_forward, mixer)
+                configure_projection_norm_replay(mixer.in_proj)
+                with torch.no_grad():
+                    for name, parameter in mixer.named_parameters():
+                        if "norm" in name and parameter.ndim == 1:
+                            parameter.fill_(1)
+                        else:
+                            parameter.normal_(0, .02)
+                model.mixers.append(fully_shard(mixer, mesh=mesh))
+            fully_shard(model, mesh=mesh)
+            params = dict(model.named_parameters())
+            assert all(p.placements[0].is_shard(0) and p.to_local().numel() < p.numel() for p in params.values())
+            masters = {name: nn.Parameter(param.to_local().detach().float().clone()) for name, param in params.items()}
+            optimizer = FusedAdam(masters.values(), lr=1e-4)
+            return model, params, masters, optimizer
+
+        reference = prepare(False)
+        candidate = prepare(True)
+        assert reference[1].keys() == candidate[1].keys()
+        for name, tensor in candidate[1].items():
+            _bitwise(tensor.to_local(), reference[1][name].to_local(), f"initial {name}")
+        lengths = ((26, 72, 30), (70, 69, 53), (21, 101, 6), (35, 92, 65))
+        with packed_gdn_cuda_convolution(), ffn_norm_replay():
+            for step in range(3):
+                for model, _, _, optimizer in (reference, candidate):
+                    model.zero_grad(set_to_none=True)
+                    optimizer.zero_grad(set_to_none=True)
+                for micro, documents in enumerate(lengths):
+                    gen = torch.Generator(device=device).manual_seed(3000 + 100 * rank + 10 * step + micro)
+                    tokens = sum(documents)
+                    seed = torch.randn((tokens, 1, 4096), device=device, dtype=torch.bfloat16, generator=gen)
+                    pack = action58_packed_seq_params(
+                        torch.empty((1, tokens), dtype=torch.long, device=device), documents,
+                        retain_host_offsets=True,
+                    )
+                    begin, end = tuple(accumulate(documents))[:2]
+                    upstream = torch.zeros_like(seed)
+                    upstream[begin:end].normal_(generator=gen)
+                    traces = []
+                    for model, _, _, _ in (reference, candidate):
+                        x = seed.detach().clone().requires_grad_(True)
+                        out = model(x, pack)
+                        (out.float().mul(upstream.float()).sum() / (4 * out.numel())).backward()
+                        assert x.grad[:begin].count_nonzero() == x.grad[end:].count_nonzero() == 0
+                        traces.append((out.detach(), x.grad.detach()))
+                    for name, got, expected in zip(("output", "input_gradient"), traces[1], traces[0], strict=True):
+                        _bitwise(got, expected, f"{step=} {micro=} {name}")
+                    for key, parameter in candidate[1].items():
+                        _bitwise(parameter.grad.to_local(), reference[1][key].grad.to_local(),
+                                 f"{step=} {micro=} grad {key}")
+                for model, parameters, masters, optimizer in (reference, candidate):
+                    for key, param in parameters.items():
+                        masters[key].grad = param.grad.to_local().detach().float().clone()
+                    optimizer.step()
+                    with torch.no_grad():
+                        for key, param in parameters.items():
+                            param.to_local().copy_(masters[key].to(torch.bfloat16))
+                for name, master in candidate[2].items():
+                    _bitwise(master, reference[2][name], f"{step=} master {name}")
+                    _bitwise(candidate[1][name].to_local(), reference[1][name].to_local(), f"{step=} weight {name}")
+                    for key in ("exp_avg", "exp_avg_sq"):
+                        got = candidate[3].state[master][key]
+                        expected = reference[3].state[reference[2][name]][key]
+                        assert got.is_cuda and got.dtype == torch.float32
+                        _bitwise(got, expected, f"{step=} {key} {name}")
+                print({"rank": rank, "update": step + 1, "status": "PASS", "gradient_accumulation": 4,
+                       "packed_lengths": lengths}, flush=True)
+    finally:
+        dist.destroy_process_group()
