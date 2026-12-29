@@ -7,8 +7,10 @@ at most once; this module does not implement distributed commit or checkpointing
 """
 
 from dataclasses import dataclass
+from contextlib import nullcontext
 import torch
 from qwen_sft.megatron.fsdp_optimizer import _transfer
+from .adamw_nvtx import AdamWAnnotations
 
 
 @dataclass(frozen=True)
@@ -125,9 +127,11 @@ class _CudaRuntime:
         # Host synchronization gives every subsequent FSDP/consumer stream
         # visibility and keeps pinned buffers and masters alive until DMA ends.
         error = None
-        for stream in (self.d2h, self.h2d):
+        for name, stream in (('d2h_stream_drain', self.d2h), ('h2d_stream_drain', self.h2d)):
             try:
-                stream.synchronize()
+                annotations = getattr(self, 'annotations', None)
+                with annotations.span(name) if annotations is not None else nullcontext():
+                    stream.synchronize()
             except Exception as exc:
                 if error is None:
                     error = exc
@@ -135,20 +139,24 @@ class _CudaRuntime:
             raise error
 
 
-def _execute(optimizer, buckets, staging, runtime, progress=None):
+def _execute(optimizer, buckets, staging, runtime, progress=None, annotations=None):
     """Schedule one in-flight D2H plus CPU AdamW and ordered async H2D."""
     if not buckets:
         return
+    annotations = annotations if annotations is not None else AdamWAnnotations(environ={})
     groups = optimizer.param_groups
     original_params = [group['params'] for group in groups]
     for group in groups:
         group['params'] = []
     try:
-        event = runtime.copy_to_cpu(buckets[0], staging[0])
+        with annotations.span('d2h_enqueue', group=buckets[0].group, bucket=0):
+            event = runtime.copy_to_cpu(buckets[0], staging[0])
         for index, bucket in enumerate(buckets):
-            runtime.wait_copy_to_cpu(event)
+            with annotations.span('d2h_wait', group=bucket.group, bucket=index):
+                runtime.wait_copy_to_cpu(event)
             if index + 1 < len(buckets):
-                event = runtime.copy_to_cpu(buckets[index + 1], staging[(index + 1) % 2])
+                with annotations.span('d2h_enqueue', group=buckets[index + 1].group, bucket=index + 1):
+                    event = runtime.copy_to_cpu(buckets[index + 1], staging[(index + 1) % 2])
             offset = 0
             for shard in bucket.shards:
                 count = shard.grad.numel()
@@ -156,19 +164,22 @@ def _execute(optimizer, buckets, staging, runtime, progress=None):
                 offset += count
             groups[bucket.group]['params'] = [shard.master for shard in bucket.shards]
             try:
-                optimizer.step()
+                with annotations.span('cpu_adam', group=bucket.group, bucket=index):
+                    optimizer.step()
             finally:
                 groups[bucket.group]['params'] = []
                 for shard in bucket.shards:
                     shard.master.grad = None
-            runtime.copy_to_device(bucket)
+            with annotations.span('h2d_enqueue', group=bucket.group, bucket=index):
+                runtime.copy_to_device(bucket)
             if progress is not None:
                 progress(bucket)
     finally:
         # Even on CPU failure an outstanding DMA can still access inputs.
         # A failed synchronization is propagated; the caller must poison state.
         try:
-            runtime.finish()
+            with annotations.span('transfer_streams_final_drain'):
+                runtime.finish()
         finally:
             for group, params in zip(groups, original_params, strict=True):
                 group['params'] = params

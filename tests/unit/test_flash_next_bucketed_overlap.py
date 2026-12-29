@@ -92,6 +92,39 @@ def test_wired_overlap_matches_baseline_across_steps_and_reuses_buffers(fake_cud
     assert candidate.allocated_bytes['grad_staging'] == candidate.peak_staging_bytes
 
 
+@pytest.mark.parametrize('overlap', [False, True])
+def test_nvtx_scopes_preserve_wired_optimizer_updates(fake_cuda, overlap):
+    from contextlib import contextmanager
+    from qwen_sft.megatron.flash_next.adamw_nvtx import AdamWAnnotations
+
+    ref_params, reference = make(overlap)
+    params, candidate = make(overlap)
+    labels = []
+
+    @contextmanager
+    def scope(label):
+        labels.append(label)
+        yield
+
+    candidate._nvtx = AdamWAnnotations(environ={'QWEN_FLASH_ADAMW_NVTX': '1',
+        'QWEN_FLASH_ADAMW_NVTX_RANK': '15', 'RANK': '15'}, factory=scope)
+    for i, (p, q) in enumerate(zip(ref_params, params, strict=True)):
+        p.grad = torch.arange(p.numel()).float() / (i + 1)
+        q.grad = p.grad.clone()
+    reference.step()
+    candidate.step()
+    for p, q in zip(ref_params, params, strict=True):
+        assert torch.equal(p, q)
+        for key in ('master_param', 'step', 'exp_avg', 'exp_avg_sq'):
+            assert torch.equal(reference.state[p][key], candidate.state[q][key])
+    for phase in ('d2h_enqueue', 'd2h_wait', 'cpu_adam', 'h2d_enqueue'):
+        assert any('flash.adamw.' + phase in label for label in labels)
+    if overlap:
+        assert 'flash.adamw.transfer_streams_final_drain' in labels
+    else:
+        assert any('flash.adamw.h2d_wait' in label for label in labels)
+
+
 def test_wired_failure_poisons_and_blocks_checkpoint(fake_cuda, monkeypatch):
     params, optimizer = make(True)
     for parameter in params:
