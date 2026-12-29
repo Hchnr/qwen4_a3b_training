@@ -7,16 +7,21 @@ from qwen_sft.megatron.fsdp_optimizer import CPUShardAdamW, _local, _transfer
 
 class BucketedCPUShardAdamW(CPUShardAdamW):
     def __init__(self, *args, bucket_bytes=1 << 30, pageable_master=False,
-                 progress=None, progress_bytes=4 << 30, synchronize_preflight=False, **kwargs):
+                 progress=None, progress_bytes=4 << 30, synchronize_preflight=False,
+                 overlap_transfers=False, **kwargs):
         super().__init__(*args, **kwargs)
         if type(bucket_bytes) is not int or bucket_bytes < 4 or bucket_bytes % 4:
             raise ValueError('bucket_bytes must be a positive FP32-aligned limit')
         if (type(pageable_master) is not bool or type(synchronize_preflight) is not bool
+                or type(overlap_transfers) is not bool
                 or type(progress_bytes) is not int or progress_bytes < 1):
             raise ValueError('invalid pageable master or progress interval')
+        if overlap_transfers and pageable_master:
+            raise ValueError('overlap requires pinned master parameters')
         self.bucket_bytes = bucket_bytes
         self.pageable_master = pageable_master
         self.synchronize_preflight = synchronize_preflight
+        self.overlap_transfers = overlap_transfers
         self.poisoned = False
         self.pending_global_commit = False
         self.peak_staging_bytes = 0
@@ -27,6 +32,26 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
         self.allocated_bytes = {'master': 0, 'exp_avg': 0, 'exp_avg_sq': 0, 'grad_staging': 0}
         self._next_progress = {key: progress_bytes for key in self.allocated_bytes}
         self._staging = None
+        self._staging2 = None
+
+    def _build_overlap_buckets(self):
+        from .cpu_adamw_overlap import Bucket, Shard
+
+        result = []
+        for index, group in enumerate(self.param_groups):
+            bucket, elements = [], 0
+            for parameter in group['params']:
+                if parameter.grad is None or parameter not in self.state:
+                    continue
+                grad = _local(parameter.grad)
+                if bucket and (elements + grad.numel()) * 4 > self.bucket_bytes:
+                    result.append(Bucket(index, tuple(bucket)))
+                    bucket, elements = [], 0
+                bucket.append(Shard(_local(parameter), grad, self.state[parameter]['master_param']))
+                elements += grad.numel()
+            if bucket:
+                result.append(Bucket(index, tuple(bucket)))
+        return result
 
     def _record(self, phase, *, key=None, delta=0, **fields):
         if key is not None:
@@ -85,6 +110,7 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
         # Check every rank before any state allocation or update. Global norm
         # validation and clipping remain the wrapper's responsibility.
         error = None
+        overlap_buckets = None
         try:
             if self.poisoned or self.pending_global_commit:
                 raise RuntimeError('partial bucket update: reload the last complete checkpoint')
@@ -126,6 +152,16 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
                 self.peak_staging_bytes = self._staging.numel() * 4
                 self.allocated_bytes['grad_staging'] = self.peak_staging_bytes
                 self._record('staging_allocated', staging_bytes=self.peak_staging_bytes, pinned=pinned)
+            if self.overlap_transfers and self._staging is not None:
+                if self._staging2 is None:
+                    self._staging2 = torch.empty_like(self._staging, pin_memory=True)
+                    self.peak_staging_bytes = (self._staging.numel() + self._staging2.numel()) * 4
+                    self.allocated_bytes['grad_staging'] = self.peak_staging_bytes
+                    self._record('overlap_staging_allocated', staging_bytes=self.peak_staging_bytes)
+                from .cpu_adamw_overlap import _validate
+
+                overlap_buckets = self._build_overlap_buckets()
+                _validate(self._cpu_optimizer, overlap_buckets, [self._staging, self._staging2])
             self._record('bucket_updates_start')
         except Exception as exc:
             error = exc
@@ -143,9 +179,35 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
         for source, target in zip(self.param_groups, cpu_groups, strict=True):
             for key in ('lr', 'weight_decay', 'betas', 'eps'):
                 target[key] = source[key]
-            target['params'] = []
         self.poisoned = True
         self.pending_global_commit = self.synchronize_preflight
+        if self.overlap_transfers:
+            if overlap_buckets:
+                from .cpu_adamw_overlap import _CudaRuntime, _execute
+
+                def overlap_progress(bucket):
+                    size = bucket.elements * 4
+                    self._updated_since_report += size
+                    self.updated_bytes += size
+                    if self._updated_since_report >= self.progress_bytes:
+                        self._record('buckets_progress', optimizer_group=bucket.group,
+                                     updated_bytes=self.updated_bytes,
+                                     peak_staging_bytes=self.peak_staging_bytes,
+                                     h2d_may_be_pending=True)
+                        self._updated_since_report = 0
+
+                # Stronger than the baseline current-stream assumption: all
+                # producer and reducer streams must finish before D2H begins.
+                device = overlap_buckets[0].shards[0].weight.device
+                torch.cuda.synchronize(device)
+                _execute(self._cpu_optimizer, overlap_buckets, [self._staging, self._staging2],
+                         _CudaRuntime(device), progress=overlap_progress)
+            self._record('local_bucket_updates_complete', peak_staging_bytes=self.peak_staging_bytes,
+                         world_committed=False)
+            self.poisoned = False
+            return
+        for target in cpu_groups:
+            target['params'] = []
         try:
             for index, group in enumerate(self.param_groups):
                 bucket, elements = [], 0

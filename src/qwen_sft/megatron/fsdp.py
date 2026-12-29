@@ -60,6 +60,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     provider.is_distributed = True
     settings = config.data.dataset.settings
     diagnostic = getattr(config.data.dataset._runtime, '_memory_diagnostic', None)
+    if settings.train.flash_cpu_adamw_overlap and (diagnostic is None or config.checkpoint.save
+                                                  or config.checkpoint.load):
+        raise ValueError('experimental CPU AdamW overlap requires a fresh no-checkpoint diagnostic')
     if diagnostic is not None:
         from .flash_next.memory_diagnostic import MemoryDiagnostic
 
@@ -80,6 +83,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         config.checkpoint, dense=settings.model.is_dense,
         bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
         pageable_master=settings.train.cpu_optimizer_pageable_master,
+        overlap_transfers=settings.train.flash_cpu_adamw_overlap,
         diagnostic_output=None if diagnostic is None else diagnostic.output,
     ) if cpu_owners else nullcontext())
     owned_engram = (
@@ -374,7 +378,8 @@ def _torch_fsdp2_global_shard_norm():
     return patch.object(optimizer, "get_grad_norm_fp32", norm)
 
 
-def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False, diagnostic_output=None):
+def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False,
+                    overlap_transfers=False, diagnostic_output=None):
     from megatron.core import optimizer
 
     from .fsdp_optimizer import (
@@ -402,6 +407,7 @@ def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=Fal
         progress = optimizer_progress_writer(checkpoint.save, diagnostic_output=diagnostic_output)
         kwargs = {'optimizer_factory': partial(BucketedCPUShardAdamW, bucket_bytes=bucket_bytes,
                                               pageable_master=pageable_master, progress=progress,
+                                              overlap_transfers=overlap_transfers,
                                               synchronize_preflight=True),
                   'enforce_global_finite': True}
     adapter = make_cpu_fsdp_optimizer(

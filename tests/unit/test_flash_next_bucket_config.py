@@ -46,3 +46,27 @@ def test_bucket_run_rejects_disabling_checkpoint(monkeypatch, tmp_path):
                                     '--out', str(tmp_path / 'out'), '--validate-config', '--no-checkpoint'])
     with pytest.raises(ValueError, match='requires checkpoint and progress output'):
         train.main()
+
+
+def test_overlap_is_opt_in_fingerprinted_and_requires_pinned_bounded_optimizer():
+    base = load_run_settings(ROOT / 'configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml')
+    overlap = load_run_settings(ROOT / 'configs/run/flash_next_16gpu_2k_ga4_overlap_diagnostic.toml')
+    assert not base.train.flash_cpu_adamw_overlap
+    assert overlap.train.flash_cpu_adamw_overlap
+    assert overlap.train.cpu_optimizer_bucket_bytes == 1024 ** 3
+    assert base.fingerprint != overlap.fingerprint
+    with pytest.raises(ValueError, match='bounded optimizer and pinned masters'):
+        replace(overlap, train=replace(overlap.train, cpu_optimizer_pageable_master=True)).validate()
+    with pytest.raises(ValueError, match='bounded optimizer and pinned masters'):
+        replace(overlap, train=replace(overlap.train, cpu_optimizer_bucket_bytes=None)).validate()
+
+
+def test_overlap_run_rejects_checkpoint_enabled(monkeypatch, tmp_path):
+    import sys
+    from qwen_sft import train
+
+    monkeypatch.setattr(sys, 'argv', ['train', '--config',
+                                    str(ROOT / 'configs/run/flash_next_16gpu_2k_ga4_overlap_diagnostic.toml'),
+                                    '--out', str(tmp_path / 'out'), '--validate-config'])
+    with pytest.raises(ValueError, match='experimental CPU AdamW overlap requires'):
+        train.main()

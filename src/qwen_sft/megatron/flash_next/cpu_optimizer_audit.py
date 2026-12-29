@@ -17,7 +17,8 @@ def _sample(tensor):
 class CPUOptimizerAudit:
     """Inspect live wrappers and at most 16 sampled shards per AdamW instance."""
 
-    def __init__(self, optimizer, *, expected_bucket_bytes=None, expected_pageable_master=False):
+    def __init__(self, optimizer, *, expected_bucket_bytes=None, expected_pageable_master=False,
+                 expected_overlap=False):
         if expected_bucket_bytes is not None:
             chain = getattr(optimizer, 'chained_optimizers', None)
             if chain is not None and len(chain) != 1:
@@ -46,6 +47,7 @@ class CPUOptimizerAudit:
             if (len(owners) != 1 or type(owners[0]) is not BucketedCPUShardAdamW
                     or owners[0].bucket_bytes != expected_bucket_bytes
                     or owners[0].pageable_master != expected_pageable_master
+                    or owners[0].overlap_transfers != expected_overlap
                     or not owners[0].synchronize_preflight):
                 raise RuntimeError('live bounded CPU optimizer differs from configured settings')
         self.owners = owners

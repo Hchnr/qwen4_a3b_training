@@ -135,7 +135,7 @@ class _CudaRuntime:
             raise error
 
 
-def _execute(optimizer, buckets, staging, runtime):
+def _execute(optimizer, buckets, staging, runtime, progress=None):
     """Schedule one in-flight D2H plus CPU AdamW and ordered async H2D."""
     if not buckets:
         return
@@ -162,6 +162,8 @@ def _execute(optimizer, buckets, staging, runtime):
                 for shard in bucket.shards:
                     shard.master.grad = None
             runtime.copy_to_device(bucket)
+            if progress is not None:
+                progress(bucket)
     finally:
         # Even on CPU failure an outstanding DMA can still access inputs.
         # A failed synchronization is propagated; the caller must poison state.

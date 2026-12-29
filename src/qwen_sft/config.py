@@ -135,6 +135,7 @@ class TrainingSettings:
     optimizer_offload_fraction: float = 1.0
     cpu_optimizer_bucket_bytes: int | None = None
     cpu_optimizer_pageable_master: bool = False
+    flash_cpu_adamw_overlap: bool = False
     flash_streaming_dcp: bool = False
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
@@ -199,6 +200,8 @@ class RunSettings:
             del settings["train"]["cpu_optimizer_bucket_bytes"]
         if not self.train.cpu_optimizer_pageable_master:
             del settings["train"]["cpu_optimizer_pageable_master"]
+        if not self.train.flash_cpu_adamw_overlap:
+            del settings["train"]["flash_cpu_adamw_overlap"]
         if not self.train.flash_streaming_dcp:
             del settings["train"]["flash_streaming_dcp"]
         if not self.model.is_flash_next:
@@ -361,6 +364,10 @@ class RunSettings:
             raise ValueError('cpu_optimizer_bucket_bytes must be a positive FP32-aligned integer')
         if train.cpu_optimizer_pageable_master and bucket is None:
             raise ValueError('pageable CPU master requires bounded optimizer staging')
+        if type(train.flash_cpu_adamw_overlap) is not bool:
+            raise ValueError('flash_cpu_adamw_overlap must be boolean')
+        if train.flash_cpu_adamw_overlap and (bucket is None or train.cpu_optimizer_pageable_master):
+            raise ValueError('flash_cpu_adamw_overlap requires a bounded optimizer and pinned masters')
         if bucket is not None and not (model.is_flash_next and model.freeze_ngram_embeddings
                                        and train.optimizer_cpu_offload and parallel.megatron_fsdp
                                        and parallel.megatron_fsdp_version == 2):

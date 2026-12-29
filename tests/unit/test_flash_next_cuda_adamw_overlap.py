@@ -4,8 +4,19 @@ import pytest
 import torch
 
 from qwen_sft.megatron.flash_next.cpu_adamw_overlap import Bucket, Shard, overlap_bucket_updates
+from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+
+
+class NativeParameter(torch.nn.Parameter):
+    @property
+    def grad(self):
+        return getattr(self, '_fsdp_grad', None)
+
+    @grad.setter
+    def grad(self, value):
+        self._fsdp_grad = value
 
 
 def create():
@@ -38,6 +49,39 @@ def baseline(weights, masters, optimizer, gradients):
             weight.copy_(master, non_blocking=True)
         master.grad = None
     torch.cuda.synchronize()
+
+
+def test_diagnostic_optimizer_path_matches_serial_on_cuda():
+    def make(overlap):
+        params = [NativeParameter(torch.linspace(-.2, .3, n, device='cuda').bfloat16())
+                  for n in (997, 4097, 7001, 1023, 2051, 3073)]
+        groups = [{'params': params[:3], 'weight_decay': .1},
+                  {'params': params[3:], 'weight_decay': 0.}]
+        opt = BucketedCPUShardAdamW(groups, lr=.003, betas=(.8, .97), eps=1e-8,
+                                   weight_decay=.1, bucket_bytes=10000 * 4,
+                                   overlap_transfers=overlap)
+        return params, opt
+
+    ref_params, reference = make(False)
+    params, candidate = make(True)
+    producer = torch.cuda.Stream()
+    for step in range(4):
+        with torch.cuda.stream(producer):
+            for i, (a, b) in enumerate(zip(ref_params, params, strict=True)):
+                grad = None if (i + step) % 4 == 0 else torch.arange(a.numel(), device='cuda').float() * 1e-6
+                a.grad = grad
+                b.grad = None if grad is None else grad.clone()
+        # Diagnostic path must wait for all producer streams itself.
+        torch.cuda.current_stream().wait_stream(producer)
+        reference.step()
+        candidate.step()
+        for a, b in zip(ref_params, params, strict=True):
+            assert torch.equal(a, b)
+            for key in ('master_param', 'step', 'exp_avg', 'exp_avg_sq'):
+                assert torch.equal(reference.state[a][key], candidate.state[b][key])
+        assert not candidate.poisoned
+    assert candidate._staging2 is not None
+    assert candidate.peak_staging_bytes == 2 * 10000 * 4
 
 
 def test_overlapped_matches_reference_with_real_cuda_streams():

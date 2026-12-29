@@ -102,6 +102,8 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["stable_engram_reduction"]
     del legacy_params["train"]["cpu_optimizer_bucket_bytes"]
     del legacy_params["train"]["cpu_optimizer_pageable_master"]
+    del legacy_params["train"]["flash_cpu_adamw_overlap"]
+    del legacy_params["train"]["flash_streaming_dcp"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["tp_batch_broadcast"]
     del legacy_params["data"]["precompute_mrope"]

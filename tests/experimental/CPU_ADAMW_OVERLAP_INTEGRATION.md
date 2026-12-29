@@ -1,9 +1,9 @@
 # CPU AdamW 双缓冲：训练接线前的约束
 
-本分支是独立执行器与测试，**未接入训练**。无 CUDA 或端到端性能结果。
-不得通过切换配置直接把本分支当作生产实现。
+本分支包含默认关闭的 no-checkpoint 诊断接线。不得将其用于生产或恢复；
+性能微基准不是整步训练结果，真实 180B 对照与 16 rank 验证尚未完成。
 
-接入 `BucketedCPUShardAdamW` 时，原有全局 finite/norm/clip 必须先完成；
+已接入 `BucketedCPUShardAdamW`：原有全局 finite/norm/clip 必须先完成；
 参数 group 超参数同步、全部待更新 shard 的 shape/dtype/alias 和容量校验，
 以及两个 staging buffer 的分配，都必须发生在现有的第二次 WORLD 分配投票
 之前。所有 rank 均通过投票后才能做任何更新。`pageable_master` 应明确拒绝，

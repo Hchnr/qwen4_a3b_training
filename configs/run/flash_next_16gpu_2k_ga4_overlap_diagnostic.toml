@@ -1,0 +1,7 @@
+# Experimental fresh no-checkpoint diagnostic. Requires all GPU and distributed
+# correctness gates; do not use for production/resume.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[train]
+cpu_optimizer_bucket_bytes = 1073741824
+flash_cpu_adamw_overlap = true
