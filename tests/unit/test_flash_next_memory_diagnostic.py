@@ -12,6 +12,17 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / 'configs/run/flash_next_16gpu_2k_frozen_engram_bucketed.toml'
 
 
+def test_fsdp_order_audit_rejects_nonlocal_or_nondiagnostic_entry(tmp_path, monkeypatch):
+    from qwen_sft import train
+    config = ROOT / 'configs/run/flash_next_16gpu_2k_ga4_fsdp_order_diagnostic.toml'
+    init = tmp_path / 'init'
+    init.mkdir()
+    monkeypatch.setattr('sys.argv', ['train', '--config', str(config), '--out', str(tmp_path / 'out'),
+                                     '--init', str(init), '--no-checkpoint', '--stop-after-step', '1'])
+    with pytest.raises(ValueError, match='node-local no-checkpoint diagnostic'):
+        train.main()
+
+
 def _args(tmp_path):
     init = tmp_path / 'checked-init'
     init.mkdir()

@@ -47,6 +47,21 @@ that the new configuration fits or fails. A recorded execution trace includes
 recomputed forward hooks, so a changed hook sequence must fail instead of
 silently using the old order.
 
+The prior GA4 archive does not expose the actual FSDP execution order. The
+separate `flash_next_16gpu_2k_ga4_fsdp_order_diagnostic.toml` enables a one-shot
+order snapshot at the end of the first successful update, after the native
+context finishes recording. It writes `fsdp_execution_order/rank_NNNNN.json`
+under each node's local diagnostic output, with module names, event types, and
+full parameter element counts for each recorded hook. It reads Python metadata
+without calling CUDA or consuming the scheduler cursor; first-step file writes
+and the WORLD failure check still disturb timing. The entry point rejects this
+option outside a fresh node-local no-checkpoint diagnostic. The snapshot helper
+and callback include failure-propagation tests; actual WORLD16/FSDP capture has
+not yet been run. The result is not a CUDA timeline, allocator peak, or proof
+of communication overlap. Use original GA4 code for any strict A/A numeric
+comparison: this instrumentation changes the source snapshot and introduces
+additional first-step synchronization.
+
 At steady state use Nsight on a controlled subset: compare NCCL all-gather and
 reduce-scatter execution against actual compute intervals, GPU stream waits and
 peak allocated memory. The adapter uses separate all-gather and reduction CUDA

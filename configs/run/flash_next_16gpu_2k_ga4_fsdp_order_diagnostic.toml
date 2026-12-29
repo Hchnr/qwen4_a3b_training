@@ -1,0 +1,6 @@
+# Record the actual MFSDP execution order after the first completed update.
+# Fresh node-local no-checkpoint diagnostic only; the first step is instrumented.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[train]
+flash_fsdp_order_audit = true

@@ -17,6 +17,7 @@ from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
 from qwen_sft.checkpoint import publish_completion, truncate_trace
+from .flash_next.fsdp_order_audit import synchronize_order_errors, write_recorded_order
 
 
 def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -207,10 +208,14 @@ class ActionTrainCallback(Callback):
                  expected_cpu_optimizer_pageable_master: bool = False,
                  expected_cpu_optimizer_overlap: bool = False,
                  native_fault_diagnostics: bool = False,
-                 memory_diagnostic: bool = False):
+                 memory_diagnostic: bool = False, flash_fsdp_order_audit: bool = False):
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
             raise ValueError('memory diagnostic callback cannot resume')
         self.memory_diagnostic = memory_diagnostic
+        if type(flash_fsdp_order_audit) is not bool or (flash_fsdp_order_audit and not memory_diagnostic):
+            raise ValueError('FSDP order audit requires a memory diagnostic')
+        self.flash_fsdp_order_audit = flash_fsdp_order_audit
+        self._flash_fsdp_order_written = False
         self.telemetry = telemetry
         if type(native_fault_diagnostics) is not bool:
             raise ValueError('native fault diagnostics must be boolean')
@@ -609,6 +614,22 @@ class ActionTrainCallback(Callback):
                 raise RuntimeError("Update buffer and runtime refer to different loaders")
             buffer.begin_update()
 
+    def _write_fsdp_order_once(self, context, iteration):
+        if not self.flash_fsdp_order_audit or self._flash_fsdp_order_written:
+            return
+        error = None
+        try:
+            from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+
+            if len(context.model) != 1 or not isinstance(context.model[0], FullyShardedDataParallelV2):
+                raise ValueError('FSDP order audit requires one MFSDP v2 model')
+            write_recorded_order(context.model[0].module.context, self.out, rank=dist.get_rank(),
+                                 world_size=dist.get_world_size(), iteration=iteration)
+        except Exception as exc:
+            error = exc
+        synchronize_order_errors(error)
+        self._flash_fsdp_order_written = True
+
     def on_train_step_end(self, context):
         if self._flash_mfu_audit is not None:
             self._flash_mfu_audit.end()
@@ -623,6 +644,7 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Non-finite loss or gradient norm")
         # The pinned callback runs before Megatron increments its iteration counter.
         iteration = context.train_state.iteration + 1
+        self._write_fsdp_order_once(context, iteration)
         if self._cpu_optimizer_audit is not None:
             error = None
             try:

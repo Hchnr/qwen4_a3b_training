@@ -154,6 +154,8 @@ def main() -> None:
         raise ValueError('diagnostic timing or exit grace requires --memory-diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
+    if settings.train.flash_fsdp_order_audit and (diagnostic is None or not diagnostic.local_output):
+        raise ValueError('FSDP order audit requires a fresh node-local no-checkpoint diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
         raise ValueError('bounded CPU optimizer requires checkpoint and progress output')
     if settings.train.flash_cpu_adamw_overlap and (diagnostic is None or not args.no_checkpoint):
@@ -318,6 +320,7 @@ def main() -> None:
                 expected_cpu_optimizer_bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
                 expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
                 expected_cpu_optimizer_overlap=settings.train.flash_cpu_adamw_overlap,
+                flash_fsdp_order_audit=settings.train.flash_fsdp_order_audit,
                 native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
