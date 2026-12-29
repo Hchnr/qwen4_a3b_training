@@ -5,7 +5,9 @@ states, not model checkpoints. Input files must come from the same isolated run.
 """
 from collections import defaultdict
 import argparse
+import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import torch
@@ -14,15 +16,44 @@ p=argparse.ArgumentParser()
 p.add_argument('out',type=Path)
 p.add_argument('layout',type=Path)
 a=p.parse_args()
-layout=json.loads(a.layout.read_text())['expert_mapping_hypothesis']
+layout_bytes=a.layout.read_bytes()
+layout_file=json.loads(layout_bytes)
+layout=layout_file['expert_mapping_hypothesis']
+layout_sha=hashlib.sha256(layout_bytes).hexdigest()
+
+def validate_layout(value):
+    names={*(f'trunk.{i}' for i in range(48)), 'mtp.0'}
+    if value.get('ep')!=8 or value.get('num_experts')!=16 or set(value.get('expert_mapping_hypothesis', {}))!=names:
+        raise ValueError('invalid full-layer EP8 layout inventory')
+    for groups in value['expert_mapping_hypothesis'].values():
+        if (not isinstance(groups,list) or len(groups)!=8
+                or any(not isinstance(g,list) or len(g)!=2 for g in groups)
+                or sorted(e for group in groups for e in group)!=list(range(16))):
+            raise ValueError('invalid 16-expert permutation')
+
+def validate_report(report, rank, mode, layout_sha):
+    if (report.get('rank')!=rank or report.get('world')!=16 or report.get('mode')!=mode
+            or report.get('ga')!=2 or report.get('optimizer_step') is not True
+            or report.get('placement_sha256')!=layout_sha):
+        raise ValueError('rank report identity or layout mismatch')
+    norm=report.get('reported_grad_norm')
+    losses=report.get('losses')
+    calls=report.get('route_calls')
+    if (not isinstance(norm,(int,float)) or not math.isfinite(norm) or norm<=0.0001
+            or not isinstance(losses,list) or len(losses)!=2
+            or any(not isinstance(x,(int,float)) or not math.isfinite(x) for x in losses)
+            or not isinstance(calls,list) or len(calls)!=49
+            or any(type(x) is not int or x<2 or x>4 for x in calls) or max(calls)<4):
+        raise ValueError('invalid clipping, finite losses or 49-layer router calls')
+
+validate_layout(layout_file)
 
 def load(mode):
     tensors={};reports=[]
     for rank in range(16):
         data=torch.load(a.out/f'{mode}-rank{rank}.pt',map_location='cpu',weights_only=False)
         report=data['report'];reports.append(report)
-        if report['rank']!=rank or report['world']!=16 or report['mode']!=mode or not report['optimizer_step']:
-            raise ValueError('rank report mismatch')
+        validate_report(report,rank,mode,layout_sha)
         for name,values in data['states'].items():
             match=re.search(r'(language_model\.decoder\.layers\.(\d+)|mtp\.decoder\.layers\.0)\.mlp\.experts\.(linear_fc[12]\.weight)(\d+)$',name)
             if match:
@@ -39,6 +70,15 @@ def load(mode):
 base,br=load('baseline'); placed,pr=load('placed')
 if base.keys()!=placed.keys():
     raise ValueError(f'state inventory mismatch, base_only={list(base.keys()-placed.keys())[:3]}, placed_only={list(placed.keys()-base.keys())[:3]}')
+expected_layers={*(f'trunk.{i}' for i in range(48)), 'mtp.0'}
+expert_keys={key for key in base if key[0]=='expert'}
+expected_expert_keys={('expert',layer,f'linear_fc{fc}.weight',semantic,replica)
+                      for layer in expected_layers for fc in (1,2)
+                      for semantic in range(16) for replica in (0,1)}
+if expert_keys!=expected_expert_keys:
+    raise ValueError('incomplete expert layer, projection, semantic ID or EDP replica state inventory')
+if {key[2] for key in base if key[0]=='sharded'}!=set(range(16)):
+    raise ValueError('missing nonexpert optimizer state on a rank')
 groups=defaultdict(lambda:{'num_tensors':0,'numel':0,'diff_sq':0.0,'ref_sq':0.0,'max_abs':0.0})
 for key in base:
     for field in ('grad','weight','master','m','v'):

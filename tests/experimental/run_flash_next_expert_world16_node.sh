@@ -65,5 +65,7 @@ rc=$?
 set -e
 printf '%s\n' "$rc" > "$phase_dir/exit"
 date -u +%FT%TZ > "$phase_dir/end.txt"
-nvidia-smi --query-gpu=index,uuid,memory.used,utilization.gpu --format=csv > "$phase_dir/gpu-after.csv" 2>&1 || true
+# Do not query NVML on the trainer's completion path. A previously observed
+# nvidia-smi D-state can otherwise prevent the launcher from returning after
+# the authoritative exit is already written. Inspect device state separately.
 exit "$rc"
