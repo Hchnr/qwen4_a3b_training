@@ -8,6 +8,19 @@
 
 另设 `diagnostic` 研究模式：预先固定 **143/144/145** 三个种子，每个 seed 运行两次 native（A/B）和两次 group3（C/D），分别保留 B/A、C/A、D/A、D/B、D/C 的同坐标逐 tensor 对照与逐层 RNG，原生 1.5% 门槛是否满足单独记录。即使数据均有限，此模式状态也一律为 **`INCONCLUSIVE_DIAGNOSTIC`**，不得当作严格门槛 PASS 或 full/27 前置条件；每微批将 forward/replay/probe RNG 与 A 对照，跨 rank 同步后在首个不一致时中止；A/B 不一致标为 `INCONCLUSIVE_BASELINE_RNG`，不归因候选。硬错误或非有限值会中止：每微批检查梯度，每次更新检查全局梯度范数和主权重及 Adam 状态，任一 rank 异常即停；既有阈值不变。各 seed 固定顺序 A→B→C→D，先独立运行每条轨迹的全部更新，以保持完整的 FSDP、Adam 和 RNG 状态；未实现逐更新轮换，可能存在顺序效应，实际顺序记录在结果中。
 
+`339b616` / `master-vision-group3-diagnostic-339b616-1229a` 实测完成：训练和 supervisor 退出码均为 0；每 seed 各 2 rank × 690 tensor，均为 `INCONCLUSIVE_DIAGNOSTIC`，所有 B/A、C/A、D/A、D/B、D/C 的逐微批 RNG 一致，未见非有限值。超过预注册门槛的 tensor 数如下，**同 seed 的原生 A/B 自身未过门槛，无法对候选给出通过或失败结论**：
+
+| seed | rank | B/A | C/A | D/A | D/B | D/C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 143 | 0 | 18 | 17 | 27 | 18 | 19 |
+| 143 | 1 | 21 | 21 | 23 | 21 | 23 |
+| 144 | 0 | 15 | 15 | 21 | 15 | 13 |
+| 144 | 1 | 15 | 11 | 18 | 12 | 11 |
+| 145 | 0 | 10 | 19 | 16 | 17 | 21 |
+| 145 | 1 | 24 | 25 | 27 | 27 | 29 |
+
+固定源码归档 SHA256 `c889b3cdc2d3ef5bdd9db9cdbdc689a518194ad10da0f855484de674ebcb43de`，输入 fixture SHA256 `02d61ed41764b13f8f40dfa9620c8ce40bf43b07ccec9b4aa625adae82a12634`。全部逐 tensor 指标、checkpoint 张量 SHA、RNG、初始化哈希、运行时和原始日志在 `$b/results/master-vision-group3-diagnostic-339b616-1229a/`。该 2 卡实验使用真实 checkpoint 的视觉 patch、位置、merger 和前 3 层权重，是真实权重的**局部视觉子图**，不是完整 27 层或图文训练门槛；固定 A→B→C→D 的执行顺序可能带来顺序效应。不要据此开启 full 或声称数值等价。
+
 诊断 hooks、RNG 状态读取、同步与 CPU 快照可能造成 graph break 和大量额外开销；不能拿此结果计算 MFU、判定生产 compile 范围或估计峰值收益。实际峰值与运行时间未知，尤其 27 层会在主机保存大量参数与优化器对照快照；监控内存和各节点退出状态。
 
 ## 三档、不可跳过的顺序
