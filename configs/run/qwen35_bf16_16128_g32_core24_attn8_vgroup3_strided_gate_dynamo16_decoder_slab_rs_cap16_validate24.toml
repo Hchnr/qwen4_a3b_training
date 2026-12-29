@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_core24_attn8_vgroup3_strided_gate_dynamo16_decoder_slab_validate24.toml"]
+
+[train]
+torch_fsdp2_decoder_reduce_scatter_max_ctas = 16

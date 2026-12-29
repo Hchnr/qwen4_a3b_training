@@ -227,7 +227,7 @@ def _close_decoder_slabs(pool, groups, slabs, windows, ag_group, device):
 
 
 @contextmanager
-def decoder_slab_all_gather(layers, shard_group, *, mixed_slots=False):
+def decoder_slab_all_gather(layers, shard_group, *, mixed_slots=False, reduce_scatter_max_ctas=None):
     """Keep registration and copy-out leases alive across the native training call."""
     if (os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1"
             or dist.get_world_size() != 8 or shard_group.size() != 8
@@ -256,11 +256,11 @@ def decoder_slab_all_gather(layers, shard_group, *, mixed_slots=False):
     if (ag_group is shard_group or ag_group.rank() != shard_group.rank()
             or dist.get_process_group_ranks(ag_group) != ranks):
         raise RuntimeError("Decoder slab communicator changed shard rank order")
-    manifest = (socket.gethostname(), layout, mixed_slots, capacities)
+    manifest = (socket.gethostname(), layout, mixed_slots, capacities, reduce_scatter_max_ctas)
     manifests = [None] * len(ranks)
     dist.all_gather_object(manifests, manifest, group=ag_group)
     if any(item != manifest for item in manifests):
-        raise RuntimeError("Decoder slab layouts or hosts differ across ranks")
+        raise RuntimeError("Decoder slab layout, tuning or host differs across ranks")
 
     slabs, windows = [], []
     early_stop = None
@@ -278,6 +278,12 @@ def decoder_slab_all_gather(layers, shard_group, *, mixed_slots=False):
         with ExitStack() as stack:
             for owner, (layer, group) in enumerate(zip(layers, groups)):
                 _attach_owner(stack, layer, group, _DecoderSlabAllGather(pool, owner, shard_group, ag_group))
+            if reduce_scatter_max_ctas is not None:
+                from .decoder_reduce_scatter import decoder_reduce_scatter
+
+                stack.enter_context(decoder_reduce_scatter(
+                    layers, groups, sizes, shard_group, device, reduce_scatter_max_ctas,
+                ))
             try:
                 yield
             except SystemExit as exc:

@@ -251,6 +251,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
     del legacy_params["train"]["torch_fsdp2_decoder_slab_all_gather"]
     del legacy_params["train"]["torch_fsdp2_decoder_slab_mixed_slots"]
+    del legacy_params["train"]["torch_fsdp2_decoder_reduce_scatter_max_ctas"]
     del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
     del legacy_params["train"]["torch_fsdp2_direct_fc2_positions"]
     del legacy_params["train"]["gdn_core_recompute_positions"]

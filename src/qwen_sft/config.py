@@ -205,6 +205,7 @@ class TrainingSettings:
     torch_fsdp2_copy_engine_all_gather: bool = False
     torch_fsdp2_decoder_slab_all_gather: bool = False
     torch_fsdp2_decoder_slab_mixed_slots: bool = False
+    torch_fsdp2_decoder_reduce_scatter_max_ctas: int | None = None
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_direct_fc2_positions: tuple[int, ...] = ()
     torch_fsdp2_forward_prefetch: bool = False
@@ -231,6 +232,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_decoder_slab_all_gather"}
         if not self.torch_fsdp2_decoder_slab_mixed_slots:
             omit |= {"torch_fsdp2_decoder_slab_mixed_slots"}
+        if self.torch_fsdp2_decoder_reduce_scatter_max_ctas is None:
+            omit |= {"torch_fsdp2_decoder_reduce_scatter_max_ctas"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.torch_fsdp2_direct_fc2_positions:
@@ -284,6 +287,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_decoder_slab_all_gather"]
         if not self.train.torch_fsdp2_decoder_slab_mixed_slots:
             del settings["train"]["torch_fsdp2_decoder_slab_mixed_slots"]
+        if self.train.torch_fsdp2_decoder_reduce_scatter_max_ctas is None:
+            del settings["train"]["torch_fsdp2_decoder_reduce_scatter_max_ctas"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
             del settings["train"]["torch_fsdp2_single_weight_all_gather"]
         if not self.train.torch_fsdp2_direct_fc2_positions:
@@ -951,6 +956,11 @@ class RunSettings:
         mixed_slabs = train.torch_fsdp2_decoder_slab_mixed_slots
         if type(mixed_slabs) is not bool or (mixed_slabs and not slab_gather):
             raise ValueError("Mixed decoder slab capacities require decoder slab all-gather")
+        decoder_rs_ctas = train.torch_fsdp2_decoder_reduce_scatter_max_ctas
+        if decoder_rs_ctas is not None and (
+            type(decoder_rs_ctas) is not int or decoder_rs_ctas not in (12, 16) or not slab_gather
+        ):
+            raise ValueError("Decoder ReduceScatter requires a 12 or 16 CTA cap and decoder slab all-gather")
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:
