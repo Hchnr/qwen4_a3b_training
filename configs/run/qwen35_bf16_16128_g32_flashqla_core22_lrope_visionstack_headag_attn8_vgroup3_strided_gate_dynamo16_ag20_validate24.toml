@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn8_vgroup3_strided_gate_dynamo16_validate24.toml"]
+
+[train]
+torch_fsdp2_decoder_all_gather_max_ctas = 20
