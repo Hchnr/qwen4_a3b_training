@@ -40,13 +40,15 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
         )
 
 
-def enable_gdn_flashqla(models, *, strided_gate=False):
+def enable_gdn_flashqla(models, *, strided_gate=False, direct_projection_grad=False):
     """Install FlashQLA after the native GDN projection and replay hooks."""
     from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
     from megatron.core.jit import jit_fuser
     from megatron.core.ssm.gated_delta_net import GatedDeltaNet
     from megatron.core.ssm.gated_delta_net.common import l2norm
 
+    if direct_projection_grad and not strided_gate:
+        raise ValueError("Direct GDN projection gradient requires the strided gate")
     model, = models
     mixers = [module for module in model.language_model.modules() if type(module) is GatedDeltaNet]
     if len(mixers) != 24:
@@ -71,4 +73,8 @@ def enable_gdn_flashqla(models, *, strided_gate=False):
         core = FlashQLAGatedDeltaNetAttention().train(mixer.training)
         mixer.core_attention = mixer.gated_delta_rule = core
         mixer._prepare_input_for_gated_delta_rule = partial(prepare, mixer, l2norm, strided_gate=strided_gate)
+        if direct_projection_grad:
+            from .gdn_projection_grad import install_direct_gdn_projection_grad
+
+            install_direct_gdn_projection_grad(mixer)
     return models

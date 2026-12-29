@@ -168,6 +168,7 @@ class TrainingSettings:
     overlap_expert_wgrad: bool = False
     packed_gdn_metadata: bool = False
     packed_gdn_cuda_conv: bool = False
+    direct_gdn_projection_grad: bool = False
     fused_gdn_input: bool = False
     fla_grouped_value_heads: bool = False
     fused_vision_absolute_rope: bool = False
@@ -243,6 +244,8 @@ class TrainingSettings:
             omit |= {"gdn_core_recompute_positions"}
         if not self.packed_gdn_cuda_conv:
             omit |= {"packed_gdn_cuda_conv"}
+        if not self.direct_gdn_projection_grad:
+            omit |= {"direct_gdn_projection_grad"}
         if not self.gdn_flashqla:
             omit |= {"gdn_flashqla"}
         if not self.gdn_input_replay_positions:
@@ -290,6 +293,8 @@ class RunSettings:
             del settings["train"]["gdn_core_recompute_positions"]
         if not self.train.packed_gdn_cuda_conv:
             del settings["train"]["packed_gdn_cuda_conv"]
+        if not self.train.direct_gdn_projection_grad:
+            del settings["train"]["direct_gdn_projection_grad"]
         if not self.train.gdn_flashqla:
             del settings["train"]["gdn_flashqla"]
         if not self.train.fused_language_absolute_rope:
@@ -831,6 +836,10 @@ class RunSettings:
             and train.fp8 is None and train.packed_gdn_metadata and not train.fused_gdn_input
         ):
             raise ValueError("packed_gdn_cuda_conv requires packed Qwen3.5 BF16 FSDP2 with host offsets and TP=PP=CP=1")
+        if type(train.direct_gdn_projection_grad) is not bool or train.direct_gdn_projection_grad and not (
+            model.is_qwen35 and train.gdn_flashqla and train.strided_gdn_gate and train.packed_gdn_cuda_conv
+        ):
+            raise ValueError("Direct GDN projection gradient requires Qwen3.5 FlashQLA, strided gate and CUDA convolution")
         if train.packed_gdn_metadata and not sft.packing:
             raise ValueError("packed_gdn_metadata requires packed SFT training")
         if type(train.fused_gdn_input) is not bool:

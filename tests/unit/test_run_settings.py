@@ -248,6 +248,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["vision_dp_when_cp"]
     del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]
+    del legacy_params["train"]["direct_gdn_projection_grad"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
     del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
     del legacy_params["train"]["torch_fsdp2_direct_fc2_positions"]
@@ -922,6 +923,19 @@ def test_qwen35_strided_gate_requires_flashqla_and_native_fused_norm():
     for updates in ({"gdn_flashqla": False}, {"gdn_norm_fusion": False},
                     {"triton_gdn_output": True}, {"fused_gdn_layout": True}):
         with pytest.raises(ValueError, match="Qwen3.5 strided gate"):
+            replace(candidate, train=replace(candidate.train, **updates)).validate()
+
+
+def test_direct_qwen35_gdn_projection_grad_recipe():
+    prefix = "qwen35_bf16_16128_g32_flashqla_core22_lrope_visionstack_headag_attn8_vgroup3"
+    base = load_run_settings(RUN_CONFIGS / f"{prefix}_strided_gate_validate24.toml")
+    candidate = load_run_settings(RUN_CONFIGS / f"{prefix}_direct_grad_validate24.toml")
+    assert candidate == replace(base, train=replace(base.train, direct_gdn_projection_grad=True))
+    assert "direct_gdn_projection_grad" not in base.snapshot_dict()["train"]
+    assert candidate.fingerprint != base.fingerprint
+    for updates in ({"strided_gdn_gate": False}, {"packed_gdn_cuda_conv": False},
+                    {"gdn_flashqla": False, "strided_gdn_gate": False}):
+        with pytest.raises(ValueError, match="Direct GDN projection gradient"):
             replace(candidate, train=replace(candidate.train, **updates)).validate()
 
 
