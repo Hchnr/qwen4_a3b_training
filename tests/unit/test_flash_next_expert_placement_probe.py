@@ -28,7 +28,8 @@ def test_analyzer_is_out_of_sample_and_fails_closed(tmp_path: Path):
             for step in (1, 2):
                 counts = [10, 10, 1, 1]
                 row = {'iteration': step, 'rank': rank, 'layers': [
-                    {'layer': 'trunk.0', 'expert_counts': counts, 'actual_assignments': sum(counts),
+                    {'layer': 'trunk.0', 'expert_counts': counts, 'tokens': 11, 'topk': 2,
+                     'actual_assignments': sum(counts),
                      'expected_assignments': sum(counts), 'omitted_assignments': 0}]}
                 f.write(json.dumps(row) + '\n')
     result = analyze([tmp_path], {1}, {2}, ep=2, num_experts=4)

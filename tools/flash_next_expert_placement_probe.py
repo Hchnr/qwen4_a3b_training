@@ -81,6 +81,9 @@ def analyze(roots: list[Path], train_steps: set[int], heldout_steps: set[int],
                 for layer in row['layers']:
                     weights = layer['expert_counts']
                     if (len(weights) != num_experts or any(type(n) is not int or n < 0 for n in weights)
+                            or type(layer['tokens']) is not int or layer['tokens'] <= 0
+                            or type(layer['topk']) is not int or not 1 <= layer['topk'] <= num_experts
+                            or layer['expected_assignments'] != layer['tokens'] * layer['topk']
                             or sum(weights) != layer['actual_assignments']
                             or layer['actual_assignments'] != layer['expected_assignments']
                             or layer['omitted_assignments'] != 0):
