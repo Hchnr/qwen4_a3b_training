@@ -302,7 +302,7 @@ def install_window_callbacks(callback, window, manager_type):
     return manager
 
 
-def validate_diagnostic_window_callbacks(callbacks, *, output, stop_step, manager_type):
+def validate_diagnostic_window_callbacks(callbacks, *, output, stop_step, manager_type, final_gate=None):
     """Accept only the exact pinned manager composition around one action callback."""
     from pathlib import Path
     if type(callbacks) is not manager_type:
@@ -333,6 +333,8 @@ def validate_diagnostic_window_callbacks(callbacks, *, output, stop_step, manage
             expected = [*expected, window.after_step]
         elif event == 'on_train_end':
             expected = [*expected, window.after_train]
+            if final_gate is not None:
+                expected.append(final_gate.after_train)
         if callbacks.list_callbacks(event) != expected:
             raise ValueError(f'diagnostic MFU has unexpected or reordered callback: {event}')
     return action, window

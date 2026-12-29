@@ -5,12 +5,14 @@ this only after all other end callbacks, then independently verify live rank
 identities, peer evidence, guard state and real launcher exit statuses.
 """
 import json
+import hashlib
 import math
 import os
 from pathlib import Path
 import re
 import socket
 import tempfile
+import time
 
 
 def proc_start(pid):
@@ -166,6 +168,45 @@ class FinalCallback:
     def after_train(self, context):
         import torch
         import torch.distributed as dist
-        return finish_world(context=context, callback=self.callback, run_id=self.run_id,
-                            stop_step=self.stop_step, distributed=dist, autograd=torch.autograd,
-                            latch=self.latch, output=self.output)
+        record = finish_world(context=context, callback=self.callback, run_id=self.run_id,
+                              stop_step=self.stop_step, distributed=dist, autograd=torch.autograd,
+                              latch=self.latch, output=self.output)
+        wait_for_peer(self.output, self.run_id, timeout=90)
+        return record
+
+
+def _read_regular(path, limit=131072):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        import stat
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError('invalid final evidence file')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read(limit + 1)
+        if len(data) != info.st_size:
+            raise ValueError('final evidence changed while reading')
+        return data
+    finally:
+        os.close(fd)
+
+
+def wait_for_peer(output, run_id, *, timeout, clock=time.monotonic, sleep=time.sleep):
+    """Keep all ranks alive and latched until the local supervisor releases them."""
+    if not math.isfinite(timeout) or not 0 < timeout <= 120:
+        raise ValueError('invalid final peer timeout')
+    output = Path(output)
+    deadline = clock() + timeout
+    while clock() < deadline:
+        try:
+            marker = _read_regular(output / 'exit_phase_world16.json')
+            release = json.loads(_read_regular(output / 'exit_phase_peer.json'))
+        except FileNotFoundError:
+            sleep(0.05)
+            continue
+        expected = {'status': 'AUTHENTICATED_FINAL_PEER', 'run_id': run_id,
+                    'marker_sha256': hashlib.sha256(marker).hexdigest()}
+        if release != expected:
+            raise ValueError('final peer release does not match the latched marker')
+        return
+    raise TimeoutError('authenticated final peer release timed out')

@@ -78,8 +78,23 @@ class MemoryDiagnostic:
 
             if not self.local_output:
                 raise ValueError('diagnostic MFU requires node-local output')
-            validate_diagnostic_window_callbacks(callbacks, output=self.output, stop_step=self.stop_step,
-                                                 manager_type=CallbackManager)
+            from .exit_gate import FinalCallback
+            ends = callbacks.list_callbacks('on_train_end')
+            final = getattr(ends[-1], '__self__', None) if ends else None
+            if type(final) is not FinalCallback:
+                final = None
+            run_id = os.environ.get('QWEN_FLASH_FINAL_GATE_RUN_ID')
+            if run_id is not None:
+                if (final is None or final.run_id != run_id or final.stop_step != self.stop_step
+                        or final.output.resolve() != self.output
+                        or not final.callback.enable_final_gate):
+                    raise ValueError('diagnostic final gate identity or callback mismatch')
+            elif final is not None:
+                raise ValueError('final gate requires explicit opt-in')
+            action, _ = validate_diagnostic_window_callbacks(callbacks, output=self.output,
+                stop_step=self.stop_step, manager_type=CallbackManager, final_gate=final)
+            if final is not None and final.callback is not action:
+                raise ValueError('final gate must use the validated action callback')
 
 
 def _no_checkpoint(*_args, **_kwargs):

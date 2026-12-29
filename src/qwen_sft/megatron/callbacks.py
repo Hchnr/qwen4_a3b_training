@@ -206,10 +206,14 @@ class ActionTrainCallback(Callback):
                  expected_cpu_optimizer_bucket_bytes: int | None = None,
                  expected_cpu_optimizer_pageable_master: bool = False,
                  native_fault_diagnostics: bool = False,
-                 memory_diagnostic: bool = False):
+                 memory_diagnostic: bool = False, enable_final_gate: bool = False):
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
             raise ValueError('memory diagnostic callback cannot resume')
         self.memory_diagnostic = memory_diagnostic
+        if type(enable_final_gate) is not bool or (enable_final_gate and not memory_diagnostic):
+            raise ValueError('final gate requires an explicit memory diagnostic')
+        self.enable_final_gate = enable_final_gate
+        self._diagnostic_final_update = None
         self.telemetry = telemetry
         if type(native_fault_diagnostics) is not bool:
             raise ValueError('native fault diagnostics must be boolean')
@@ -576,6 +580,8 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        if self.enable_final_gate:
+            self._diagnostic_final_update = None
         if self._flash_mfu_audit is not None:
             self._flash_mfu_audit.begin(context.train_state.iteration + 1)
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
@@ -741,6 +747,8 @@ class ActionTrainCallback(Callback):
                 stream.write(json.dumps(router_record, allow_nan=False) + "\n")
         if self.telemetry is not None and self.telemetry.enabled:
             self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows)
+        if self.enable_final_gate:
+            self._diagnostic_final_update = dict(iteration=iteration, skipped=False, loss=loss, grad_norm=grad_norm)
 
     def _record_telemetry(self, loader, iteration, loss, grad_norm, rows):
         telemetry = self.telemetry
