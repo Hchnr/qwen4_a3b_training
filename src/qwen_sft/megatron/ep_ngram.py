@@ -95,7 +95,12 @@ def trainable_lookup(self, row_ids):
     )
     returned = torch.empty_like(returned).index_copy(0, order, returned)
     if inverse is not None:
-        returned = returned.index_select(0, inverse)
+        if getattr(self, "_qwen_sft_stable_dedup_backward", False):
+            from .stable_engram_select import stable_engram_select
+
+            returned = stable_engram_select(returned, inverse)
+        else:
+            returned = returned.index_select(0, inverse)
     return returned.view(*row_ids.shape, self.embedding_dim)
 
 
