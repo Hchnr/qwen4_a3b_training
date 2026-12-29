@@ -22,6 +22,10 @@ parser.add_argument('--ga', type=int, choices=(1, 2), required=True)
 args_cli = parser.parse_args()
 init, proof = args_cli.init, args_cli.proof
 cfg = load_run_settings(args_cli.config)
+if cfg.train.qsa_packed_shortcut:
+    raise ValueError('the first 4K proof requires the original QSA path')
+if args_cli.ga == 1 and cfg.fingerprint != '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d':
+    raise ValueError('native 4K GA1 resolved settings differ from the pinned recipe')
 assert cfg.train.train_iters == 60 and cfg.gradient_accumulation(16) == args_cli.ga
 assert cfg.sft.sequence_length == 4096 and cfg.sft.max_sequence_length == 4096
 assert cfg.data.mode == 'fixed' and cfg.data.flash_context_mode == 'native'

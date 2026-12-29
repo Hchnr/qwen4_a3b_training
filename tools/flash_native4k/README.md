@@ -117,3 +117,66 @@ production loader, including its 58-source validation and episode metadata I/O;
 it must not run concurrently with the current training experiment. A successful
 result checks sampled input identities and denominators, not gradient equivalence
 or a permission to run a GPU training job.
+
+## Raw 4K GA1 no-save launch preparation
+
+`prepare_bundle.py` copies the checked-out config and Python source to a new
+node-local directory, installs the isolated launcher and the previous run's
+peer/resource sidecars, and creates distinct SHA-256 manifests for the launch
+source and audit source. It copies no resource admissions, peer token, model
+weights or training output and never starts a process. Example, on the
+controller; deploy identical bundle bytes to the same new `/tmp` path on both
+nodes **after the active run finishes**:
+
+```bash
+python3 tools/flash_native4k/prepare_bundle.py \
+  --repo /tmp/flash-next-native4k-1230 \
+  --template /tmp/flash-ga4-aa-serial-5ersEVVz \
+  --output /tmp/native4k-bundle-UNIQUE
+```
+
+On each node, after A/A termination and resource release, export the pinned
+runtime as `FLASH_NATIVE4K_PYTHON`, the pinned Megatron checkout as
+`FLASH_MEGATRON_CHECKOUT`, and the SHA-256 of
+`audit/source/source.sha256` as `QWEN_FLASH_NATIVE4K_SOURCE_SHA256`. Run the
+following on both nodes simultaneously, with `NODE=0` or `1`, a reachable
+`MASTER` and an available port. Repeat for candidate with a different port:
+
+```bash
+bash "$BUNDLE/run/audit-node.sh" "$BUNDLE" reference "$NODE" "$MASTER" "$PORT"
+bash "$BUNDLE/run/audit-node.sh" "$BUNDLE" candidate "$NODE" "$MASTER" "$PORT2"
+```
+
+Each audit starts eight CPU/Gloo ranks and uses the original 58-source loader;
+its local output includes every rank JSONL, log, exit code and a node manifest.
+It performs no GPU work. Collect both node directories and both node manifests
+for each phase into the same `audit` tree on both nodes. Four successful node
+exits and complete records are required. Its gate recomputes per-update global
+CE/MTP/QSA denominators, validates source and node manifests, and compares the
+common real sample prefix across configurations; overlength failures do not
+pass the gate. Gradient equivalence and GPU capacity remain untested.
+
+On each node, separately run `run/proof-check.py --config` with the raw 4K GA1
+config, `--init` pointing to the pinned imported checkpoint, `--proof` to its
+verified import proof, and `--ga 1`, using the pinned runtime and Megatron
+checkout. Do not use the proof for another data or source snapshot. The proof
+checks import and no-save recipe only. Obtain fresh independent resource/peer
+admissions and a fresh peer token; the bundle intentionally creates neither.
+
+The launcher accepts only the raw 4K GA1 config: the opt-in shortcut is a later,
+separate comparison. Export `QWEN_FLASH_NATIVE4K_AUDIT_ROOT` and
+`QWEN_FLASH_NATIVE4K_SOURCE_SHA256`, plus the SHA-256 of each collected
+`reference-node{0,1}-manifest.sha256` and `candidate-node{0,1}-manifest.sha256`
+as the corresponding `QWEN_FLASH_NATIVE4K_REFERENCE_NODE{0,1}_SHA256` and
+`QWEN_FLASH_NATIVE4K_CANDIDATE_NODE{0,1}_SHA256` variables. Set a unique
+`QWEN_FLASH_MFU_SESSION`. After all checks, start both nodes concurrently:
+
+```bash
+bash "$BUNDLE/run/start-node.sh" "$BUNDLE/run" "$NODE" "$TRAIN_PORT" \
+  "$CHECKPOINT" "$PROOF" "$FRESH_TOKEN_FILE"
+```
+
+The launcher preserves the existing 2K path and gate, additionally requiring
+all new 4K source and data checks before it can start GPU work. It requests 60
+fresh no-save steps and the 10–59 measured window. The actual 4K data audit,
+import preflight, resources, memory fit and MFU are not yet verified.
