@@ -23,6 +23,7 @@ from qwen_sft.sft.conversation import QwenSFTEncoder, SequenceBudgetError
 class LoaderRuntime:
     loader: TransactionalLoader | FixedReferencePackLoader | None = None
     readers: list[WindowReader] = field(default_factory=list)
+    update_buffer: object | None = None
 
     def close(self) -> None:
         if self.loader is not None:
@@ -123,12 +124,18 @@ def build_action58_loader(settings: RunSettings, runtime: LoaderRuntime, *,
         )
         key = window.key.digest()
         try:
-            batch = collate_one(encoder.encode(window, chunk))
+            context_trace = {}
+            if data.flash_context_mode == "single_4096":
+                encoded, context_trace = encoder.encode_single_4096(window, chunk, key=key)
+            else:
+                encoded = encoder.encode(window, chunk)
+            batch = collate_one(encoded)
         except SequenceBudgetError as exc:
             raise RuntimeError(f"Source {candidate.source}, window {key}: {exc}") from exc
         chunk_mask = window.loss_mask[chunk.row_start:chunk.row_end + 1]
         return Fetched(batch, key, chunk.row_start // sft.chunk_rows, {
             **_batch_trace(batch),
+            **context_trace,
             "state_dims": int(window.state_mask.sum()) if window.state_mask is not None else 0,
             "camera_valid": list(window.camera_valid),
             "media_delta_s": [view.get("media_delta_s") for view in window.loader_meta["views"]],

@@ -10,6 +10,7 @@ from pathlib import Path
 QWEN4_HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
 QWEN38_HF_REVISION = "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
 QWEN35_HF_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+QWEN38_FLASH_NEXT_HF_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 MEGATRON_REVISION = "5c5da125f91bad5503894347972bfd876f38e60d"
 MEGATRON_TREE = "6cf503fb073ec55dc85d2c85de68d776628cb6ed"
 QWEN4_MODEL_HASHES = {
@@ -43,6 +44,17 @@ QWEN35_MODEL_HASHES = {
     "preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
     "video_preprocessor_config.json": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
 }
+QWEN38_FLASH_NEXT_MODEL_HASHES = {
+    "config.json": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b",
+    "model.safetensors.index.json": "99e815241ef03325536b0aaa4441deea45174c17fae31e10f0bb456410c590de",
+    "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+    "tokenizer_config.json": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27",
+    "chat_template.jinja": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+    "preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+    "video_preprocessor_config.json": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
+    "merges.txt": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d",
+    "vocab.json": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003",
+}
 @dataclass(frozen=True)
 class ModelSpec:
     key: str
@@ -59,6 +71,11 @@ class ModelSpec:
 
 
 MODEL_SPECS = {
+    QWEN38_FLASH_NEXT_HF_REVISION: ModelSpec(
+        key="qwen38_flash_next", name="Qwen3.8-Flash-Next-180B", revision=QWEN38_FLASH_NEXT_HF_REVISION,
+        hashes=QWEN38_FLASH_NEXT_MODEL_HASHES, dense=False, inventory=(1658, 131, 31),
+        megatron_layers=48, hidden_size=2560, attention_heads=24, query_groups=2,
+    ),
     QWEN4_HF_REVISION: ModelSpec(
         key="qwen4", name="Qwen4-35B-A3B", revision=QWEN4_HF_REVISION,
         hashes=QWEN4_MODEL_HASHES, dense=False, inventory=(1466, 33, 31),
@@ -171,13 +188,13 @@ def inspect_weights(root: Path) -> dict[str, TensorRecord]:
     return records
 
 
-def compare_export(original: Path, exported: Path, *, buffer_size: int = 8 * 1024**2) -> dict:
+def compare_export(original: Path, exported: Path, *, buffer_size: int = 8 * 1024**2, include_mtp: bool = False) -> dict:
     """Verify an HF roundtrip by streaming the original and exported bytes per key."""
     if buffer_size < 1:
         raise ValueError("buffer_size must be positive")
     source = inspect_weights(original)
     result = inspect_weights(exported)
-    skipped = sorted(name for name in source if name.startswith("mtp."))
+    skipped = sorted(name for name in source if name.startswith("mtp.")) if not include_mtp else []
     expected = set(source) - set(skipped)
     missing = sorted(expected - result.keys())
     unexpected = sorted(result.keys() - expected)

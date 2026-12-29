@@ -6,6 +6,7 @@ from qwen_sft.assets import (
     PINNED_MODEL_HASHES,
     QWEN35_HF_REVISION,
     QWEN38_HF_REVISION,
+    QWEN38_FLASH_NEXT_HF_REVISION,
     QWEN4_HF_REVISION,
     model_spec,
 )
@@ -13,7 +14,7 @@ from qwen_sft.config import ModelSettings
 
 
 def test_model_specs_are_consistent():
-    assert set(MODEL_SPECS) == {QWEN4_HF_REVISION, QWEN38_HF_REVISION, QWEN35_HF_REVISION}
+    assert set(MODEL_SPECS) == {QWEN4_HF_REVISION, QWEN38_HF_REVISION, QWEN35_HF_REVISION, QWEN38_FLASH_NEXT_HF_REVISION}
     assert set(PINNED_MODEL_HASHES) == set(MODEL_SPECS)
     assert DENSE_HF_REVISIONS == frozenset({QWEN38_HF_REVISION, QWEN35_HF_REVISION})
     for revision, spec in MODEL_SPECS.items():
@@ -25,9 +26,11 @@ def test_model_specs_are_consistent():
             assert spec.megatron_layers and spec.hidden_size
             assert spec.attention_heads and spec.query_groups
             assert spec.chat_template
-        else:
+        elif spec.key == "qwen4":
             assert spec.megatron_layers is None
             assert spec.chat_template is None
+        else:
+            assert (spec.megatron_layers, spec.hidden_size, spec.attention_heads, spec.query_groups) == (48, 2560, 24, 2)
 
 
 def test_model_settings_resolve_properties_from_registry():
@@ -38,6 +41,8 @@ def test_model_settings_resolve_properties_from_registry():
     assert legacy_dense.is_dense and legacy_dense.is_qwen38 and not legacy_dense.is_qwen35
     moe = ModelSettings(hf_path="/unused", hf_revision=QWEN4_HF_REVISION)
     assert not moe.is_dense and not moe.is_qwen35 and not moe.is_qwen38
+    flash = ModelSettings(hf_path="/unused", hf_revision=QWEN38_FLASH_NEXT_HF_REVISION)
+    assert flash.is_flash_next and not flash.is_dense and not flash.is_qwen38
     unknown = ModelSettings(hf_path="/unused", hf_revision="0" * 40)
     assert unknown.spec is None and not unknown.is_dense
 

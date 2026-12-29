@@ -12,7 +12,7 @@ def _scale_gradients(native, host_owner, scaling):
     host_owner.scale_gradients(scaling)
 
 
-def _include_host_optimizer(native, config, model_chunks, *args, native_fsdp=False, **kwargs):
+def _include_host_optimizer(native, config, model_chunks, *args, native_fsdp=False, zero_weight_decay=False, **kwargs):
     from megatron.core.optimizer.optimizer import ChainedOptimizer
     from megatron.core.utils import unwrap_model
 
@@ -29,6 +29,7 @@ def _include_host_optimizer(native, config, model_chunks, *args, native_fsdp=Fal
     host_optimizer = HostEngramOptimizer(
         owner, config, ep_group=embedding.ep_group,
         reduction_device=torch.device("cuda", torch.cuda.current_device()),
+        zero_weight_decay=zero_weight_decay,
     )
     if native_fsdp:
         return FSDPHostEngramOptimizerChain([optimizer, host_optimizer])
@@ -37,7 +38,7 @@ def _include_host_optimizer(native, config, model_chunks, *args, native_fsdp=Fal
 
 
 @contextmanager
-def host_engram_training(*, native_fsdp=False):
+def host_engram_training(*, native_fsdp=False, zero_weight_decay=False):
     from megatron.core.optimizer import optimizer as optimizer_module
     from megatron.training import training
 
@@ -45,7 +46,8 @@ def host_engram_training(*, native_fsdp=False):
 
     with (
         patch.object(training, "get_megatron_optimizer",
-                     partial(_include_host_optimizer, training.get_megatron_optimizer, native_fsdp=native_fsdp)),
+                     partial(_include_host_optimizer, training.get_megatron_optimizer, native_fsdp=native_fsdp,
+                             zero_weight_decay=zero_weight_decay)),
         patch.object(optimizer_module, "clip_grad_by_total_norm_fp32",
                      partial(clip_host_engram_gradients, optimizer_module.clip_grad_by_total_norm_fp32)),
     ):
