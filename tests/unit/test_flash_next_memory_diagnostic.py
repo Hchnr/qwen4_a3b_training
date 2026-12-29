@@ -29,7 +29,7 @@ def test_policy_requires_explicit_fresh_diagnostic(tmp_path, monkeypatch):
     assert policy.output == (tmp_path / 'diagnostic').resolve()
     assert policy.stop_step == 1 and not policy.output.exists()
     for attr, invalid in [('no_checkpoint', False), ('resume', tmp_path), ('validate_config', True),
-                          ('stop_after_save', 1), ('stop_after_step', 3), ('import_proof', None)]:
+                          ('stop_after_save', 1), ('stop_after_step', 129), ('import_proof', None)]:
         old = getattr(args, attr)
         setattr(args, attr, invalid)
         with pytest.raises(ValueError): MemoryDiagnostic.from_args(args, settings)
@@ -39,6 +39,69 @@ def test_policy_requires_explicit_fresh_diagnostic(tmp_path, monkeypatch):
     monkeypatch.setenv('RANK', '1')
     # Rank zero may have created the shared output while this rank starts.
     assert MemoryDiagnostic.from_args(args, settings).output == args.out.resolve()
+
+
+def test_policy_accepts_bounded_multistep_and_rejects_nonpositive(tmp_path):
+    from dataclasses import replace
+
+    args = _args(tmp_path)
+    settings = load_run_settings(CONFIG)
+    for step in (2, 60, 128):
+        args.stop_after_step = step
+        assert MemoryDiagnostic.from_args(args, settings).stop_step == step
+    for step in (0, -1, 129, None, True):
+        args.stop_after_step = step
+        with pytest.raises(ValueError):
+            MemoryDiagnostic.from_args(args, settings)
+    args.stop_after_step = 60
+    with pytest.raises(ValueError, match='frozen-Engram'):
+        MemoryDiagnostic.from_args(args, replace(settings, train=replace(settings.train, flash_streaming_dcp=True)))
+
+
+def test_local_output_requires_tmp_and_one_creator_per_node(tmp_path, monkeypatch):
+    args = _args(tmp_path)
+    settings = load_run_settings(CONFIG)
+    args.diagnostic_local_output = True
+    monkeypatch.setenv('LOCAL_WORLD_SIZE', '8')
+    monkeypatch.setenv('RANK', '8')
+    monkeypatch.setenv('LOCAL_RANK', '0')
+    assert MemoryDiagnostic.from_args(args, settings).local_output
+    args.out.mkdir()
+    with pytest.raises(ValueError, match='new and disjoint'):
+        MemoryDiagnostic.from_args(args, settings)
+    monkeypatch.setenv('RANK', '9')
+    monkeypatch.setenv('LOCAL_RANK', '1')
+    assert MemoryDiagnostic.from_args(args, settings).local_output
+    monkeypatch.setenv('LOCAL_RANK', '2')
+    with pytest.raises(ValueError, match='consistent local rank'):
+        MemoryDiagnostic.from_args(args, settings)
+
+
+def test_local_world_identity_collectively_rejects_mismatch(tmp_path, monkeypatch):
+    import copy
+    import torch.distributed as dist
+    from qwen_sft.megatron.flash_next import memory_diagnostic as module
+
+    init = tmp_path / 'init'; init.mkdir()
+    proof = tmp_path / 'proof'; proof.write_text('proof')
+    monkeypatch.setenv('LOCAL_RANK', '0')
+    monkeypatch.setenv('LOCAL_WORLD_SIZE', '1')
+    monkeypatch.setattr(module.socket, 'gethostname', lambda: 'node0')
+    monkeypatch.setattr(dist, 'get_rank', lambda: 0)
+    monkeypatch.setattr(dist, 'get_world_size', lambda: 2)
+    mismatch = [False]
+    def gather(out, value):
+        other = copy.deepcopy(value)
+        other.update(rank=1, host='node1')
+        if mismatch[0]: other['identity'] = 'different'
+        out[:] = [value, other]
+    monkeypatch.setattr(dist, 'all_gather_object', gather)
+    models = [object()]
+    kwargs = dict(snapshot={'fingerprint': 'x'}, init=init, proof=proof, output=tmp_path / 'out')
+    assert module.verify_local_diagnostic_world(models, **kwargs) is models
+    mismatch[0] = True
+    with pytest.raises(RuntimeError, match='differ across WORLD'):
+        module.verify_local_diagnostic_world(models, **kwargs)
 
 
 def test_runtime_forbids_save_resume_conversion_and_unguarded_callback(tmp_path):
@@ -111,6 +174,19 @@ def test_diagnostic_output_is_rejected_by_resume_entrypoint(tmp_path, monkeypatc
     monkeypatch.setattr(sys, 'argv', ['train', '--config', str(CONFIG), '--out', str(out),
                                     '--resume', str(out)])
     with pytest.raises(ValueError, match='cannot be resumed'):
+        train.main()
+
+
+def test_diagnostic_rejects_unverified_mfu_callback_combination(tmp_path, monkeypatch):
+    import sys
+    from qwen_sft import train
+
+    args = _args(tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['train', '--config', str(CONFIG), '--out', str(args.out),
+        '--init', str(args.init), '--import-proof', str(args.import_proof), '--no-checkpoint',
+        '--memory-diagnostic', '--stop-after-step', '1'])
+    monkeypatch.setenv('QWEN_FLASH_MFU_WINDOW', '1')
+    with pytest.raises(ValueError, match='requires node-local output'):
         train.main()
 
 
