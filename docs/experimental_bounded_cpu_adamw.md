@@ -35,3 +35,13 @@ shards respectively. Artifacts are under
 `/share-mixed/project/eai_pwm/home/hcr/tmp/flash-next-fsdp2-bucket-compare.oioa78_h/`.
 This is a single direct update, not a production wrapper, restart, long-term
 convergence or MFU test.
+
+A further two-node, 16-GPU tiny frozen-Engram diagnostic used the candidate in
+commit `9558b6c` with a 64 KiB staging limit. Baseline, checkpoint-save and
+resume phases exited successfully on both nodes. The continuous and resumed
+runs matched all 69,288 compared floating tensors bitwise; 2,514/2,514
+non-table logical parameters had gradient and master/moment update coverage,
+and each rank exercised oversized-shard slicing. The artifacts are under
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-next-16gpu-bucket-dcp.5oo9mi33/`.
+This was a tiny direct-optimizer diagnostic with diagnostic fsdp_dtensor DCP,
+not the production training wrapper, the real 180B workload, or an MFU test.
