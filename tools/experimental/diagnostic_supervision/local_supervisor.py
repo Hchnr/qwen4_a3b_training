@@ -111,6 +111,20 @@ def emit_heartbeat(guard,stream):
         raise
 
 
+def check_finished_evidence(peer, output, run_id, stop_step, hostname):
+    """Check terminal evidence captured while rank identities were live."""
+    from final_grace import read_marker, validate_marker
+    marker, digest = read_marker(output/'exit_phase_world16.json')
+    if not peer.verified(digest[0]):
+        raise ValueError('final peer was not authenticated')
+    validate_marker(marker, run_id=run_id, stop_step=stop_step,
+                    hostname=hostname, rank_identity_verified=peer.rank_verified)
+    release, _ = read_marker(output/'exit_phase_peer.json')
+    if release != {'status':'AUTHENTICATED_FINAL_PEER', 'run_id':run_id,
+                   'marker_sha256':digest[0]}:
+        raise ValueError('final peer release mismatch')
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--watch',action='append',required=True,help='name:pid:starttime:/tmp/.../samples.jsonl')
@@ -177,13 +191,19 @@ def main():
         while not args.stop_file.exists():
             now=time.monotonic_ns()
             try:
-                # A normal job exit commonly makes its observers exit as well.
-                # Let the launcher reap the actual status without signalling it.
-                if guard.training_done():
+                # Check all monitors before accepting even a simultaneous job exit.
+                # An observer that exits concurrently is ambiguous and fails closed.
+                reason=(peer.error if peer is not None and peer.error else active_guard.check(now))
+                if not reason and guard.training_done():
+                    if peer is not None:
+                        # A fast exit can occur before the periodic check admits the
+                        # peer result. Validate it once now against the captured,
+                        # already verified rank identities and unchanged marker.
+                        check_finished_evidence(peer, args.final_output, args.final_run_id,
+                                                args.final_stop_step, socket.gethostname())
                     out.write(json.dumps({'monotonic_ns':now,'wall_time_ns':time.time_ns(),
                                           'status':'torchrun-exited'})+'\n')
                     return 0
-                reason=(peer.error if peer is not None and peer.error else active_guard.check(now))
             except Exception as exc:
                 reason=f'supervisor check failed: {type(exc).__name__}: {exc}'
             if reason:

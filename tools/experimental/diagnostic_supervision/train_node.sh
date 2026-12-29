@@ -90,6 +90,9 @@ finish() {
         fi
     fi
     if [ "$stage" = diagnostic ] && [ -n "$activity_dir" ]; then
+        # Preserve a last-moment memory failure even after the guard has exited.
+        if [ "$rc" -eq 0 ] && { [ -z "$monitor_pid" ] || ! kill -0 "$monitor_pid" 2>/dev/null \
+             || [ -e "$activity_dir/memory.abort.json" ]; }; then rc=1; fi
         : > "$activity_dir/supervisor.stop"
         : > "$activity_dir/memory.stop"
         : > "$activity_dir/gpu.stop"
@@ -124,6 +127,7 @@ finish() {
     fi
     if [ -n "$activity_dir" ]; then
         if [ "$stage" = diagnostic ]; then
+            if [ -e "$activity_dir/memory.abort.json" ]; then rc=1; fi
             : # Keep local evidence; collect it independently after verified exit.
         else
             rm -rf -- "$activity_dir"
@@ -338,6 +342,7 @@ if [ "$stage" = diagnostic ]; then
     last_supervisor=${uptime_value%%.*}
 fi
 peer_dir="$run/$stage-node$peer"
+supervision_failed=0
 while kill -0 "$job_pid" 2>/dev/null; do
     if [ "$stage" = diagnostic ]; then
         if ! kill -0 "$supervisor_pid" 2>/dev/null; then
@@ -347,17 +352,20 @@ while kill -0 "$job_pid" 2>/dev/null; do
             # The supervisor returns zero only after the tracked job exits.
             if [ "$supervisor_rc" -eq 0 ]; then break; fi
             printf '%s\n' 'local supervisor failed' >> "$activity_dir/launcher-events.log"
+            supervision_failed=1
             kill -TERM "$job_pid" 2>/dev/null || true
             break
         fi
         if ! kill -0 "$peer_watch_pid" 2>/dev/null; then
             printf '%s\n' 'TCP peer watchdog exited' >> "$activity_dir/launcher-events.log"
+            supervision_failed=1
             kill -TERM "$job_pid" 2>/dev/null || true
             break
         fi
         if IFS= read -r -t 3 -u "$supervisor_fd" supervisor_line; then
             if [ "$supervisor_line" != healthy ]; then
                 printf '%s\n' 'invalid local supervisor heartbeat' >> "$activity_dir/launcher-events.log"
+                supervision_failed=1
                 kill -TERM "$job_pid" 2>/dev/null || true
                 break
             fi
@@ -367,6 +375,7 @@ while kill -0 "$job_pid" 2>/dev/null; do
             read -r uptime_value _ < /proc/uptime
             if [ $(( ${uptime_value%%.*} - last_supervisor )) -ge 30 ]; then
                 printf '%s\n' 'local supervisor heartbeat stale' >> "$activity_dir/launcher-events.log"
+                supervision_failed=1
                 kill -TERM "$job_pid" 2>/dev/null || true
                 break
             fi
@@ -408,5 +417,26 @@ done
 wait "$job_pid"
 rc=$?
 job_pid=
-job_pid=
+# Reap the supervisor even if the guard exited between loop checks. A
+# monitor failure is authoritative even when the guard independently exited 0.
+if [ "$stage" = diagnostic ]; then
+    if [ -n "$supervisor_pid" ]; then
+        for _ in {1..35}; do
+            if ! kill -0 "$supervisor_pid" 2>/dev/null; then break; fi
+            sleep 1
+        done
+        if kill -0 "$supervisor_pid" 2>/dev/null; then
+            printf '%s\n' 'local supervisor did not finish' >> "$activity_dir/launcher-events.log"
+            supervision_failed=1
+            kill -TERM "$supervisor_pid" 2>/dev/null || true
+        fi
+        wait "$supervisor_pid" || supervision_failed=1
+        supervisor_pid=
+    fi
+    if [ -z "$peer_watch_pid" ] || ! kill -0 "$peer_watch_pid" 2>/dev/null \
+       || [ -e "$activity_dir/memory.abort.json" ]; then
+        supervision_failed=1
+    fi
+    if [ "$supervision_failed" != 0 ]; then rc=1; fi
+fi
 exit "$rc"
