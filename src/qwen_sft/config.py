@@ -204,6 +204,7 @@ class TrainingSettings:
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_copy_engine_all_gather: bool = False
     torch_fsdp2_decoder_slab_all_gather: bool = False
+    torch_fsdp2_decoder_slab_mixed_slots: bool = False
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_direct_fc2_positions: tuple[int, ...] = ()
     torch_fsdp2_forward_prefetch: bool = False
@@ -228,6 +229,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
         if not self.torch_fsdp2_decoder_slab_all_gather:
             omit |= {"torch_fsdp2_decoder_slab_all_gather"}
+        if not self.torch_fsdp2_decoder_slab_mixed_slots:
+            omit |= {"torch_fsdp2_decoder_slab_mixed_slots"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.torch_fsdp2_direct_fc2_positions:
@@ -279,6 +282,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
         if not self.train.torch_fsdp2_decoder_slab_all_gather:
             del settings["train"]["torch_fsdp2_decoder_slab_all_gather"]
+        if not self.train.torch_fsdp2_decoder_slab_mixed_slots:
+            del settings["train"]["torch_fsdp2_decoder_slab_mixed_slots"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
             del settings["train"]["torch_fsdp2_single_weight_all_gather"]
         if not self.train.torch_fsdp2_direct_fc2_positions:
@@ -943,6 +948,9 @@ class RunSettings:
                 or train.torch_fsdp2_forward_prefetch or train.torch_fsdp2_keep_params or train.compile_vlm)
         ):
             raise ValueError("Decoder slab all-gather requires the fixed Qwen3.5 BF16 native DP-only decoder schedule")
+        mixed_slabs = train.torch_fsdp2_decoder_slab_mixed_slots
+        if type(mixed_slabs) is not bool or (mixed_slabs and not slab_gather):
+            raise ValueError("Mixed decoder slab capacities require decoder slab all-gather")
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:

@@ -123,6 +123,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 dp_vocabulary_head=settings.train.dp_vocabulary_head,
                 copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
                 decoder_slab=settings.train.torch_fsdp2_decoder_slab_all_gather,
+                decoder_slab_mixed_slots=settings.train.torch_fsdp2_decoder_slab_mixed_slots,
                 single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
                 direct_fc2_positions=settings.train.torch_fsdp2_direct_fc2_positions,
             ))
@@ -343,7 +344,7 @@ def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
     copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
-    direct_fc2_positions=(), decoder_slab=False,
+    direct_fc2_positions=(), decoder_slab=False, decoder_slab_mixed_slots=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -429,7 +430,9 @@ def _torch_fsdp2_dense_schedule(
         if decoder_slab:
             from .decoder_slab_all_gather import decoder_slab_all_gather
 
-            schedule.enter_context(decoder_slab_all_gather(layers, wrapper.process_group))
+            schedule.enter_context(decoder_slab_all_gather(
+                layers, wrapper.process_group, mixed_slots=decoder_slab_mixed_slots,
+            ))
             slab_installed = True
 
     with ExitStack() as schedule:

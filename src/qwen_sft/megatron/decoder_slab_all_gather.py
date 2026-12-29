@@ -53,11 +53,22 @@ class _Slot:
     reusable_after: torch.Event | None = None
 
 
+def _slot_capacities(owner_sizes, mixed_slots):
+    if mixed_slots:
+        if len(owner_sizes) < 2:
+            raise RuntimeError("Mixed decoder slots require both mixer and FFN owners")
+        # Decoder order is mixer, FFN in each block and reverses in backward.
+        return max(owner_sizes[::2]), max(owner_sizes[1::2])
+    return (max(owner_sizes),) * 2
+
+
 class _SlabPool:
-    def __init__(self, slabs, owner_sizes, stream):
+    def __init__(self, slabs, owner_sizes, stream, *, mixed_slots=False):
+        capacities = _slot_capacities(owner_sizes, mixed_slots)
         if (len(slabs) != 2 or slabs[0].data_ptr() == slabs[1].data_ptr()
                 or any(s.ndim != 1 or s.dtype != torch.bfloat16 or s.storage_offset() != 0
-                       or not s.is_contiguous() or s.numel() < max(owner_sizes) for s in slabs)):
+                       or not s.is_contiguous() or s.numel() < capacity
+                       for s, capacity in zip(slabs, capacities))):
             raise RuntimeError("Expected two independent, contiguous BF16 receive slabs")
         self.slots = [_Slot(slab) for slab in slabs]
         self.owner_sizes = tuple(owner_sizes)
@@ -67,11 +78,13 @@ class _SlabPool:
         self.stream = stream
         self.ordinal = 0
         self.pending = None
+        self.mixed_slots = mixed_slots
 
     def allocate(self, owner, size, dtype, device):
         if owner != self.order[self.ordinal % len(self.order)]:
             raise RuntimeError(f"Decoder slab order changed at all-gather {self.ordinal}, owner {owner}")
-        slot = self.slots[self.ordinal % 2]
+        slot_index = owner if self.mixed_slots else self.ordinal
+        slot = self.slots[slot_index % 2]
         if slot.lease is not None or self.pending is not None:
             raise RuntimeError(f"Decoder slab lease overflow at all-gather {self.ordinal}")
         if tuple(size) != (self.owner_sizes[owner],) or dtype != slot.slab.dtype or device != slot.slab.device:
@@ -214,7 +227,7 @@ def _close_decoder_slabs(pool, groups, slabs, windows, ag_group, device):
 
 
 @contextmanager
-def decoder_slab_all_gather(layers, shard_group):
+def decoder_slab_all_gather(layers, shard_group, *, mixed_slots=False):
     """Keep registration and copy-out leases alive across the native training call."""
     if (os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT") != "1"
             or dist.get_world_size() != 8 or shard_group.size() != 8
@@ -227,6 +240,7 @@ def decoder_slab_all_gather(layers, shard_group):
                      for size in ((attention if block % 4 == 3 else gdn), _EXPECTED_BUCKETS[0]))
     if sizes != expected:
         raise RuntimeError("Decoder slab payloads do not match the pinned Qwen3.5 owner layout")
+    capacities = _slot_capacities(sizes, mixed_slots)
 
     device = torch.device("cuda", torch.cuda.current_device())
     if "H100" not in torch.cuda.get_device_name(device):
@@ -242,7 +256,7 @@ def decoder_slab_all_gather(layers, shard_group):
     if (ag_group is shard_group or ag_group.rank() != shard_group.rank()
             or dist.get_process_group_ranks(ag_group) != ranks):
         raise RuntimeError("Decoder slab communicator changed shard rank order")
-    manifest = (socket.gethostname(), layout)
+    manifest = (socket.gethostname(), layout, mixed_slots, capacities)
     manifests = [None] * len(ranks)
     dist.all_gather_object(manifests, manifest, group=ag_group)
     if any(item != manifest for item in manifests):
@@ -254,13 +268,13 @@ def decoder_slab_all_gather(layers, shard_group):
         symm_mem.set_backend("NCCL")
         # Use the unpooled branch of pinned symm_mem.empty: dropping a cached
         # tensor does not retire the registration while its pool owns the block.
-        for _ in range(2):
+        for capacity in capacities:
             slabs.append(symm_mem._SymmetricMemory.empty_strided_p2p(
-                (max(sizes),), (1,), torch.bfloat16, device,
+                (capacity,), (1,), torch.bfloat16, device,
             ))
             windows.append(symm_mem.rendezvous(slabs[-1], group=ag_group))
-        slab_bytes = slabs[0].numel() * slabs[0].element_size()
-        pool = _SlabPool(slabs, sizes, lambda: torch.cuda.current_stream(device))
+        slab_bytes = [slab.numel() * slab.element_size() for slab in slabs]
+        pool = _SlabPool(slabs, sizes, lambda: torch.cuda.current_stream(device), mixed_slots=mixed_slots)
         with ExitStack() as stack:
             for owner, (layer, group) in enumerate(zip(layers, groups)):
                 _attach_owner(stack, layer, group, _DecoderSlabAllGather(pool, owner, shard_group, ag_group))
@@ -272,11 +286,14 @@ def decoder_slab_all_gather(layers, shard_group):
                     raise
                 early_stop = exc
         _close_decoder_slabs(pool, groups, slabs, windows, ag_group, device)
-        print("decoder_slab_all_gather " + json.dumps({
+        report = {
             "rank": dist.get_rank(),
             "owner_launches": pool.launches,
-            "slab_bytes_each": slab_bytes,
-        }), flush=True)
+            "slab_slot_bytes": slab_bytes,
+        }
+        if not mixed_slots:
+            report["slab_bytes_each"] = slab_bytes[0]
+        print("decoder_slab_all_gather " + json.dumps(report), flush=True)
     except BaseException:
         # Do not free registered storage under in-flight peer writes or enter
         # another collective after an error. The launcher terminates this attempt.

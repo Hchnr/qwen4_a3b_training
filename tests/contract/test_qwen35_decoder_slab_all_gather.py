@@ -27,6 +27,14 @@ def test_slab_recipe_and_launch_guards(monkeypatch):
     assert replace(candidate, train=replace(candidate.train, torch_fsdp2_decoder_slab_all_gather=False)) == original
     assert "torch_fsdp2_decoder_slab_all_gather" not in original.snapshot_dict()["train"]
     assert candidate.snapshot_dict()["train"]["torch_fsdp2_decoder_slab_all_gather"] is True
+    core24 = "qwen35_bf16_16128_g32_core24_attn8_vgroup3_strided_gate_dynamo16"
+    equal = load_run_settings(configs / f"{core24}_decoder_slab_validate24.toml")
+    mixed = load_run_settings(configs / f"{core24}_decoder_mixed_slab_validate24.toml")
+    assert replace(mixed, train=replace(mixed.train, torch_fsdp2_decoder_slab_mixed_slots=False)) == equal
+    assert "torch_fsdp2_decoder_slab_mixed_slots" not in equal.snapshot_dict()["train"]
+    assert mixed.snapshot_dict()["train"]["torch_fsdp2_decoder_slab_mixed_slots"] is True
+    with pytest.raises(ValueError, match="Mixed decoder slab capacities require"):
+        replace(mixed, train=replace(mixed.train, torch_fsdp2_decoder_slab_all_gather=False)).validate()
     for changes in (
         {"torch_fsdp2_copy_engine_all_gather": True},
         {"torch_fsdp2_forward_prefetch": True},
@@ -97,6 +105,33 @@ def test_slab_consumer_events_and_identity():
     _, fourth = take(0, 32)
     assert fourth.data_ptr() == second.data_ptr()
     pool.consume(0, fourth)
+    pool.check_drained()
+
+
+def test_mixed_slab_blocks_live_owner_at_turnaround():
+    stream = Mock()
+    device = torch.device("cpu")
+    slabs = [torch.empty(size, dtype=torch.bfloat16) for size in (16, 32)]
+    with pytest.raises(RuntimeError, match="independent, contiguous"):
+        slab._SlabPool(slabs[::-1], (16, 32), lambda: stream, mixed_slots=True)
+    pool = slab._SlabPool(slabs, (16, 32), lambda: stream, mixed_slots=True)
+    first = pool.allocate(0, (16,), torch.bfloat16, device)
+    pool.launch(0, first)
+    second = pool.allocate(1, (32,), torch.bfloat16, device)
+    pool.launch(1, second)
+    with pytest.raises(RuntimeError, match="lease overflow"):
+        pool.allocate(1, (32,), torch.bfloat16, device)
+    stream.wait_event.assert_not_called()
+    pool.consume(1, second)
+    turnaround = pool.allocate(1, (32,), torch.bfloat16, device)
+    stream.wait_event.assert_called_once_with(stream.record_event.return_value)
+    assert turnaround.data_ptr() == second.data_ptr()
+    pool.launch(1, turnaround)
+    pool.consume(1, turnaround)
+    pool.consume(0, first)
+    last = pool.allocate(0, (16,), torch.bfloat16, device)
+    pool.launch(0, last)
+    pool.consume(0, last)
     pool.check_drained()
 
 
@@ -173,8 +208,10 @@ def _cpu_lifecycle(rank, rendezvous):
             def __init__(self):
                 super().__init__()
                 self.vision = nn.Linear(12, 12)
-                self.layers = nn.ModuleList((nn.Linear(12, 16), nn.Linear(16, 8)))
-                self.head = nn.Linear(8, 8)
+                self.layers = nn.ModuleList((
+                    nn.Linear(12, 8), nn.Linear(8, 24), nn.Linear(24, 8), nn.Linear(8, 32),
+                ))
+                self.head = nn.Linear(32, 8)
 
             def forward(self, inputs):
                 inputs = self.vision(inputs)
@@ -182,21 +219,32 @@ def _cpu_lifecycle(rank, rendezvous):
                     inputs = torch.nn.functional.silu(layer(inputs))
                 return self.head(inputs)
 
-        def run(use_slabs):
+        def run(use_slabs, *, mixed_slots=False):
             torch.manual_seed(193)
             model = Model().bfloat16()
             for unit in (model.vision, *model.layers, model.head, model):
                 fully_shard(unit, mesh=mesh, reshard_after_forward=True)
-            model.layers[1].set_modules_to_backward_prefetch([model.layers[0]])
+            for index, layer in enumerate(model.layers[1:], 1):
+                layer.set_modules_to_backward_prefetch([model.layers[index - 1]])
             model.head.set_modules_to_backward_prefetch([model.head])
             groups = tuple(layer._get_fsdp_state()._fsdp_param_groups[0] for layer in model.layers)
             sizes = [2 * sum(param._sharded_param_data.numel() for param in g.fsdp_params) for g in groups]
             stream = _CPUStream()
-            pool = slab._SlabPool([torch.empty(max(sizes), dtype=torch.bfloat16) for _ in range(2)],
-                                  sizes, lambda: stream)
+            capacities = slab._slot_capacities(sizes, mixed_slots)
+            storage = [torch.empty(capacity, dtype=torch.bfloat16) for capacity in capacities]
+            pool = slab._SlabPool(storage, sizes, lambda: stream, mixed_slots=mixed_slots)
+            sequence = []
+            allocate = pool.allocate
+
+            def record_allocate(owner, size, dtype, device):
+                output = allocate(owner, size, dtype, device)
+                slot = int(output.data_ptr() != storage[0].data_ptr())
+                sequence.append((owner, slot, output.numel()))
+                return output
 
             with ExitStack() as stack:
                 if use_slabs:
+                    pool.allocate = record_allocate
                     for i, (layer, group) in enumerate(zip(model.layers, groups)):
                         slab._attach_owner(stack, layer, group,
                                            slab._DecoderSlabAllGather(pool, i, dist.group.WORLD, gather_group))
@@ -213,14 +261,24 @@ def _cpu_lifecycle(rank, rendezvous):
                     opt.step()
                     results.extend(p.to_local().detach().clone() for p in model.parameters())
                 if use_slabs:
-                    assert pool.ordinal == 32
+                    assert pool.ordinal == 64
                     pool.check_drained()
+                    owners = (0, 1, 2, 3, 3, 2, 1, 0) * 8
+                    expected = [(owner, (owner if mixed_slots else ordinal) % 2, sizes[owner])
+                                for ordinal, owner in enumerate(owners)]
+                    assert sequence == expected
+                    peer_sequences = [None, None]
+                    dist.all_gather_object(peer_sequences, sequence, group=gather_group)
+                    assert peer_sequences == [expected, expected]
+                    if mixed_slots:
+                        assert capacities[0] < capacities[1]
             return results
 
-        original, candidate = run(False), run(True)
-        assert len(original) == len(candidate)
-        for a, b in zip(original, candidate):
-            assert torch.equal(a, b)
+        original = run(False)
+        for candidate in (run(True), run(True, mixed_slots=True)):
+            assert len(original) == len(candidate)
+            for a, b in zip(original, candidate):
+                assert torch.equal(a, b)
 
         # Native finalize_backward must release an explicitly prefetched result
         # that was never materialized by wait_for_unshard.
