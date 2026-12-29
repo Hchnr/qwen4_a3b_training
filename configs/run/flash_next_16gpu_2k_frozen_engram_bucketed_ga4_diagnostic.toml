@@ -1,0 +1,6 @@
+# Experimental fresh, non-resumable, no-checkpoint GA4 diagnostic.
+# No implicit learning-rate scaling; independent runtime audit is required.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml"]
+
+[train]
+global_batch_size = 64

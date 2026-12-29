@@ -31,9 +31,37 @@ Do not integrate or run this candidate until two-node local paths, stable
 source manifests, hashes, all 16 rank traces and exit statuses are independently
 collected and checked. A dedicated checked collection flow, actual native
 Action/CLI execution, NCCL and true two-node behavior remain unverified.
-Snapshot/source changes require a new reviewed proof binding; do not reuse an
-old proof or bypass verification. Timing instrumentation can alter execution
-and must have a controlled overhead comparison before performance use.
+The import proof binds its recorded independent-audit source snapshot and
+assets. The live replay additionally compares five replay-related source files,
+package versions and the FLA setting with that snapshot. It does **not** compare
+the live `train.py`, `memory_diagnostic.py` or `mfu_window.py` with that proof;
+changing those files alone does not automatically reject an old proof. The
+live full-source hash provides WORLD-rank consistency, not an independent
+binding to the proof. This candidate therefore needs an independent review and
+a separately enforced audit binding to the exact modified runtime and recipe
+before any use; neither is implemented here. Retain all existing proof, shard,
+metadata and live replay checks. Timing instrumentation can alter execution
+and needs a controlled overhead comparison before performance use.
+
+## GA4 configuration
+
+`configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml`
+only changes global batch from 16 to 64 against the 60-step diagnostic.
+With WORLD16, TP=PP=CP=1 and microbatch 1, gradient accumulation is 4 instead
+of 1. Sequence length remains 2048 with packing and fixed padding. Learning
+rate remains `1e-5`, minimum `1e-6`, warmup 0 and decay horizon 60 optimizer
+updates; there is no automatic LR scaling in this change. Each optimizer update
+aggregates four times the microbatches, so the gradient/noise and clipping
+behavior can change. Sixty updates process 3,840 packed sequences instead of
+960, subject to successful execution; the LR schedule traverses the same
+update count over four times as many sequences. This is a distinct optimization
+recipe, not an equivalent continuation or quality comparison. Its real memory,
+throughput, loss and numerical behavior are untested.
+
+The config loader comparison found exactly one resolved-settings difference:
+`train.global_batch_size=16→64`; WORLD16 loader results are DP16 and GA1→GA4.
+The GA4 settings fingerprint is
+`3ff089dd20b9476879b7b55d7d1939a521477ede2bbcce4308bd110e1e84a780`.
 
 CPU-only harness (requires a separately obtained pinned callback file):
 
