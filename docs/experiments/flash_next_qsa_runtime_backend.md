@@ -41,6 +41,23 @@ status remains `INCOMPLETE` with MFU unset. Actual pair counts, backend kernel
 traces, execution/gradient FLOP calibration and recomputation remain missing.
 
 CPU tests exercise classified branches, unsupported inputs, padding and MTP
-tail, default-off behavior, pinned-source recognition, and a real pinned
-dense-core dispatch. They do not validate GPU kernels, Flex fallback, the real
+tail, default-off behavior, and pinned-source recognition. A historical test
+on master called the real pinned `QSACoreAttention.forward` but supplied a
+tiny substitute CPU dense module and fake configuration; it did not run the
+real TE dense core or a GPU kernel. The test was performed before the later
+code-object checks, using the `c7b4a60` candidate. On that node the logs
+`/tmp/flash-next-qsa-backend.jLDXdJu2/pytest-real-dense.log` and
+`pytest-final.log` report 8 and 17 pytest passes respectively. The pinned
+`qsa.py` hash was `b99ef4b07bc97232bbd4dd2cd5bcd99fb8b62c29f1227a3076f4f2c2ef406fab`;
+the committed `c7b4a60` test file hash is
+`46bd68b5147ec4b22bcd5093e611c52b75dd6ef612348027ad63d01776e040c9`.
+The test-time copy was not separately hash-archived and has since been updated;
+the historical log does not independently establish the exact test-input SHA.
+This is not a test of the later candidate, GPU kernels, Flex fallback, the real
 full model, distributed execution, or performance. No 180B run was performed.
+
+The recorded master invocation used the recovery venv's Python with
+`CUDA_VISIBLE_DEVICES=''`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, and
+`PYTHONPATH=/tmp/flash-next-qsa-backend.jLDXdJu2/src:/tmp/qwen4-kickoff-megatron:/tmp/flash-next-memory-diag-test.u5NoUjjG/deps`,
+running `python -m pytest -q --disable-warnings` on the QSA-backend, MFU-runtime,
+and QSA-native unit files. The former node-local source copy was later updated.

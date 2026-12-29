@@ -15,6 +15,12 @@ reentrant checkpoint is not evidence of replay. Missing modules, unsupported
 outputs or missing calls are not turned into zeros; observation errors are
 recorded and the MFU result remains `INCOMPLETE`. The current collector does
 not construct complete executed-geometry records or acceptance-ready MFU.
+Hooks accept observations only for their original audit, nested capture scope
+and thread, so a different thread or nested scope cannot reuse the label.
+Same-module reentrant calls within one scope are rejected as ambiguous and
+produce an observation error, not a count. The collector assumes the desired
+module call itself runs on the installing thread; calls delegated to another
+thread are deliberately unobserved and must be treated as missing.
 
 Disabled sampling installs no module hooks or tensor operations, but the code
 still enters small Python/ContextVar context managers. Enabling sampling adds
@@ -28,4 +34,7 @@ forward** with substitute external Megatron APIs and tiny modules, comparing
 sampled versus unsampled outputs and all gradients bitwise. It also checks
 forward exceptions remove hooks, missing paths remain incomplete, shared head
 labels differ, and reentrant checkpoint grad mode is not misclassified. These
-are dependency-stub tests, not a real pinned-Megatron or GPU/FSDP validation.
+include cross-thread copied contexts, nested scopes, and same-module recursion;
+they are dependency-stub tests, not real pinned-Megatron or GPU/FSDP validation.
+The local harness and output are `/tmp/flash-next-qsa-shapes-host.wOFqmZVJ/run.py`
+and `final3.log`; this is a small custom runner, not a pytest invocation.

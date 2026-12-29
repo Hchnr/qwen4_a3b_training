@@ -7,6 +7,7 @@ unavailable; consequently even a complete set of rank files is INCOMPLETE.
 import json
 import math
 import re
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -17,6 +18,7 @@ import torch
 from .update_batch import batch_loss_counts
 
 _active = ContextVar('flash_mfu_active', default=None)
+_module_scope = ContextVar('flash_mfu_module_scope', default=None)
 
 
 @contextmanager
@@ -40,24 +42,53 @@ def capture_module_calls(owner, specs):
         yield
         return
     handles = []
+    scope, origin_thread = object(), threading.get_ident()
+    scope_token = _module_scope.set(scope)
     try:
         for attr, label in specs:
             try:
                 module = getattr(owner, attr)
                 if not isinstance(module, torch.nn.Module):
                     raise TypeError('target is not a module')
-                def hook(_module, args, kwargs, output, *, _label=label):
+                state = {'depth': 0, 'reentered': False}
+                def belongs():
+                    return (_active.get() is audit and _module_scope.get() is scope
+                            and threading.get_ident() == origin_thread)
+                def prehook(_module, _args, _kwargs, *, _state=state):
+                    if not belongs():
+                        return
+                    if _state['depth']:
+                        _state['reentered'] = True
+                    _state['depth'] += 1
+                def hook(_module, args, kwargs, output, *, _label=label, _state=state):
+                    if not belongs():
+                        return
+                    depth = _state['depth']
+                    _state['depth'] = max(0, depth - 1)
+                    if depth != 1 or _state['reentered']:
+                        if depth == 1:
+                            audit.module_observation_errors.append({'path': _label, 'error_type': 'ReentrantInvocation'})
+                        return
                     try:
                         audit.observe_module_call(_label, args, kwargs, output)
                     except Exception as exc:
                         audit.module_observation_errors.append({'path': _label, 'error_type': type(exc).__name__})
-                handles.append(module.register_forward_hook(hook, with_kwargs=True))
+                pre = module.register_forward_pre_hook(prehook, with_kwargs=True)
+                try:
+                    post = module.register_forward_hook(hook, with_kwargs=True, always_call=True)
+                except Exception:
+                    pre.remove()
+                    raise
+                handles.extend((pre, post))
             except Exception as exc:
                 audit.module_observation_errors.append({'path': label, 'error_type': type(exc).__name__})
         yield
     finally:
-        for handle in reversed(handles):
-            handle.remove()
+        try:
+            for handle in reversed(handles):
+                handle.remove()
+        finally:
+            _module_scope.reset(scope_token)
 
 
 def record_qsa(indexer, selected_ids, valid_lengths, *, block_size, mtp, query_chunk, query):

@@ -1,4 +1,6 @@
 from types import SimpleNamespace as NS
+from contextvars import copy_context
+import threading
 
 import pytest
 import torch
@@ -20,7 +22,7 @@ def test_default_off_installs_no_hooks_or_records(tmp_path):
     owner = NS(output_layer=module)
     x = torch.ones((2, 3), requires_grad=True)
     with capture_module_calls(owner, (('output_layer', 'lm_head'),)):
-        assert not module._forward_hooks
+        assert not module._forward_hooks and not module._forward_pre_hooks
         y = module(x)
     y.sum().backward()
     assert x.grad is not None and not module._forward_hooks
@@ -47,7 +49,7 @@ def test_head_tuple_output_and_path_are_captured_and_hooks_removed(tmp_path):
     assert call['path'] == 'mtp_head' and call['input_shape'] == call['output_shape'] == [5, 1, 7]
     assert call['head_input_rows_from_call_shape'] == 5
     assert call['recompute'] == 'unknown' and call['capture_scope'] == 'sampled_model_forward'
-    assert not head._forward_hooks
+    assert not head._forward_hooks and not head._forward_pre_hooks
 
 
 def test_reentrant_checkpoint_grad_mode_is_not_misclassified_as_recompute(tmp_path):
@@ -83,3 +85,41 @@ def test_missing_vision_call_stays_missing_in_incomplete_payload(tmp_path):
     payload = audit.commit([NS(to_record=lambda: {'global_id': 0, 'sequence_length': 3, 'supervised_tokens': 2})], None)
     assert payload['status'] == 'INCOMPLETE' and 'vision_executed_geometry' in payload['missing']
     assert payload['module_calls'] == [] and payload['module_observation_errors'][0]['path'] == 'vision_patch'
+
+
+def test_copied_context_in_another_thread_does_not_contaminate_scope(tmp_path):
+    audit, head = _audit(tmp_path), torch.nn.Linear(3, 4)
+    owner = NS(output_layer=head)
+    with capture_forward(audit), capture_module_calls(owner, (('output_layer', 'lm_head'),)):
+        copied = copy_context()
+        thread = threading.Thread(target=lambda: copied.run(head, torch.ones((9, 3))))
+        thread.start()
+        thread.join()
+        head(torch.ones((2, 3)))
+    call, = audit.module_calls
+    assert call['input_shape'] == [2, 3] and call['head_input_rows_from_call_shape'] == 2
+    assert not audit.module_observation_errors
+
+
+def test_reentrant_same_module_is_marked_ambiguous_and_not_counted(tmp_path):
+    class Recursive(torch.nn.Module):
+        def forward(self, x, depth):
+            return self(x, depth - 1) if depth else x * 2
+    audit, head = _audit(tmp_path), Recursive()
+    with capture_forward(audit), capture_module_calls(NS(output_layer=head), (('output_layer', 'lm_head'),)):
+        assert torch.equal(head(torch.ones((2, 3)), 1), torch.full((2, 3), 2.))
+    assert audit.module_calls == []
+    assert audit.module_observation_errors == [{'path': 'lm_head', 'error_type': 'ReentrantInvocation'}]
+    assert not head._forward_hooks and not head._forward_pre_hooks
+
+
+def test_nested_capture_scopes_do_not_cross_label_shared_head(tmp_path):
+    audit, head = _audit(tmp_path), torch.nn.Linear(3, 4)
+    owner = NS(output_layer=head)
+    with capture_forward(audit), capture_module_calls(owner, (('output_layer', 'lm_head'),)):
+        with capture_module_calls(owner, (('output_layer', 'mtp_head'),)):
+            head(torch.ones((5, 3)))
+        head(torch.ones((2, 3)))
+    assert [(c['path'], c['input_shape']) for c in audit.module_calls] == [
+        ('mtp_head', [5, 3]), ('lm_head', [2, 3])]
+    assert not audit.module_observation_errors
