@@ -93,8 +93,8 @@ class _OptimizerTransaction:
         def forbidden_step(_original,*_args,**_kwargs):self.fail('direct child optimizer step is forbidden')
         self._patch(self.model,'zero_grad_buffer',buffer_zero)
         self._patch(self.model,'zero_grad',forbidden_model_zero)
-        self._patch(self.model.module,'zero_grad',forbidden_model_zero)
-        self._patch(self.guard.unit,'zero_grad',forbidden_model_zero)
+        for module in self.model.module.modules():
+            self._patch(module,'zero_grad',forbidden_model_zero)
         self._patch(self.optimizer,'zero_grad',outer_zero)
         self._patch(self.optimizer,'step',outer_step)
         for name in ('prepare_grads','step_with_ready_grads'):
@@ -115,6 +115,24 @@ class _OptimizerTransaction:
 
     def close(self):
         self.closed=True;self.guard.failed=True
+
+
+def validate_runtime_paths(config,callbacks):
+    """Reject unsupported native save/eval/rerun paths before model construction."""
+    from .callbacks import ActionTrainCallback
+    checkpoint=config.checkpoint
+    if checkpoint.save is not None or checkpoint.load is not None:
+        raise ValueError('head residency forbids checkpoint save or resume')
+    for name,value in vars(checkpoint).items():
+        if ((name.startswith('save_') or name.startswith('non_persistent_save_')) and name.endswith('_interval')
+                and name != 'save_interval' and value is not None):
+            raise ValueError(f'head residency forbids diagnostic checkpoint interval {name}')
+    if getattr(checkpoint,'ckpt_convert_save',None) is not None:
+        raise ValueError('head residency forbids checkpoint conversion')
+    if config.validation.eval_iters!=0 or str(config.rerun_state_machine.rerun_mode)!='disabled':
+        raise ValueError('head residency forbids validation and rerun')
+    if len(callbacks)!=1 or type(callbacks[0]) is not ActionTrainCallback:
+        raise ValueError('head residency permits only the reviewed ActionTrainCallback')
 
 
 @contextmanager
@@ -161,6 +179,7 @@ def guarded_training_entry(guards):
             stack.enter_context(patch.object(training,'setup_model_and_optimizer',setup_checked))
             stack.enter_context(patch.object(training,'train_step',step_checked))
             stack.enter_context(patch.object(training,'save_checkpoint',forbidden))
+            stack.enter_context(patch.object(training,'save_grads',forbidden))
             stack.enter_context(patch.object(training,'evaluate',forbidden))
             stack.enter_context(patch.object(training,'evaluate_and_print_results',forbidden))
             yield

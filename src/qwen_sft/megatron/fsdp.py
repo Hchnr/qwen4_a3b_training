@@ -85,10 +85,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     if retain_output:
         raise RuntimeError("Guarded head residency integration is disabled pending native optimizer and Gloo validation")
     if retain_output:
-        checkpoint=config.checkpoint
-        if (checkpoint.save is not None or checkpoint.load is not None or config.validation.eval_iters != 0
-                or str(config.rerun_state_machine.rerun_mode) != "disabled"):
-            raise ValueError("Retained output parameters forbid checkpoint, validation and rerun")
+        from .head_residency_integration import validate_runtime_paths
+        validate_runtime_paths(config,callbacks)
     with ExitStack() as stack:
         if retain_output:
             from .head_residency_integration import guarded_training_entry

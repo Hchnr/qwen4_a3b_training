@@ -38,7 +38,7 @@ class Outer:
 
 
 class Model(torch.nn.Module):
-    def __init__(self):super().__init__();self.module=torch.nn.Linear(1,1)
+    def __init__(self):super().__init__();self.module=torch.nn.Sequential(torch.nn.Linear(1,1))
     def zero_grad_buffer(self):pass
 
 
@@ -72,13 +72,13 @@ def test_complete_outer_chain_and_scope_poison(monkeypatch):
     with pytest.raises(RuntimeError,match='closed or failed'):outer.zero_grad()
 
 
-@pytest.mark.parametrize('action',('outer_zero','buffer_zero','child_zero','raw_zero','raw_step','child_step','outer_phase','model_zero','root_zero','head_zero'))
+@pytest.mark.parametrize('action',('outer_zero','buffer_zero','child_zero','raw_zero','raw_step','child_step','outer_phase','model_zero','root_zero','child_module_zero'))
 def test_partial_or_direct_bypass_is_rejected(monkeypatch,action):
     g,raw,child,outer,model,tx=build();begin(model,outer);micro(g,monkeypatch)
     calls={'outer_zero':outer.zero_grad,'buffer_zero':model.zero_grad_buffer,'child_zero':child.zero_grad,
            'raw_zero':raw.zero_grad,'raw_step':raw.step,'child_step':child.step,
            'outer_phase':outer.prepare_grads,'model_zero':model.zero_grad,'root_zero':model.module.zero_grad,
-           'head_zero':g.unit.zero_grad}
+           'child_module_zero':model.module[0].zero_grad}
     with pytest.raises(RuntimeError):calls[action]()
     assert g.failed
 
@@ -112,3 +112,32 @@ def test_rerun_checkpoint_and_exit_results_fail_closed():
         g,raw,child,outer,model,tx=build()
         with pytest.raises(RuntimeError,match='rerun, skip, checkpoint, exit'):tx.check_train_step_result(bad)
         assert g.failed
+
+
+def test_rejects_all_diagnostic_saves_validation_rerun_and_untrusted_callbacks(monkeypatch):
+    import sys,types
+    from qwen_sft.megatron.head_residency_integration import validate_runtime_paths
+    callbacks=types.ModuleType('qwen_sft.megatron.callbacks')
+    class ActionTrainCallback:pass
+    callbacks.ActionTrainCallback=ActionTrainCallback
+    monkeypatch.setitem(sys.modules,'qwen_sft.megatron.callbacks',callbacks)
+    values={'save':None,'load':None,'save_interval':24,'save_params_interval':None,
+            'save_activations_interval':None,'save_tokens_per_expert_interval':None,
+            'save_wgrads_interval':None,'save_dgrads_interval':None,
+            'save_retain_interval':None,'non_persistent_save_interval':None,'ckpt_convert_save':None}
+    def config():
+        return SimpleNamespace(checkpoint=SimpleNamespace(**values),validation=SimpleNamespace(eval_iters=0),
+                               rerun_state_machine=SimpleNamespace(rerun_mode='disabled'))
+    ok=config();validate_runtime_paths(ok,[ActionTrainCallback()])
+    for name in ('save_params_interval','save_activations_interval','save_tokens_per_expert_interval',
+                 'save_wgrads_interval','save_dgrads_interval','save_retain_interval','non_persistent_save_interval'):
+        bad=config();setattr(bad.checkpoint,name,1)
+        with pytest.raises(ValueError,match=name):validate_runtime_paths(bad,[ActionTrainCallback()])
+    for name in ('save','load','ckpt_convert_save'):
+        bad=config();setattr(bad.checkpoint,name,'/tmp/disallowed')
+        with pytest.raises(ValueError):validate_runtime_paths(bad,[ActionTrainCallback()])
+    bad=config();bad.validation.eval_iters=1
+    with pytest.raises(ValueError,match='validation'):validate_runtime_paths(bad,[ActionTrainCallback()])
+    bad=config();bad.rerun_state_machine.rerun_mode='validate_results'
+    with pytest.raises(ValueError,match='rerun'):validate_runtime_paths(bad,[ActionTrainCallback()])
+    with pytest.raises(ValueError,match='reviewed'):validate_runtime_paths(ok,[object()])
