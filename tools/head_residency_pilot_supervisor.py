@@ -17,7 +17,7 @@ import time
 
 B = Path('/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe')
 MIN_HEADROOM = 350 * (1 << 30)
-CONFIG = 'qwen35_bf16_16128_g32_headparam_screen24'
+CONFIG = 'qwen35_bf16_16128_g32_headparam_vgroup3_screen24'
 
 
 def create_dirs(dest, results):
