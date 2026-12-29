@@ -156,6 +156,17 @@ def main() -> None:
                                                 diagnostic_stop_step=diagnostic.stop_step)
             diagnostic_mfu = {'window': [candidate.first, candidate.last], 'session': candidate.session,
                               'interval': 1}
+    from qwen_sft.megatron.flash_next.diagnostic_threads import requested_diagnostic_threads
+
+    diagnostic_threads = requested_diagnostic_threads()
+    if diagnostic_threads is not None and (not settings.model.is_flash_next or diagnostic is None
+                                           or not diagnostic.local_output or diagnostic.stop_step != 60
+                                           or settings.sft.sequence_length != 2048
+                                           or settings.train.global_batch_size != 64
+                                           or settings.train.micro_batch_size != 1
+                                           or (settings.parallel.tp, settings.parallel.pp, settings.parallel.cp,
+                                               settings.parallel.ep, settings.parallel.etp) != (1, 1, 1, 8, 1)):
+        raise ValueError('diagnostic OMP threads require the 60-step local 2K GA4 diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if settings.model.is_flash_next:
@@ -187,6 +198,14 @@ def main() -> None:
         snapshot['diagnostic_output_mode'] = 'node-local'
     if diagnostic_mfu is not None:
         snapshot['diagnostic_mfu'] = diagnostic_mfu
+    if diagnostic_threads is not None:
+        import torch
+        from qwen_sft.megatron.flash_next.diagnostic_threads import verify_actual_threads
+
+        if world_size != 16:
+            raise ValueError('diagnostic OMP threads require WORLD16')
+        verify_actual_threads(diagnostic_threads, torch)
+        snapshot['flash_diagnostic_omp_threads'] = diagnostic_threads
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
