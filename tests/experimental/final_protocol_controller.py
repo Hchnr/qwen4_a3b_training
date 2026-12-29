@@ -34,7 +34,7 @@ def main():
     args = p.parse_args()
     if not args.bundle.is_absolute() or not args.bundle.is_relative_to('/tmp') or args.output.exists():
         p.error('bundle must be an absolute /tmp path and output must be new')
-    allowed = {'success', 'skip', 'nan', 'pending', 'disappear', 'bad_marker', 'bad_identity', 'term'}
+    allowed = {'success', 'skip', 'nan', 'pending', 'disappear', 'bad_marker', 'bad_identity', 'term', 'exit_abort', 'exit_gpu_dead', 'exit_marker'}
     if len(set(args.cases)) != len(args.cases) or any(x not in allowed for x in args.cases):
         p.error('unknown or duplicate test case')
     if not 1024 <= args.port_base <= 65000 or args.port_base + len(args.cases) * 10 > 65535:
