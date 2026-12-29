@@ -74,6 +74,13 @@ def record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits):
         audit.observe_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
 
 
+def record_checkpoint_heads(main_events, mtp_events):
+    """Record actual checkpoint forward metadata; event lists gain replay data."""
+    audit = _active.get()
+    if audit is not None:
+        audit.observe_checkpoint_heads(main_events, mtp_events)
+
+
 class FlashRuntimeAudit:
     def __init__(self, out, interval, *, rank, world_size, dp_rank, dp_size, synchronize=None, clock=None):
         if type(interval) is not int or interval < 1:
@@ -167,6 +174,17 @@ class FlashRuntimeAudit:
         self.heads.append({'microbatch_index': len(self.rows),
                            **{name: {'shape': list(t.shape), 'dtype': str(t.dtype),
                                      'requires_grad': t.requires_grad} for name, t in zip(names, tensors, strict=True)}})
+
+    def observe_checkpoint_heads(self, main_events, mtp_events):
+        if (not isinstance(main_events, list) or not isinstance(mtp_events, list)
+                or len(main_events) != 1 or len(mtp_events) != 1
+                or not isinstance(main_events[0], dict) or not isinstance(mtp_events[0], dict)
+                or main_events[0].get('phase') != 'forward' or mtp_events[0].get('phase') != 'forward'):
+            raise ValueError('checkpoint heads require one actual forward observation per head')
+        self.heads.append({'microbatch_index': len(self.rows),
+                           'main_hidden': main_events[0]['hidden'], 'main_logits': main_events[0]['logits'],
+                           'mtp_hidden': mtp_events[0]['hidden'], 'mtp_logits': mtp_events[0]['logits'],
+                           'checkpoint_events': {'main': main_events, 'mtp': mtp_events}})
 
     def observe(self, batch, output):
         if not self.active:
@@ -422,6 +440,25 @@ def _aggregate_forward_observations(by_rank):
                 vision['frame_attention_pairs_from_grid'] += sum(t * (h * w) ** 2 for t, h, w in grid)
             if hs is not None:
                 h = hs[i]
+                if 'checkpoint_events' in h:
+                    events = h['checkpoint_events']
+                    if not isinstance(events, dict) or set(events) != {'main', 'mtp'}:
+                        raise ValueError('checkpoint head events are malformed')
+                    for role in ('main', 'mtp'):
+                        records = events[role]
+                        if (not isinstance(records, list) or len(records) < 2
+                                or not isinstance(records[0], dict) or records[0].get('phase') != 'forward'
+                                or any(not isinstance(item, dict) or item.get('phase') != 'recompute'
+                                       for item in records[1:])):
+                            raise ValueError('checkpoint head replay observation is missing')
+                        expected_hidden, expected_logits = h[f'{role}_hidden'], h[f'{role}_logits']
+                        if (records[0].get('mcore_recompute') is not False
+                                or any(item.get('mcore_recompute') is not True for item in records[1:])):
+                            raise ValueError('checkpoint head Megatron replay marker differs')
+                        if any(item.get('grad_enabled') is not True
+                               or item.get('hidden') != expected_hidden or item.get('logits') != expected_logits
+                               for item in records):
+                            raise ValueError('checkpoint head replay differs from forward observation')
                 values = {}
                 for name in ('main_hidden', 'mtp_hidden', 'main_logits', 'mtp_logits'):
                     item = h.get(name)

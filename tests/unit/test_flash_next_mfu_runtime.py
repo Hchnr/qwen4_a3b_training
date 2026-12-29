@@ -83,6 +83,31 @@ def test_unsampled_step_has_no_sync_or_forward_effect(tmp_path):
     assert not sync and not list(tmp_path.iterdir())
 
 
+def test_checkpoint_observation_requires_real_matching_replay(tmp_path):
+    a, b = make_audit(tmp_path, 0), make_audit(tmp_path, 1)
+    hidden = {'shape': [6, 1, 3], 'dtype': 'torch.bfloat16', 'requires_grad': True}
+    logits = {'shape': [6, 1, 7], 'dtype': 'torch.bfloat16', 'requires_grad': True}
+    for record in (a, b):
+        def events():
+            return [{'phase': phase, 'hidden': hidden.copy(), 'logits': logits.copy(), 'grad_enabled': True,
+                     'mcore_recompute': phase == 'recompute'}
+                    for phase in ('forward', 'recompute')]
+        record['head_observations'] = [
+            {'microbatch_index': 0, 'main_hidden': hidden.copy(), 'mtp_hidden': hidden.copy(),
+             'main_logits': logits.copy(), 'mtp_logits': logits.copy(),
+             'checkpoint_events': {'main': events(), 'mtp': events()}}
+        ]
+    result = aggregate_rank_records([a, b], iteration=1, world_size=2)
+    assert result['observed_heads'] == {'main_projected_rows': 12, 'mtp_projected_rows': 12}
+    b['head_observations'][0]['checkpoint_events']['main'][1]['mcore_recompute'] = False
+    with pytest.raises(ValueError, match='Megatron replay marker'):
+        aggregate_rank_records([a, b], iteration=1, world_size=2)
+    b['head_observations'][0]['checkpoint_events']['main'][1]['mcore_recompute'] = True
+    b['head_observations'][0]['checkpoint_events']['mtp'].pop()
+    with pytest.raises(ValueError, match='replay observation'):
+        aggregate_rank_records([a, b], iteration=1, world_size=2)
+
+
 def test_router_rows_are_aggregated_only_when_every_layer_is_observed(tmp_path):
     a, b = make_audit(tmp_path, 0), make_audit(tmp_path, 1)
     names = [f'trunk.{i}' for i in range(48)] + ['mtp.0']

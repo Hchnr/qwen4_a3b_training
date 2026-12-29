@@ -101,18 +101,30 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
                                   rotary_pos_emb=positions, packed_seq_params=packed_seq_params,
                                   segment_lengths=lengths, valid_lengths=valid,
                                   query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
-        main_logits = _project_logits(language, main_hidden, None, None)
-        mtp_logits = _project_logits(language, mtp_hidden, None, None)
-        from .mfu_runtime import record_heads
-        record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
         from .chunked_ce import chunked_native_ce, configured_chunk_rows
+        from .head_checkpoint import configured_head_checkpoint
         chunk_rows = configured_chunk_rows()
-        if chunk_rows is None:
-            ce = language.compute_language_model_loss(labels, main_logits)
-            mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+        if configured_head_checkpoint():
+            if chunk_rows is None:
+                raise ValueError('head checkpoint requires chunked native CE')
+            from .head_checkpoint import checkpoint_native_head
+            from .mfu_runtime import record_checkpoint_heads
+            ce, main_events = checkpoint_native_head(language, main_hidden, labels, chunk_rows,
+                                                       project_logits=_project_logits)
+            mtp_ce, mtp_events = checkpoint_native_head(language, mtp_hidden, shifted.labels.unsqueeze(0),
+                                                        chunk_rows, project_logits=_project_logits)
+            record_checkpoint_heads(main_events, mtp_events)
         else:
-            ce = chunked_native_ce(language, labels, main_logits, chunk_rows)
-            mtp_ce = chunked_native_ce(language, shifted.labels.unsqueeze(0), mtp_logits, chunk_rows)
+            main_logits = _project_logits(language, main_hidden, None, None)
+            mtp_logits = _project_logits(language, mtp_hidden, None, None)
+            from .mfu_runtime import record_heads
+            record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
+            if chunk_rows is None:
+                ce = language.compute_language_model_loss(labels, main_logits)
+                mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+            else:
+                ce = chunked_native_ce(language, labels, main_logits, chunk_rows)
+                mtp_ce = chunked_native_ce(language, shifted.labels.unsqueeze(0), mtp_logits, chunk_rows)
         trunk_count = sum(max(0, n - 3) for n in valid)
         mtp_count = sum(max(0, n - 4) for n in valid)
         return FlashNextLossOutput.create(

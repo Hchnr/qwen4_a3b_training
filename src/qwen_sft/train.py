@@ -162,6 +162,17 @@ def main() -> None:
         if (not settings.model.is_flash_next or diagnostic is None or not diagnostic.local_output
                 or settings.parallel.tp != 1):
             raise ValueError('chunked CE requires a local no-save Flash-Next TP1 diagnostic')
+    ce_head_checkpoint = False
+    if 'QWEN_FLASH_CE_HEAD_CHECKPOINT' in os.environ:
+        from qwen_sft.megatron.flash_next.head_checkpoint import configured_head_checkpoint
+
+        ce_head_checkpoint = configured_head_checkpoint()
+    if ce_head_checkpoint and ce_chunk_rows is None:
+        raise ValueError('head checkpoint requires the guarded chunked CE diagnostic')
+    if ce_head_checkpoint:
+        from qwen_sft.megatron.flash_next.head_checkpoint import reject_unverified_training
+
+        reject_unverified_training(ce_head_checkpoint)
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -192,6 +203,8 @@ def main() -> None:
     if ce_chunk_rows is not None:
         # The existing WORLD identity gate compares the complete snapshot.
         snapshot['flash_chunked_ce_rows'] = ce_chunk_rows
+    if ce_head_checkpoint:
+        snapshot['flash_chunked_ce_head_checkpoint'] = True
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
