@@ -1,4 +1,4 @@
-"""Standalone 8xH100 NCCL copy-engine gate. No model/FSDP hooks are installed.
+"""Standalone 8xH100 NCCL CE and CUDA peer batch-copy gate. No FSDP hooks.
 
 Run each mode in a fresh torchrun process with NCCL_LAUNCH_ORDER_IMPLICIT=1.
 With NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,TUNING, preserve the CE selection log.
@@ -6,6 +6,7 @@ With NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,TUNING, preserve the CE selection lo
 
 import argparse
 from contextlib import nullcontext
+import ctypes
 from dataclasses import dataclass
 from datetime import timedelta
 import json
@@ -68,6 +69,23 @@ class Ledger:
         self.active[lease.slot] = None
 
 
+def peer_copy_descriptors(widths, peers, destinations):
+    """One disjoint descriptor for each parameter and source rank."""
+    source_offset = 0
+    target_ptrs, source_ptrs, sizes = [], [], []
+    for width, destination in zip(widths, destinations, strict=True):
+        size = width * ELEMENT_BYTES
+        for source_rank, peer in enumerate(peers):
+            target_ptrs.append(destination + source_rank * size)
+            source_ptrs.append(peer + source_offset)
+            sizes.append(size)
+        source_offset += size
+    count = len(sizes)
+    return ((ctypes.c_void_p * count)(*target_ptrs),
+            (ctypes.c_void_p * count)(*source_ptrs),
+            (ctypes.c_size_t * count)(*sizes))
+
+
 def self_test():
     sizes = {name: sum(widths) * WORLD_SIZE * ELEMENT_BYTES for name, widths in BUCKETS.items()}
     assert sizes == {"ffn": 301_998_080, "gdn": 134_816_128, "attention": 117_449_728}
@@ -100,6 +118,23 @@ def self_test():
     assert ledger.active == [None, None]
     for slot in range(2):
         assert {ORDER[ordinal % len(ORDER)] for ordinal in range(slot, 6, 2)} == set(BUCKETS)
+    for widths in BUCKETS.values():
+        peers = [0x100000000 * (rank + 1) for rank in range(WORLD_SIZE)]
+        destinations = [0x100000000 * (parameter + 20) for parameter in range(len(widths))]
+        targets, sources, copy_sizes = peer_copy_descriptors(widths, peers, destinations)
+        assert len(copy_sizes) == WORLD_SIZE * len(widths)
+        assert sum(copy_sizes) == WORLD_SIZE * sum(widths) * ELEMENT_BYTES
+        for peer_rank, peer in enumerate(peers):
+            shard_sizes = list(copy_sizes[peer_rank::WORLD_SIZE])
+            shard_sources = list(sources[peer_rank::WORLD_SIZE])
+            assert shard_sources[0] == peer
+            assert all(a + n == b for a, n, b in zip(shard_sources, shard_sizes, shard_sources[1:]))
+        for parameter, destination in enumerate(destinations):
+            offset = parameter * WORLD_SIZE
+            row_bytes = widths[parameter] * ELEMENT_BYTES
+            assert list(targets[offset:offset + WORLD_SIZE]) == [
+                destination + peer_rank * row_bytes for peer_rank in range(WORLD_SIZE)
+            ]
     print(json.dumps({"status": "PASS_CPU", "payload_bytes": sizes}))
 
 
@@ -132,6 +167,7 @@ def run(args):
     dist.all_gather_object(hosts, socket.gethostname())
     if len(set(hosts)) != 1 or rank != local_rank:
         raise RuntimeError("Expected identical global and local rank order on one node")
+    use_peer = args.mode == "peer"
     options = dist.ProcessGroupNCCL.Options()
     if args.mode == "ce":
         options.config.cta_policy = dist.ProcessGroupNCCL.NCCL_CTA_POLICY_ZERO
@@ -143,7 +179,29 @@ def run(args):
         raise RuntimeError("Separate AG communicator changed rank order")
     # Materialize the NCCL communicator before invoking window registration.
     dist.barrier(group=ag_group, device_ids=[local_rank])
-    if args.mode == "ce":
+    if use_peer:
+        batch_library = ctypes.CDLL(os.fspath(args.batch_library.resolve()))
+        batch_library.peer_batch_memcpy.argtypes = [ctypes.POINTER(ctypes.c_void_p),
+                                                    ctypes.POINTER(ctypes.c_void_p),
+                                                    ctypes.POINTER(ctypes.c_size_t),
+                                                    ctypes.c_size_t, ctypes.c_void_p]
+        batch_library.peer_batch_memcpy.restype = ctypes.c_int
+        batch_library.peer_batch_error.argtypes = [ctypes.c_int]
+        batch_library.peer_batch_error.restype = ctypes.c_char_p
+        # The vendor PyTorch NCCL symmetric-memory backend does not implement
+        # handle.barrier. In this isolated process CUDA supplies VMM mappings and
+        # system-scope release/acquire barriers. Native NCCL RS remains separate.
+        symm_mem.set_backend("CUDA")
+        slabs = [symm_mem.empty(MAX_INPUT + GUARD_ELEMENTS, dtype=torch.bfloat16, device=device)
+                 for _ in range(2)]
+        windows = [symm_mem.rendezvous(slab, group=ag_group) for slab in slabs]
+        peer_buffers = [[window.get_buffer(peer, (MAX_INPUT,), torch.bfloat16)
+                         for peer in range(WORLD_SIZE)] for window in windows]
+        if any(buffers[rank].data_ptr() != slab.data_ptr()
+               or len({buffer.data_ptr() for buffer in buffers}) != WORLD_SIZE
+               for slab, buffers in zip(slabs, peer_buffers)):
+            raise RuntimeError("Invalid symmetric CUDA source mapping")
+    elif args.mode == "ce":
         symm_mem.set_backend("NCCL")
         slabs = [symm_mem.empty(MAX_PAYLOAD + GUARD_ELEMENTS, dtype=torch.bfloat16, device=device)
                  for _ in range(2)]
@@ -160,6 +218,17 @@ def run(args):
     rs_outputs = [torch.empty(MAX_INPUT + GUARD_ELEMENTS, dtype=torch.bfloat16, device=device)
                   for _ in slabs]
     copies = [torch.empty(MAX_PAYLOAD, dtype=torch.bfloat16, device=device) for _ in slabs]
+    # Exercise the same StorageImpl lifetime as FSDP2 independently of timed
+    # allocation costs. Verification grows each destination on the DMA stream.
+    recyclable = {}
+    if use_peer:
+        for name, widths in BUCKETS.items():
+            for slot in range(len(slabs)):
+                outputs = [torch.empty((WORLD_SIZE, width), dtype=torch.bfloat16, device=device)
+                           for width in widths]
+                for output in outputs:
+                    output.untyped_storage().resize_(0)
+                recyclable[name, slot] = outputs
     pattern = torch.arange(MAX_INPUT, dtype=torch.int32, device=device).remainder_(8).to(torch.bfloat16)
     if args.gemm:
         left = torch.full((16_128, 4_096), 1 / 128, dtype=torch.bfloat16, device=device)
@@ -181,14 +250,22 @@ def run(args):
             if previous_release is not None:
                 copy_stream.wait_event(previous_release)
             slab = slabs[slot]
-            view = slab.narrow(0, 0, lease.size)
-            local = view.narrow(0, rank * count, count)
-            if (view.storage_offset() != 0 or view.data_ptr() != slab.data_ptr()
-                    or local.data_ptr() != view.data_ptr() + rank * count * ELEMENT_BYTES):
-                raise RuntimeError("Unexpected native in-place AG layout")
+            if use_peer:
+                local = slab[:count]
+            else:
+                view = slab.narrow(0, 0, lease.size)
+                local = view.narrow(0, rank * count, count)
+                if (view.storage_offset() != 0 or view.data_ptr() != slab.data_ptr()
+                        or local.data_ptr() != view.data_ptr() + rank * count * ELEMENT_BYTES):
+                    raise RuntimeError("Unexpected native in-place AG layout")
             if verify:
                 slab.fill_(SENTINEL)
-                local.copy_(pattern[:count] + (rank * 16 + age))
+                if (rank + lease.ordinal) % WORLD_SIZE == 0:
+                    torch.cuda._sleep(250_000)
+                for parameter, (destination, source) in enumerate(
+                    zip(local.split(widths), pattern[:count].split(widths), strict=True)
+                ):
+                    destination.copy_(source + (rank * 16 + age + parameter * 8))
                 rs_outputs[slot].fill_(SENTINEL)
                 for destination, row in enumerate(rs_inputs[slot][:lease.size].view(WORLD_SIZE, count)):
                     row.copy_(pattern[:count] + (rank + destination + age))
@@ -201,42 +278,95 @@ def run(args):
                 torch.cuda.nvtx.range(f"slab_ag_{args.mode}_{lease.ordinal}_{bucket}")
                 if args.nvtx else nullcontext()
             )
+            if use_peer:
+                if verify:
+                    outputs = recyclable[bucket, slot]
+                    for output in outputs:
+                        output.untyped_storage().resize_(output.numel() * ELEMENT_BYTES)
+                else:
+                    outputs = copies[slot][:lease.size].split([width * WORLD_SIZE for width in widths])
+                targets, sources, sizes = peer_copy_descriptors(
+                    widths, [peer.data_ptr() for peer in peer_buffers[slot]],
+                    [output.data_ptr() for output in outputs],
+                )
             with trace_range:
-                dist.all_gather_into_tensor(view, local, group=ag_group, async_op=True).wait()
-            ag_done = ag_stream.record_event()
+                if use_peer:
+                    window = windows[slot]
+                    # All ranks publish, then read, then release in the same
+                    # deterministic ordinal/slot order. Source refill waits on the
+                    # final event, even if this rank finished reading early.
+                    window.barrier(channel=0, timeout_ms=args.timeout_seconds * 1000)
+                    result = batch_library.peer_batch_memcpy(
+                        targets, sources, sizes, len(sizes), ag_stream.cuda_stream,
+                    )
+                    if result != 0:
+                        raise RuntimeError(f"cudaMemcpyBatchAsync: {batch_library.peer_batch_error(result)}")
+                    ready = ag_stream.record_event()
+                    window.barrier(channel=1, timeout_ms=args.timeout_seconds * 1000)
+                    released = ag_stream.record_event()
+                else:
+                    dist.all_gather_into_tensor(view, local, group=ag_group, async_op=True).wait()
+                    outputs = None
+                    ready = ag_stream.record_event()
+                    released = ready
         with torch.cuda.stream(rs_stream):
             rs_stream.wait_event(copied)
             dist.reduce_scatter_tensor(
                 rs_outputs[slot][:count], rs_inputs[slot][:lease.size], group=dist.group.WORLD, async_op=True,
             ).wait()
             rs_done = rs_stream.record_event()
-        return lease, bucket, ag_done, rs_done
+        return lease, bucket, ready, released, rs_done, outputs
 
     def consume(pending, verify):
-        lease, bucket, ag_done, rs_done = pending
+        lease, bucket, ready, released, rs_done, outputs = pending
         ledger.check(lease)
         slot = lease.slot
         widths = BUCKETS[bucket]
         count = sum(widths)
-        consumer.wait_event(ag_done)
+        consumer.wait_event(ready)
         slab = slabs[slot]
-        gathered = slab[:lease.size].view(WORLD_SIZE, count)
-        packed_copies = copies[slot][:lease.size].split([width * WORLD_SIZE for width in widths])
-        outputs = [output.view(WORLD_SIZE, width) for output, width in zip(packed_copies, widths)]
-        torch.split_with_sizes_copy(gathered, list(widths), dim=1, out=outputs)
+        if use_peer:
+            outputs = [output.view(WORLD_SIZE, width) for output, width in zip(outputs, widths)]
+        else:
+            gathered = slab[:lease.size].view(WORLD_SIZE, count)
+            packed_copies = copies[slot][:lease.size].split([width * WORLD_SIZE for width in widths])
+            outputs = [output.view(WORLD_SIZE, width) for output, width in zip(packed_copies, widths)]
+            layout_range = (
+                torch.cuda.nvtx.range(f"slab_copyout_{args.mode}_{lease.ordinal}_{bucket}")
+                if args.nvtx else nullcontext()
+            )
+            with layout_range:
+                torch.split_with_sizes_copy(gathered, list(widths), dim=1, out=outputs)
         consumer.wait_event(rs_done)
         checks = []
         if verify:
             age = lease.ordinal % 4
             for source in range(WORLD_SIZE):
-                expected = pattern[:count] + (source * 16 + age)
-                checks.append((gathered[source] == expected).all())
+                expected = [
+                    chunk + (source * 16 + age + parameter * 8)
+                    for parameter, chunk in enumerate(pattern[:count].split(widths))
+                ]
+                if not use_peer:
+                    checks.append((gathered[source] == torch.cat(expected)).all())
                 checks.extend((output[source] == chunk).all()
-                              for output, chunk in zip(outputs, expected.split(widths)))
+                              for output, chunk in zip(outputs, expected, strict=True))
             reduced = (pattern[:count] + (rank + age)) * WORLD_SIZE + sum(range(WORLD_SIZE))
+            used_source_elements = count if use_peer else lease.size
             checks.extend(((rs_outputs[slot][:count] == reduced).all(),
-                           (slab[lease.size:] == SENTINEL).all(),
+                           (slab[used_source_elements:] == SENTINEL).all(),
                            (rs_outputs[slot][count:] == SENTINEL).all()))
+            if use_peer:
+                # Retire only after the raw writes and all destination readers.
+                # The source lease is independently fenced below.
+                finished = consumer.record_event()
+                ag_stream.wait_event(finished)
+                with torch.cuda.stream(ag_stream):
+                    for output in outputs:
+                        elements = output.numel()
+                        output.untyped_storage().resize_(0)
+                        if output.numel() != elements or output.untyped_storage().size() != 0:
+                            raise RuntimeError("Destination storage lifetime check failed")
+        consumer.wait_event(released)
         ledger.release(lease, consumer.record_event())
         return checks
 
@@ -280,6 +410,7 @@ def run(args):
     local_result = {
         "rank": rank,
         "verified_collectives": args.verify_cycles * 6,
+        "destination_storage_retirements": args.verify_cycles * 6 if use_peer else 0,
         "total_ag_calls": ledger.ordinal,
         "pair_ms": [start.elapsed_time(end) for start, end in timings],
         "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
@@ -296,6 +427,9 @@ def run(args):
             "with_gemm": args.gemm,
             "payload_bytes": {name: sum(widths) * WORLD_SIZE * ELEMENT_BYTES for name, widths in BUCKETS.items()},
             "slab_bytes_each": slabs[0].numel() * ELEMENT_BYTES,
+            "algorithmic_peer_bytes_per_call": {
+                name: (WORLD_SIZE - 1) * sum(widths) * ELEMENT_BYTES for name, widths in BUCKETS.items()
+            },
             "torch": torch.__version__,
             "cuda": torch.version.cuda,
             "nccl": torch.cuda.nccl.version(),
@@ -316,7 +450,8 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--mode", choices=("native", "ce"), default="ce")
+    parser.add_argument("--mode", choices=("native", "ce", "peer"), default="ce")
+    parser.add_argument("--batch-library", type=Path, help="Path to the CUDA helper for peer mode")
     parser.add_argument("--verify-cycles", type=int, default=2)
     parser.add_argument("--warmup-pairs", type=int, default=6)
     parser.add_argument("--timed-pairs", type=int, default=30)
@@ -328,6 +463,8 @@ def main():
     if args.self_test:
         self_test()
         return
+    if args.mode == "peer" and (args.batch_library is None or not args.batch_library.is_file()):
+        parser.error("--mode peer requires --batch-library naming the compiled CUDA helper")
     if args.output is None or args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must name a new file in an existing directory")
     if min(args.verify_cycles, args.warmup_pairs, args.timed_pairs, args.timeout_seconds) <= 0:
