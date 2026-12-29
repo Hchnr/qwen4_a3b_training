@@ -135,6 +135,7 @@ class TrainingSettings:
     optimizer_offload_fraction: float = 1.0
     cpu_optimizer_bucket_bytes: int | None = None
     cpu_optimizer_pageable_master: bool = False
+    flash_streaming_dcp: bool = False
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
@@ -198,6 +199,8 @@ class RunSettings:
             del settings["train"]["cpu_optimizer_bucket_bytes"]
         if not self.train.cpu_optimizer_pageable_master:
             del settings["train"]["cpu_optimizer_pageable_master"]
+        if not self.train.flash_streaming_dcp:
+            del settings["train"]["flash_streaming_dcp"]
         if not self.model.is_flash_next:
             del settings["data"]["flash_context_mode"]
             for name in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
@@ -346,6 +349,11 @@ class RunSettings:
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if type(train.flash_streaming_dcp) is not bool:
+            raise ValueError('flash_streaming_dcp must be boolean')
+        if train.flash_streaming_dcp and not (model.is_flash_next and parallel.megatron_fsdp
+                and parallel.megatron_fsdp_version == 2 and train.precision == 'bf16' and not train.async_save):
+            raise ValueError('flash_streaming_dcp requires Flash-Next BF16 Megatron FSDP v2 and synchronous saves')
         if type(train.cpu_optimizer_pageable_master) is not bool:
             raise ValueError('cpu_optimizer_pageable_master must be boolean')
         bucket = train.cpu_optimizer_bucket_bytes

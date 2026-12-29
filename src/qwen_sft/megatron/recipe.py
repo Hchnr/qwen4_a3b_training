@@ -8,6 +8,12 @@ import torch
 from qwen_sft.assets import model_spec, verify_model_assets
 from qwen_sft.config import RunSettings
 
+# Fresh import replay compares all BF16 source bytes before wrapping; slow
+# shared storage can leave peers in a collective for much longer than the
+# upstream ten-minute default. Separate job and progress monitors still apply.
+FLASH_NEXT_DISTRIBUTED_TIMEOUT_MINUTES = 24 * 60
+FLASH_NEXT_DISTRIBUTED_TIMEOUT_SECONDS_AFTER_INIT = 6 * 60 * 60
+
 
 def freeze_unused_vision(models):
     for model in models:
@@ -196,6 +202,8 @@ def build_recipe(
     if settings.model.is_flash_next:
         from .flash_next.setup import prepare_flash_next_training_config
 
+        cfg.dist.distributed_timeout_minutes = FLASH_NEXT_DISTRIBUTED_TIMEOUT_MINUTES
+        cfg.dist.distributed_timeout_seconds_after_init = FLASH_NEXT_DISTRIBUTED_TIMEOUT_SECONDS_AFTER_INIT
         if not settings.model.freeze_ngram_embeddings:
             raise ValueError('Flash-Next production training currently requires the frozen Engram mode')
         if not validate_only and init is not None and import_proof is None:
@@ -356,6 +364,15 @@ def build_recipe(
             cfg.ddp.megatron_fsdp_main_params_dtype = torch.bfloat16
         cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
         cfg.checkpoint.ckpt_format = "fsdp_dtensor"
+        if train.flash_streaming_dcp:
+            from megatron.training import checkpointing
+            from megatron.training.config.instantiate_utils import target_allowlist
+            from .flash_next.streaming_dcp import _validate_pinned
+
+            _validate_pinned(checkpointing)
+            manager = 'qwen_sft.megatron.flash_next.streaming_dcp.StreamingCheckpointManager'
+            target_allowlist.add_exact(manager)
+            cfg.checkpoint.custom_manager_class = manager
     if settings.parallel.torch_fsdp2:
         from megatron.core.distributed import TorchFullyShardedDataParallelConfig
 

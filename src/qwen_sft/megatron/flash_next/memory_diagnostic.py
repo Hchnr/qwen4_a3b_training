@@ -1,9 +1,14 @@
 """Fresh, non-resumable Flash-Next bounded-optimizer memory diagnostic only."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
+import socket
 from unittest.mock import patch
+
+MAX_DIAGNOSTIC_STEPS = 128
 
 
 @dataclass(frozen=True)
@@ -12,29 +17,44 @@ class MemoryDiagnostic:
     init: Path
     proof: Path
     stop_step: int
+    local_output: bool = False
 
     @classmethod
     def from_args(cls, args, settings):
         if (not args.no_checkpoint or args.init is None or args.resume is not None
                 or args.validate_config or args.stop_after_save is not None
-                or args.stop_after_step not in (1, 2) or args.import_proof is None):
+                or type(args.stop_after_step) is not int
+                or not 1 <= args.stop_after_step <= MAX_DIAGNOSTIC_STEPS or args.import_proof is None):
             raise ValueError('memory diagnostic requires fresh --init, --import-proof, --no-checkpoint '
-                             'and --stop-after-step 1 or 2; resume and validation are forbidden')
+                             f'and --stop-after-step 1..{MAX_DIAGNOSTIC_STEPS}; resume and validation are forbidden')
         if (not settings.model.is_flash_next or not settings.model.freeze_ngram_embeddings
                 or not settings.parallel.megatron_fsdp or not settings.train.optimizer_cpu_offload
-                or settings.train.cpu_optimizer_bucket_bytes is None):
+                or settings.train.cpu_optimizer_bucket_bytes is None or settings.train.flash_streaming_dcp):
             raise ValueError('memory diagnostic requires frozen-Engram Flash-Next FSDP CPU bucket mode')
         output = args.out.resolve()
         init = args.init.resolve(strict=True)
         proof = args.import_proof.resolve(strict=True)
+        local_output = getattr(args, 'diagnostic_local_output', False)
+        if type(local_output) is not bool:
+            raise ValueError('diagnostic local output must be boolean')
+        if local_output:
+            local_rank = int(os.environ['LOCAL_RANK'])
+            local_world = int(os.environ['LOCAL_WORLD_SIZE'])
+            rank = int(os.environ['RANK'])
+            if (not output.is_relative_to(Path('/tmp').resolve()) or local_world < 1
+                    or not 0 <= local_rank < local_world or rank % local_world != local_rank):
+                raise ValueError('local diagnostic output requires /tmp and consistent local rank')
+            creator = local_rank == 0
+        else:
+            creator = int(os.environ.get('RANK', '0')) == 0
         if not init.is_dir() or not proof.is_file():
             raise ValueError('memory diagnostic requires an existing init directory and proof file')
         # Rank zero creates the output before the remaining ranks necessarily
         # reach this check. It alone owns the atomic new-directory check.
-        if ((int(os.environ.get('RANK', '0')) == 0 and output.exists())
+        if ((creator and output.exists())
                 or output.is_relative_to(init) or init.is_relative_to(output)):
             raise ValueError('memory diagnostic output must be new and disjoint from init')
-        return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step)
+        return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step, local_output=local_output)
 
     def validate_runtime(self, config, callbacks):
         settings = config.data.dataset.settings
@@ -45,15 +65,61 @@ class MemoryDiagnostic:
             raise ValueError('memory diagnostic forbids checkpoint and tensor-dump save settings')
         if (config.train.exit_interval != self.stop_step or not settings.model.is_flash_next
                 or not settings.model.freeze_ngram_embeddings or not settings.parallel.megatron_fsdp
-                or not settings.train.optimizer_cpu_offload or settings.train.cpu_optimizer_bucket_bytes is None):
+                or not settings.train.optimizer_cpu_offload or settings.train.cpu_optimizer_bucket_bytes is None
+                or settings.train.flash_streaming_dcp):
             raise ValueError('memory diagnostic runtime differs from its guarded settings')
-        if (len(callbacks) != 1 or not getattr(callbacks[0], 'memory_diagnostic', False)
-                or callbacks[0].out.resolve() != self.output):
-            raise ValueError('memory diagnostic requires a guarded training callback')
+        if isinstance(callbacks, list):
+            if (len(callbacks) != 1 or not getattr(callbacks[0], 'memory_diagnostic', False)
+                    or callbacks[0].out.resolve() != self.output):
+                raise ValueError('memory diagnostic requires a guarded training callback')
+        else:
+            from megatron.training.callbacks import CallbackManager
+            from .mfu_window import validate_diagnostic_window_callbacks
+
+            if not self.local_output:
+                raise ValueError('diagnostic MFU requires node-local output')
+            validate_diagnostic_window_callbacks(callbacks, output=self.output, stop_step=self.stop_step,
+                                                 manager_type=CallbackManager)
 
 
 def _no_checkpoint(*_args, **_kwargs):
     raise RuntimeError('memory diagnostic forbids checkpoint and completion publication')
+
+
+def verify_local_diagnostic_world(models, *, snapshot, init, proof, output):
+    """Fail closed if local-output ranks disagree about code, inputs or topology."""
+    import torch.distributed as dist
+
+    local = {'error': None}
+    try:
+        local_rank = int(os.environ['LOCAL_RANK'])
+        local_world = int(os.environ['LOCAL_WORLD_SIZE'])
+        with Path(proof).open('rb') as stream:
+            proof_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        canonical = json.dumps({'snapshot': snapshot, 'init': str(Path(init).resolve(strict=True)),
+                                'proof_sha256': proof_sha, 'output': str(Path(output).resolve())},
+                               sort_keys=True, separators=(',', ':'))
+        local.update(identity=hashlib.sha256(canonical.encode()).hexdigest(),
+                     rank=dist.get_rank(), local_rank=local_rank, local_world=local_world,
+                     host=socket.gethostname())
+    except Exception as exc:
+        local['error'] = f'{type(exc).__name__}: {exc}'
+    reports = [None] * dist.get_world_size()
+    dist.all_gather_object(reports, local)
+    if any(not isinstance(x, dict) or x.get('error') for x in reports):
+        raise RuntimeError(f'local diagnostic identity preflight failed: {reports}')
+    if len({x['identity'] for x in reports}) != 1:
+        raise RuntimeError('local diagnostic code, settings, inputs or output differ across WORLD')
+    local_world = reports[0]['local_world']
+    if (local_world < 1 or len(reports) % local_world or
+            any(x['rank'] != i or x['local_world'] != local_world or x['local_rank'] != i % local_world
+                for i, x in enumerate(reports))):
+        raise RuntimeError('local diagnostic rank geometry differs across WORLD')
+    hosts = [reports[i]['host'] for i in range(0, len(reports), local_world)]
+    if len(set(hosts)) != len(hosts) or any(
+            reports[i]['host'] != hosts[i // local_world] for i in range(len(reports))):
+        raise RuntimeError('local diagnostic rank-to-node mapping differs across WORLD')
+    return models
 
 
 @contextmanager
