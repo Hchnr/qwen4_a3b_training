@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core21_validate24.toml"]
+
+[data]
+compact_pack_padding = true

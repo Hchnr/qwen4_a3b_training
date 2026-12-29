@@ -46,6 +46,14 @@ python -m qwen_sft.train --config configs/run/qwen35_8gpu_tp4.toml \
 | [TP4 CPU 优化器重叠](../configs/run/qwen35_8gpu_tp4_cpu_overlap.toml) | 保留 CPU AdamW，开启 D2H/H2D 重叠 | 对比 host offload 重叠收益 |
 | [TP4 GPU 优化器 GBS32](../configs/run/qwen35_8gpu_tp4_gpuopt_gb32.toml) | 全局 batch 8 → 32 | 摊销每步 optimizer 与调度开销 |
 
+## 八卡 BF16 性能配方
+
+`configs/run/qwen35_bf16_16128_g32_core24_attn8_vgroup3_strided_gate_dynamo16_decoder_slab_validate24.toml` 是已测的 Qwen3.5-9B 单节点八卡 Action58 全参数 SFT 配方：固定包长 16,128，GBS32、GA4，PyTorch FSDP2 DP8，GPU AdamW，BF16，语言与视觉模块 static compile（TE 等位置存在图中断），保留语言投影、按三层分组重计算视觉塔，并以两个预注册缓冲区为 decoder AllGather 使用 NCCL Copy Engine。使用 Action58 真实样本并循环固定 pack，packing 和 padding 不截断内容。
+
+实验版本 `55b8d05` 的 24 步测试，统计第 5–24 步的有效 MFU 为 **47.36%**，非 padding 吞吐 **72,683 token/s**，平均 **6.955 秒/步**；未完成全模型数值等价和长期收敛验证。此结果不代表合并到当前主分支后的复测结果。
+
+此实验性双缓冲路径只允许单节点 8 张 H100 和代码内锁定版本的 PyTorch/NCCL，启动需指定初始权重 `--init ... --no-checkpoint`；目前不支持 checkpoint 保存或断点续训。每个 rank 另有约 0.563 GiB 缓冲区不计入 PyTorch allocated/reserved 显存。需要保存、恢复或不同运行环境时，请使用原生 AllGather 配方。
+
 ## 训练打点与 SwanLab
 
 训练默认关闭打点，保证普通训练（包括 Qwen4）没有额外文件与计时开销。设置环境变量即可启用本地 JSONL 打点和 SwanLab 上传：

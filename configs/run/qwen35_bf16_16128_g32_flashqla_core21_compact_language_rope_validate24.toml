@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core21_compact_validate24.toml"]
+
+[train]
+fused_language_absolute_rope = true
