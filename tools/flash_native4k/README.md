@@ -8,10 +8,10 @@ while another training run uses the two nodes.
 `resolved.py` checks all resolved settings relative to the measured 2K GA4 run.
 Native fixed Action58, BF16, fixed 4096 padding, packing, full samples and frozen
 Engram are retained. GA1 tests GBS16 and GA2 tests GBS32; neither has the same
-update trajectory as GA4. The pinned Megatron QSA indexer independently freezes
-its parameters because hard selection is detached; QSA attention remains
-trainable. This is a baseline implementation limitation, not an Engram-only
-parameter freeze claim.
+update trajectory as GA4. The project builder explicitly re-enables gradients for the QSA indexers and
+checks that only Engram is frozen. The existing rank0 parameter audit records
+39 trainable indexer parameters and a single frozen Engram table; it does not
+by itself prove that each indexer parameter received a nonzero KL update.
 
 Run `run_cpu_audit_node.sh` concurrently on both nodes, separately for the 2K GA4
 and the 4K GA1 configurations, choosing unique ports and output directories.
@@ -35,8 +35,9 @@ measured GA4 `train_node.sh` rejects 4K config; its GA2 gate is tied to the old
 4K launcher and evidence bundle before running.
 
 The QSA indexer shape-only bypass applies up to 2051 physical positions for
-budget 2048 and compression 4. A 4096 physical pack exercises the indexer even
-if real segments are short, so 2K runtime QSA and estimated FLOPs cannot establish
+budget 2048 and compression 4. A 4096 physical pack exercises the hard-selection indexer path even
+if real segments are short; the 2K shortcut also retains the differentiable KL
+indexer projection. Thus 2K runtime QSA and estimated FLOPs cannot establish
 4K behavior. Record the actual backend and optimizer, host memory, all GPU memory
 and allocation retries. 4K has not been shown to fit; 2K rank0 recorded peak
 61,315 MiB allocated and 78,296 MiB reserved out of 81,559 MiB. Reserved includes
