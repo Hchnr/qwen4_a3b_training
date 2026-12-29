@@ -253,7 +253,10 @@ def _router_model(monkeypatch, *, trunk_layers=48):
     return model
 
 
-def test_flash_router_names_and_useful_counts_exclude_padding_and_mtp_tail(monkeypatch, tmp_path, gloo):
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('segments', [(4, 1), (2, 2, 1)])
+def test_flash_router_names_and_useful_counts_exclude_padding_and_mtp_tail(monkeypatch, tmp_path, gloo,
+                                                                           compact, segments):
     from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
     import json
 
@@ -264,7 +267,10 @@ def test_flash_router_names_and_useful_counts_exclude_padding_and_mtp_tail(monke
     cb = ActionTrainCallback(dataset._runtime, tmp_path, None, text_only=False, router_metrics_interval=1)
     cb.on_train_start(ctx)
     cb.on_train_step_start(ctx)
-    assignments = torch.tensor([[True, True, False]] * 5)
+    for batch in buffer.batches:
+        batch.segment_lengths = segments
+    assignments = (torch.tensor([[0, 1]] * 5, dtype=torch.int32) if compact
+                   else torch.tensor([[True, True, False]] * 5))
     routers = [layer.mlp.router for layer in model.language_model.decoder.layers]
     routers.append(model.mtp.decoder.layers[0].mlp.router)
     for _ in range(3):
@@ -280,7 +286,7 @@ def test_flash_router_names_and_useful_counts_exclude_padding_and_mtp_tail(monke
     for row in rows[0]['layers']:
         assert row['tokens'] == 15 and row['actual_assignments'] == 30
         assert row['expert_counts'] == [15, 15, 0] and row['omitted_assignments'] == 0
-        useful = 9 if row['layer'] == 'mtp.0' else 12
+        useful = (12 - 3 * (len(segments) - 1)) if row['layer'] == 'mtp.0' else 12
         assert row['useful_tokens'] == useful and row['useful_assignments'] == 2 * useful
     dataset._runtime.close()
 
@@ -295,7 +301,10 @@ def test_flash_router_registration_rejects_missing_layer(monkeypatch, tmp_path, 
     dataset._runtime.close()
 
 
-def test_flash_router_rejects_dropped_assignment_without_committing(monkeypatch, tmp_path, gloo):
+@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('compensated', [False, True])
+def test_flash_router_rejects_dropped_assignment_without_committing(monkeypatch, tmp_path, gloo,
+                                                                  compact, compensated):
     dataset, buffer = make_dataset(monkeypatch, ga=1)
     model = _router_model(monkeypatch)
     ctx = context()
@@ -304,9 +313,20 @@ def test_flash_router_rejects_dropped_assignment_without_committing(monkeypatch,
     cb.on_train_start(ctx)
     cb.on_train_step_start(ctx)
     next(buffer)
-    valid = torch.tensor([[True, True, False]] * 5)
+    # If the dropped useful assignment is compensated in a padded row, the
+    # physical count still matches; the independent useful check must fail.
+    valid = (torch.tensor([[0, 1]] * 5, dtype=torch.int32) if compact
+             else torch.tensor([[True, True, False]] * 5))
     dropped = valid.clone()
-    dropped[0, 1] = False
+    dropped[0, 1] = -1 if compact else False
+    if compensated:
+        if compact:
+            # The compact representation has fixed top-k width, so add a
+            # physical assignment by dropping in a useful row and restoring
+            # one intentionally missing on another layer is impossible.
+            # Use a duplicate ID: count semantics intentionally count slots.
+            pytest.skip('fixed-width top-k cannot exceed top-k to compensate a drop')
+        dropped[4, 2] = True
     for layer in model.language_model.decoder.layers:
         layer.mlp.router(valid)
     model.mtp.decoder.layers[0].mlp.router(dropped)

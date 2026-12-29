@@ -529,9 +529,11 @@ class ActionTrainCallback(Callback):
                 offset = end
             if offset != physical:
                 raise RuntimeError("Segments do not cover the physical sequence")
-        selected = routing_map[useful]
-        useful_assignments = (selected.sum(dtype=torch.int64) if selected.dtype == torch.bool
-                              else selected.ge(0).sum(dtype=torch.int64))
+        # A Boolean row index creates a dynamic-sized tensor and can force a
+        # device-to-host synchronization to discover its shape.  Keep the
+        # physical shape fixed while excluding padding and MTP document tails.
+        assignments = routing_map if routing_map.dtype == torch.bool else routing_map.ge(0)
+        useful_assignments = (assignments & useful.unsqueeze(1)).sum(dtype=torch.int64)
         self._router_counts[layer].append((routing_map.shape[0], counts,
                                            useful.sum(dtype=torch.int64), useful_assignments))
 
@@ -547,9 +549,21 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Router calls or token lengths disagree with delivered microbatches")
 
         tokens = sum(expected_lengths)
-        counts = torch.stack([
+        counts_tensor = torch.stack([
             entry[1] for microbatches in self._router_counts.values() for entry in microbatches
-        ]).reshape(len(self._router_topk), ga, -1).sum(dim=1).cpu().tolist()
+        ]).reshape(len(self._router_topk), ga, -1).sum(dim=1)
+        flash_layers = [layer for layer in self._router_topk if isinstance(layer, str)]
+        useful_tensor = (torch.stack([
+            torch.stack([torch.stack((item[2], item[3])) for item in self._router_counts[layer]]).sum(dim=0)
+            for layer in flash_layers
+        ]) if flash_layers else counts_tensor.new_empty((0, 2)))
+        # One transfer covers both expert counts and the Flash-Next useful
+        # counts; validation below still checks every layer before commit.
+        packed = torch.cat((counts_tensor.flatten(), useful_tensor.flatten())).cpu().tolist()
+        n_experts = counts_tensor.shape[1]
+        n_counts = counts_tensor.numel()
+        counts = [packed[i:i + n_experts] for i in range(0, n_counts, n_experts)]
+        useful_values = iter(packed[n_counts:])
         layers = []
         for (layer, topk), expert_counts in zip(self._router_topk.items(), counts, strict=True):
             expected, actual = tokens * topk, sum(expert_counts)
@@ -562,10 +576,7 @@ class ActionTrainCallback(Callback):
                 "omitted_assignments": expected - actual,
             }
             if isinstance(layer, str):
-                microbatches = self._router_counts[layer]
-                useful_tokens, useful_assignments = torch.stack([
-                    torch.stack((item[2], item[3])) for item in microbatches
-                ]).sum(dim=0).cpu().tolist()
+                useful_tokens, useful_assignments = next(useful_values), next(useful_values)
                 if actual != expected or useful_assignments != useful_tokens * topk:
                     loader.abort()
                     raise RuntimeError(f"Flash-Next router {layer} omitted expert assignments")
