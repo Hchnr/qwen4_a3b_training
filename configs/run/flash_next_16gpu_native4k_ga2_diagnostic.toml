@@ -1,5 +1,0 @@
-# Experimental fresh/no-checkpoint diagnostic: native 4K and GA2.
-include = ["flash_next_16gpu_native4k_ga1_diagnostic.toml"]
-
-[train]
-global_batch_size = 32

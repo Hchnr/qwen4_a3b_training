@@ -1,5 +1,5 @@
-# Experimental fresh, non-resumable, no-checkpoint GA4 diagnostic.
-# No implicit learning-rate scaling; independent runtime audit is required.
+# Experimental fresh, non-resumable, no-checkpoint GA sweep; fixed Action58 sources.
+# Requires diagnostic launcher support and preflight before use.
 include = ["flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml"]
 
 [train]
