@@ -26,3 +26,12 @@ GPU regression, native FSDP distributed finite/skip and failure tests, productio
 DCP tests, and real model capacity and performance measurement.
 
 Run the CPU checks with `python -m pytest -q tests/unit/test_fsdp_bounded_optimizer.py tests/contract/test_fsdp_cpu_optimizer.py`.
+
+A two-GPU synthetic tiny test using real Megatron FSDP v2 compared one direct
+optimizer update with the baseline from the same reduced gradients. On rank
+0/1, all 682/1,849 nonempty shards matched bitwise for BF16 parameters and
+FP32 master, first moment, second moment and step. A 64 KiB bucket split 65/53
+shards respectively. Artifacts are under
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-next-fsdp2-bucket-compare.oioa78_h/`.
+This is a single direct update, not a production wrapper, restart, long-term
+convergence or MFU test.
