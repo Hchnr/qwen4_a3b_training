@@ -99,8 +99,14 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
         mtp_logits = _project_logits(language, mtp_hidden, None, None)
         from .mfu_runtime import record_heads
         record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
-        ce = language.compute_language_model_loss(labels, main_logits)
-        mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+        from .chunked_ce import chunked_native_ce, configured_chunk_rows
+        chunk_rows = configured_chunk_rows()
+        if chunk_rows is None:
+            ce = language.compute_language_model_loss(labels, main_logits)
+            mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+        else:
+            ce = chunked_native_ce(language, labels, main_logits, chunk_rows)
+            mtp_ce = chunked_native_ce(language, shifted.labels.unsqueeze(0), mtp_logits, chunk_rows)
         trunk_count = sum(max(0, n - 3) for n in valid)
         mtp_count = sum(max(0, n - 4) for n in valid)
         return FlashNextLossOutput.create(
