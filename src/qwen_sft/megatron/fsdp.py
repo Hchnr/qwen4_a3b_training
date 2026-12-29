@@ -61,6 +61,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     provider.is_distributed = True
     settings = config.data.dataset.settings
     torch_fsdp2_qwen4 = settings.parallel.torch_fsdp2 and not settings.model.is_dense
+    if settings.train.torch_fsdp2_decoder_slab_all_gather and config.checkpoint.save:
+        raise ValueError("Decoder slab all-gather requires checkpoint saving to be disabled")
     if torch_fsdp2_qwen4 and (config.checkpoint.save or config.checkpoint.load):
         raise ValueError("Qwen4 Torch FSDP2 benchmarking requires fresh initialization and --no-checkpoint")
     cpu_owners = settings.train.optimizer_cpu_offload
@@ -107,7 +109,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             or settings.train.torch_fsdp2_accumulate_vision_layers or settings.train.torch_fsdp2_vision_stack
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
             or settings.train.skip_masked_head_backward_unshard or settings.train.dp_vocabulary_head
-            or settings.train.torch_fsdp2_copy_engine_all_gather
+            or settings.train.torch_fsdp2_copy_engine_all_gather or settings.train.torch_fsdp2_decoder_slab_all_gather
             or settings.train.torch_fsdp2_single_weight_all_gather or settings.train.torch_fsdp2_direct_fc2_positions
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
@@ -120,6 +122,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
                 dp_vocabulary_head=settings.train.dp_vocabulary_head,
                 copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
+                decoder_slab=settings.train.torch_fsdp2_decoder_slab_all_gather,
                 single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
                 direct_fc2_positions=settings.train.torch_fsdp2_direct_fc2_positions,
             ))
@@ -340,15 +343,19 @@ def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
     copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
-    direct_fc2_positions=(),
+    direct_fc2_positions=(), decoder_slab=False,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from megatron.core.utils import unwrap_model
 
     init = native.TorchFullyShardedDataParallel.__init__
+    slab_installed = False
 
     def init_with_schedule(wrapper, config, ddp_config, module, *args, **kwargs):
+        nonlocal slab_installed
+        if decoder_slab and slab_installed:
+            raise RuntimeError("Decoder slab all-gather permits one native FSDP2 model wrapper")
         model = unwrap_model(module)
         selected_fc2 = ()
         if direct_fc2_positions:
@@ -419,6 +426,11 @@ def _torch_fsdp2_dense_schedule(
             _torch_fsdp2_prefetch_decoder(layers)
         if dp_vocabulary_head:
             _exclude_dp_vocabulary_head_from_prefetch(model)
+        if decoder_slab:
+            from .decoder_slab_all_gather import decoder_slab_all_gather
+
+            schedule.enter_context(decoder_slab_all_gather(layers, wrapper.process_group))
+            slab_installed = True
 
     with ExitStack() as schedule:
         schedule.enter_context(patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_schedule))

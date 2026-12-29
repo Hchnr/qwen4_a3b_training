@@ -101,6 +101,13 @@ def main() -> None:
 
         configure_copy_engine_process()
 
+    if settings.train.torch_fsdp2_decoder_slab_all_gather and not args.validate_config:
+        from qwen_sft.megatron.decoder_slab_all_gather import configure_decoder_slab_process
+
+        if not args.no_checkpoint or args.init is None:
+            raise ValueError("Decoder slab all-gather requires a fresh --init --no-checkpoint run")
+        configure_decoder_slab_process()
+
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"

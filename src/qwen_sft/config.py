@@ -203,6 +203,7 @@ class TrainingSettings:
     torch_fsdp2_adam_master_remainders: bool = False
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_copy_engine_all_gather: bool = False
+    torch_fsdp2_decoder_slab_all_gather: bool = False
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_direct_fc2_positions: tuple[int, ...] = ()
     torch_fsdp2_forward_prefetch: bool = False
@@ -225,6 +226,8 @@ class TrainingSettings:
             omit |= {"vision_dp_when_cp"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
+        if not self.torch_fsdp2_decoder_slab_all_gather:
+            omit |= {"torch_fsdp2_decoder_slab_all_gather"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.torch_fsdp2_direct_fc2_positions:
@@ -274,6 +277,8 @@ class RunSettings:
             del settings["train"]["vision_dp_when_cp"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
+        if not self.train.torch_fsdp2_decoder_slab_all_gather:
+            del settings["train"]["torch_fsdp2_decoder_slab_all_gather"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
             del settings["train"]["torch_fsdp2_single_weight_all_gather"]
         if not self.train.torch_fsdp2_direct_fc2_positions:
@@ -929,6 +934,15 @@ class RunSettings:
             or reshard_size is not None
         )):
             raise ValueError("Copy-engine all-gather requires dense Qwen3.5 BF16 Torch FSDP2 with DP-only sharding")
+        slab_gather = train.torch_fsdp2_decoder_slab_all_gather
+        if type(slab_gather) is not bool or slab_gather and not (
+            model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+            and train.fp8 is None and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+            and data.mode == "fixed" and sft.packing and sft.fixed_length_padding and reshard_size is None
+            and not (copy_engine or direct_fc2 or train.torch_fsdp2_accumulate_dense_layers
+                or train.torch_fsdp2_forward_prefetch or train.torch_fsdp2_keep_params or train.compile_vlm)
+        ):
+            raise ValueError("Decoder slab all-gather requires the fixed Qwen3.5 BF16 native DP-only decoder schedule")
         if reshard_size is not None and (not parallel.torch_fsdp2 or type(reshard_size) is not int or reshard_size < 2):
             raise ValueError("Forward reshard size requires Torch FSDP2 and an integer of at least two")
         if type(train.torch_fsdp2_hybrid_shard) is not bool:
