@@ -11,6 +11,22 @@ from qwen_sft.config import load_run_settings
 RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
 
 
+def test_flash_recompute_selection_is_opt_in_and_fingerprinted():
+    base = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_frozen_engram_bucketed.toml")
+    assert base.train.flash_recompute_stride == 1
+    assert base.train.flash_recompute_vision and base.train.flash_recompute_mtp
+    choices = dict(flash_recompute_stride=2, flash_recompute_vision=False, flash_recompute_mtp=False)
+    candidate = replace(base, train=replace(base.train, **choices))
+    candidate.validate()
+    assert candidate.fingerprint != base.fingerprint
+    for changes in (dict(flash_recompute_stride=0), dict(flash_recompute_stride=True),
+                    dict(flash_recompute_stride=65), dict(flash_recompute_mtp=0),
+                    dict(flash_recompute_vision="false"),
+                    dict(activation_recompute=False, flash_recompute_stride=2)):
+        with pytest.raises(ValueError, match="recomputation"):
+            replace(base, train=replace(base.train, **changes)).validate()
+
+
 def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
     debug, coverage, weighted = [load_run_settings(RUN_CONFIGS / name) for name in (
         "debug8.toml", "coverage8.toml", "weighted8.toml",
@@ -96,6 +112,8 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    for key in ("flash_recompute_stride", "flash_recompute_vision", "flash_recompute_mtp"):
+        del legacy_params["train"][key]
     del legacy_params["data"]["flash_context_mode"]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]

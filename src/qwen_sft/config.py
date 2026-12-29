@@ -125,6 +125,9 @@ class TrainingSettings:
     strict_dataloader_state_load: bool = True
     router_metrics_interval: int = 0
     activation_recompute: bool = False
+    flash_recompute_stride: int = 1
+    flash_recompute_vision: bool = True
+    flash_recompute_mtp: bool = True
     compile: bool = False
     compile_vision: bool = False
     compile_hyper_connections: bool = False
@@ -191,6 +194,12 @@ class RunSettings:
     @property
     def fingerprint(self) -> str:
         settings = asdict(self)
+        if self.train.flash_recompute_stride == 1:
+            del settings["train"]["flash_recompute_stride"]
+        if self.train.flash_recompute_vision:
+            del settings["train"]["flash_recompute_vision"]
+        if self.train.flash_recompute_mtp:
+            del settings["train"]["flash_recompute_mtp"]
         # Preserve previous run fingerprints unless this numerical change is enabled.
         if not self.train.stable_engram_reduction:
             del settings["train"]["stable_engram_reduction"]
@@ -455,6 +464,12 @@ class RunSettings:
             raise ValueError("Qwen4 Torch FSDP2 requires full SFT, WORLD Engram, EP and fixed-length compile")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if (type(train.flash_recompute_stride) is not int or not 1 <= train.flash_recompute_stride <= 64
+                or type(train.flash_recompute_vision) is not bool or type(train.flash_recompute_mtp) is not bool):
+            raise ValueError("Flash-Next recomputation stride must be 1..64 and vision/MTP controls boolean")
+        if ((train.flash_recompute_stride != 1 or not train.flash_recompute_vision or not train.flash_recompute_mtp)
+                and (not model.is_flash_next or not train.activation_recompute)):
+            raise ValueError("Selective Flash-Next recomputation requires Flash-Next activation recomputation")
         if type(train.fused_hc_grad) is not bool or (train.fused_hc_grad and not train.joint_hc_projection):
             raise ValueError("Fused HC gradient requires joint HC projection")
         if type(train.joint_hc_projection) is not bool or (

@@ -28,14 +28,21 @@ def _megatron_checkpoint(config, tp_group):
     return run
 
 
-def enable_flash_next_recompute(models, *, vision=True, mtp=True):
+def enable_flash_next_recompute(models, *, vision=True, mtp=True, stride=1):
     """Configure explicit per-layer replay while leaving all PLE layers eager.
 
     QSA layer checkpoint closures must explicitly return both hidden and KL.
+    ``stride`` selects every Nth non-PLE layer in decoder order. This is an
+    experimental memory/compute tradeoff: it is not a guarantee that a given
+    sequence length or model fits. Vision and MTP can be controlled separately.
     Only the MTP transformer layer is checkpointed, so the MTP fusion and final
     mixer remain eager in their owning FSDP unit. Vision keeps its native
     TransformerBlock checkpoint path and an independent copied configuration.
     """
+    if type(stride) is not int or not 1 <= stride <= 64:
+        raise ValueError('Flash-Next recompute stride must be an integer from 1 to 64')
+    if type(vision) is not bool or type(mtp) is not bool:
+        raise ValueError('Flash-Next vision and MTP recomputation flags must be booleans')
     from megatron.core.transformer.transformer_layer import TransformerLayer
 
     if len(models) != 1:
@@ -76,7 +83,8 @@ def enable_flash_next_recompute(models, *, vision=True, mtp=True):
     decoder_config.recompute_num_layers = 1
     decoder.config = decoder_config
     language.flash_non_recomputable_indices = ple
-    language.flash_checkpoint_indices = tuple(i for i in range(len(layers)) if i not in ple)
+    eligible = tuple(i for i in range(len(layers)) if i not in ple)
+    language.flash_checkpoint_indices = eligible[::stride]
     language.flash_checkpoint_fn = checkpoint_fn
     if mtp:
         model.mtp.decoder.flash_checkpoint_fn = checkpoint_fn

@@ -132,3 +132,50 @@ def test_recompute_rejects_unsafe_topology_and_missing_mtp():
     model.mtp.decoder.qsa_auxiliary = False
     with pytest.raises(ValueError, match='MTP replay'):
         enable_flash_next_recompute([model])
+
+
+def test_selective_recompute_preserves_outputs_and_gradients(monkeypatch):
+    monkeypatch.setattr(tp_random, '_get_all_rng_states', lambda: (torch.get_rng_state(), None, {}))
+    monkeypatch.setattr(tp_random, '_set_all_rng_states', lambda cpu, cuda, states: torch.set_rng_state(cpu))
+    monkeypatch.setattr(tp_random, '_fork_rng', lambda: torch.random.fork_rng(devices=[]))
+    model = make_model()
+    layers = list(model.language_model.decoder.layers) + [model.mtp.decoder.layers[0]]
+    x = torch.randn(4, 1, 4, requires_grad=True)
+    torch.manual_seed(193)
+    expected_outputs = run(model, x)
+    (expected_outputs[0].square().sum() + sum(expected_outputs[1])
+     + expected_outputs[2].square().sum() + expected_outputs[3]).backward()
+    expected = [x.grad.detach().clone()] + [p.grad.detach().clone() for p in model.parameters()]
+    for p in model.parameters():
+        p.grad = None
+    x.grad = None
+    events = [[] for _ in layers]
+    hooks = [layer.register_forward_pre_hook(lambda m, a, bucket=bucket: bucket.append(
+        (torch.is_grad_enabled(), is_activation_recomputing()))) for layer, bucket in zip(layers, events)]
+    original_vision = model.vision_model.decoder.config
+    enable_flash_next_recompute([model], stride=2, vision=False, mtp=False)
+    assert model.language_model.flash_checkpoint_indices == (0,)
+    assert model.vision_model.decoder.config is original_vision
+    assert getattr(model.mtp.decoder, 'flash_checkpoint_fn', None) is None
+    torch.manual_seed(193)
+    actual_outputs = run(model, x)
+    torch.testing.assert_close(actual_outputs[0], expected_outputs[0])
+    for actual_loss, expected_loss in zip(actual_outputs[1], expected_outputs[1], strict=True):
+        torch.testing.assert_close(actual_loss, expected_loss)
+    torch.testing.assert_close(actual_outputs[2], expected_outputs[2])
+    torch.testing.assert_close(actual_outputs[3], expected_outputs[3])
+    (actual_outputs[0].square().sum() + sum(actual_outputs[1])
+     + actual_outputs[2].square().sum() + actual_outputs[3]).backward()
+    for actual, reference in zip([x.grad] + [p.grad for p in model.parameters()], expected, strict=True):
+        torch.testing.assert_close(actual, reference)
+    assert events[0] == [(False, False), (True, True)]
+    assert all(events[index] == [(True, False)] for index in (1, 2, 3))
+    for hook in hooks:
+        hook.remove()
+
+
+@pytest.mark.parametrize('kwargs', [dict(stride=0), dict(stride=True), dict(stride=65),
+                                    dict(vision=1), dict(mtp='false')])
+def test_selective_recompute_rejects_invalid_controls(kwargs):
+    with pytest.raises(ValueError):
+        enable_flash_next_recompute([make_model()], **kwargs)

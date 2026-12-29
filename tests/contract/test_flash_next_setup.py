@@ -69,6 +69,26 @@ def test_resume_rebuilds_hooks_and_does_not_load_fresh_weights(base, settings):
     assert model.pre_wrap_hooks[-1].keywords['expected_world_size'] == 16
 
 
+def test_selective_recompute_is_explicit_and_rebuilt_on_resume(base, settings):
+    selected = replace(settings, train=replace(settings.train, flash_recompute_stride=2,
+                                               flash_recompute_vision=False, flash_recompute_mtp=False))
+    selected.validate()
+    assert selected.fingerprint != settings.fingerprint
+    for source in ({'init': Path('/example/imported')}, {'resume_checkpoint': Path('/example/resume')}):
+        model = prepare_flash_next_training_config(base, selected, **source)
+        hook = model.pre_wrap_hooks[1]
+        assert hook.func is enable_flash_next_recompute
+        assert hook.keywords == {'stride': 2, 'vision': False, 'mtp': False}
+
+
+@pytest.mark.parametrize('changes', [dict(flash_recompute_stride=0), dict(flash_recompute_stride=True),
+                                     dict(flash_recompute_vision='false'), dict(flash_recompute_mtp=0),
+                                     dict(activation_recompute=False, flash_recompute_stride=2)])
+def test_selective_recompute_rejects_invalid_settings(settings, changes):
+    with pytest.raises(ValueError, match='recomputation'):
+        replace(settings, train=replace(settings.train, **changes)).validate()
+
+
 def test_stable_mode_is_rebuilt_for_fresh_and_resumed_models(base, settings):
     enabled = replace(settings, train=replace(settings.train, stable_engram_reduction=True))
     for source in ({'init': Path('/example/imported')}, {'resume_checkpoint': Path('/example/resume')}):
