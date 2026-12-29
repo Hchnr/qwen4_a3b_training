@@ -55,6 +55,16 @@ launcher 必须检查参数/工作目录、源码/proof 绑定、训练进程退
 因 profiler 返回 0 称训练成功。此前 live GA4 进程未由 Nsight 启动，不能
 假设可以无扰动地直接附加。
 
+可在该新训练中显式设置 `QWEN_FLASH_MOE_NVTX=1`，所有 rank 的选择必须
+一致。pre-wrap 对 49 个 Megatron MoE 的 route、preprocess、dispatch、
+routed experts、shared experts、combine、postprocess 添加带模块路径的
+NVTX 标注，个数不符将拒绝启动。标注覆盖 host 调用；应在 Nsight 用 CUDA
+API correlation 找到其派发的 NCCL 与 GEMM kernel，不可把 CPU NVTX 区间
+直接当作 GPU 耗时。`routed_experts_compute` 还包含 dispatch 后处理与
+combine 前处理，不能把整个区间称为纯 expert GEMM。重算会再次调用这些标注；
+任何与 FSDP、checkpoint、CUDA graph 或 compile 的交互必须先在真实 tiny
+模型验证，本候选只为当前 compile=false 的诊断设计。
+
 `nsys export --type=sqlite` 导出到节点本地后，可运行：
 
 ```sh
@@ -72,6 +82,7 @@ kernel 名称匹配会漏掉融合或自定义 elementwise，也可能将等待�
 
 ## 测试与当前边界
 
-CPU 测试覆盖默认关闭、双微批/窗口、原始分母与数据顺序、重复文件拒绝，
+CPU 测试覆盖默认关闭、双微批/窗口、原始分母与数据顺序、重复文件拒绝、
+MoE 标注前后的输出及梯度，
 还用合成 SQLite 检查 GPU 区间并集、重叠及裁剪。没有真实 16 rank 文件，
 没有 Nsight 实际训练 trace；上述工具和命令不构成真实性能结论。

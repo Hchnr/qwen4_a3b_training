@@ -5,6 +5,8 @@ initialization rehashes checkpoint shards and replays the HF byte comparison;
 native optimizer and full training resume still require separate validation.
 """
 
+import os
+
 import torch.distributed as dist
 
 from qwen_sft.megatron.ep_ngram import trainable_lookup
@@ -78,6 +80,7 @@ def prepare_flash_next_fsdp_model(models, *, init, expected_world_size=None, exp
     tensor comparisons before creating host ownership or FSDP wrapping.
     """
     error = None
+    nvtx_setting = os.environ.get('QWEN_FLASH_MOE_NVTX', '0')
     try:
         _validate_model(models, expected_world_size, expected_engram_geometry, init, require_verified_import,
                         expected_stable_engram_reduction, expected_frozen_engram,
@@ -86,13 +89,23 @@ def prepare_flash_next_fsdp_model(models, *, init, expected_world_size=None, exp
             raise ValueError('dedicated frozen lookup group must be boolean')
         if dedicated_frozen_lookup_group and not expected_frozen_engram:
             raise ValueError('dedicated frozen lookup group requires a frozen Engram table')
+        if nvtx_setting not in ('0', '1'):
+            raise ValueError('QWEN_FLASH_MOE_NVTX must be 0 or 1')
     except Exception as exc:
         error = exc
     StreamedPLEQwen4Bridge._synchronize_preflight(error)
     modes = [None] * dist.get_world_size()
-    dist.all_gather_object(modes, (expected_frozen_engram, dedicated_frozen_lookup_group))
+    dist.all_gather_object(modes, (expected_frozen_engram, dedicated_frozen_lookup_group, nvtx_setting))
     if any(mode != modes[0] for mode in modes):
-        raise ValueError('Flash-Next frozen Engram or lookup group mode differs across WORLD ranks')
+        raise ValueError('Flash-Next frozen Engram, lookup group or NVTX mode differs across WORLD ranks')
+    if nvtx_setting == '1':
+        from .moe_nvtx import install_moe_nvtx
+        error = None
+        try:
+            install_moe_nvtx(models)
+        except Exception as exc:
+            error = exc
+        StreamedPLEQwen4Bridge._synchronize_preflight(error)
     if require_verified_import and init is not None:
         from .fresh_replay import replay_verified_fresh_init
 
