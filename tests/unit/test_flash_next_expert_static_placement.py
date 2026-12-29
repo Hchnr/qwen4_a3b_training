@@ -136,6 +136,14 @@ def _run_distributed(rank, rendezvous):
             redistribute_experts('trunk.2', params, perm, ep_group=group)
         for p, q in zip([p for row in params for p in row], [p for row in before for p in row], strict=True):
             assert torch.equal(p, q)
+        if rank == 1:
+            params[0][0].grad = None
+        # Four EP peers, zero-sized splits and a directional cycle ensure the
+        # input/output split matrices need not be symmetric rank by rank.
+        for permutation in ([0, 1, 2, 3, 4, 5, 6, 7], [2, 3, 4, 5, 6, 7, 0, 1]):
+            weights = [[torch.nn.Parameter(torch.tensor([float(2 * rank + i)])) for i in range(2)]]
+            redistribute_experts('trunk.3', weights, permutation, ep_group=dist.group.WORLD)
+            assert [int(p.item()) for p in weights[0]] == permutation[rank * 2:rank * 2 + 2]
     finally:
         dist.destroy_process_group()
 

@@ -71,7 +71,7 @@ def _local_preflight(layer_name, tensors, new_to_old, ep_group):
     if not isinstance(tensors, (tuple, list)) or not tensors:
         raise ValueError('expert parameter groups required')
     local = len(perm) // ep
-    specs, storages, device = [], set(), None
+    specs, storage_ranges, device = [], [], None
     for group in tensors:
         if not isinstance(group, (tuple, list)) or len(group) != local:
             raise ValueError('each parameter group must contain one tensor per local slot')
@@ -88,10 +88,12 @@ def _local_preflight(layer_name, tensors, new_to_old, ep_group):
                 raise ValueError('local expert tensors must have identical shape, dtype and device type')
             if device is None:
                 device = p.device
-            storage = p.untyped_storage().data_ptr()
-            if p.device != device or storage in storages:
+            storage = p.untyped_storage()
+            begin, end = storage.data_ptr(), storage.data_ptr() + storage.nbytes()
+            if p.device != device or any(begin < other_end and other_begin < end
+                                         for other_begin, other_end in storage_ranges):
                 raise ValueError('expert tensors must have a consistent device and no shared storage')
-            storages.add(storage)
+            storage_ranges.append((begin, end))
         specs.append(spec)
     backend = str(dist.get_backend(ep_group)).lower()
     if (device.type, backend) not in (('cpu', 'gloo'), ('cuda', 'nccl')):
