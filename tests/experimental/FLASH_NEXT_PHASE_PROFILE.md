@@ -48,7 +48,7 @@ python tools/flash_next_stage_profile_summary.py --world-size 16 --ga 4 \
 不可用。后续可针对**独立诊断新作业**在目标节点将原 torchrun 命令包在
 `nsys launch --session-new=<唯一名> --trace=cuda,nvtx` 下，在已经进入稳态时
 由另一 shell 对同一 session 执行 `nsys start --session=<唯一名> --sample=none
---cpuctxsw=none --trace=cuda,nvtx --output=/tmp/<唯一名>`，采集短窗口后
+--cpuctxsw=none --output=/tmp/<唯一名>`，采集短窗口后
 `nsys stop --session=<唯一名>`。先用 CPU 假进程和两卡 tiny 核对 session
 生命周期、子进程 CUDA trace、错误传播、内存用量与 supervisor 行为；新
 launcher 必须检查参数/工作目录、源码/proof 绑定、训练进程退出码，不能只
@@ -73,12 +73,15 @@ python tools/flash_next_nsys_sqlite_summary.py /tmp/<唯一名>.sqlite
 
 该工具以每张 GPU 上 kernel 时间区间的并集，计算名称匹配 `nccl`/`rccl` 的
 kernel 与其他 kernel 的交集，以及名称匹配 `elementwise`/`pointwise` 的
-kernel 时间并集；并输出耗时最高的 kernel 名称。可以用 `--from-ns` 和
+kernel 时间并集，并输出名称匹配 GEMM 和 CUDA memcpy 的区间统计与耗时最高的 kernel 名称。可以用 `--from-ns` 和
 `--to-ns` 限定单一 Nsight 数据库的时间戳范围，时钟不能直接跨节点相减。
 kernel 名称匹配会漏掉融合或自定义 elementwise，也可能将等待中的 NCCL kernel
 看作通信活动；交集只表示 GPU 上同时存在这些 kernel，不证明有用通信已被
-隐藏。该统计不包含 CUDA memcpy 或 CPU；单独查看 Nsight 时间线中的 memcpy、
-事件和 CPU 调用。profiling 会影响性能，MFU 仍以相同配方的无 profiler 窗口为主。
+隐藏。memcpy 只有数据库实际包含相应事件时才报告，kind 是未经解释的原始 ID，
+截断窗口边界的传输不计 bytes；CPU 工作和未采集进程不包含在统计中。应结合 Nsight
+时间线检查事件与 CPU 调用。profiling 会影响性能，MFU 仍以相同配方的无 profiler 窗口为主。
+现已提供只包装单 rank 的候选工具和 CPU 假训练端到端测试；使用条件见
+`FLASH_NEXT_NSYS_SINGLE_RANK.md`，尚未在真实 CUDA 训练中验证。
 
 ## 测试与当前边界
 
