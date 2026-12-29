@@ -11,7 +11,9 @@ from torch.nn import functional as F
 
 @pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')
 @pytest.mark.parametrize('lengths,budget', [([8, 5], 2), ([11, 9, 2], 2), ([12, 8], 2)])
-def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budget):
+@pytest.mark.parametrize('mtp', [False, True])
+@pytest.mark.parametrize('padding', [False, True])
+def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budget, mtp, padding):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
         QwenSparseSelfAttention, QSASelection, build_qsa_dense_mask,
     )
@@ -114,18 +116,28 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
                              cu_seqlens_q_padded=None, cu_seqlens_kv_padded=None, local_cp_size=None)
     hidden = torch.randn(total, 1, 6, requires_grad=True)
     rope = torch.randn(total, 1, 1, 2)
+    valid = tuple(lengths[:-1]) + ((0 if padding else lengths[-1]),)
     ref_output, ref_bias = QwenSparseSelfAttention.forward(attention, hidden, None,
                                                            rotary_pos_emb=rope, packed_seq_params=packed)
-    baseline = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    baseline = qsa_attention_forward(attention, hidden, None, rope, packed, lengths,
+                                     valid_lengths=valid, mtp=mtp, query_chunk=3)
     baseline_indexer_grads = torch.autograd.grad(baseline.kl_sum, tuple(attention.indexer.parameters()), retain_graph=True)
     bind_validated_offsets(packed, lengths)
     before_calls = attention.indexer.calls
-    disabled = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    disabled = qsa_attention_forward(attention, hidden, None, rope, packed, lengths,
+                                     valid_lengths=valid, mtp=mtp, query_chunk=3)
     assert attention.indexer.calls == before_calls + 1  # default follows the original path
     torch.testing.assert_close(disabled.kl_sum, baseline.kl_sum, rtol=0, atol=0)
     attention._flash_qsa_packed_shortcut = True
     before_calls = attention.indexer.calls
-    result = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    if max(lengths) // 4 > budget:
+        with pytest.raises(RuntimeError, match='shortcut proof failed'):
+            qsa_attention_forward(attention, hidden, None, rope, packed, lengths,
+                                  valid_lengths=valid, mtp=mtp, query_chunk=3)
+        assert attention.indexer.calls == before_calls
+        return
+    result = qsa_attention_forward(attention, hidden, None, rope, packed, lengths,
+                                    valid_lengths=valid, mtp=mtp, query_chunk=3)
     if max(lengths) // 4 <= budget:
         assert attention.indexer.calls == before_calls  # only hard selection was skipped
     else:
@@ -143,9 +155,13 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
         torch.testing.assert_close(a, b)
     indexer_params = tuple(attention.indexer.parameters())
     aux_grads = torch.autograd.grad(result.kl_sum, indexer_params)
-    assert all(g.isfinite().all() and g.abs().sum() > 0 for g in aux_grads)
-    assert result.valid_queries == sum(max(0, n - 3) for n in lengths)
-    assert result.pruned_queries == sum(max(0, n - 11) for n in lengths)
+    assert all(g.isfinite().all() for g in aux_grads)
+    # With at most one visible block per effective query, both distributions
+    # are identically one, so KL and its gradients correctly equal zero.
+    if max(valid) - int(mtp) >= 8:
+        assert all(g.abs().sum() > 0 for g in aux_grads)
+    assert result.valid_queries == sum(max(0, n - int(mtp) - 3) for n in valid)
+    assert result.pruned_queries == sum(max(0, n - int(mtp) - 11) for n in valid)
 
 
 @pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')

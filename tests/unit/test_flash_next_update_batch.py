@@ -82,3 +82,34 @@ def test_real_boundary_must_match_packed_segments():
         batch_loss_counts(batch([1, 1, 1, 0], 3, (4,)))
     with pytest.raises(ValueError, match='binary'):
         batch_loss_counts(batch([0, .5, 0], 3))
+
+
+@pytest.mark.parametrize('segments,physical,eligible', [
+    ((2051, 2045), 4096, True),
+    ((2052, 2044), 4096, False),
+    ((2044, 2052), 2044, False),  # padding is a physical attention segment too
+])
+def test_strict_shortcut_checks_each_physical_segment(segments, physical, eligible):
+    sample = batch([1] + [0] * 4095, physical, segments)
+    loader = make_loader([sample], ga=1)
+    queue = UpdateBatchBuffer(loader, accumulation=1, dp_group=None, reduction_device='cpu',
+                              require_dense_qsa_shortcut=True)
+    if eligible:
+        assert queue.begin_update().ce == 1
+        assert next(queue) is sample
+        loader.abort()
+    else:
+        with pytest.raises(RuntimeError, match='staging failed') as error:
+            queue.begin_update()
+        assert 'strict packed QSA budget' in str(error.value.__cause__)
+
+
+def test_shortcut_guard_defaults_off_and_checks_types():
+    sample = batch([1] + [0] * 4095, 4096, (2052, 2044))
+    loader = make_loader([sample], ga=1)
+    queue = UpdateBatchBuffer(loader, accumulation=1, dp_group=None, reduction_device='cpu')
+    assert queue.begin_update().ce == 1
+    loader.abort()
+    with pytest.raises(ValueError, match='must be boolean'):
+        UpdateBatchBuffer(make_loader([sample], ga=1), accumulation=1, dp_group=None,
+                          reduction_device='cpu', require_dense_qsa_shortcut=1)

@@ -55,22 +55,53 @@ def tree_names(root, path, suffix):
 
 
 def verify_source(audit, target, expected_sha):
+    """Bind the original audit to the pinned CE and strict-QSA diagnostic diff."""
     source = audit / 'source'
     entries = manifest(source / 'source.sha256', expected_sha)
+    changed = 'src/qwen_sft/megatron/flash_next/vl_model.py'
+    added = 'src/qwen_sft/megatron/flash_next/chunked_ce.py'
+    train = 'src/qwen_sft/train.py'
+    original_train_sha = '2321ebc7682d3b71fbc49faab49c05189efb3d05ccb231c6f3fd3eefb20d898f'
+    target_train_sha = 'ea224e81b1b02c262236498cc299638ae91cde1b8b9bcdb3deef4dec8765418f'
+    original_sha = 'e0d3bc8cdddbec0e4223aa56a2ac2519337029289f622b3c0f589ff5a887626c'
+    changed_sha = 'cabe44909ccd885dd8ee9de08b8e506c484e5c9a6b5fba70318c52b7f9f1a9db'
+    added_sha = '347da2dfa3032c9d6af1b88421f9ba99c02e59ef86fd078641a523b0fe5b6ca0'
+    extra = {
+        'src/qwen_sft/megatron/provider.py':
+            ('b42612a0a6d842de69bb1a63561f0a7a34340263ab197c3d95c79cfdc9f48889',
+             '0167e550ad18b9a2d41c1348a0bcaf47f84dba93bd3db5d5a45a50eca9a70890'),
+        'src/qwen_sft/megatron/flash_next/builder.py':
+            ('b591d16cb442e43757f0ab6fcabc54019312b3df279f27ac275f6e2e81f66e51',
+             '8226bbd3991f3c8be1838451b277822e34ab8acf2ecf29939a69d6f4d2b4828c'),
+        'src/qwen_sft/megatron/flash_next/qsa_attention.py':
+            ('79082e13ac4e532ba8ef8a3924f87096b6c05fd35d306efea1a88c2d27cc6715',
+             '78187ecdaca956fbd0647387721bc208497bd53b7638e49166590189cb97c21f'),
+        'src/qwen_sft/megatron/flash_next/update_batch.py':
+            ('3cd15902c41ca9ac64b908d8439c0b60442f83e41daf221bbbc1f6deb360b54f',
+             '3dbc110725320b19d0ef87bed7069d88c2ee2b8cdf038924766b12ef13bed576'),
+    }
     required = set()
     for subtree, suffix in (('configs', '.toml'), ('src/qwen_sft', '.py')):
         names = tree_names(source, subtree, suffix)
-        if not names or names != tree_names(target, subtree, suffix):
+        expected_target = names | ({added} if subtree == 'src/qwen_sft' else set())
+        if not names or expected_target != tree_names(target, subtree, suffix):
             raise ValueError(f'source file set differs: {subtree}')
         required.update(names)
     required.add('tools/flash_native4k/audit_data.py')
-    if not required.issubset(entries):
-        raise ValueError('source manifest lacks audited training or data code')
+    if (not required.issubset(entries) or entries.get(changed) != original_sha
+        or entries.get(train) != original_train_sha or added in entries
+        or any(entries.get(rel) != old for rel, (old, _) in extra.items())):
+        raise ValueError('source manifest lacks audited source or has wrong pinned CE baseline')
     for rel in required:
-        for root in (source, target):
-            p = root / rel
-            if p.is_symlink() or not p.is_file() or digest(p) != entries[rel]:
-                raise ValueError(f'audit/target source differs: {rel}')
+        source_path, target_path = source / rel, target / rel
+        expected_target = (changed_sha if rel == changed else target_train_sha if rel == train
+                           else extra[rel][1] if rel in extra else entries[rel])
+        if (source_path.is_symlink() or not source_path.is_file() or digest(source_path) != entries[rel]
+            or target_path.is_symlink() or not target_path.is_file() or digest(target_path) != expected_target):
+            raise ValueError(f'audit/target source differs: {rel}')
+    p = target / added
+    if p.is_symlink() or not p.is_file() or digest(p) != added_sha:
+        raise ValueError('candidate chunked CE source differs from pinned patch')
 
 
 def load_node(audit, phase, node, expected_sha):
@@ -85,15 +116,16 @@ def load_node(audit, phase, node, expected_sha):
     return root
 
 
-def read_rank(root, phase, rank):
+def read_rank(root, phase, rank, *, max_steps=32, expected_fingerprint=None):
     seq, ga = GEOMETRY[phase]
     rows = [json.loads(line) for line in (root / 'results' / f'rank{rank:02d}.jsonl').read_text().splitlines()]
     if not rows or rows[0].get('event') != 'start':
         raise ValueError(f'{phase} rank{rank}: missing start')
     start = rows[0]
     if (start.get('rank') != rank or start.get('world_size') != 16 or start.get('ga') != ga
-        or start.get('sequence_length') != seq or start.get('settings_fingerprint') != FINGERPRINTS[phase]
-        or type(start.get('steps')) is not int or not 4 <= start['steps'] <= 32):
+        or start.get('sequence_length') != seq
+        or start.get('settings_fingerprint') != (FINGERPRINTS[phase] if expected_fingerprint is None else expected_fingerprint)
+        or type(start.get('steps')) is not int or not 4 <= start['steps'] <= max_steps):
         raise ValueError(f'{phase} rank{rank}: audit identity or geometry mismatch')
     if rows[-1] != {'event': 'complete', 'rank': rank, 'steps': start['steps']}:
         raise ValueError(f'{phase} rank{rank}: incomplete or failed audit')

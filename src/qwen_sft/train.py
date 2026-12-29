@@ -162,6 +162,9 @@ def main() -> None:
         if (not settings.model.is_flash_next or diagnostic is None or not diagnostic.local_output
                 or settings.parallel.tp != 1):
             raise ValueError('chunked CE requires a local no-save Flash-Next TP1 diagnostic')
+    if settings.train.qsa_packed_shortcut and (diagnostic is None or not diagnostic.local_output
+                                               or diagnostic.stop_step != 60 or ce_chunk_rows != 64):
+        raise ValueError('strict packed QSA requires the 60-step local chunked-CE diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:

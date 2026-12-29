@@ -1,12 +1,19 @@
 """Verify global denominators and coordinated failures with real Gloo ranks."""
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 
 
 def test_two_rank_update_buffer():
-    subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc-per-node=2',
+    # Static loopback avoids hostname resolution and elastic rendezvous stalls
+    # in containers whose hostname resolves outside their network namespace.
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    subprocess.run([sys.executable, '-m', 'torch.distributed.run', '--nnodes=1', '--nproc-per-node=2',
+                    '--master-addr=127.0.0.1', f'--master-port={port}', '--max-restarts=0',
                     str(Path(__file__).resolve())], check=True, timeout=120,
                    env={**os.environ, 'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '1'})
 
@@ -55,6 +62,39 @@ def run_rank():
                 assert 'staging failed' in str(exc)
             else:
                 raise AssertionError('bad input on one rank did not abort both ranks')
+
+        def budget_loader(long_rank):
+            def fetch(candidate):
+                # Same physical shape on both ranks, but one rank may contain
+                # an oversized physical padding segment.
+                segments = (2044, 2052) if rank == long_rank else (2051, 2045)
+                physical = segments[0]
+                mask = torch.zeros((1, 4096), dtype=torch.float32)
+                mask[0, 0] = 1
+                b = SimpleNamespace(input_ids=torch.zeros((1, 4096), dtype=torch.long), loss_mask=mask,
+                                    lengths=SimpleNamespace(physical=physical), segment_lengths=segments,
+                                    pixel_values=torch.ones((4, 8)), image_grid_thw=torch.tensor([[1, 2, 2]]))
+                return Fetched(b, str(candidate.global_id), 0, {})
+            return TransactionalLoader(SourceSchedule([1], seed=7), [[(i * 10, 10) for i in range(8)]], fetch,
+                                       dp_rank=rank, dp_size=2, grad_accumulation=1,
+                                       fingerprints={'test': 'strict'})
+        loader = budget_loader(None)
+        queue = UpdateBatchBuffer(loader, accumulation=1, dp_group=dist.group.WORLD,
+                                  reduction_device='cpu', require_dense_qsa_shortcut=True)
+        assert queue.begin_update().ce == 2
+        next(queue)
+        loader.abort()
+        # Either rank can reject. The other must also abort before any forward.
+        for failing in (0, 1):
+            loader = budget_loader(failing)
+            queue = UpdateBatchBuffer(loader, accumulation=1, dp_group=dist.group.WORLD,
+                                      reduction_device='cpu', require_dense_qsa_shortcut=True)
+            try:
+                queue.begin_update()
+            except RuntimeError as exc:
+                assert 'staging failed' in str(exc)
+            else:
+                raise AssertionError('oversized segment on one rank did not abort WORLD')
     finally:
         dist.destroy_process_group()
 

@@ -39,9 +39,11 @@ case "$node:$stage" in 0:fresh|1:fresh|0:resume|1:resume|0:diagnostic|1:diagnost
 diagnostic_config=0
 diagnostic_ga=0
 diagnostic_native4k=0
+diagnostic_shortcut=0
 case "$config_relative" in
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1 ;;
     configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1; diagnostic_native4k=1 ;;
+    configs/run/flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1; diagnostic_native4k=1; diagnostic_shortcut=1 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga2_diagnostic.toml) diagnostic_config=1; diagnostic_ga=2 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml) diagnostic_config=1; diagnostic_ga=4 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga8_diagnostic.toml) diagnostic_config=1; diagnostic_ga=8 ;;
@@ -56,6 +58,10 @@ elif [ "$diagnostic_config" = 1 ]; then
     echo 'diagnostic configs require the no-save diagnostic stage' >&2; exit 2
 elif [ -n "$diagnostic_steps" ]; then
     echo 'diagnostic step count is only valid for diagnostic stage' >&2; exit 2
+fi
+if [ "$diagnostic_shortcut" = 1 ] && { [ "$diagnostic_steps" != 60 ] || [ "${QWEN_FLASH_CE_CHUNK_TOKENS:-}" != 64 ]; }; then
+    echo 'shortcut A/B requires exactly 60 diagnostic steps and chunked CE=64' >&2
+    exit 2
 fi
 case "$port" in *[!0-9]*|'') exit 2 ;; esac
 if [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then exit 2; fi
@@ -140,6 +146,27 @@ if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 1 ]; then
        --candidate-node0-sha256 "$QWEN_FLASH_NATIVE4K_CANDIDATE_NODE0_SHA256" \
        --candidate-node1-sha256 "$QWEN_FLASH_NATIVE4K_CANDIDATE_NODE1_SHA256" \
        > "$node_dir/native4k-data-admission.json" || { echo 'native4k data evidence gate failed' >&2; exit 2; }
+fi
+if [ "$stage" = diagnostic ] && [ "$diagnostic_shortcut" = 1 ]; then
+    if [ ! -f "$run/shortcut_data_gate.py" ] \
+       || ! grep -Fqx -- "$(sha256sum shortcut_data_gate.py)" source.sha256 \
+       || [ -z "${QWEN_FLASH_SHORTCUT_BASE_AUDIT_ROOT:-}" ] \
+       || [ -z "${QWEN_FLASH_SHORTCUT_AUDIT_ROOT:-}" ] \
+       || [[ ! "${QWEN_FLASH_SHORTCUT_BASE_NODE0_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_SHORTCUT_BASE_NODE1_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_SHORTCUT_NODE0_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_SHORTCUT_NODE1_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo 'shortcut requires independently bound 60-step WORLD16 data audits' >&2
+        exit 2
+    fi
+    /usr/bin/python3 "$run/shortcut_data_gate.py" \
+       --baseline-root "$QWEN_FLASH_SHORTCUT_BASE_AUDIT_ROOT" \
+       --shortcut-root "$QWEN_FLASH_SHORTCUT_AUDIT_ROOT" \
+       --baseline-node0-sha256 "$QWEN_FLASH_SHORTCUT_BASE_NODE0_SHA256" \
+       --baseline-node1-sha256 "$QWEN_FLASH_SHORTCUT_BASE_NODE1_SHA256" \
+       --shortcut-node0-sha256 "$QWEN_FLASH_SHORTCUT_NODE0_SHA256" \
+       --shortcut-node1-sha256 "$QWEN_FLASH_SHORTCUT_NODE1_SHA256" \
+       > "$node_dir/shortcut-data-admission.json" || { echo 'shortcut data evidence gate failed' >&2; exit 2; }
 fi
 if [ "$stage" = diagnostic ] && [ "$diagnostic_ga" -gt 1 ]; then
     if [ ! -f "$run/ga_admission.py" ] \

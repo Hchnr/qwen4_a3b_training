@@ -49,9 +49,13 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
     # including padding segments, has no more complete causal blocks than the
     # budget. The separate differentiable KL indexer in qsa_core_with_aux runs.
     shape_dense = attention._can_skip_indexer(hidden_states, packed_seq_params)
-    packed_dense = (not shape_dense and getattr(attention, '_flash_qsa_packed_shortcut', False)
-                    and all_blocks_selected(
+    shortcut_enabled = getattr(attention, '_flash_qsa_packed_shortcut', False)
+    packed_dense = (not shape_dense and shortcut_enabled and all_blocks_selected(
         packed_seq_params, segment_lengths, attention.indexer, config))
+    if shortcut_enabled and not (shape_dense or packed_dense):
+        # The WORLD staging preflight rejects ineligible data before forward.
+        # Never silently diverge after an offset proof or runtime state changes.
+        raise RuntimeError('strict packed QSA shortcut proof failed after staging')
     selection = (_DENSE_QSA_SELECTION if shape_dense or packed_dense
                  else attention.indexer(hidden_states, rotary_pos_emb, packed_seq_params))
     if getattr(config, 'attention_output_gate', False):

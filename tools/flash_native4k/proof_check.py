@@ -1,6 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from dataclasses import replace
 import os
 import argparse
 
@@ -23,8 +24,13 @@ args_cli = parser.parse_args()
 init, proof = args_cli.init, args_cli.proof
 cfg = load_run_settings(args_cli.config)
 if cfg.train.qsa_packed_shortcut:
-    raise ValueError('the first 4K proof requires the original QSA path')
-if args_cli.ga == 1 and cfg.fingerprint != '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d':
+    base = load_run_settings(args_cli.config.resolve().parent /
+                             'flash_next_16gpu_native4k_ga1_diagnostic.toml')
+    expected = replace(base, train=replace(base.train, qsa_packed_shortcut=True))
+    if (args_cli.ga != 1 or cfg != expected or
+        cfg.fingerprint != 'fd021b7a187c9a1f46163dbe27a134f36fdf1d7e0e4232310e563509f2c303cd'):
+        raise ValueError('shortcut proof requires the exact single-change native 4K GA1 recipe')
+elif args_cli.ga == 1 and cfg.fingerprint != '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d':
     raise ValueError('native 4K GA1 resolved settings differ from the pinned recipe')
 assert cfg.train.train_iters == 60 and cfg.gradient_accumulation(16) == args_cli.ga
 assert cfg.sft.sequence_length == 4096 and cfg.sft.max_sequence_length == 4096

@@ -49,7 +49,8 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
         reduction_device = (torch.device("cuda", torch.cuda.current_device())
                             if dist.get_backend(group) == "nccl" else torch.device("cpu"))
         buffer = UpdateBatchBuffer(loader, accumulation=loader.grad_accumulation,
-                                   dp_group=group, reduction_device=reduction_device)
+                                   dp_group=group, reduction_device=reduction_device,
+                                   require_dense_qsa_shortcut=dataset.settings.train.qsa_packed_shortcut)
         dataset._runtime.update_buffer = buffer
         return buffer, None, None
     if dataset.settings.data.tp_batch_broadcast and dataset.settings.parallel.tp > 1:

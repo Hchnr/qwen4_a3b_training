@@ -40,6 +40,10 @@ def build_flash_next_vl_model(config, pg_collection, *, pre_process=None, post_p
         raise ValueError('QSA packed shortcut must be a boolean')
     config.finalize()
     t = config.transformer
+    if packed_shortcut and (getattr(t, 'qsa_indexer_compress_ratio', None) != 4
+                            or getattr(t, 'qsa_indexer_budget', None) != 2048
+                            or getattr(t, 'qsa_force_sparse', None) is not False):
+        raise ValueError('strict packed QSA diagnostic requires ratio=4, budget=2048 and dense fallback')
     if (config.params_dtype != torch.bfloat16 or not config.bf16
             or t.tensor_model_parallel_size != 1 or t.pipeline_model_parallel_size != 1
             or t.context_parallel_size != 1 or t.expert_tensor_parallel_size != 1

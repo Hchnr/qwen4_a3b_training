@@ -65,14 +65,23 @@ class UpdateBatchBuffer:
     The owner must call ``finish_update`` only after its normal commit callback.
     """
 
-    def __init__(self, loader, *, accumulation, dp_group, reduction_device, trunk_qsa_layers=12, block_size=4):
+    def __init__(self, loader, *, accumulation, dp_group, reduction_device, trunk_qsa_layers=12, block_size=4,
+                 require_dense_qsa_shortcut=False):
         if type(accumulation) is not int or accumulation < 1:
             raise ValueError('accumulation must be positive')
         if loader.grad_accumulation != accumulation:
             raise ValueError('loader accumulation differs from configured accumulation')
+        if type(require_dense_qsa_shortcut) is not bool:
+            raise ValueError('QSA shortcut preflight must be boolean')
+        if require_dense_qsa_shortcut and block_size != 4:
+            raise ValueError('QSA shortcut diagnostic requires the pinned block size')
+        if (require_dense_qsa_shortcut and dist.is_initialized()
+                and (dp_group is None or dist.get_world_size(dp_group) != dist.get_world_size())):
+            raise ValueError('QSA shortcut preflight must include all WORLD ranks')
         self.loader, self.accumulation, self.dp_group = loader, accumulation, dp_group
         self.device = torch.device(reduction_device)
         self.trunk_qsa_layers, self.block_size = trunk_qsa_layers, block_size
+        self.require_dense_qsa_shortcut = require_dense_qsa_shortcut
         self.batches = ()
         self.cursor = 0
         self.global_counts = None
@@ -95,6 +104,14 @@ class UpdateBatchBuffer:
                 batches.append(batch)
                 counts.append(batch_loss_counts(batch, trunk_qsa_layers=self.trunk_qsa_layers,
                                                 block_size=self.block_size))
+                if self.require_dense_qsa_shortcut:
+                    physical = batch.lengths.physical
+                    total = batch.input_ids.shape[1]
+                    segments = tuple(batch.segment_lengths) or tuple(n for n in (physical, total - physical) if n)
+                    # The existing count/error all-reduce below propagates any
+                    # failing rank to the entire WORLD group before forward.
+                    if not segments or any(n // 4 > 512 for n in segments):
+                        raise ValueError('physical segment exceeds strict packed QSA budget')
         except Exception as exc:
             error = exc
         vector = torch.zeros(3 + self.trunk_qsa_layers + 1, dtype=torch.int64, device=self.device)

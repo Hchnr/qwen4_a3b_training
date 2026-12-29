@@ -49,6 +49,7 @@ def prepare(repo, template, output):
     for src, dst in (('train_node.sh', 'train_node.sh'), ('start_node.sh', 'start-node.sh'),
                      ('audit_node.sh', 'audit-node.sh'),
                      ('native4k_admission.py', 'native4k_admission.py'),
+                     ('shortcut_data_gate.py', 'shortcut_data_gate.py'),
                      ('proof_check.py', 'proof-check.py')):
         shutil.copyfile(tool / src, run / dst)
     return {'run_source_manifest_sha256': manifest(run), 'audit_source_manifest_sha256': manifest(source),
