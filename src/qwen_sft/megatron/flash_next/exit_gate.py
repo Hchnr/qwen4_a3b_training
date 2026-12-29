@@ -190,7 +190,9 @@ def _read_regular(path, limit=131072):
             raise ValueError('invalid final evidence file')
         with os.fdopen(fd, 'rb', closefd=False) as stream:
             data = stream.read(limit + 1)
-        if len(data) != info.st_size:
+        after = os.fstat(fd)
+        fingerprint = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        if len(data) != info.st_size or fingerprint(info) != fingerprint(after):
             raise ValueError('final evidence changed while reading')
         return data
     finally:

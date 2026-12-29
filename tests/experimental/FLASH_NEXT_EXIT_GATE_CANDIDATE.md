@@ -1,32 +1,68 @@
-# 未接线的 final latch / WORLD 报告候选
+# Experimental, default-off final-latch and supervisor candidate
 
-此分支不是监控修复，不应在真实训练开启。严格 supervisor 仍是默认行为，
-`exit_gate.py` 没有接入 launcher、训练 callback 或任何真实 supervisor。
-GA4 overlap 实际运行源码仅以 `9b5f726` 原样快照保留，未修改共享仓库。
+This branch is not installed into a real launcher. The source snapshot is based
+on the GA4 QSA v6 diagnostic; current native-4K launchers have independent data
+admission, identity and cleanup changes and must never be replaced wholesale
+with this older launcher. No shared worktree, running process, or GPU was changed.
 
-独立模块展示一个可测试的后续方向：仅在最终 step 已成功提交、loss 和 grad norm
-有限、loader/buffer 无待提交项、CPU optimizer audit 确认单一 owner 未 poison 且
-没有等待 WORLD commit 的情况下，武装对公共 forward/optimizer/loader/autograd
-入口的一次性 latch。所有 rank 再通过 WORLD 收集各自 run ID、rank、host、
-PID/starttime、目标迭代和 latch 状态；本节点 local-rank0 以独占硬链接写入
-version=2 final marker。任何本地检查失败会传递错误记录，不产生合法 marker。
-这不是完整的训练完成、退出 0、checkpoint 或 MFU 验收证明。
+The optional path records a final Action callback result only after the update,
+CPU optimizer audit, loader commit, output writes and optional telemetry succeed.
+A callback placed after the existing Action and MFU end callbacks checks the
+requested final iteration, skipped flag, finite loss and grad norm, committed
+loader, empty staged buffer, the single unpoisoned and globally committed CPU
+optimizer, and a successful CUDA synchronization. It arms guards against
+subsequent normal model forward, wrapper/owner optimizer step, loader commit,
+buffer start and public autograd backward/grad. Every rank must report through
+the live WORLD collective before either local-rank-0 publishes an exclusive
+`ALL_RANKS_FINAL_LATCHED` marker. Ranks remain alive and latched waiting for
+the peer release; a deadline or any local failure raises an error.
 
-关键未完成项：
+Experimental `runtime_guard.py` independently registers each rank's PID and
+Linux starttime after SO_PEERCRED and direct agent-parent validation. The
+supervisor's separate thread checks the local registry and each currently live
+rank against the marker, exchanges the common marker digest with the peer via
+the existing authenticated admission protocol, checks local identities and
+marker again, then publishes a matching release. The supervisor main thread
+continues to monitor memory, aborts, guard/observer identities and file growth
+throughout the exchange. Once the identical marker and authenticated peer
+proof are accepted, a nonextendable 90-second shutdown window may tolerate
+only stale GPU/progress sample files. Memory observer failure/staleness,
+local abort, watcher or target identity loss, marker mutation, bad peer evidence,
+and all other failures retain the original termination path. Actual launcher
+and child exit codes and descendant cleanup remain required for success; the
+marker is never itself a successful exit or checkpoint.
 
-1. 该模块不生成真实最终 step tracker，也没有接入 Action callback 之后、MFU
-   window 最终 callback 之后的正确位置。`_diagnostic_final_update` 仅供测试
-   fixture 使用，实际生产 callback 尚无该字段。
-2. latch 守卫公共入口，尚未证明旧 graph/低级 autograd/所有 pinned Megatron
-   退出路径无绕过；没有真实 GPU、FSDP 或 CUDA teardown 测试。
-3. 没有对真实 torchrun 进程树进行预注册和 pidfd 身份绑定，没有完成两节点
-   认证 marker 一致性交换，也没有 supervision 中的 peer/rank 活性、有界退出
-   进度、memory/GPU/progress 逐项故障处理或实际 wait 退出码联动。
-4. `all_gather_object` 的 failure/timeout 及全员退出次序尚未经真实 WORLD16
-   Gloo/NCCL 或双节点故障注入。只要任一环节缺失，现有严格监督必须保持。
+The path is activated only by the isolated experimental launcher's explicit
+`QWEN_FLASH_FINAL_GATE_ENABLE=1` with the run's unique private token and source
+manifest; defaults retain the original strict supervisor. The callback's
+`QWEN_FLASH_FINAL_GATE_RUN_ID` is derived internally from that run identity and
+is only accepted for a local, fresh, no-save diagnostic with an MFU window.
+Never print or copy the private token into a report. This mechanism assumes
+same-user training and guard processes are trusted; a same-UID attacker with
+write access to local evidence is out of scope. It is not a general production
+checkpoint, restart, or security-attestation protocol.
 
-`tests/unit/test_flash_next_exit_gate.py` 的 8 项 CPU 假 WORLD 测试通过，覆盖
-最终 step/skipped、NaN、待提交和 poisoned、缺 rank、重复 marker 及 latch。
-此前尝试加载 pinned Megatron 的组合测试因共享盘导入等待而中断，不能计为
-通过；未进行真实双节点 fake/Gloo 验证。单 rank 的 step60 日志、单节点 marker
-或格式正确的 marker 均不足以授权放宽训练期或收尾期监控。
+Validation completed on CPU only:
+
+- `test_final_world_gloo.py`: real WORLD2 Gloo, success, rank exit, skip, NaN,
+  and uncommitted pending state. Failures published no marker.
+- `test_final_callback_order.py`: pinned Megatron `CallbackManager`, default
+  path unchanged, final hook at the end and run identity validated.
+- `test_final_supervisor_cpu.py` and `test_flash_next_exit_gate.py`: real
+  `/proc` ancestry/starttime and pidfd TERM on owned subprocesses, no residual
+  test children, a live non-writing process simulating an observer's D-state,
+  unchanged strict training-period behavior, marker/rank identity failures,
+  authenticated peer success and mismatch, marker-bound release, finite
+  deadline, memory abort, CUDA synchronization failure and local invalid state.
+  These tests use fake training and do not reproduce an actual D-state kernel.
+
+The two-node WORLD16 fake-rank driver (`final_protocol_controller.py`,
+`final_protocol_node.py`, `final_protocol_fake_rank.py`) is prepared but has not
+yet run. It invokes the real experimental rank guard and supervisor with all
+GPUs hidden, isolates per-case paths and CPU affinity, transfers per-case peer
+secrets over SSH stdin, collects return codes, and verifies registered-rank
+cleanup. It must run only in a coordinated CPU slot. None of the above proves
+real GPU, NCCL, FSDP, optimizer update, callback teardown, true D-state child
+reaping, or production launcher correctness. A real GPU run requires separate
+source/manifest integration, explicit resource admission and review after the
+CPU faults pass. The existing strict monitoring continues until then.
