@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_flashqla_core24_lrope_visionstack_headag_attn8_validate24.toml"]
+
+[train]
+torch_fsdp2_accumulate_output_layer = true
