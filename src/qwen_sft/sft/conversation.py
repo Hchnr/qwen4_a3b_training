@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from importlib import import_module
 import json
+import hashlib
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 from PIL import Image
 
-from qwen_sft.assets import DENSE_HF_REVISIONS, model_revision, verify_model_assets
+from qwen_sft.assets import DENSE_HF_REVISIONS, model_revision, model_spec, verify_model_assets
 
 from .action_text import ActionChunk, CHAT_END_ID, FORMAT, encode_state
 
@@ -181,7 +182,7 @@ class QwenSFTEncoder:
         directory = Path(hf_path).resolve(strict=True)
         revision = model_revision(directory) if revision is None else revision
         verify_model_assets(directory, revision)
-        if revision in DENSE_HF_REVISIONS:
+        if revision in DENSE_HF_REVISIONS or model_spec(revision).key == "qwen38_flash_next":
             processor = AutoProcessor.from_pretrained(directory, trust_remote_code=False, local_files_only=True)
             return _DenseSFTEncoder(processor, None, **kwargs)
         processor = AutoProcessor.from_pretrained(directory, trust_remote_code=True, local_files_only=True)
@@ -255,10 +256,13 @@ class QwenSFTEncoder:
             self._check_budget(SequenceLengths(len(result.input_ids), 0, result.image_tokens, len(result.input_ids)))
         return result
 
-    def encode(self, window: WindowInput, chunk: ActionChunk, *, enforce_budget: bool = True) -> EncodedSFT:
+    def encode(self, window: WindowInput, chunk: ActionChunk, *, enforce_budget: bool = True,
+               _test_context: str = "") -> EncodedSFT:
         if not chunk.body:
             raise ValueError("SFT requires a nonempty action answer")
         messages = self._messages(window, chunk, _pil_rgb(window.image))
+        if _test_context:
+            messages[0]["content"][-1]["text"] += _test_context
         prefix = self._render(messages, generation=True)
         if enforce_budget:
             # A single placeholder is the smallest possible valid expansion.
@@ -303,3 +307,53 @@ class _DenseSFTEncoder(QwenSFTEncoder):
 
     def _render_training(self, messages):
         return self._render(messages, generation=False), None
+
+    def encode_single_4096(self, window: WindowInput, chunk: ActionChunk, *, key: str):
+        """Build an explicitly augmented, single-document test example at 4096 inputs."""
+        if self.max_sequence_length != 4096 or not isinstance(key, str) or not key:
+            raise ValueError("single_4096 requires a 4096 budget and a nonempty window key")
+        original = self.encode(window, chunk)
+        if original.lengths.physical == 4096:
+            return original, {"context_augmented": False, "context_version": None, "context_sha256": None}
+        if original.lengths.physical > 4096:
+            raise ValueError(f"window {key}: original input exceeds 4096")
+
+        # Every candidate uses the actual chat template and tokenizer. The image
+        # contribution is fixed by the already validated original visual grid.
+        paragraphs = ("observe the scene", "consider the current state", "follow the instruction")
+        offset = int(hashlib.sha256(key.encode()).hexdigest()[:8], 16) % len(paragraphs)
+        prefix = "\ncontext: " + ". ".join(paragraphs[offset:] + paragraphs[:offset]) + "."
+        visual_extra = original.lengths.image - 1
+
+        def context(n):
+            return prefix + " a" * n
+
+        def physical(n):
+            messages = self._messages(window, chunk, None)
+            messages[0]["content"][-1]["text"] += context(n)
+            prompt = self._render(messages, generation=True)
+            return len(prompt) + visual_extra + original.lengths.physical - original.lengths.prompt
+
+        low, high = 0, 8192
+        if physical(low) > 4096 or physical(high) < 4096:
+            raise ValueError(f"window {key}: cannot construct 4096-token context")
+        while low < high:
+            mid = (low + high) // 2
+            if physical(mid) < 4096:
+                low = mid + 1
+            else:
+                high = mid
+        # Handle tokenizer boundary effects around the insertion point.
+        n = low if physical(low) == 4096 else next(
+            (n for n in range(max(0, low - 64), min(8192, low + 64) + 1) if physical(n) == 4096), None
+        )
+        if n is None:
+            raise ValueError(f"window {key}: no exact 4096-token context")
+        text = context(n)
+        result = self.encode(window, chunk, enforce_budget=False, _test_context=text)
+        if (result.lengths.physical != 4096 or result.lengths.answer != original.lengths.answer
+                or result.lengths.answer > self.reserved_answer_tokens
+                or result.lengths.image != original.lengths.image):
+            raise ValueError(f"window {key}: augmented sample violates length or answer budgets")
+        return result, {"context_augmented": True, "context_version": "single_4096_v1",
+                        "context_sha256": hashlib.sha256(text.encode()).hexdigest()}

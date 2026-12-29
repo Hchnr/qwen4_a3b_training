@@ -35,11 +35,68 @@ def keep_last_block(models):
     return models
 
 
+def _validate_flash_next_architecture(model) -> None:
+    """Validate the pinned Bridge description before installing any training hooks."""
+    t = model.transformer
+    actual = {
+        "builder": model.get_builder_cls().__name__,
+        "vocab_size": model.vocab_size,
+        "vision_depth": model.vision_config.get("depth") if model.vision_config else None,
+        "layers": t.num_layers,
+        "hidden": t.hidden_size,
+        "attention_heads": t.num_attention_heads,
+        "query_groups": t.num_query_groups,
+        "kv_channels": t.kv_channels,
+        "experts": t.num_moe_experts,
+        "topk": t.moe_router_topk,
+        "expert_width": t.moe_ffn_hidden_size,
+        "shared_width": t.moe_shared_expert_intermediate_size,
+        "mhc_streams": t.mhc_num_residual_streams,
+        "mhc_rank": t.mhc_gated_residual_rank,
+        "mhc_variant": t.mhc_variant,
+        "core_mhc": t.enable_mhc_connections,
+        "ple_layers": tuple(t.ple_layer_ids or ()),
+        "index_heads": t.qsa_indexer_n_heads,
+        "index_kv_heads": t.qsa_indexer_kv_heads,
+        "index_head_dim": t.qsa_indexer_head_dim,
+        "index_budget": t.qsa_indexer_budget,
+        "index_compress_ratio": t.qsa_indexer_compress_ratio,
+        "native_mtp_layers": t.mtp_num_layers,
+        "tied_embeddings": model.share_embeddings_and_output_weights,
+    }
+    expected = {
+        "builder": "Qwen4ExpVLModelBuilder", "vocab_size": 248320, "vision_depth": 27,
+        "layers": 48, "hidden": 2560, "attention_heads": 24, "query_groups": 2,
+        "kv_channels": 256, "experts": 512, "topk": 10, "expert_width": 640,
+        "shared_width": 640, "mhc_streams": 4, "mhc_rank": 320,
+        "mhc_variant": "gated_residual", "core_mhc": False, "ple_layers": (2,),
+        "index_heads": 4, "index_kv_heads": 1, "index_head_dim": 128,
+        "index_budget": 2048, "index_compress_ratio": 4, "native_mtp_layers": None,
+        "tied_embeddings": False,
+    }
+    bad = {key: (actual[key], value) for key, value in expected.items() if actual[key] != value}
+    frequency = t.linear_attention_freq
+    if isinstance(frequency, int) and not isinstance(frequency, bool) and frequency > 0:
+        frequency = [int((i + 1) % frequency != 0) for i in range(48)]
+    if frequency != [1, 1, 1, 0] * 12:
+        bad["linear_attention_freq"] = (frequency, [1, 1, 1, 0] * 12)
+    if not t.mrope_section:
+        bad["mrope_section"] = (t.mrope_section, "nonempty")
+    if bad:
+        raise ValueError(f"Bridge selected an unexpected Flash-Next architecture: {bad}")
+
+
 def _configure_architecture(model, settings: RunSettings) -> None:
     transformer = model.transformer
     builder = model.get_builder_cls().__name__
     if not model.vision_config or model.vocab_size != 248_320 or not transformer.mrope_section:
         raise ValueError("Bridge did not select the pinned multimodal architecture")
+    if settings.model.is_flash_next:
+        _validate_flash_next_architecture(model)
+        raise NotImplementedError(
+            "Flash-Next training is not implemented: project MTP, QSA indexer loss and "
+            "trainable Engram integration must be completed and validated before training"
+        )
     if settings.model.is_dense:
         spec = model_spec(settings.model.hf_revision)
         layers = spec.megatron_layers

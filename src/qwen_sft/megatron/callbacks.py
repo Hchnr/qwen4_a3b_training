@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from pathlib import Path
 
@@ -134,7 +135,7 @@ def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
 
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
-                 router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
+                 auxiliary_reports=None, router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
                  prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         self.telemetry = telemetry
@@ -146,12 +147,14 @@ class ActionTrainCallback(Callback):
         self.learning_rate = None
         self.trace = None
         self.loss_reports = loss_reports
+        self.auxiliary_reports = auxiliary_reports
         self.vision_forwards = 0
         self.param_probes = {}
         self.router_metrics_interval = router_metrics_interval
         self.router_trace = None
         self._router_hooks = []
         self._router_topk = {}
+        self._router_keys = {}
         self._router_counts = {}
         self._observe_routers = False
         self._engram = None
@@ -173,8 +176,12 @@ class ActionTrainCallback(Callback):
 
     def on_train_start(self, context):
         loader = self.runtime.loader
+        buffer = getattr(self.runtime, "update_buffer", None)
+        if buffer is not None and buffer.loader is not loader:
+            raise RuntimeError("Update buffer and runtime refer to different loaders")
         expected = self.resume_iteration or 0
-        if context.train_state.iteration != expected or loader.save_state()["iteration"] != expected:
+        state = buffer.save_state() if buffer is not None else loader.save_state()
+        if context.train_state.iteration != expected or state["iteration"] != expected:
             raise RuntimeError("Model and loader disagree on the starting iteration")
         wrapped_model = context.model[0]
         model = unwrap_model(wrapped_model)
@@ -262,22 +269,43 @@ class ActionTrainCallback(Callback):
         from megatron.core.transformer.moe.router import TopKRouter
 
         routers = {}
-        for module in model.modules():
+        flash = getattr(self.runtime, "update_buffer", None) is not None
+        for path, module in model.named_modules():
             if not isinstance(module, TopKRouter):
                 continue
-            layer = module.layer_number
-            if type(layer) is not int or layer < 1 or layer in routers:
-                raise RuntimeError("Router metrics require distinct positive decoder layer numbers")
+            if flash:
+                mtp = re.search(r"(?:^|\.)mtp\.decoder\.layers\.(\d+)\.mlp\.router$", path)
+                trunk = re.search(r"(?:^|\.)language_model\.decoder\.layers\.(\d+)\.mlp\.router$", path)
+                if mtp:
+                    layer = f"mtp.{mtp.group(1)}"
+                elif trunk:
+                    layer = f"trunk.{trunk.group(1)}"
+                else:
+                    raise RuntimeError(f"Unexpected Flash-Next router module path {path}")
+                if layer in routers:
+                    raise RuntimeError(f"Duplicate Flash-Next router identity {layer}")
+            else:
+                layer = module.layer_number
+                if type(layer) is not int or layer < 1 or layer in routers:
+                    raise RuntimeError("Router metrics require distinct positive decoder layer numbers")
             if module.config.moe_pad_expert_input_to_capacity:
                 raise RuntimeError("Router metrics require unpadded expert assignments")
             routers[layer] = module
         if not routers:
             raise RuntimeError("Router metrics enabled but no native TopKRouter modules were found")
+        if flash:
+            identities = [*(f"trunk.{i}" for i in range(48)), "mtp.0"]
+            if set(routers) != set(identities):
+                raise RuntimeError("Flash-Next router metrics require all 48 trunk layers and mtp.0")
+            routers = {key: routers[key] for key in identities}
+        else:
+            routers = dict(sorted(routers.items()))
         self.router_trace = self._trace_directory("router_metrics") / f"dp_rank_{rank:05d}.jsonl"
         if self.resume_iteration is not None:
             truncate_trace(self.router_trace, expected, expected_slots=expected // self.router_metrics_interval)
         self.router_trace.touch(exist_ok=True)
-        self._router_topk = {layer: module.topk for layer, module in sorted(routers.items())}
+        self._router_topk = {layer: module.topk for layer, module in routers.items()}
+        self._router_keys = {module: layer for layer, module in routers.items()}
         self._router_hooks = [module.register_forward_hook(self._count_routes, with_kwargs=True)
                                for module in routers.values()]
 
@@ -298,14 +326,43 @@ class ActionTrainCallback(Callback):
             counts.scatter_add_(0, indices.clamp_min(0), indices.ge(0).long())
         else:
             raise RuntimeError("Router metrics require a Boolean dispatch map or compact top-k expert IDs")
-        self._router_counts[module.layer_number].append((routing_map.shape[0], counts))
+        layer = self._router_keys[module]
+        buffer = getattr(self.runtime, "update_buffer", None)
+        if buffer is None:
+            self._router_counts[layer].append((routing_map.shape[0], counts))
+            return
+        slot = len(self._router_counts[layer])
+        if slot >= buffer.cursor or slot >= len(buffer.batches):
+            raise RuntimeError(f"Unexpected router invocation for {layer}")
+        batch = buffer.batches[slot]
+        physical, real = batch.input_ids.shape[1], batch.lengths.physical
+        if routing_map.shape[0] != physical or not 0 <= real <= physical:
+            raise RuntimeError(f"Router token geometry differs from staged batch for {layer}")
+        useful = torch.arange(physical, device=routing_map.device) < real
+        if layer == "mtp.0":
+            segments = batch.segment_lengths or (real, physical - real)
+            offset = 0
+            for length in segments:
+                end = offset + length
+                if offset < real < end:
+                    raise RuntimeError("Real tokens must end at a document boundary")
+                if length and end <= real:
+                    useful[end - 1] = False
+                offset = end
+            if offset != physical:
+                raise RuntimeError("Segments do not cover the physical sequence")
+        selected = routing_map[useful]
+        useful_assignments = (selected.sum(dtype=torch.int64) if selected.dtype == torch.bool
+                              else selected.ge(0).sum(dtype=torch.int64))
+        self._router_counts[layer].append((routing_map.shape[0], counts,
+                                           useful.sum(dtype=torch.int64), useful_assignments))
 
     def _router_record(self, loader, iteration: int) -> dict:
         expected_lengths = [record.trace.get("physical_sequence_length", record.trace["sequence_length"])
                             // self._tp_size for record in loader.pending]
         ga = loader.grad_accumulation
         if len(expected_lengths) != ga or any(
-            [length for length, _ in microbatches] != expected_lengths
+            [entry[0] for entry in microbatches] != expected_lengths
             for microbatches in self._router_counts.values()
         ):
             loader.abort()
@@ -313,7 +370,7 @@ class ActionTrainCallback(Callback):
 
         tokens = sum(expected_lengths)
         counts = torch.stack([
-            counts for microbatches in self._router_counts.values() for _, counts in microbatches
+            entry[1] for microbatches in self._router_counts.values() for entry in microbatches
         ]).reshape(len(self._router_topk), ga, -1).sum(dim=1).cpu().tolist()
         layers = []
         for (layer, topk), expert_counts in zip(self._router_topk.items(), counts, strict=True):
@@ -321,11 +378,21 @@ class ActionTrainCallback(Callback):
             if actual > expected:
                 loader.abort()
                 raise RuntimeError(f"Router layer {layer} produced too many expert assignments")
-            layers.append({
+            entry = {
                 "layer": layer, "tokens": tokens, "topk": topk, "expert_counts": expert_counts,
                 "expected_assignments": expected, "actual_assignments": actual,
                 "omitted_assignments": expected - actual,
-            })
+            }
+            if isinstance(layer, str):
+                microbatches = self._router_counts[layer]
+                useful_tokens, useful_assignments = torch.stack([
+                    torch.stack((item[2], item[3])) for item in microbatches
+                ]).sum(dim=0).cpu().tolist()
+                if actual != expected or useful_assignments != useful_tokens * topk:
+                    loader.abort()
+                    raise RuntimeError(f"Flash-Next router {layer} omitted expert assignments")
+                entry.update(useful_tokens=useful_tokens, useful_assignments=useful_assignments)
+            layers.append(entry)
         return {
             "iteration": iteration, "rank": loader.dp_rank,
             # The truncator requires a contiguous index within this sampled trace.
@@ -343,10 +410,17 @@ class ActionTrainCallback(Callback):
             self._engram.reset()
         if self.loss_reports is not None:
             self.loss_reports.clear()
+        if self.auxiliary_reports is not None:
+            self.auxiliary_reports.clear()
         if self.router_metrics_interval:
             iteration = context.train_state.iteration + 1
             self._observe_routers = iteration % self.router_metrics_interval == 0
             self._router_counts = {layer: [] for layer in self._router_topk} if self._observe_routers else {}
+        buffer = getattr(self.runtime, "update_buffer", None)
+        if buffer is not None:
+            if buffer.loader is not self.runtime.loader:
+                raise RuntimeError("Update buffer and runtime refer to different loaders")
+            buffer.begin_update()
 
     def on_train_step_end(self, context):
         loader = self.runtime.loader
@@ -410,10 +484,47 @@ class ActionTrainCallback(Callback):
         if getattr(loader, "pack_layout", None) is not None:
             for report, (rank, slot) in zip(local_loss, loader.pack_layout.execution_for_owner(), strict=True):
                 report.update(execution_rank=rank, execution_microbatch=slot)
+        if self.auxiliary_reports is not None:
+            from .flash_next.update_batch import batch_loss_counts
+
+            buffer = getattr(self.runtime, "update_buffer", None)
+            if (buffer is None or buffer.loader is not loader
+                    or len(self.auxiliary_reports) != len(loader.pending)
+                    or len(buffer.batches) != len(loader.pending)):
+                loader.abort()
+                raise RuntimeError("Auxiliary loss reports differ from the staged microbatch count")
+            for report, record, batch, auxiliary in zip(local_loss, loader.pending, buffer.batches,
+                                                         self.auxiliary_reports, strict=True):
+                try:
+                    counts = batch_loss_counts(batch)
+                    mtp_tokens = auxiliary["mtp_tokens"]
+                    qsa_queries = tuple(auxiliary["qsa_queries"])
+                    sums = (auxiliary["mtp_sum"], *auxiliary["qsa_sums"])
+                    if (counts.ce != record.trace["supervised_tokens"] or type(mtp_tokens) is not int
+                            or any(type(count) is not int for count in qsa_queries)
+                            or mtp_tokens != counts.mtp or qsa_queries != counts.qsa
+                            or len(sums) != len(counts.qsa) + 1
+                            or any(not isinstance(value, torch.Tensor) or value.numel() != 1 for value in sums)):
+                        raise ValueError("Auxiliary loss count or shape differs from the staged batch")
+                    values = torch.stack([value.detach().float().reshape(()) for value in sums]).cpu().tolist()
+                    if not all(math.isfinite(value) for value in values):
+                        raise ValueError("Auxiliary loss contains a non-finite value")
+                except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+                    loader.abort()
+                    raise RuntimeError("Invalid auxiliary loss report") from exc
+                report.update(mtp_loss_sum=values[0], mtp_loss_tokens=mtp_tokens,
+                              qsa_loss_sums=values[1:], qsa_loss_queries=list(qsa_queries))
         router_record = self._router_record(loader, iteration) if self._observe_routers else None
         self._observe_routers = False
         self._router_counts.clear()
+        buffer = getattr(self.runtime, "update_buffer", None)
+        if buffer is not None and (buffer.loader is not loader or buffer.global_counts is None
+                                   or buffer.cursor != buffer.accumulation):
+            loader.abort()
+            raise RuntimeError("Cannot commit an incomplete staged update")
         records = loader.commit_update(iteration)
+        if buffer is not None:
+            buffer.finish_update()
         telemetry_rows = []
         compile_metrics = {}
         if os.getenv("QWEN_SFT_COMPILE_STATS") == "1":
@@ -515,8 +626,10 @@ class ActionTrainCallback(Callback):
 
     def on_checkpoint_saved(self, context):
         loader = self.runtime.loader
+        buffer = getattr(self.runtime, "update_buffer", None)
         iteration = context.durable_iteration
-        if loader.save_state()["iteration"] != iteration:
+        state = buffer.save_state() if buffer is not None else loader.save_state()
+        if state["iteration"] != iteration:
             raise RuntimeError("Durable model and committed loader iteration disagree")
         with self.trace.open("rb") as stream:
             os.fsync(stream.fileno())

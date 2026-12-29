@@ -55,6 +55,7 @@ def _run_distributed():
         labels = (tokens + rank + slot + 1) % 13
         mask = torch.arange(7) >= (5 - rank - slot)
         return SimpleNamespace(input_ids=tokens[None, :], labels=labels[None, :], loss_mask=mask[None, :].float(),
+                               position_ids=None,
                                pixel_values=torch.full((4, 8), (rank + slot) / 8),
                                image_grid_thw=torch.tensor([[1, 2, 2]]), segment_lengths=())
 
