@@ -1259,3 +1259,25 @@ def test_qwen35_visionstack_direct_head_four_gdn_preset_is_single_variable():
     ))
     assert base.gradient_accumulation(8) == candidate.gradient_accumulation(8) == 4
     assert base.sft.sequence_length == candidate.sft.sequence_length == 16128
+
+
+def test_qwen35_decoder_all_gather_cta_presets_preserve_recipe():
+    base = load_run_settings(
+        RUN_CONFIGS / "qwen35_bf16_16128_g32_flashqla_core24_lrope_visionstack_headag_attn8_vgroup3_validate24.toml",
+    )
+    for suffix, max_ctas in (("clone", 0), ("16ctas", 16)):
+        candidate = load_run_settings(
+            RUN_CONFIGS / f"qwen35_bf16_16128_g32_attn8_vgroup3_decoder_ag_{suffix}_validate24.toml",
+        )
+        key = "torch_fsdp2_decoder_all_gather_max_ctas"
+        assert candidate == replace(base, train=replace(base.train, **{key: max_ctas}))
+        assert candidate.snapshot_dict()["train"][key] == max_ctas
+        assert key not in base.snapshot_dict()["train"]
+
+    for overrides in (
+        {"torch_fsdp2_decoder_all_gather_max_ctas": -1},
+        {"torch_fsdp2_decoder_all_gather_max_ctas": False},
+        {"torch_fsdp2_decoder_all_gather_max_ctas": 16, "torch_fsdp2_forward_reshard_size": 4},
+    ):
+        with pytest.raises(ValueError, match="Decoder AllGather CTA control"):
+            replace(base, train=replace(base.train, **overrides)).validate()

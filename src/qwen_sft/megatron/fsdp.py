@@ -108,6 +108,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             or settings.train.torch_fsdp2_accumulate_output_layer or settings.train.defer_output_backward_prefetch
             or settings.train.skip_masked_head_backward_unshard or settings.train.dp_vocabulary_head
             or settings.train.torch_fsdp2_copy_engine_all_gather
+            or settings.train.torch_fsdp2_decoder_all_gather_max_ctas is not None
             or settings.train.torch_fsdp2_single_weight_all_gather or settings.train.torch_fsdp2_direct_fc2_positions
         ):
             stack.enter_context(_torch_fsdp2_dense_schedule(
@@ -120,6 +121,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 skip_masked_head_backward_unshard=settings.train.skip_masked_head_backward_unshard,
                 dp_vocabulary_head=settings.train.dp_vocabulary_head,
                 copy_engine_all_gather=settings.train.torch_fsdp2_copy_engine_all_gather,
+                decoder_all_gather_max_ctas=settings.train.torch_fsdp2_decoder_all_gather_max_ctas,
                 single_weight_all_gather=settings.train.torch_fsdp2_single_weight_all_gather,
                 direct_fc2_positions=settings.train.torch_fsdp2_direct_fc2_positions,
             ))
@@ -340,7 +342,7 @@ def _torch_fsdp2_dense_schedule(
     *, forward_prefetch, accumulate_layers, accumulate_vision, accumulate_output=False,
     defer_output_prefetch=False, vision_stack=False, skip_masked_head_backward_unshard=False,
     copy_engine_all_gather=False, single_weight_all_gather=False, dp_vocabulary_head=False,
-    direct_fc2_positions=(),
+    direct_fc2_positions=(), decoder_all_gather_max_ctas=None,
 ):
     """Configure decoder prefetch and per-optimizer-step residency on selected FSDP units."""
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -379,6 +381,12 @@ def _torch_fsdp2_dense_schedule(
                 raise ValueError("Direct single-weight all-gather requires untied language weights")
             schedule.enter_context(single_parameter_all_gather((language.embedding, language.output_layer)))
         layers = list(model.language_model.decoder.layers)
+        if decoder_all_gather_max_ctas is not None:
+            from .decoder_all_gather import install_decoder_all_gather
+
+            if len(layers) != 64:
+                raise RuntimeError("Decoder AllGather CTA control expects 64 Qwen3.5 FSDP2 layers")
+            install_decoder_all_gather(layers, wrapper.process_group, decoder_all_gather_max_ctas)
         if skip_masked_head_backward_unshard:
             from torch.distributed.fsdp import FSDPModule
 

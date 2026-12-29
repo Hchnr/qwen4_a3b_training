@@ -1,0 +1,4 @@
+include = ["qwen35_bf16_16128_g32_attn8_vgroup3_decoder_ag_clone_validate24.toml"]
+
+[train]
+torch_fsdp2_decoder_all_gather_max_ctas = 16
