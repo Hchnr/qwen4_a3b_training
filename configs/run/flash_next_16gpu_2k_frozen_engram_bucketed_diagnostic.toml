@@ -1,0 +1,6 @@
+# Non-resumable fresh diagnostic: only with --memory-diagnostic --no-checkpoint.
+# It does not replace checkpoint/restart correctness or establish MFU by itself.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed.toml"]
+
+[train]
+train_iters = 60
