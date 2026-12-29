@@ -89,3 +89,44 @@ Profile the router column reindex overhead, expert communication and the
 migration startup cost; compare measured effective MFU and latency over a
 matched window. A layout from the tiny repeated sample can become stale and
 is not a demonstrated throughput gain on other data.
+
+## Prepared bundle and launch interface
+
+An identical prepared bundle was staged and verified, without using GPUs, on
+both nodes at `/tmp/flash-expert-world16-ready-v2-1230`. The synthetic bundle
+proof SHA256 is `3aed489514a4e6927df3730dde04570ea4e5eb9039e0f2d124ba219d0e560593`;
+its layout SHA256 is `92e293b62bcbe85f929d8e249d13284f60f0478633ae3de4c8bde060bf191e36`.
+Both nodes verified the same pinned Megatron revision, package versions, source
+manifest, layout and HF config. This is a *synthetic test reproducibility
+manifest*, not a weight-import proof. The previous v1 bundle is superseded.
+
+After the launcher owner confirms all 16 devices are free and selects an unused
+rendezvous port, the controller can launch each phase explicitly, e.g.:
+
+```bash
+export FLASH_WORLD16_MASTER_HOST=root@172.24.142.49
+export FLASH_WORLD16_WORKER_HOST=root@172.24.245.158
+export FLASH_WORLD16_BUNDLE=/tmp/flash-expert-world16-ready-v2-1230
+export FLASH_WORLD16_PROOF_SHA256=3aed489514a4e6927df3730dde04570ea4e5eb9039e0f2d124ba219d0e560593
+export FLASH_WORLD16_MASTER_ADDR=172.24.142.49
+export FLASH_WORLD16_MASTER_PORT=29883  # example only; check that it is unused
+export FLASH_WORLD16_PHASE=baseline
+export FLASH_WORLD16_PAIR_STATE=/tmp/flash-expert-world16-baseline-control-UNIQUE
+bash "$FLASH_WORLD16_BUNDLE/run_flash_next_expert_world16_pair.sh"
+```
+
+The pair script validates both staged bundles and launches the selected phase;
+each node checks and locks all eight devices, rejects low disk space and
+repeated phase directories, and records an authoritative local exit. It does
+not retry or kill unrelated jobs. If and only if *both* baseline exits are 0,
+select `FLASH_WORLD16_PHASE=placed`, choose a different new
+`FLASH_WORLD16_PAIR_STATE` and a free rendezvous port, and run the pair script
+again. On an SSH interruption inspect each node's actual process/phase exit and
+logs before any decision; the script cannot prove peer failure solely from a
+lost SSH session. The phase runner has a 900 s timeout.
+
+Neither a pair of zero exits nor the bundle proof establishes numerical
+correctness. Collect the node-local rank files with SHA verification and run
+the comparator on the merged collector directory as described above. Bundle
+verification, shell syntax, CPU comparator and tamper rejection were tested;
+the paired launcher and WORLD16 GPU probe have not been executed.
