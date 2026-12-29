@@ -46,3 +46,20 @@ reusable cache, so it cannot prove either success or OOM. GA2 stages twice as ma
 Never substitute physical throughput or simulated packing for measured effective
 MFU. Sequence budget errors abort with identity and full exception chain: never
 truncate, replace with synthetic long contexts, or silently discard failures.
+
+## Packed QSA prototype
+
+The isolated source branch contains a packed shortcut for main-attention hard
+selection only. `_packed_lengths` first validates every query/key offset and
+binds their tensor identity and mutation versions. If all physical segments,
+including padding, satisfy `floor(length / compress_ratio) <= block_topk`,
+with force-sparse disabled, attention can use the all-blocks dense sentinel.
+Changed or unvalidated offsets, a too-long segment or forced sparse mode retain
+the original selection path. The separate differentiable KL indexer and loss
+always run; no claims about 4K speed or GPU equivalence have been made.
+
+Toy CPU tests compare Megatron-native masked attention with the candidate main
+forward and gradients, plus KL/indexer gradients; they include the boundary,
+padding and fallback cases. Production readiness requires actual multi-rank
+4K BF16 forward/backward and optimizer-update equivalence, QSA/backend tracing,
+real data audit, resource admission, and measured effective throughput.

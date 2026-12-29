@@ -13,6 +13,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
 )
 
 from .qsa_native import qsa_core_with_aux
+from .qsa_packed_shortcut import all_blocks_selected
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,13 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
             or hidden_states.ndim != 3 or hidden_states.shape[1] != 1
             or rotary_pos_emb is None):
         raise ValueError('Flash-Next QSA requires a packed THD batch and mRoPE')
-    selection = (_DENSE_QSA_SELECTION if attention._can_skip_indexer(hidden_states, packed_seq_params)
+    # Skip only the detached hard selection when every physical document,
+    # including padding segments, has no more complete causal blocks than the
+    # budget. The separate differentiable KL indexer in qsa_core_with_aux runs.
+    shape_dense = attention._can_skip_indexer(hidden_states, packed_seq_params)
+    packed_dense = not shape_dense and all_blocks_selected(
+        packed_seq_params, segment_lengths, attention.indexer, config)
+    selection = (_DENSE_QSA_SELECTION if shape_dense or packed_dense
                  else attention.indexer(hidden_states, rotary_pos_emb, packed_seq_params))
     if getattr(config, 'attention_output_gate', False):
         query, key, value, gate = attention.get_query_key_value_tensors(hidden_states, None, output_gate=True)

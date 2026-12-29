@@ -38,6 +38,8 @@ def _packed_lengths(metadata, packed_seq_params, total):
     for offsets in (packed_seq_params.cu_seqlens_q, packed_seq_params.cu_seqlens_kv):
         if offsets is None or offsets.detach().cpu().tolist() != expected:
             raise ValueError('packed offsets differ from Flash-Next segment lengths')
+    from .qsa_packed_shortcut import bind_validated_offsets
+    bind_validated_offsets(packed_seq_params, lengths)
     return lengths, valid
 
 

@@ -10,7 +10,7 @@ from torch.nn import functional as F
 
 
 @pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')
-@pytest.mark.parametrize('lengths,budget', [([8, 5], 2), ([12, 8], 2)])
+@pytest.mark.parametrize('lengths,budget', [([8, 5], 2), ([11, 9, 2], 2), ([12, 8], 2)])
 def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budget):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
         QwenSparseSelfAttention, QSASelection, build_qsa_dense_mask,
@@ -18,6 +18,7 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
     from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
     from qwen_sft.megatron.flash_next.qsa_attention import qsa_attention_forward
     from qwen_sft.megatron.flash_next.qsa_indexer import project_indexer_features
+    from qwen_sft.megatron.flash_next.qsa_packed_shortcut import bind_validated_offsets
 
     class Norm(nn.Module):
         def __init__(self):
@@ -30,13 +31,15 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
         def __init__(self):
             super().__init__()
             self.n_heads, self.kv_heads, self.head_dim = 2, 1, 4
-            self.compress_ratio, self.token_budget = 4, budget * 4
+            self.compress_ratio, self.token_budget, self.block_topk = 4, budget * 4, budget
+            self.calls = 0
             self.rotary_interleaved = False
             self.config = SimpleNamespace(apply_rotary_pos_emb_in_fp32=False, context_parallel_size=1,
                                           tensor_model_parallel_size=1)
             self.index_qk_proj = nn.Linear(6, 12, bias=False)
             self.q_layernorm, self.k_layernorm = Norm(), Norm()
         def forward(self, hidden, freqs, packed):
+            self.calls += 1
             with torch.no_grad():
                 features = project_indexer_features(self, hidden[:, 0], freqs[:, 0, 0], lengths)
                 blocks = max(lengths) // 4
@@ -93,7 +96,7 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
             self.attn_mask_type = None
             self.checkpoint_core_attention = False
         def _can_skip_indexer(self, hidden, packed):
-            return max(lengths) <= budget * 4 + 3
+            return hidden.shape[0] <= budget * 4 + 3
         def get_query_key_value_tensors(self, hidden, key_value_states, output_gate=False):
             out = self.qkv(hidden)
             q, k, v, gate = torch.split(out, [8, 4, 4, 8], dim=-1)
@@ -113,7 +116,19 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
     rope = torch.randn(total, 1, 1, 2)
     ref_output, ref_bias = QwenSparseSelfAttention.forward(attention, hidden, None,
                                                            rotary_pos_emb=rope, packed_seq_params=packed)
+    baseline = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    baseline_indexer_grads = torch.autograd.grad(baseline.kl_sum, tuple(attention.indexer.parameters()), retain_graph=True)
+    bind_validated_offsets(packed, lengths)
+    before_calls = attention.indexer.calls
     result = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    if max(lengths) // 4 <= budget:
+        assert attention.indexer.calls == before_calls  # only hard selection was skipped
+    else:
+        assert attention.indexer.calls == before_calls + 1
+    torch.testing.assert_close(result.kl_sum, baseline.kl_sum, rtol=0, atol=0)
+    result_indexer_grads = torch.autograd.grad(result.kl_sum, tuple(attention.indexer.parameters()), retain_graph=True)
+    for before, after in zip(baseline_indexer_grads, result_indexer_grads, strict=True):
+        torch.testing.assert_close(before, after, rtol=0, atol=0)
     assert ref_bias is result.bias is None
     torch.testing.assert_close(result.output, ref_output)
     main_params = (hidden, *attention.qkv.parameters(), *attention.linear_proj.parameters())
@@ -126,3 +141,22 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
     assert all(g.isfinite().all() and g.abs().sum() > 0 for g in aux_grads)
     assert result.valid_queries == sum(max(0, n - 3) for n in lengths)
     assert result.pruned_queries == sum(max(0, n - 11) for n in lengths)
+
+
+@pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')
+def test_flash_vl_layout_validation_binds_shortcut_and_rejects_stale_offsets():
+    from qwen_sft.megatron.flash_next.vl_model import _packed_lengths
+    from qwen_sft.megatron.flash_next.qsa_packed_shortcut import all_blocks_selected
+
+    lengths, valid = (11, 9, 2), (11, 9, 0)
+    offsets = torch.tensor([0, 11, 20, 22], dtype=torch.int32)
+    packed = SimpleNamespace(qkv_format='thd', cu_seqlens_q=offsets, cu_seqlens_kv=offsets,
+                             cu_seqlens_q_padded=None, cu_seqlens_kv_padded=None, local_cp_size=None)
+    indexer = SimpleNamespace(compress_ratio=4, block_topk=2)
+    config = SimpleNamespace(qsa_force_sparse=False)
+    assert _packed_lengths({'segment_lengths': lengths, 'valid_lengths': valid}, packed, 22) == (lengths, valid)
+    assert all_blocks_selected(packed, lengths, indexer, config)
+    packed.cu_seqlens_q.add_(1)
+    assert not all_blocks_selected(packed, lengths, indexer, config)
+    with pytest.raises(ValueError, match='offsets'):
+        _packed_lengths({'segment_lengths': lengths, 'valid_lengths': valid}, packed, 22)

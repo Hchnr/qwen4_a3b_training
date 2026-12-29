@@ -150,6 +150,38 @@ def test_qsa_sampling_preserves_actual_forward_and_gradient(tmp_path):
     for x, y in zip(bg, sg, strict=True):
         torch.testing.assert_close(x, y, rtol=0, atol=0)
     assert len(audit.qsa) == 1 and audit.qsa[0]['kl_queries'] == sampled.valid_queries
-    assert len(audit.qsa_main) == 1 and audit.qsa_main[0]['backend'] == 'unknown'
-    assert audit.qsa_main[0]['geometry']['physical_rows'] == 20
-    assert audit.qsa_main[0]['geometry']['actual_main_attention_pairs'] is None
+    assert audit.qsa[0]['main_attention_backend'] == 'UNOBSERVED'
+    assert audit.qsa[0]['indexer_input_rows'] == 20
+    assert audit.qsa[0]['selection_type'] == 'SimpleNamespace'
+
+
+def test_packed_dense_selection_preserves_kl_and_indexer_gradients():
+    # 4-token blocks, 2-block budget; segment max 11 means every visible
+    # complete block is selected. The third segment represents padding.
+    torch.manual_seed(83)
+    lengths, valid = [11, 9, 2], [11, 9, 0]
+    indexer, native = _Indexer(), selection_for(lengths)
+    core = _Core(native)
+    hidden = torch.randn(sum(lengths), 1, 6, requires_grad=True)
+    freqs = torch.randn(sum(lengths), 1, 1, 2)
+    q = torch.randn(sum(lengths), 2, 4, requires_grad=True)
+    k = torch.randn(sum(lengths), 1, 4, requires_grad=True)
+    v = torch.randn(sum(lengths), 1, 4, requires_grad=True)
+    packed = SimpleNamespace(qkv_format='thd', local_cp_size=None)
+
+    def run(selection):
+        return qsa_core_with_aux(core_attention=core, indexer=indexer, selection=selection,
+                                 hidden_states=hidden, rotary_pos_emb=freqs, query=q, key=k, value=v,
+                                 attention_mask=None, packed_seq_params=packed, segment_lengths=lengths,
+                                 valid_lengths=valid, query_chunk=3)
+    params = (q, k, v, *indexer.parameters())
+    reference = run(native)
+    expected = torch.autograd.grad(reference.attention_output.square().sum() + reference.kl_sum, params)
+    candidate = run(_DenseQSASelection())
+    actual = torch.autograd.grad(candidate.attention_output.square().sum() + candidate.kl_sum, params)
+    torch.testing.assert_close(reference.attention_output, candidate.attention_output, rtol=0, atol=0)
+    torch.testing.assert_close(reference.kl_sum, candidate.kl_sum, rtol=0, atol=0)
+    assert (reference.valid_queries, reference.pruned_queries) == (candidate.valid_queries, candidate.pruned_queries)
+    for lhs, rhs in zip(expected, actual, strict=True):
+        torch.testing.assert_close(lhs, rhs, rtol=0, atol=0)
+    assert all(g.abs().sum() > 0 for g in actual[3:])
