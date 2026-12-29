@@ -4,6 +4,18 @@ from functools import wraps
 import math
 
 
+def validate_isolated_horizon(iterations, environ):
+    """Bound this branch to an explicitly authorized pilot or performance screen."""
+    if environ.get('QWEN35_HEAD_RESIDENCY_PILOT') != '1':
+        raise RuntimeError('Retained head requires explicit isolated pilot')
+    if iterations in (1, 2, 3):
+        if environ.get('QWEN35_HEAD_RESIDENCY_SCREEN24') is not None:
+            raise RuntimeError('screen flag is only valid for 24 steps')
+        return
+    if iterations != 24 or environ.get('QWEN35_HEAD_RESIDENCY_SCREEN24') != '1':
+        raise RuntimeError('Retained head requires explicit 24 step isolated screen')
+
+
 class _OptimizerTransaction:
     """Protect one outer Megatron optimizer and its sole child/TE optimizer."""
     def __init__(self, guard, model, optimizer, child, raw):

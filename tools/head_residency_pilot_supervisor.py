@@ -17,7 +17,7 @@ import time
 
 B = Path('/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe')
 MIN_HEADROOM = 350 * (1 << 30)
-CONFIG = 'qwen35_bf16_16128_g32_headparam_pilot3'
+CONFIG = 'qwen35_bf16_16128_g32_headparam_screen24'
 
 
 def create_dirs(dest, results):
@@ -181,16 +181,25 @@ def main(label, revision, archive_hash):
             metadata={'archive_sha256':archive_hash,'label':label,'source':revision,'cgroup_visible_ancestors':limits,'min_cgroup_headroom':MIN_HEADROOM,'hostname':os.uname().nodename,'flashqla_commit':flash_commit,'time_utc':time.time(),'cgroup_max':Path('/sys/fs/cgroup/memory.max').read_text().strip(),'cgroup_current':Path('/sys/fs/cgroup/memory.current').read_text().strip()}
             (results/'metadata.json').write_text(json.dumps(metadata,indent=2)+'\n')
             env=clean_distributed_env(os.environ)
-            env.update(PYTHONPATH=f'{B}/causalconv-v170-torch212-sm90/site:{flash}:/tmp/qwen4-kickoff-tilelang.RXWLxo:/tmp/qwen4-kickoff-megatron:{src}/src',PYTORCH_ALLOC_CONF='expandable_segments:True',CUDA_DEVICE_ORDER='PCI_BUS_ID',CUDA_VISIBLE_DEVICES='0,1,2,3,4,5,6,7',OMP_NUM_THREADS='4',OPENBLAS_NUM_THREADS='4',TOKENIZERS_PARALLELISM='false',TORCHINDUCTOR_COMPILE_THREADS='2',TORCHINDUCTOR_CACHE_DIR='/tmp/qwen35-bench/inductor-cache',QWEN_SFT_TELEMETRY='1',PYTHONUNBUFFERED='1',QWEN35_HEAD_RESIDENCY_PILOT='1',LOCAL_WORLD_SIZE='8',WORLD_SIZE='8',NODE_RANK='0',MASTER_ADDR='127.0.0.1',GROUP_RANK='0',ROLE_WORLD_SIZE='8')
+            env.update(PYTHONPATH=f'{B}/causalconv-v170-torch212-sm90/site:{flash}:/tmp/qwen4-kickoff-tilelang.RXWLxo:/tmp/qwen4-kickoff-megatron:{src}/src',PYTORCH_ALLOC_CONF='expandable_segments:True',CUDA_DEVICE_ORDER='PCI_BUS_ID',CUDA_VISIBLE_DEVICES='0,1,2,3,4,5,6,7',OMP_NUM_THREADS='4',OPENBLAS_NUM_THREADS='4',TOKENIZERS_PARALLELISM='false',TORCHINDUCTOR_COMPILE_THREADS='2',TORCHINDUCTOR_CACHE_DIR='/tmp/qwen35-bench/inductor-cache',QWEN_SFT_TELEMETRY='1',QWEN_SFT_COMPILE_STATS='1',PYTHONUNBUFFERED='1',QWEN35_HEAD_RESIDENCY_PILOT='1',QWEN35_HEAD_RESIDENCY_SCREEN24='1',LOCAL_WORLD_SIZE='8',WORLD_SIZE='8',NODE_RANK='0',MASTER_ADDR='127.0.0.1',GROUP_RANK='0',ROLE_WORLD_SIZE='8')
             import socket
             with socket.socket() as sock:sock.bind(('127.0.0.1',0));env['MASTER_PORT']=str(sock.getsockname()[1])
             py=B/'runtime-recovery-1741/venv/bin/python'
             command=[str(py),'-u','-m','qwen_sft.train','--config',str(src/'configs/run'/f'{CONFIG}.toml'),'--init',str(B/'init-recovered'),'--out',str(dest/'run'),'--no-checkpoint']
             error,codes=run_ranks([command]*8,env,dest,label)
             (results/'outcome.json').write_text(json.dumps({'error':error,'rank_exits':codes},indent=2)+'\n')
-            rc=0 if error is None and len(codes)==8 and all(v==0 for v in codes.values()) else 1
+            if error is None and len(codes)==8 and all(v==0 for v in codes.values()):
+                # Rank 0 emits loop markers, rank 7 emits native per-step timing.
+                native=dest/'native-combined.log'
+                native.write_bytes((dest/'rank0.log').read_bytes()+b'\n'+(dest/'rank7.log').read_bytes())
+                subprocess.run([str(py),str(src/'tools/audit_training_run.py'),'--run',str(dest/'run'),
+                                '--out',str(results/'integrity.json')],env=env,check=True)
+                subprocess.run([str(py),str(src/'tools/compare_performance.py'),'--run',label,str(dest/'run'),str(native),
+                                '--warmup-steps','4','--peak-bf16-tflops','989.4',
+                                '--out',str(results/'performance.json')],env=env,check=True)
+                rc=0
         finally:
-            for p in dest.glob('rank*'):
+            for p in list(dest.glob('rank*')) + [dest/'native-combined.log']:
                 if p.is_file():shutil.copy2(p,results/p.name)
             if (dest/'run').is_dir():shutil.copytree(dest/'run',results/'run')
             (results/'supervisor.exit').write_text(f'{rc}\n')
