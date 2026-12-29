@@ -27,12 +27,16 @@ test ! -e "$local_run" && test ! -e "$results"
 mkdir "$local_run"
 exec >"$local_run/driver.log" 2>&1
 finish() {
-    status=$?
+    train_status=$?
+    status=$train_status
     trap - EXIT
+    printf '%s\n' "$train_status" >"$local_run/train.exit"
+    mkdir -p "$results" || status=74
+    cp "$local_run/driver.log" "$local_run/train.exit" "$results/" || status=74
+    if [[ -d "$local_run/gate" ]]; then cp -a "$local_run/gate" "$results/" || status=74; fi
     printf '%s\n' "$status" >"$local_run/exit"
-    mkdir -p "$results"
-    cp "$local_run/driver.log" "$local_run/exit" "$results/"
-    if [[ -d "$local_run/gate" ]]; then cp -a "$local_run/gate" "$results/"; fi
+    # Publish the supervisor status last; a partial copy must not look complete.
+    printf '%s\n' "$status" >"$results/exit.tmp" && mv "$results/exit.tmp" "$results/exit" || status=74
     exit "$status"
 }
 trap finish EXIT
@@ -55,22 +59,6 @@ print(json.dumps({'torch':torch.__version__,'cuda':torch.version.cuda,
                   'transformer_engine':importlib.metadata.version('transformer-engine'),
                   'te_files_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}}))
 PY
-if [[ "$layout" == full ]]; then
-    [[ "$prior" =~ ^[A-Za-z0-9._-]+$ ]] || exit 64
-    prior_layout=small
-    [[ "$layers" == 27 ]] && prior_layout=full
-    "$BF16_PY" - "$base/results/$prior/gate" "$expected_sha" "$fixture_sha" "$prior_layout" <<'PY'
-import json, sys
-from pathlib import Path
-root, archive, fixture, layout = Path(sys.argv[1]), *sys.argv[2:]
-for rank in range(2):
-    result=json.loads((root/f'rank-{rank}.json').read_text())
-    assert (result['rank']==rank and result['status']=='PASS_LOCAL' and result['world']==2
-            and result['layers']==3 and result['layout']==layout and result['ga']==4
-            and result['static_compile'] and not result['pixel_grads']
-            and result['archive_sha256']==archive and result['fixture_sha256']==fixture)
-PY
-fi
 cp -- "$archive" "$local_run/source.tar"
 printf '%s  %s\n' "$expected_sha" "$local_run/source.tar" | sha256sum -c -
 cp -- "$fixture" "$local_run/fixture.pt"
@@ -80,6 +68,13 @@ tar -xf "$local_run/source.tar" -C "$local_run/src"
 source_root=$local_run/src
 config=$source_root/configs/run/qwen35_bf16_16128_g32_flashqla_core24_lrope_visionstack_headag_attn8_vgroup3_validate24.toml
 test -s "$config" && test -s "$source_root/tools/vision_group_recompute_gate/gate.py"
+if [[ "$layout" == full ]]; then
+    [[ "$prior" =~ ^[A-Za-z0-9._-]+$ ]] || exit 64
+    prior_layout=small
+    [[ "$layers" == 27 ]] && prior_layout=full
+    "$BF16_PY" "$source_root/tools/vision_group_recompute_gate/prior.py" \
+        "$base/results/$prior" "$expected_sha" "$fixture_sha" "$prior_layout"
+fi
 ulimit -n 65536
 limit=1800s
 [[ "$layers" == 27 ]] && limit=3600s

@@ -32,4 +32,4 @@ bash "$w/tools/vision_group_recompute_gate/run_on_node.sh" "$b/vision-group-$sha
 bash "$w/tools/vision_group_recompute_gate/run_on_node.sh" "$b/vision-group-$sha.tar" "$archive_hash" vision-group-full27-a full 27 vision-group-full3-a
 ```
 
-runner 持有节点本地 `benchmark.lock` 并确认全部 GPU 无其他计算任务，拒绝已有标签；对 `full` 模式检查前一档两个 rank 的状态、图像 SHA、源码归档 SHA、静态编译与无像素梯度配置。记录运行时 torch/CUDA/TE、Megatron revision 和相关文件 SHA，结果同时留在节点 `/tmp/qwen35-bf16-PXjBhe/<label>` 与共享 `$b/results/<label>`。若节点被占用，exit 75；其他 failure、超时或不确定不应被当成 PASS。图像 fixture 来源和 SHA 详见 `hcr/q35-vision-dedup-audit-1229` 的 CPU 合约，作为训练数据留共享 tmp，不提交 Git。
+runner 持有节点本地 `benchmark.lock` 并确认全部 GPU 无其他计算任务，拒绝已有标签；对 `full` 模式检查前一档训练进程及 supervisor 两个退出码均严格为 `0\n`，并检查两个 rank 的状态、图像 SHA、源码归档 SHA、静态编译与无像素梯度配置。supervisor 成功复制全部结果后最后原子发布 `exit`，不以部分复制的 rank JSON 作为完整证据。记录运行时 torch/CUDA/TE、Megatron revision 和相关文件 SHA，结果同时留在节点 `/tmp/qwen35-bf16-PXjBhe/<label>` 与共享 `$b/results/<label>`。若节点被占用，exit 75；其他 failure、超时或不确定不应被当成 PASS。图像 fixture 来源和 SHA 详见 `hcr/q35-vision-dedup-audit-1229` 的 CPU 合约，作为训练数据留共享 tmp，不提交 Git。

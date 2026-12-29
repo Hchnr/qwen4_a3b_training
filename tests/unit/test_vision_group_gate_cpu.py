@@ -1,5 +1,6 @@
 """CPU checks for data slicing/comparison in the real-weights GPU diagnostic."""
 import importlib.util
+import json
 from pathlib import Path
 import sys
 
@@ -53,3 +54,33 @@ def test_comparison_reports_finite_error_and_fails_closed(monkeypatch):
     assert nonfinite["candidate_nonfinite"] == 1 and not nonfinite["within_1p5pct_plus_1e-8_rms"]
     with pytest.raises(ValueError, match="shape or dtype"):
         gate._compare(base, base.double())
+
+
+def test_prior_requires_both_exit_codes_and_same_verified_rank_results(tmp_path):
+    path = Path(__file__).resolve().parents[2] / "tools" / "vision_group_recompute_gate" / "prior.py"
+    spec = importlib.util.spec_from_file_location("vision_group_prior", path)
+    prior = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prior)
+    (tmp_path / 'gate').mkdir()
+    (tmp_path / 'exit').write_bytes(b'0\n')
+    (tmp_path / 'train.exit').write_bytes(b'0\n')
+    template = {'status':'PASS_LOCAL','world':2,'layers':3,'layout':'small','ga':4,
+                'static_compile':True,'pixel_grads':False,'archive_sha256':'archive','fixture_sha256':'fixture'}
+    for rank in range(2):
+        (tmp_path / 'gate' / f'rank-{rank}.json').write_text(json.dumps({**template,'rank':rank}))
+    prior.validate_prior(tmp_path, 'archive', 'fixture', 'small')
+    for name in ('exit', 'train.exit'):
+        (tmp_path / name).write_bytes(b'1\n')
+        with pytest.raises(ValueError, match='did not exit cleanly'):
+            prior.validate_prior(tmp_path, 'archive', 'fixture', 'small')
+        (tmp_path / name).write_bytes(b'0\n')
+    (tmp_path / 'exit').write_bytes(b'0')
+    with pytest.raises(ValueError, match='did not exit cleanly'):
+        prior.validate_prior(tmp_path, 'archive', 'fixture', 'small')
+    (tmp_path / 'exit').write_bytes(b'0\n')
+    with pytest.raises(ValueError, match='evidence does not match'):
+        prior.validate_prior(tmp_path, 'wrong-sha', 'fixture', 'small')
+    rank1 = tmp_path / 'gate' / 'rank-1.json'
+    rank1.write_text(json.dumps({**template,'rank':1,'status':'FAIL_CANDIDATE'}))
+    with pytest.raises(ValueError, match='rank 1'):
+        prior.validate_prior(tmp_path, 'archive', 'fixture', 'small')
