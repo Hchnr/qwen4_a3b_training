@@ -20,6 +20,8 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--run', type=Path, required=True, help='identical absolute node-local snapshot directory')
+parser.add_argument('--snapshot-script', type=Path, required=True,
+                    help='identical absolute node-local snapshot helper (outside the training snapshot)')
 parser.add_argument('--host', action='append', required=True, help='ordered SSH hosts, master then worker')
 parser.add_argument('--model-config', required=True)
 parser.add_argument('--weight-shapes', required=True)
@@ -29,8 +31,8 @@ parser.add_argument('--expected-manifest-sha256', required=True)
 parser.add_argument('--output', type=Path, required=True, help='new directory; never overwrite previous results')
 parser.add_argument('--timeout', type=int, default=1200)
 args = parser.parse_args()
-if len(args.host) != 2 or args.timeout < 1 or not args.run.is_absolute():
-    parser.error('require two ordered hosts, an absolute run path and positive timeout')
+if len(args.host) != 2 or args.timeout < 1 or not args.run.is_absolute() or not args.snapshot_script.is_absolute():
+    parser.error('require two ordered hosts, absolute run/helper paths and positive timeout')
 args.output.mkdir(mode=0o700)  # Exclusive; preserves every previous attempt.
 end = time.monotonic() + args.timeout
 errors = []
@@ -41,9 +43,11 @@ while time.monotonic() < end:
             for node, host in enumerate(args.host):
                 # Paths used in the remote shell are strictly constrained.
                 run = str(args.run)
-                if any(c not in '/_-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.' for c in run):
-                    raise ValueError('unsafe run path')
-                remote = (f'/usr/bin/python3 {run}/tools/flash_router_early_snapshot.py '
+                helper = str(args.snapshot_script)
+                if any(c not in '/_-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.'
+                       for c in run + helper):
+                    raise ValueError('unsafe run or snapshot helper path')
+                remote = (f'/usr/bin/python3 {helper} '
                           f'--run {run} --node {node}')
                 result = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host, remote],
                                         capture_output=True, timeout=40, check=True)
