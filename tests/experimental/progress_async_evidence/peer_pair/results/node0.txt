@@ -1,0 +1,4 @@
+peer authenticated
+peer unavailable timeout
+TCP peer watchdog exited; stopping only test-owned target
+PASS target_exit=143

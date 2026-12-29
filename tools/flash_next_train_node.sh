@@ -1,6 +1,30 @@
 #!/usr/bin/env bash
 # One node of a two-node Flash-Next run. The caller owns admission and sidecars.
 set -u -o pipefail
+# BEGIN PROCESS IDENTITY HELPERS
+proc_identity_read() {
+    local line
+    local -a fields
+    { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+    [[ "$line" == *") "* ]] || return 1
+    read -r -a fields <<< "${line##*) }"
+    (( ${#fields[@]} >= 20 )) || return 1
+    [[ "${fields[19]}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s %s\n' "${fields[0]}" "${fields[19]}"
+}
+proc_start() {
+    local state start
+    read -r state start < <(proc_identity_read "$1") || return 1
+    [[ "$state" != Z && "$state" != X && "$state" != x ]] || return 1
+    printf '%s' "$start"
+}
+proc_identity_alive() {
+    local state start
+    read -r state start < <(proc_identity_read "$1") || return 1
+    [[ "$state" != Z && "$state" != X && "$state" != x && "$start" == "$2" ]] || return 1
+    kill -0 "$1" 2>/dev/null
+}
+# END PROCESS IDENTITY HELPERS
 if [ "$#" -lt 6 ] || [ "$#" -gt 9 ]; then
     echo "usage: $0 RUN_DIR NODE(0|1) STAGE(fresh|resume|diagnostic) PORT CHECKPOINT PROOF [CONFIG_RELATIVE TOKEN [DIAGNOSTIC_STEPS]]" >&2
     exit 2
@@ -210,14 +234,15 @@ if [ "$port" -eq 65535 ]; then peer_port=$((port - 1)); fi
     --parent-pid "$$" --ready-file "$peer_ready" \
     --local-activity-file "$local_activity" --peer-activity-file "$peer_activity" > "$peer_log" 2>&1 &
 peer_watch_pid=$!
+peer_watch_start=$(proc_start "$peer_watch_pid") || { echo 'peer identity unavailable' >&2; exit 2; }
 for _ in $(seq 1 370); do
     if [ -f "$peer_ready" ]; then break; fi
-    if ! kill -0 "$peer_watch_pid" 2>/dev/null || ! kill -0 "$monitor_pid" 2>/dev/null; then
+    if ! proc_identity_alive "$peer_watch_pid" "$peer_watch_start" || ! kill -0 "$monitor_pid" 2>/dev/null; then
         echo 'peer or resource monitor failed during authentication' >&2; exit 2
     fi
     sleep 1
 done
-if [ ! -f "$peer_ready" ] || ! kill -0 "$peer_watch_pid" 2>/dev/null; then
+if [ ! -f "$peer_ready" ] || ! proc_identity_alive "$peer_watch_pid" "$peer_watch_start"; then
     echo 'peer authentication did not complete' >&2; exit 2
 fi
 if [ "$stage" = diagnostic ] && { [ -e "$activity_dir/memory.abort.json" ] \
@@ -236,7 +261,6 @@ job_pid=$!
     > "$progress_log" 2>&1 &
 progress_watch_pid=$!
 if [ "$stage" = diagnostic ]; then
-    proc_start() { local -a fields; read -r -a fields < "/proc/$1/stat" || return 1; printf '%s' "${fields[21]}"; }
     launcher_start=$(proc_start "$$") && job_start=$(proc_start "$job_pid") \
       && monitor_start=$(proc_start "$monitor_pid") && gpu_start=$(proc_start "$gpu_observer_pid") \
       && progress_start=$(proc_start "$progress_watch_pid") || { kill -TERM "$job_pid" 2>/dev/null || true; exit 2; }
@@ -265,7 +289,7 @@ while kill -0 "$job_pid" 2>/dev/null; do
             kill -TERM "$job_pid" 2>/dev/null || true
             break
         fi
-        if ! kill -0 "$peer_watch_pid" 2>/dev/null; then
+        if ! proc_identity_alive "$peer_watch_pid" "$peer_watch_start"; then
             printf '%s\n' 'TCP peer watchdog exited' >> "$activity_dir/launcher-events.log"
             kill -TERM "$job_pid" 2>/dev/null || true
             break
@@ -300,7 +324,7 @@ while kill -0 "$job_pid" 2>/dev/null; do
         # A zero exit means the observed launcher has already exited.
         break
     fi
-    if ! kill -0 "$peer_watch_pid" 2>/dev/null; then
+    if ! proc_identity_alive "$peer_watch_pid" "$peer_watch_start"; then
         echo 'TCP peer monitor stopped; stopping this launcher' >> "$node_dir/train.log"
         kill -TERM "$job_pid" 2>/dev/null || true
         break
