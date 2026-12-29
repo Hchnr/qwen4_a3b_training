@@ -29,6 +29,31 @@ def test_training_presets_keep_one_dataset_and_compute_ga_from_ordinary_dp():
         weighted.gradient_accumulation(16)
 
 
+def test_flash_static_compile_is_explicit_and_fingerprinted():
+    base = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_frozen_engram_bucketed.toml")
+    assert not base.train.flash_compile_static
+    candidate = replace(base, train=replace(base.train, compile=True, flash_compile_static=True))
+    candidate.validate()
+    assert candidate.fingerprint != base.fingerprint
+    for changes in (dict(flash_compile_static=True), dict(flash_compile_static="true")):
+        with pytest.raises(ValueError, match="Static Flash-Next compile"):
+            replace(base, train=replace(base.train, **changes)).validate()
+
+
+def test_flash_static_compile_hook_sets_static_scope(monkeypatch):
+    from qwen_sft.megatron import compile as compile_module
+    from qwen_sft.megatron.recipe import _make_compile_hook
+
+    base = load_run_settings(RUN_CONFIGS / "flash_next_16gpu_2k_frozen_engram_bucketed.toml")
+    candidate = replace(base, train=replace(base.train, compile=True, flash_compile_static=True))
+    calls = []
+    monkeypatch.setattr(compile_module, "compile_model", lambda models, **kwargs: calls.append(kwargs))
+    _make_compile_hook(candidate)([])
+    assert calls == [{"vision": False, "dynamic": False}]
+    _make_compile_hook(replace(candidate, train=replace(candidate.train, flash_compile_static=False)))([])
+    assert calls[-1] == {"vision": False}
+
+
 def test_full_sft_preset_and_historical_sharded_benchmarks():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     assert full.model.trainable == "all" and full.train.compile
@@ -96,6 +121,7 @@ def test_fsdp2_master_remainders_require_bf16_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["flash_compile_static"]
     del legacy_params["data"]["flash_context_mode"]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]

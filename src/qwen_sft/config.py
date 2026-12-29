@@ -126,6 +126,7 @@ class TrainingSettings:
     router_metrics_interval: int = 0
     activation_recompute: bool = False
     compile: bool = False
+    flash_compile_static: bool = False
     compile_vision: bool = False
     compile_hyper_connections: bool = False
     triton_hc_write: bool = False
@@ -191,6 +192,8 @@ class RunSettings:
     @property
     def fingerprint(self) -> str:
         settings = asdict(self)
+        if not self.train.flash_compile_static:
+            del settings["train"]["flash_compile_static"]
         # Preserve previous run fingerprints unless this numerical change is enabled.
         if not self.train.stable_engram_reduction:
             del settings["train"]["stable_engram_reduction"]
@@ -455,6 +458,10 @@ class RunSettings:
             raise ValueError("Qwen4 Torch FSDP2 requires full SFT, WORLD Engram, EP and fixed-length compile")
         if any(type(flag) is not bool for flag in (train.activation_recompute, train.compile, train.optimizer_cpu_offload)):
             raise ValueError("Activation recomputation, compile and optimizer CPU offload require boolean flags")
+        if type(train.flash_compile_static) is not bool or (train.flash_compile_static and (
+            not model.is_flash_next or not train.compile or not sft.fixed_length_padding
+        )):
+            raise ValueError("Static Flash-Next compile requires compile and fixed-length padding")
         if type(train.fused_hc_grad) is not bool or (train.fused_hc_grad and not train.joint_hc_projection):
             raise ValueError("Fused HC gradient requires joint HC projection")
         if type(train.joint_hc_projection) is not bool or (
