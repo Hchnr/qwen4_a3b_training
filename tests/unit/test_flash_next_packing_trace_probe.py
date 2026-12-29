@@ -19,6 +19,8 @@ def test_probe_validates_samples_and_slot_coverage(tmp_path: Path):
     dest.write_text(json.dumps(row) + '\n')
     x = probe([tmp_path], 1, 1, 1, 1, 12)['totals']
     assert x['tokens'] == 7 and x['old_fill_percent'] == 87.5 and x['new_packs'] == 1
+    assert probe([tmp_path], 1, 1, 1, 1, 12, 5)['totals']['all_physical_segments_within_limit'] == 1
+    assert probe([tmp_path], 1, 1, 1, 1, 12, 4)['totals']['all_physical_segments_within_limit'] == 0
     row['samples'][0]['sequence_length'] = 2; dest.write_text(json.dumps(row) + '\n')
     with pytest.raises(ValueError, match='sample lengths'):
         probe([tmp_path], 1, 1, 1, 1, 12)
