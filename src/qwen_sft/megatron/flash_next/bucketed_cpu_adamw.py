@@ -3,6 +3,7 @@ import torch
 import torch.distributed as dist
 
 from qwen_sft.megatron.fsdp_optimizer import CPUShardAdamW, _local, _transfer
+from .adamw_nvtx import AdamWAnnotations
 
 
 class BucketedCPUShardAdamW(CPUShardAdamW):
@@ -27,6 +28,7 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
         self.allocated_bytes = {'master': 0, 'exp_avg': 0, 'exp_avg_sq': 0, 'grad_staging': 0}
         self._next_progress = {key: progress_bytes for key in self.allocated_bytes}
         self._staging = None
+        self._nvtx = AdamWAnnotations()
 
     def _record(self, phase, *, key=None, delta=0, **fields):
         if key is not None:
@@ -108,7 +110,8 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
             if not dist.is_initialized():
                 raise RuntimeError('bounded CPU optimizer requires an initialized WORLD group')
             failures = [None] * dist.get_world_size()
-            dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
+            with self._nvtx.span('world_shape_preflight'):
+                dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
             if any(failures):
                 raise RuntimeError(f'bounded CPU optimizer preflight failed across WORLD: {failures}') from error
         elif error is not None:
@@ -131,7 +134,8 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
             error = exc
         if self.synchronize_preflight:
             failures = [None] * dist.get_world_size()
-            dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
+            with self._nvtx.span('world_allocation_preflight'):
+                dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
             if any(failures):
                 self.poisoned = True
                 raise RuntimeError(f'bounded CPU optimizer allocation failed across WORLD: {failures}') from error
@@ -149,31 +153,39 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
         try:
             for index, group in enumerate(self.param_groups):
                 bucket, elements = [], 0
+                bucket_index = 0
 
                 def flush():
+                    nonlocal bucket_index
                     if not bucket:
                         return
                     staging = self._staging[:elements]
                     masters, offset = [], 0
-                    for parameter in bucket:
-                        grad = _local(parameter.grad)
-                        master = self.state[parameter]['master_param']
-                        view = staging[offset:offset + grad.numel()].view(grad.shape)
-                        _transfer(view, grad)
-                        master.grad = view
-                        masters.append(master)
-                        offset += grad.numel()
-                    self._wait_for_transfers()
+                    with self._nvtx.span('d2h_enqueue', group=index, bucket=bucket_index):
+                        for parameter in bucket:
+                            grad = _local(parameter.grad)
+                            master = self.state[parameter]['master_param']
+                            view = staging[offset:offset + grad.numel()].view(grad.shape)
+                            _transfer(view, grad)
+                            master.grad = view
+                            masters.append(master)
+                            offset += grad.numel()
+                    with self._nvtx.span('d2h_wait', group=index, bucket=bucket_index):
+                        self._wait_for_transfers()
                     cpu_groups[index]['params'] = masters
                     try:
-                        self._cpu_optimizer.step()
+                        with self._nvtx.span('cpu_adam', group=index, bucket=bucket_index):
+                            self._cpu_optimizer.step()
                     finally:
                         cpu_groups[index]['params'] = []
                         for master in masters:
                             master.grad = None
-                    for parameter, master in zip(bucket, masters, strict=True):
-                        _transfer(_local(parameter), master)
-                    self._wait_for_transfers()
+                    with self._nvtx.span('h2d_enqueue', group=index, bucket=bucket_index):
+                        for parameter, master in zip(bucket, masters, strict=True):
+                            _transfer(_local(parameter), master)
+                    with self._nvtx.span('h2d_wait', group=index, bucket=bucket_index):
+                        self._wait_for_transfers()
+                    bucket_index += 1
                     self._updated_since_report += staging.numel() * 4
                     self.updated_bytes += staging.numel() * 4
                     if self._updated_since_report >= self.progress_bytes:
