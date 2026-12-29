@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from weights import load_layer_weights
+from weights import load_layer_weights, load_other_weights
 
 
 def _extract_images(pixels, grid, layout='small'):
@@ -94,6 +94,13 @@ def _fingerprint(entries):
     return h.hexdigest()
 
 
+def _checkpoint_manifest(weights,other_weights):
+    tensors={f'decoder.layers.{i}.{name}':t for i,layer in enumerate(weights) for name,t in layer.items()}
+    tensors.update(other_weights)
+    return {name:{'shape':list(t.shape),'dtype':str(t.dtype),'sha256':hashlib.sha256(_tensor_bytes(t)).hexdigest()}
+            for name,t in sorted(tensors.items())}
+
+
 def _compare(reference, candidate):
     """Return descriptive errors plus a predeclared local diagnostic bound."""
     if reference.shape != candidate.shape or reference.dtype != candidate.dtype:
@@ -103,23 +110,24 @@ def _compare(reference, candidate):
     if ref_bad or candidate_bad:
         return {'shape':list(reference.shape),'dtype':str(reference.dtype),'numel':reference.numel(),
                 'reference_nonfinite':ref_bad,'candidate_nonfinite':candidate_bad,
-                'max_abs':None,'p99_abs':None,'p99_relative_floor_1e-8':None,'relative_l2':None,
+                'max_abs':None,'p99_abs':None,'max_relative_floor_1e-8':None,'p99_relative_floor_1e-8':None,'relative_l2':None,
                 'reference_l2':None,'within_1p5pct_plus_1e-8_rms':False}
     error=diff.norm().item();scale=a.norm().item()
     absolute=diff.abs().reshape(-1)
     if absolute.numel():
         k=max(1,math.ceil(absolute.numel()*0.99))
         p99_abs=absolute.kthvalue(k).values.item()
-        p99_rel=(absolute / a.abs().reshape(-1).clamp_min(1e-8)).kthvalue(k).values.item()
-    else:p99_abs=p99_rel=0.0
+        relative=absolute / a.abs().reshape(-1).clamp_min(1e-8)
+        p99_rel=relative.kthvalue(k).values.item();max_rel=relative.max().item()
+    else:p99_abs=p99_rel=max_rel=0.0
     return {'shape':list(reference.shape),'dtype':str(reference.dtype),'numel':reference.numel(),
             'reference_nonfinite':0,'candidate_nonfinite':0,'max_abs':absolute.max().item() if absolute.numel() else 0.,
-            'p99_abs':p99_abs,'p99_relative_floor_1e-8':p99_rel,
+            'p99_abs':p99_abs,'p99_relative_floor_1e-8':p99_rel,'max_relative_floor_1e-8':max_rel,
             'relative_l2':error/max(scale,1e-30), 'reference_l2':scale,
             'within_1p5pct_plus_1e-8_rms':error <= 0.015*scale+1e-8*reference.numel()**0.5}
 
 
-def _build_vision(provider,weights,group):
+def _build_vision(provider,weights,other_weights,group):
     from megatron.bridge.models.qwen.qwen3.modeling import model as bridge
     cfg=bridge.get_vision_model_config(provider.vision_config,megatron_config=provider)
     if (cfg.num_layers,cfg.cuda_graph_impl,cfg.recompute_granularity,cfg.recompute_method,
@@ -139,14 +147,28 @@ def _build_vision(provider,weights,group):
         for layer,state in zip(model.decoder.layers,weights,strict=True):
             params=dict(layer.named_parameters())
             if params.keys()!=state.keys():raise ValueError('checkpoint and visual layer keys differ')
-            for name,value in state.items():params[name].copy_(value)
+            for name,value in state.items():
+                param=params[name]
+                if param.shape!=value.shape or param.dtype!=value.dtype or not torch.isfinite(value).all():
+                    raise ValueError(f'invalid decoder checkpoint tensor: {name}')
+                param.copy_(value)
+                if _tensor_bytes(param)!=_tensor_bytes(value):raise RuntimeError(f'checkpoint copy mismatch: {name}')
+        other_params={name:param for name,param in model.named_parameters() if not name.startswith('decoder.layers.')}
+        if other_params.keys()!=other_weights.keys():
+            raise ValueError(f'checkpoint and non-decoder vision keys differ: {other_params.keys() ^ other_weights.keys()}')
+        for name,value in other_weights.items():
+            param=other_params[name]
+            if param.shape!=value.shape or param.dtype!=value.dtype or not torch.isfinite(value).all():
+                raise ValueError(f'invalid non-decoder checkpoint tensor: {name}')
+            param.copy_(value)
+            if _tensor_bytes(param)!=_tensor_bytes(value):raise RuntimeError(f'checkpoint copy mismatch: {name}')
     return model
 
 
-def _make_stage(provider,weights,group,static_compile):
+def _make_stage(provider,weights,other_weights,group,static_compile):
     class Stage(torch.nn.Module):
         def __init__(self):
-            super().__init__();self.vision_model=_build_vision(provider,weights,group)
+            super().__init__();self.vision_model=_build_vision(provider,weights,other_weights,group)
             self.language_model=torch.nn.Module();self.language_model.decoder=torch.nn.Module()
             self.language_model.decoder.layers=torch.nn.ModuleList();self.language_model.output_layer=torch.nn.Identity()
         def forward(self,pixels,grid):return self.vision_model(pixels,grid)
@@ -197,15 +219,15 @@ def _step_optimizer(optim,records):
     return norm
 
 
-def _run(rank,provider,weights,images,group,updates,static_compile,pixel_grads,expected_initial=None):
+def _run(rank,provider,weights,other_weights,images,group,updates,static_compile,pixel_grads,seed,expected_initial=None):
     import torch.distributed as dist
     from megatron.core import tensor_parallel
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from torch.distributed.fsdp import FSDPModule
     from qwen_sft.megatron.fsdp import _torch_fsdp2_dense_schedule
     from qwen_sft.megatron.vision_grid import copy_vision_grid
-    torch.manual_seed(3201);tensor_parallel.model_parallel_cuda_manual_seed(3201)
-    stage=_make_stage(provider,weights,group,static_compile)
+    torch.manual_seed(seed);tensor_parallel.model_parallel_cuda_manual_seed(seed)
+    stage=_make_stage(provider,weights,other_weights,group,static_compile)
     initial=_snapshot_initial(stage);fingerprint=_fingerprint(initial)
     fingerprints=[None]*dist.get_world_size();dist.all_gather_object(fingerprints,fingerprint)
     if len(set(fingerprints))!=1 or (expected_initial is not None and fingerprint!=expected_initial):
@@ -248,7 +270,7 @@ def _run(rank,provider,weights,images,group,updates,static_compile,pixel_grads,e
             output,deep=wrapper(pixels,grid)
             if deep or not output.numel() or not torch.isfinite(output).all():raise RuntimeError('invalid vision output')
             rng[f'{update}/{slot}/forward']=_rng_digest()
-            generator=torch.Generator(device='cuda').manual_seed(9187+1009*rank+31*update+slot)
+            generator=torch.Generator(device='cuda').manual_seed(9187+seed*137+1009*rank+31*update+slot)
             upstream=torch.randn(output.shape,device='cuda',dtype=torch.float32,generator=generator)/output.numel()**0.5
             (output.float()*upstream/4).sum().backward()
             rng[f'{update}/{slot}/backward']=_rng_digest()
@@ -291,6 +313,70 @@ def _run(rank,provider,weights,images,group,updates,static_compile,pixel_grads,e
     return outcomes,rng,fingerprint,calls
 
 
+def _compare_bundles(reference,trial):
+    if reference.keys()!=trial.keys():raise RuntimeError('comparison tensor names differ')
+    return {name:_compare(value,trial[name]) for name,value in reference.items()}
+
+
+def _has_nonfinite(comparisons):
+    return any(v['reference_nonfinite'] or v['candidate_nonfinite'] for v in comparisons.values())
+
+
+def _distributed_any(value):
+    import torch.distributed as dist
+    flag=torch.tensor([int(value)],device='cuda')
+    dist.all_reduce(flag,op=dist.ReduceOp.MAX)
+    return bool(flag.item())
+
+
+def _diagnostic(args,rank,provider,weights,other_weights,images):
+    """Collect A/B/C/D at each frozen seed without converting a failed baseline to PASS."""
+    manifest=_checkpoint_manifest(weights,other_weights)
+    args.scratch.mkdir(parents=True,exist_ok=True)
+    for seed in args.seeds:
+        lanes={};rngs={};orders={};initial=None
+        lane_order=[]
+        for lane,group in (('A',1),('B',1),('C',3),('D',3)):
+            print(json.dumps({'event':'diagnostic_lane_start','rank':rank,'seed':seed,'lane':lane,'group':group}),flush=True)
+            outcome,rng,initial_seen,calls=_run(rank,provider,weights,other_weights,images,group,args.updates,
+                                                args.static_compile,args.pixel_grads,seed,initial)
+            if initial is None:initial=initial_seen
+            lanes[lane]=outcome;rngs[lane]=rng;orders[lane]=calls;lane_order.append(lane)
+            nonfinite=_distributed_any(any(not torch.isfinite(value).all().item() for value in outcome.values()))
+            if nonfinite:
+                path=args.scratch/f'rank-{rank}-seed-{seed}.json'
+                with path.open('x') as f:
+                    json.dump({'status':'HARD_ERROR_NONFINITE_LANE','seed':seed,'rank':rank,
+                               'failed_lane':lane,'lane_order':lane_order,'rng':rngs},f,indent=2,allow_nan=False)
+                raise RuntimeError('nonfinite lane: diagnostic stopped immediately')
+            if lane=='B':
+                baseline=_compare_bundles(lanes['A'],lanes['B'])
+                failed=_distributed_any(_has_nonfinite(baseline))
+                if failed:
+                    path=args.scratch/f'rank-{rank}-seed-{seed}.json'
+                    with path.open('x') as f:
+                        json.dump({'status':'HARD_ERROR_NONFINITE_BASELINE','seed':seed,'rank':rank,
+                                   'comparisons':{'B/A':baseline},'rng':rngs},f,indent=2,allow_nan=False)
+                    raise RuntimeError('nonfinite baseline: diagnostic stopped before candidates')
+        pairs=(('B','A'),('C','A'),('D','A'),('D','C'))
+        comparisons={f'{trial}/{ref}':_compare_bundles(lanes[ref],lanes[trial]) for trial,ref in pairs}
+        failed=_distributed_any(any(_has_nonfinite(x) for x in comparisons.values()))
+        result={'status':'HARD_ERROR_NONFINITE' if failed else 'INCONCLUSIVE_DIAGNOSTIC',
+                'rank':rank,'world':2,'seed':seed,'layers':args.layers,'layout':args.layout,'ga':4,
+                'updates':args.updates,'fixture_sha256':args.fixture_sha256,'archive_sha256':os.environ.get('Q35_GATE_ARCHIVE_SHA'),
+                'static_compile':args.static_compile,'pixel_grads':args.pixel_grads,'initial_sha256':initial,
+                'checkpoint_manifest':manifest,'checkpoint_weight_scope':'all_vision_parameters' if args.layers==27 else 'patch_position_merger_and_3_decoder_layers',
+                'baseline_within_preregistered_limit':all(v['within_1p5pct_plus_1e-8_rms'] for v in comparisons['B/A'].values()),
+                'rng_equal':{f'{trial}/{ref}':rngs[trial]==rngs[ref] for trial,ref in pairs},
+                'comparisons':comparisons,'rng':rngs,'lane_order':lane_order,'layer_call_order':orders,
+                'limitations':'Diagnostic only, never a PASS or full-stage prerequisite. Vision subgraph, two ranks; torch GPU FP32 AdamW rather than TE low-bit optimizer. Hooks may break graphs.'}
+        path=args.scratch/f'rank-{rank}-seed-{seed}.json'
+        with path.open('x') as f:json.dump(result,f,indent=2,allow_nan=False);f.write('\n')
+        print(json.dumps({'event':'diagnostic_seed_done','rank':rank,'seed':seed,'status':result['status'],
+                          'baseline_within_limit':result['baseline_within_preregistered_limit'],'path':str(path)}),flush=True)
+        if failed:raise RuntimeError('nonfinite candidate: diagnostic stopped')
+
+
 def run(args):
     import torch.distributed as dist
     from megatron.core import parallel_state,tensor_parallel
@@ -313,10 +399,15 @@ def run(args):
         if settings.train.vision_recompute_group_size!=3:raise ValueError('expected group3 recipe')
         provider=build_recipe(settings,args.scratch).model
         weights=[load_layer_weights(args.checkpoint,i) for i in range(args.layers)]
+        other_weights=load_other_weights(args.checkpoint)
         if any(len(s)!=12 or any(v.dtype!=torch.bfloat16 or not torch.isfinite(v).all() for v in s.values()) for s in weights):
             raise ValueError('invalid checkpoint visual weights')
-        a,rng_a,initial,calls_a=_run(rank,provider,weights,images,1,args.updates,args.static_compile,args.pixel_grads)
-        b,rng_b,_,calls_b=_run(rank,provider,weights,images,1,args.updates,args.static_compile,args.pixel_grads,initial)
+        if len(other_weights)!=9:raise ValueError('expected nine checkpoint tensors outside the vision decoder layers')
+        if args.diagnostic:
+            _diagnostic(args,rank,provider,weights,other_weights,images)
+            return
+        a,rng_a,initial,calls_a=_run(rank,provider,weights,other_weights,images,1,args.updates,args.static_compile,args.pixel_grads,3201)
+        b,rng_b,_,calls_b=_run(rank,provider,weights,other_weights,images,1,args.updates,args.static_compile,args.pixel_grads,3201,initial)
         if a.keys()!=b.keys():raise RuntimeError('baseline tensor names differ')
         comparisons={'baseline':{name:_compare(reference,b[name]) for name,reference in a.items()}}
         baseline_ok=all(x['within_1p5pct_plus_1e-8_rms'] for x in comparisons['baseline'].values())
@@ -326,7 +417,7 @@ def run(args):
         if baseline_failed.item():
             status='INCONCLUSIVE_BASELINE';rng_c=None;calls_c=None;rng_candidate_ok=None
         else:
-            c,rng_c,_,calls_c=_run(rank,provider,weights,images,3,args.updates,args.static_compile,args.pixel_grads,initial)
+            c,rng_c,_,calls_c=_run(rank,provider,weights,other_weights,images,3,args.updates,args.static_compile,args.pixel_grads,3201,initial)
             if a.keys()!=c.keys():raise RuntimeError('candidate tensor names differ')
             comparisons['candidate']={name:_compare(reference,c[name]) for name,reference in a.items()}
             candidate_ok=all(x['within_1p5pct_plus_1e-8_rms'] for x in comparisons['candidate'].values())
@@ -340,7 +431,9 @@ def run(args):
                 'baseline_rng_equal':rng_baseline_ok,'candidate_rng_equal':rng_candidate_ok,
                 'rng_baseline':rng_a,'rng_baseline_b':rng_b,'rng_candidate':rng_c,
                 'layer_call_order_baseline':calls_a,'layer_call_order_baseline_b':calls_b,'layer_call_order_candidate':calls_c,
-                'comparisons':comparisons,'limitations':'Vision subgraph only; only decoder layer weights from checkpoint. GPU fused torch AdamW uses FP32 masters, not production TE low-bit storage. Not full VLM, DP8, or MFU. Instrumentation may cause graph breaks.'}
+                'checkpoint_weight_scope':'all_vision_parameters' if args.layers==27 else 'patch_position_merger_and_3_decoder_layers',
+                'checkpoint_manifest':_checkpoint_manifest(weights,other_weights),
+                'comparisons':comparisons,'limitations':'Vision subgraph only. GPU fused torch AdamW uses FP32 masters, not production TE low-bit storage. Not full VLM, DP8, or MFU. Instrumentation may cause graph breaks.'}
         path=args.scratch/f'rank-{rank}.json'
         with path.open('x') as f:json.dump(result,f,indent=2,allow_nan=False);f.write('\n')
         print(json.dumps({'rank':rank,'status':status,'tensor_count':len(a),'path':str(path)}),flush=True)
@@ -359,8 +452,12 @@ def main():
     parser.add_argument('--pixel-grads',action='store_true',help='additional diagnostic; training pixels do not require grad')
     parser.add_argument('--layout',choices=('small','full'),default='small')
     parser.add_argument('--layers',type=int,choices=(3,27),default=3)
+    parser.add_argument('--diagnostic',action='store_true',help='record A/B/C/D regardless of baseline tolerance; never a PASS')
+    parser.add_argument('--seeds',type=int,nargs='+',default=(143,144,145))
     parser.set_defaults(static_compile=True);args=parser.parse_args()
     if args.updates<2:parser.error('at least two updates required')
+    if args.diagnostic and (len(args.seeds)<3 or len(set(args.seeds))!=len(args.seeds)):
+        parser.error('diagnostics require at least three distinct frozen seeds')
     run(args)
 
 if __name__=='__main__':main()

@@ -68,3 +68,34 @@ def load_layer_weights(checkpoint: Path, layer_number: int) -> dict[str, torch.T
             raise ValueError(f"incomplete checkpoint for layer {layer_number} parameter {name}")
         result[name] = weight
     return result
+
+
+def load_other_weights(checkpoint: Path) -> dict[str, torch.Tensor]:
+    """Read every non-decoder vision tensor from its exact DCP extents."""
+    checkpoint = Path(checkpoint)
+    if not (checkpoint / ".metadata").is_file():
+        iteration = int((checkpoint / "latest_checkpointed_iteration.txt").read_text().strip())
+        checkpoint = checkpoint / f"iter_{iteration:07d}"
+    metadata = FileSystemReader(checkpoint).read_metadata()
+    result = {}
+    prefix = "vision_model."
+    for key, tensor_meta in metadata.state_dict_metadata.items():
+        if not key.startswith(prefix) or key.startswith(_PREFIX) or not isinstance(tensor_meta, TensorStorageMetadata):
+            continue
+        full = torch.empty(tensor_meta.size, dtype=tensor_meta.properties.dtype, device="cpu")
+        covered = torch.zeros(tensor_meta.size, dtype=torch.bool, device="cpu")
+        for chunk in tensor_meta.chunks:
+            index = MetadataIndex(key, chunk.offsets)
+            storage = metadata.storage_data[index]
+            with (checkpoint / storage.relative_path).open("rb") as handle:
+                handle.seek(storage.offset)
+                part = torch.load(io.BytesIO(handle.read(storage.length)), map_location="cpu", weights_only=True)
+            region = tuple(slice(start, start + size) for start, size in zip(chunk.offsets, chunk.sizes, strict=True))
+            if part.shape != chunk.sizes or part.dtype != full.dtype or covered[region].any():
+                raise ValueError(f"invalid checkpoint extent {index}")
+            full[region].copy_(part)
+            covered[region].fill_(True)
+        if not covered.all():
+            raise ValueError(f"incomplete checkpoint tensor {key}")
+        result[key.removeprefix(prefix)] = full
+    return result

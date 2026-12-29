@@ -49,7 +49,10 @@ def test_comparison_reports_finite_error_and_fails_closed(monkeypatch):
     gate = _load_gate(monkeypatch)
     base = torch.tensor([1.0, 2.0])
     assert gate._compare(base, base)["within_1p5pct_plus_1e-8_rms"]
-    assert not gate._compare(base, base + 1)["within_1p5pct_plus_1e-8_rms"]
+    changed = gate._compare(base, base + 1)
+    assert not changed["within_1p5pct_plus_1e-8_rms"]
+    assert changed["max_abs"] == changed["p99_abs"] == 1
+    assert changed["max_relative_floor_1e-8"] == 1
     nonfinite = gate._compare(base, torch.tensor([float("nan"), 1.0]))
     assert nonfinite["candidate_nonfinite"] == 1 and not nonfinite["within_1p5pct_plus_1e-8_rms"]
     with pytest.raises(ValueError, match="shape or dtype"):
@@ -84,3 +87,70 @@ def test_prior_requires_both_exit_codes_and_same_verified_rank_results(tmp_path)
     rank1.write_text(json.dumps({**template,'rank':1,'status':'FAIL_CANDIDATE'}))
     with pytest.raises(ValueError, match='rank 1'):
         prior.validate_prior(tmp_path, 'archive', 'fixture', 'small')
+    rank1.write_text(json.dumps({**template,'rank':1,'status':'INCONCLUSIVE_DIAGNOSTIC'}))
+    with pytest.raises(ValueError, match='rank 1'):
+        prior.validate_prior(tmp_path, 'archive', 'fixture', 'small')
+
+
+def test_nondecoder_checkpoint_loader_reads_and_covers_real_dcp_extents(tmp_path, monkeypatch):
+    gate = _load_gate(monkeypatch)
+    import weights
+    from torch.distributed.checkpoint import save
+    source = {'vision_model.patch_embed.proj.weight': torch.arange(12, dtype=torch.bfloat16).reshape(3, 4),
+              'vision_model.pos_embed.weight': torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),
+              'vision_model.decoder.layers.some.weight': torch.ones(3, 4),
+              'language_model.weight': torch.zeros(4)}
+    save(source, checkpoint_id=tmp_path)
+    loaded = weights.load_other_weights(tmp_path)
+    assert set(loaded) == {'patch_embed.proj.weight', 'pos_embed.weight'}
+    for name, value in loaded.items():
+        assert torch.equal(value, source['vision_model.' + name])
+
+
+def test_multiseed_diagnostic_runs_all_lanes_despite_failed_baseline(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    gate = _load_gate(monkeypatch)
+    calls = []
+    def fake_run(rank, provider, weights, other_weights, images, group, updates,
+                 static_compile, pixel_grads, seed, expected_initial=None):
+        index = len(calls) % 4
+        calls.append((seed, group))
+        initial = f'initial-{seed}'
+        assert expected_initial in (None, initial)
+        return {'0/grad/tensor': torch.tensor([1.0 + (0, 0.03, 0.01, 0.02)[index]])}, {'rng': 1}, initial, []
+    monkeypatch.setattr(gate, '_run', fake_run)
+    monkeypatch.setattr(gate, '_distributed_any', lambda value: value)
+    args = SimpleNamespace(scratch=tmp_path, seeds=(143, 144, 145), updates=3,
+                           static_compile=True, pixel_grads=False, layers=3,
+                           layout='small', fixture_sha256='fixture')
+    gate._diagnostic(args, 0, None, [], {}, None)
+    assert calls == [(seed, group) for seed in args.seeds for group in (1, 1, 3, 3)]
+    for seed in args.seeds:
+        result = json.loads((tmp_path / f'rank-0-seed-{seed}.json').read_text())
+        assert result['status'] == 'INCONCLUSIVE_DIAGNOSTIC'
+        assert result['lane_order'] == list('ABCD')
+        assert not result['baseline_within_preregistered_limit']
+        assert set(result['comparisons']) == {'B/A', 'C/A', 'D/A', 'D/C'}
+
+
+def test_multiseed_diagnostic_stops_immediately_on_nonfinite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    gate = _load_gate(monkeypatch)
+    calls = []
+    def fake_run(rank, provider, weights, other_weights, images, group, updates,
+                 static_compile, pixel_grads, seed, expected_initial=None):
+        calls.append(group)
+        value = 1.0 if len(calls) == 1 else float('nan')
+        return {'0/grad/tensor': torch.tensor([value])}, {'rng': 1}, 'initial', []
+    monkeypatch.setattr(gate, '_run', fake_run)
+    monkeypatch.setattr(gate, '_distributed_any', lambda value: value)
+    args = SimpleNamespace(scratch=tmp_path, seeds=(143, 144, 145), updates=3,
+                           static_compile=True, pixel_grads=False, layers=3,
+                           layout='small', fixture_sha256='fixture')
+    with pytest.raises(RuntimeError, match='nonfinite lane'):
+        gate._diagnostic(args, 0, None, [], {}, None)
+    assert calls == [1, 1]
+    result = json.loads((tmp_path / 'rank-0-seed-143.json').read_text())
+    assert result['status'] == 'HARD_ERROR_NONFINITE_LANE'
+    assert result['failed_lane'] == 'B'
+    assert result['lane_order'] == ['A', 'B']

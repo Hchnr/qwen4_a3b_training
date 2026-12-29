@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: BF16_PY=<shared venv python> bash run_on_node.sh <source.tar> <sha256> <unique-label> [small|full] [3|27] [prior-label]
+# Usage: BF16_PY=<shared venv python> bash run_on_node.sh <source.tar> <sha256> <unique-label> [small|full] [3|27] [prior-label|-] [strict|diagnostic]
 # Two-GPU diagnostic only; no benchmark. Call on a verified idle node.
 set -euo pipefail
 
@@ -9,9 +9,12 @@ label=${3:?unique label required}
 layout=${4:-small}
 layers=${5:-3}
 prior=${6:-}
+mode=${7:-strict}
 [[ "$label" =~ ^[A-Za-z0-9._-]+$ && "$expected_sha" =~ ^[a-f0-9]{64}$ ]] || exit 64
 [[ "$layout" == small || "$layout" == full ]] && [[ "$layers" == 3 || "$layers" == 27 ]] || exit 64
+[[ "$mode" == strict || "$mode" == diagnostic ]] || exit 64
 if [[ "$layers" == 27 && "$layout" != full ]]; then exit 64; fi
+if [[ "$mode" == diagnostic && ( "$layout" != small || "$layers" != 3 ) ]]; then exit 64; fi
 : "${BF16_PY:?explicit shared BF16_PY required}"
 base=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe
 runtime=/tmp/qwen35-bf16-PXjBhe
@@ -77,7 +80,9 @@ if [[ "$layout" == full ]]; then
 fi
 ulimit -n 65536
 limit=1800s
-[[ "$layers" == 27 ]] && limit=3600s
+extra=()
+if [[ "$layers" == 27 || "$mode" == diagnostic ]]; then limit=3600s; fi
+if [[ "$mode" == diagnostic ]]; then extra=(--diagnostic --seeds 143 144 145); fi
 env -u RANK -u LOCAL_RANK -u LOCAL_WORLD_SIZE -u WORLD_SIZE -u MASTER_ADDR -u MASTER_PORT \
     -u PET_NNODES -u NODE_RANK -u GROUP_RANK -u ROLE_RANK -u ROLE_WORLD_SIZE \
     CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=2 Q35_GATE_ARCHIVE_SHA="$expected_sha" \
@@ -85,4 +90,4 @@ env -u RANK -u LOCAL_RANK -u LOCAL_WORLD_SIZE -u WORLD_SIZE -u MASTER_ADDR -u MA
     timeout --kill-after=15s "$limit" "$BF16_PY" -m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2 \
     "$source_root/tools/vision_group_recompute_gate/gate.py" --config "$config" \
     --checkpoint "$base/init-recovered/iter_0000000" --fixture "$local_run/fixture.pt" \
-    --fixture-sha256 "$fixture_sha" --scratch "$local_run/gate" --updates 3 --layout "$layout" --layers "$layers"
+    --fixture-sha256 "$fixture_sha" --scratch "$local_run/gate" --updates 3 --layout "$layout" --layers "$layers" "${extra[@]}"
