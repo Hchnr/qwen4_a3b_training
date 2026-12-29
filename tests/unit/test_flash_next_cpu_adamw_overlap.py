@@ -100,14 +100,14 @@ def test_overlap_check_handles_flat_views_and_different_sizes():
         _nonoverlapping([storage[:9], storage[8:]], 'views')
 
 
-def test_non_fused_or_unrelated_optimizer_is_rejected_before_any_update():
+def test_differentiable_or_unrelated_optimizer_is_rejected_before_any_update():
     masters, _ = make_optimizer()
     parameter = masters[0]
     shard = Shard(parameter.detach().bfloat16(), torch.ones_like(parameter), parameter)
     buckets = [Bucket(0, (shard,))]
-    for opt in (torch.optim.AdamW([parameter], fused=False), torch.optim.SGD([parameter], lr=.1)):
+    for opt in (torch.optim.AdamW([parameter], differentiable=True), torch.optim.SGD([parameter], lr=.1)):
         before = parameter.clone()
-        with pytest.raises(ValueError, match='ordinary fused PyTorch CPU AdamW'):
+        with pytest.raises(ValueError, match='ordinary PyTorch CPU AdamW'):
             _validate(opt, buckets, [torch.empty(7), torch.empty(7)])
         assert torch.equal(parameter, before)
 

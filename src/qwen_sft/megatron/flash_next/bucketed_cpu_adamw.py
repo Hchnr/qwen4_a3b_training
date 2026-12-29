@@ -103,7 +103,9 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
             state['exp_avg_sq'] = torch.zeros_like(master, pin_memory=False)
             self._record('second_moment_allocating', key='exp_avg_sq', delta=master.numel() * master.element_size())
             self._cpu_optimizer.state[master] = {key: state[key] for key in ('step', 'exp_avg', 'exp_avg_sq')}
-        self._record('initialize_complete', loading=loading)
+        modes = [{key: group.get(key) for key in ('fused', 'foreach', 'differentiable', 'capturable')}
+                 for group in self._cpu_optimizer.param_groups]
+        self._record('initialize_complete', loading=loading, adamw_group_modes=modes)
 
     @torch.no_grad()
     def step(self, closure=None):

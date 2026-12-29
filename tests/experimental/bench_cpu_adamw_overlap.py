@@ -9,7 +9,7 @@ from qwen_sft.megatron.flash_next.cpu_adamw_overlap import Bucket, Shard, overla
 from qwen_sft.megatron.fsdp_optimizer import _transfer
 
 
-def make_case(bucket_elems, buckets, shard_count):
+def make_case(bucket_elems, buckets, shard_count, fused):
     assert bucket_elems % shard_count == 0
     size = bucket_elems // shard_count
     weights = [torch.full((size,), .125, dtype=torch.bfloat16, device='cuda')
@@ -20,7 +20,7 @@ def make_case(bucket_elems, buckets, shard_count):
     for weight, master in zip(weights, masters, strict=True):
         _transfer(master, weight)
     torch.cuda.current_stream().synchronize()
-    opt = torch.optim.AdamW([{'params': masters}], lr=1e-4, betas=(.9, .95), fused=True)
+    opt = torch.optim.AdamW([{'params': masters}], lr=1e-4, betas=(.9, .95), fused=fused)
     shard_list = [Shard(w, g, m) for w, g, m in zip(weights, grads, masters, strict=True)]
     packed = [Bucket(0, tuple(shard_list[i:i + shard_count]))
               for i in range(0, len(shard_list), shard_count)]
@@ -63,13 +63,15 @@ def main():
     parser.add_argument('--warmup', type=int, default=2)
     parser.add_argument('--steps', type=int, default=6)
     parser.add_argument('--threads', type=int, default=4)
+    parser.add_argument('--mode', choices=('fused', 'auto'), default='fused')
     args = parser.parse_args()
     if min(args.bucket_mib, args.buckets, args.shards, args.steps, args.threads) < 1 or args.warmup < 1:
         parser.error('all dimensions and warmup must be positive')
     torch.set_num_threads(args.threads)
     elements = args.bucket_mib * 1024 * 1024 // 4
-    serial_opt, serial_buckets = make_case(elements, args.buckets, args.shards)
-    overlap_opt, overlap_buckets = make_case(elements, args.buckets, args.shards)
+    fused = True if args.mode == 'fused' else None
+    serial_opt, serial_buckets = make_case(elements, args.buckets, args.shards, fused)
+    overlap_opt, overlap_buckets = make_case(elements, args.buckets, args.shards, fused)
     serial_stage = torch.empty(elements, dtype=torch.float32, pin_memory=True)
     overlap_stage = [torch.empty(elements, dtype=torch.float32, pin_memory=True) for _ in range(2)]
     torch.cuda.synchronize()
@@ -93,7 +95,9 @@ def main():
             matching &= torch.equal(left.weight, right.weight) and torch.equal(left.master, right.master)
             for key in ('step', 'exp_avg', 'exp_avg_sq'):
                 matching &= torch.equal(serial_opt.state[left.master][key], overlap_opt.state[right.master][key])
-    result = {'args': vars(args), 'samples_seconds': measurements,
+    group_modes = [{key: group.get(key) for key in ('fused', 'foreach', 'differentiable', 'capturable')}
+                   for group in overlap_opt.param_groups]
+    result = {'args': vars(args), 'group_modes': group_modes, 'samples_seconds': measurements,
               'median_seconds': {k: statistics.median(v) for k, v in measurements.items()},
               'bitwise_state_and_weights_match': bool(matching),
               'peak_gpu_allocated_bytes': torch.cuda.max_memory_allocated(),

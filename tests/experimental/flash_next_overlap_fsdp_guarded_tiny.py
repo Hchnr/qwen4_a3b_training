@@ -99,7 +99,8 @@ def build_guarded(overlap):
     cls=make_cpu_fsdp_optimizer(FullyShardedOptimizer,owner_key='cpu_adamw_owners',
                                 load_owner_key='cpu_adamw_owners',optimizer_factory=factory,
                                 enforce_global_finite=True)
-    temporary=torch.optim.AdamW(params,lr=0.001,weight_decay=0.0,betas=(0.9,0.95),eps=1e-8)
+    fused = True if os.environ.get('FLASH_TINY_FUSED') == '1' else None
+    temporary=torch.optim.AdamW(params,lr=0.001,weight_decay=0.0,betas=(0.9,0.95),eps=1e-8,fused=fused)
     wrapped_opt=cls(temporary,opt_cfg,None,None,model_chunks=[wrapped])
     wrapped_opt.grad_stats_parallel_group=dist.group.WORLD
     wrapped_opt.optimizer.initialize()
@@ -107,6 +108,11 @@ def build_guarded(overlap):
 reference=build_guarded(False);candidate=build_guarded(True)
 ref_opt=reference.optimizer;candidate_opt=candidate.optimizer
 if set(ref_opt.state)!=set(candidate_opt.state):raise RuntimeError('optimizer ownership mismatch')
+mode_keys=('fused','foreach','differentiable','capturable')
+ref_modes=[{k:g.get(k) for k in mode_keys} for g in ref_opt._cpu_optimizer.param_groups]
+candidate_modes=[{k:g.get(k) for k in mode_keys} for g in candidate_opt._cpu_optimizer.param_groups]
+if ref_modes!=candidate_modes:raise RuntimeError('AdamW execution mode differs')
+print(f'rank={rank} ADAMW_GROUP_MODES={ref_modes}',flush=True)
 T=96; gen=torch.Generator(device='cpu').manual_seed(312+rank)
 ids=torch.randint(20,120,(1,T),generator=gen)
 ids[0,1]=model.model_config.vision_start_token_id;ids[0,2]=model.model_config.image_token_id
@@ -163,6 +169,7 @@ for step in range(3):
     print(f'rank={rank} GUARDED_STEP={step+1} result={json.dumps(result)}',flush=True)
 report={'rank':rank,'world':2,'steps':results,'candidate_bucket_bytes':candidate_opt.bucket_bytes,
         'candidate_peak_staging_bytes':candidate_opt.peak_staging_bytes,
+        'adamw_group_modes':candidate_modes,
         'torch_cuda_max_allocated':torch.cuda.max_memory_allocated(),
         'limitations':['tiny random model and synthetic input','two ranks only; not WORLD16',
                        'no checkpoint/recovery','not end-to-end performance or MFU']}
