@@ -240,7 +240,7 @@ def _torch_fsdp2_node_mesh(parallel_state):
     return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
 
 
-def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_units=(), resident_sync_units=()):
+def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_units=()):
     from megatron.core.num_microbatches_calculator import get_num_microbatches
 
     microbatch = 0
@@ -256,11 +256,68 @@ def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_unit
             for unit in resident_units:
                 unit.set_requires_gradient_sync(final, recurse=False)
                 unit.set_reshard_after_backward(final, recurse=False)
-            for unit in resident_sync_units:
-                unit.set_requires_gradient_sync(True, recurse=False)
-                unit.set_reshard_after_backward(final, recurse=False)
 
     module.register_forward_pre_hook(set_sync)
+
+
+
+class _ParameterOnlyResidencyGuard:
+    """Fail-closed experimental GA sequencing; optimizer must register check_step as a pre-hook."""
+    def __init__(self, unit):
+        self.unit=unit
+        self.slot=0
+        self.pending=False
+        self.failed=False
+        self.queued=False
+        self.ready=False
+        self.in_step=False
+
+    def _fail(self, reason):
+        self.failed=True
+        raise RuntimeError(f'parameter-only residency guard: {reason}')
+
+    def before(self, module, _args):
+        from megatron.core.num_microbatches_calculator import get_num_microbatches
+        if self.failed:self._fail('previous sequence failed; rebuild model')
+        if self.in_step:self._fail('optimizer step did not complete; rebuild model')
+        if self.ready:self._fail('completed GA4 must be consumed by optimizer')
+        if not module.training or not torch.is_grad_enabled():self._fail('eval/no_grad is unsupported')
+        if self.pending:self._fail('previous forward has no completed backward')
+        num=get_num_microbatches()
+        if num!=4:self._fail('only GA4 is supported')
+        self.slot=(self.slot+1)%num
+        self.pending=True;self.queued=False
+        self.unit.set_requires_gradient_sync(True, recurse=False)
+        self.unit.set_reshard_after_backward(self.slot==0, recurse=False)
+
+    def after(self, _module, _args, output):
+        from torch.utils._pytree import tree_leaves
+        if self.failed:return
+        if output is None:self._fail('forward failed')
+        outputs=[value for value in tree_leaves(output) if isinstance(value,torch.Tensor) and value.requires_grad]
+        if len(outputs)!=1 or outputs[0].numel()!=1:self._fail('requires exactly one differentiable scalar output')
+        outputs[0].register_hook(self._on_output_grad)
+
+    def _on_output_grad(self, grad):
+        if self.failed or not self.pending:self._fail('unexpected repeated backward')
+        if not self.queued:
+            self.queued=True
+            torch.autograd.Variable._execution_engine.queue_callback(self._backward_done)
+        return grad
+
+    def _backward_done(self):
+        self.pending=False
+        if self.slot==0:self.ready=True
+
+    def check_step(self, *_args, **_kwargs):
+        if self.failed:self._fail('previous sequence failed; rebuild model')
+        if self.in_step:self._fail('optimizer step already in progress')
+        if self.pending or self.slot!=0 or not self.ready:self._fail('optimizer step before complete GA4')
+        self.in_step=True
+
+    def finish_step(self, *_args, **_kwargs):
+        if self.failed or not self.in_step:self._fail('unexpected optimizer completion')
+        self.ready=False;self.in_step=False
 
 
 def _torch_fsdp2_prefetch_decoder(layers):
@@ -420,8 +477,13 @@ def _torch_fsdp2_dense_schedule(
         if resident or sync_resident:
             for layer in (*resident, *sync_resident):
                 layer.set_reshard_after_forward(False, recurse=False)
-            _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident,
-                                              resident_sync_units=sync_resident)
+            if resident:
+                _torch_fsdp2_delay_global_reduce(module, hybrid_shard=False, resident_units=resident)
+            if sync_resident:
+                guard=_ParameterOnlyResidencyGuard(head)
+                module.register_forward_pre_hook(guard.before)
+                module.register_forward_hook(guard.after, always_call=True)
+                module._q35_parameter_only_residency_guard=guard
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
         if dp_vocabulary_head:

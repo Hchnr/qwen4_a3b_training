@@ -23,3 +23,5 @@ The 2-rank Gloo BF16 small-model A/B/C GA4, 3-step test `master-head-param-only-
 ```bash
 bash tools/head_residency_gate/run_cpu.sh <new-label> param-only
 ```
+
+Guarded prototype: the caller must attach both `guard.check_step` as optimizer pre-hook and `guard.finish_step` as post-hook. The guard rejects eval/no-grad, missing backward, incomplete GA4, zero or repeated step, omitted step, and failure between the optimizer hooks. It cannot stop callers bypassing or removing hooks, premature `zero_grad`, or in-place updates outside that optimizer. Hooks/reshard settings are not restored at scope exit; destroy and rebuild the model on scope exit or any exception. These are explicit **production blockers**; no training entry point is wired. The isolated gate checks the sharded head gradient after every microbatch, and a fourth lane zeroes the real accumulated shard on both ranks as a detector-sensitivity negative control.

@@ -71,7 +71,7 @@ def _rank(rank, root, param_only=False):
                             world_size=2, rank=rank, timeout=timedelta(seconds=120))
     try:
         mesh = DeviceMesh.from_group(dist.group.WORLD, 'cpu')
-        def run(resident):
+        def run(resident,corrupt=False):
             torch.manual_seed(425)
             model = _Model().bfloat16()
             enable_masked_head([model], chunk_rows=8)
@@ -88,6 +88,9 @@ def _rank(rank, root, param_only=False):
                 wrapper=native.TorchFullyShardedDataParallel(cfg, ddp, model, process_group=dist.group.WORLD)
                 head=model.language_model.output_layer
                 optim=torch.optim.AdamW(wrapper.parameters(), lr=1e-3, foreach=False)
+                if resident and param_only:
+                    optim.register_step_pre_hook(model._q35_parameter_only_residency_guard.check_step)
+                    optim.register_step_post_hook(model._q35_parameter_only_residency_guard.finish_step)
                 initial={name:p.to_local().detach().float().clone() for name,p in wrapper.named_parameters()}
                 gather=stack.enter_context(patch.object(dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor))
                 scatter=stack.enter_context(patch.object(dist, 'reduce_scatter_tensor', wraps=dist.reduce_scatter_tensor))
@@ -105,10 +108,13 @@ def _rank(rank, root, param_only=False):
                                              (f'{step}/{slot}/input_grad',x.grad.clone())))
                         group,=head._get_fsdp_state()._fsdp_param_groups
                         assert group.is_unsharded == (resident and slot < 3), (resident,step,slot)
-                        if resident and param_only:
-                            fsdp_param,=group.fsdp_params
-                            assert group.reduce_grads and fsdp_param.sharded_param.grad is not None
-                            if slot < 3:assert fsdp_param.unsharded_param.grad is None
+                        fsdp_param,=group.fsdp_params
+                        assert group.reduce_grads and fsdp_param.sharded_param.grad is not None
+                        if resident and param_only and slot < 3:assert fsdp_param.unsharded_param.grad is None
+                        if corrupt and step==0 and slot==1:
+                            fsdp_param.sharded_param.grad.to_local().zero_()
+                        observations.append((f'{step}/{slot}/head_shard_grad',
+                                             fsdp_param.sharded_param.grad.to_local().clone()))
                     observations.extend((f'{step}/grad/{name}',p.grad.to_local().clone())
                                         for name,p in wrapper.named_parameters() if p.grad is not None)
                     optim.step()
@@ -125,6 +131,7 @@ def _rank(rank, root, param_only=False):
             baseline,bc=run(False)
             repeated,rc=run(False)
             actual,ac=run(True)
+            if param_only:corrupted,cc=run(True,corrupt=True)
         assert bc==(12,12) and rc==bc,(bc,rc)
         assert ac==((3,12) if param_only else (3,3)),ac
         assert len(actual)==len(baseline)
@@ -138,6 +145,9 @@ def _rank(rank, root, param_only=False):
             return out,bad
         repeated_by_name,baseline_bad=compare('baseline_repeat',repeated)
         by_name,candidate_bad=compare('resident',actual)
+        if param_only:
+            _,corruption_bad=compare('corruption_negative',corrupted)
+            assert any('head_shard_grad' in name for name,_ in corruption_bad), 'corruption negative was not detected'
         head_grad=next((b for n,(a,b,m) in by_name.items() if '/grad/' in n and 'output_layer.weight' in n),None)
         head_update=next((b for n,(a,b,m) in by_name.items() if '/update/' in n and 'output_layer.weight' in n),None)
         assert head_grad is not None and not _metric(torch.zeros_like(head_grad),head_grad)['pass']
