@@ -3,7 +3,8 @@
 
 Exit 0 means the monitored process exited (its success is unknown); 1 means a
 fully observable tree had no qualifying activity for the timeout; 2 means the
-monitor could not determine progress. The tool never signals any process.
+monitor could not determine progress. The monitored process is never signalled;
+only an owned, isolated GPU-query helper may be terminated during cleanup.
 """
 from __future__ import annotations
 
@@ -144,6 +145,123 @@ def gpu_snapshot(indices, pids):
         return selected, None
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return [], type(exc).__name__
+
+
+class AsyncGPUSampler:
+    """One isolated, nonblocking GPU query; never replay a cached sample.
+
+    GPU query failure is an observation gap.  This process is the progress
+    watcher only: the separate strict GPU and memory monitors remain required.
+    """
+    def __init__(self, indices, *, max_age=30.0, query_deadline=25.0, command_factory=None):
+        self.indices = tuple(indices)
+        self.max_age = max_age
+        self.query_deadline = query_deadline
+        self.command_factory = command_factory or self._command
+        self.proc = None
+        self.output = None
+        self.started = None
+        self.identities = None
+        self.terminating = False
+
+    @staticmethod
+    def _command(indices, pids):
+        payload = json.dumps({'indices': list(indices), 'pids': sorted(pids)}, separators=(',', ':'))
+        return [sys.executable, str(Path(__file__).resolve()), '--gpu-query-worker', payload]
+
+    def _signal_owned_group(self, sig):
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        try:
+            if os.getpgid(self.proc.pid) != self.proc.pid:
+                raise RuntimeError('GPU query no longer owns its process group')
+            os.killpg(self.proc.pid, sig)
+        except ProcessLookupError:
+            pass
+
+    def _cleanup_completed(self):
+        if self.output is not None:
+            self.output.close()
+        self.proc = self.output = self.started = self.identities = None
+        self.terminating = False
+
+    def sample(self, identities):
+        import signal
+        if not self.indices:
+            return [], None
+        identities = frozenset(identities)
+        now = time.monotonic()
+        gpu, error = [], 'GPU query pending'
+        if self.proc is not None:
+            rc = self.proc.poll()
+            age = now - self.started
+            if rc is None:
+                if age >= self.query_deadline:
+                    if not self.terminating:
+                        self._signal_owned_group(signal.SIGTERM)
+                        self.terminating = True
+                    else:
+                        self._signal_owned_group(signal.SIGKILL)
+                    error = 'GPU query timed out'
+                return [], error
+            if rc != 0:
+                error = f'GPU query worker exited {rc}'
+            elif age > self.max_age:
+                error = 'GPU query result too old'
+            elif self.identities != identities:
+                error = 'GPU query process identities changed'
+            else:
+                self.output.seek(0)
+                try:
+                    result = json.load(self.output)
+                    gpu, error = result['gpu'], result['error']
+                    if not isinstance(gpu, list) or not (error is None or isinstance(error, str)):
+                        raise ValueError('invalid worker result')
+                except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                    gpu, error = [], 'invalid GPU query worker result'
+            self._cleanup_completed()
+        try:
+            self.output = tempfile.TemporaryFile(mode='w+t', encoding='utf-8')
+            self.proc = subprocess.Popen(self.command_factory(self.indices, {x[0] for x in identities}),
+                stdin=subprocess.DEVNULL, stdout=self.output, stderr=subprocess.DEVNULL, start_new_session=True)
+            self.started, self.identities = time.monotonic(), identities
+        except (OSError, ValueError) as exc:
+            self._cleanup_completed()
+            return gpu, error or f'GPU query launch failed: {type(exc).__name__}'
+        return gpu, error
+
+    def close(self):
+        import signal
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
+            self._signal_owned_group(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._signal_owned_group(signal.SIGKILL)
+                try:
+                    self.proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    # Kernel-uninterruptible children may survive SIGKILL; the
+                    # launcher must not wait indefinitely during its cleanup.
+                    pass
+        self._cleanup_completed()
+
+
+def _gpu_query_worker(payload):
+    # Keep the owned group leader alive during TERM so cleanup can safely
+    # escalate against the same group even if a query child ignores TERM.
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    request = json.loads(payload)
+    if (not isinstance(request, dict) or set(request) != {'indices', 'pids'}
+            or not isinstance(request['indices'], list) or not isinstance(request['pids'], list)
+            or any(type(x) is not int or x < 0 for x in request['indices'])
+            or any(type(x) is not int or x <= 0 for x in request['pids'])):
+        raise ValueError('invalid GPU query worker payload')
+    gpu, error = gpu_snapshot(tuple(request['indices']), set(request['pids']))
+    print(json.dumps({'gpu': gpu, 'error': error}, allow_nan=False), flush=True)
 
 
 def read_activity_sequence(path):
@@ -320,40 +438,51 @@ def main(argv=None):
         parser.error('invalid GPU indices or thresholds')
     args.events.parent.mkdir(parents=True, exist_ok=True)
     last_published = 0
-    with args.events.open('a', encoding='utf-8', buffering=1) as stream:
-        while True:
-            root, processes, errors = process_tree(args.pid)
-            log, log_error = file_snapshot(args.train_log)
-            checkpoints, checkpoint_error = checkpoint_snapshot(args.checkpoint_dir)
-            gpu, gpu_error = gpu_snapshot(gpus, {identity[0] for identity in processes})
-            peer_sequence = None
-            if args.peer_activity_file is not None:
-                try:
-                    peer_sequence = read_activity_sequence(args.peer_activity_file)
-                except (OSError, ValueError):
-                    errors.append('peer activity sequence unavailable')
-            errors.extend(f'{label}: {error}' for label, error in
-                          (('train_log', log_error), ('checkpoint', checkpoint_error), ('gpu', gpu_error)) if error)
-            event = tracker.update(now=time.monotonic(), root=root, processes=processes, log=log,
-                                   checkpoints=checkpoints, gpus=gpu, errors=errors, peer_sequence=peer_sequence)
-            published = event.get('local_activity_sequence')
-            if args.local_activity_file is not None and published is not None and published != last_published:
-                write_activity_sequence(args.local_activity_file, published)
-                last_published = published
-            event.update(wall_time_ns=time.time_ns(), gpu_samples=gpu,
-                         checkpoint_scope='node-exclusive' if args.checkpoint_dir else 'not sampled',
-                         interpretation='peer activity is indirect; neither collective progress nor training correctness proven')
-            stream.write(json.dumps(event, allow_nan=False, separators=(',', ':')) + '\n')
-            if event['status'] == 'TARGET_EXITED':
-                return 0
-            if event['status'] == 'NO_VISIBLE_PROGRESS':
-                return 1
-            if event['status'] in ('TARGET_REUSED', 'TARGET_NOT_STARTED', 'OBSERVATION_UNAVAILABLE'):
-                return 2
-            time.sleep(args.interval_seconds)
+    sampler = AsyncGPUSampler(gpus)
+    try:
+        with args.events.open('a', encoding='utf-8', buffering=1) as stream:
+            while True:
+                root, processes, errors = process_tree(args.pid)
+                log, log_error = file_snapshot(args.train_log)
+                checkpoints, checkpoint_error = checkpoint_snapshot(args.checkpoint_dir)
+                gpu, gpu_error = sampler.sample(processes)
+                peer_sequence = None
+                if args.peer_activity_file is not None:
+                    try:
+                        peer_sequence = read_activity_sequence(args.peer_activity_file)
+                    except (OSError, ValueError):
+                        errors.append('peer activity sequence unavailable')
+                errors.extend(f'{label}: {error}' for label, error in
+                              (('train_log', log_error), ('checkpoint', checkpoint_error), ('gpu', gpu_error)) if error)
+                event = tracker.update(now=time.monotonic(), root=root, processes=processes, log=log,
+                                       checkpoints=checkpoints, gpus=gpu, errors=errors, peer_sequence=peer_sequence)
+                published = event.get('local_activity_sequence')
+                if args.local_activity_file is not None and published is not None and published != last_published:
+                    write_activity_sequence(args.local_activity_file, published)
+                    last_published = published
+                event.update(wall_time_ns=time.time_ns(), gpu_samples=gpu,
+                             checkpoint_scope='node-exclusive' if args.checkpoint_dir else 'not sampled',
+                             interpretation='peer activity is indirect; neither collective progress nor training correctness proven')
+                stream.write(json.dumps(event, allow_nan=False, separators=(',', ':')) + '\n')
+                if event['status'] == 'TARGET_EXITED':
+                    return 0
+                if event['status'] == 'NO_VISIBLE_PROGRESS':
+                    return 1
+                if event['status'] in ('TARGET_REUSED', 'TARGET_NOT_STARTED', 'OBSERVATION_UNAVAILABLE'):
+                    return 2
+                time.sleep(args.interval_seconds)
+    finally:
+        sampler.close()
 
 
 if __name__ == '__main__':
+    import signal
+    if len(sys.argv) == 3 and sys.argv[1] == '--gpu-query-worker':
+        _gpu_query_worker(sys.argv[2])
+        raise SystemExit(0)
+    def _terminate(_signum, _frame):
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, _terminate)
     try:
         raise SystemExit(main())
     except Exception as exc:

@@ -261,3 +261,193 @@ def test_peer_sequence_reset_or_malformed_does_not_refresh():
     obj = tracker()
     update(obj, 0, peer_sequence=0)
     assert update(obj, 20, peer_sequence=True)['status'] == 'OBSERVATION_UNAVAILABLE'
+
+
+def test_async_gpu_samples_are_once_only_and_require_same_process_identities():
+    result = {'gpu': [{'index': 0, 'uuid': 'GPU-A', 'own_pids': [100], 'shared': False,
+                       'utilization_percent': 95}], 'error': None}
+    command = lambda _indices, _pids: [sys.executable, '-c',
+        'import time;time.sleep(.08);print(' + repr(json.dumps(result)) + ')']
+    sampler = watch.AsyncGPUSampler((0,), command_factory=command)
+    try:
+        assert sampler.sample({(100, 1)}) == ([], 'GPU query pending')
+        time.sleep(.2)
+        gpu, error = sampler.sample({(100, 1)})
+        assert error is None and gpu == result['gpu']
+        assert sampler.sample({(100, 1)}) == ([], 'GPU query pending')
+        time.sleep(.2)
+        gpu, error = sampler.sample({(100, 2)})
+        assert gpu == [] and error == 'GPU query process identities changed'
+    finally:
+        sampler.close()
+
+
+def test_async_gpu_old_result_is_not_used_as_fresh_activity():
+    result = {'gpu': [], 'error': None}
+    command = lambda _indices, _pids: [sys.executable, '-c', 'print(' + repr(json.dumps(result)) + ')']
+    sampler = watch.AsyncGPUSampler((0,), max_age=.03, command_factory=command)
+    try:
+        sampler.sample({(100, 1)})
+        time.sleep(.2)
+        assert sampler.sample({(100, 1)}) == ([], 'GPU query result too old')
+    finally:
+        sampler.close()
+
+
+def test_async_gpu_pending_does_not_freeze_progress_or_signal_target(tmp_path):
+    import os
+    fakebin = tmp_path / 'bin'
+    fakebin.mkdir()
+    fake = fakebin / 'nvidia-smi'
+    marker = tmp_path / 'fake-pid'
+    fake.write_text('#!/bin/sh\necho $$ > "$FAKE_GPU_PID"\nexec sleep 30\n')
+    fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(fakebin) + os.pathsep + os.environ['PATH'], FAKE_GPU_PID=str(marker))
+    child = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])
+    try:
+        log = tmp_path / 'train.log'; log.write_text('waiting\n')
+        events = tmp_path / 'events.jsonl'
+        start = time.monotonic()
+        run = subprocess.run([sys.executable, str(PATH), '--pid', str(child.pid), '--train-log', str(log),
+                              '--events', str(events), '--gpu-indices', '0', '--interval-seconds', '.1',
+                              '--timeout-seconds', '.9'], capture_output=True, text=True, timeout=5, env=env)
+        elapsed = time.monotonic() - start
+        assert run.returncode == 2, run.stderr
+        rows = [json.loads(line) for line in events.read_text().splitlines()]
+        assert len(rows) >= 5 and elapsed < 3
+        assert rows[-1]['status'] == 'OBSERVATION_UNAVAILABLE'
+        assert all(not row['gpu_samples'] for row in rows)
+        assert child.poll() is None
+        assert marker.exists()
+        fake_pid = int(marker.read_text())
+        # A reparented zombie is no longer running and cannot retain a GPU query.
+        for _ in range(30):
+            stat = watch.proc_stat(fake_pid)
+            if stat is None or stat['state'] == 'Z': break
+            time.sleep(.05)
+        assert stat is None or stat['state'] == 'Z'
+    finally:
+        child.terminate(); child.wait(timeout=5)
+
+
+def test_async_gpu_worker_error_does_not_claim_activity():
+    command = lambda _indices, _pids: [sys.executable, '-c', 'import sys;sys.exit(7)']
+    sampler = watch.AsyncGPUSampler((0,), command_factory=command)
+    try:
+        sampler.sample({(100, 1)})
+        time.sleep(.2)
+        gpu, error = sampler.sample({(100, 1)})
+        assert not gpu and error == 'GPU query worker exited 7'
+    finally:
+        sampler.close()
+
+
+def test_async_gpu_deadline_escalates_owned_group_without_signalling_target(tmp_path):
+    import os
+    marker = tmp_path / 'child.pid'
+    script = ('import signal,subprocess,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+              'p=subprocess.Popen(["sleep","30"]);'
+              f'open({str(marker)!r},"w").write(str(p.pid));time.sleep(30)')
+    command = lambda _indices, _pids: [sys.executable, '-c', script]
+    sampler = watch.AsyncGPUSampler((0,), query_deadline=.15, command_factory=command)
+    unrelated = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])
+    try:
+        sampler.sample({(unrelated.pid, 1)})
+        for _ in range(40):
+            if marker.exists(): break
+            time.sleep(.025)
+        assert marker.exists()
+        time.sleep(.16)
+        assert sampler.sample({(unrelated.pid, 1)}) == ([], 'GPU query timed out')
+        assert sampler.sample({(unrelated.pid, 1)}) == ([], 'GPU query timed out')
+        helper_pid = int(marker.read_text())
+        for _ in range(40):
+            stat = watch.proc_stat(helper_pid)
+            if stat is None or stat['state'] == 'Z': break
+            time.sleep(.025)
+        assert stat is None or stat['state'] == 'Z'
+        assert unrelated.poll() is None
+    finally:
+        sampler.close(); unrelated.terminate(); unrelated.wait(timeout=5)
+
+
+def test_sigterm_watcher_cleans_query_without_signalling_target(tmp_path):
+    import os
+    fakebin = tmp_path / 'bin'; fakebin.mkdir()
+    fake = fakebin / 'nvidia-smi'; marker = tmp_path / 'fake-pid'
+    fake.write_text('#!/bin/sh\necho $$ > "$FAKE_GPU_PID"\nexec sleep 30\n'); fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(fakebin) + os.pathsep + os.environ['PATH'], FAKE_GPU_PID=str(marker))
+    target = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])
+    monitor = None
+    try:
+        log = tmp_path / 'train.log'; log.touch(); events = tmp_path / 'events.jsonl'
+        monitor = subprocess.Popen([sys.executable, str(PATH), '--pid', str(target.pid), '--train-log', str(log),
+                                    '--events', str(events), '--gpu-indices', '0', '--interval-seconds', '.1',
+                                    '--timeout-seconds', '20'], env=env)
+        for _ in range(100):
+            if marker.exists(): break
+            time.sleep(.025)
+        assert marker.exists()
+        helper_pid = int(marker.read_text()); monitor.terminate()
+        assert monitor.wait(timeout=5) == 143
+        for _ in range(40):
+            stat = watch.proc_stat(helper_pid)
+            if stat is None or stat['state'] == 'Z': break
+            time.sleep(.025)
+        assert stat is None or stat['state'] == 'Z'
+        assert target.poll() is None
+    finally:
+        if monitor is not None and monitor.poll() is None: monitor.kill(); monitor.wait(timeout=5)
+        target.terminate(); target.wait(timeout=5)
+
+
+def test_real_supervisor_heartbeats_continue_and_gpu_guard_stays_fail_closed(tmp_path):
+    import os, signal
+    fixture = Path(__file__).parent / 'fixtures' / 'flash_next_local_supervisor.py'
+    fakebin = tmp_path / 'bin'; fakebin.mkdir()
+    fake = fakebin / 'nvidia-smi'; fake.write_text('#!/bin/sh\nexec sleep 30\n'); fake.chmod(0o755)
+    env = dict(os.environ, PATH=str(fakebin) + os.pathsep + os.environ['PATH'])
+    def sleeper(): return subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])
+    def writer(path):
+        script = 'import sys,time\nf=open(sys.argv[1],"a",buffering=1)\nwhile True:\n f.write("tick\\n");time.sleep(.05)\n'
+        return subprocess.Popen([sys.executable, '-c', script, str(path)])
+    children = []
+    try:
+        launcher, target = sleeper(), sleeper(); children.extend([launcher, target])
+        mempath, gpupath, progresspath = tmp_path/'memory.jsonl', tmp_path/'gpu.jsonl', tmp_path/'progress.jsonl'
+        mem, gpu = writer(mempath), writer(gpupath); children.extend([mem, gpu])
+        trainlog=tmp_path/'train.log'; trainlog.touch()
+        progress = subprocess.Popen([sys.executable, str(PATH), '--pid', str(target.pid), '--train-log', str(trainlog),
+                                    '--events', str(progresspath), '--gpu-indices', '0', '--interval-seconds', '.1',
+                                    '--timeout-seconds', '20'], env=env); children.append(progress)
+        for _ in range(100):
+            if all(p.exists() and p.stat().st_size for p in (mempath,gpupath,progresspath)): break
+            time.sleep(.025)
+        assert all(p.exists() and p.stat().st_size for p in (mempath,gpupath,progresspath))
+        def identity(name, proc): return f'{name}:{proc.pid}:{watch.proc_stat(proc.pid)["start_ticks"]}'
+        guardlog=tmp_path/'guard.jsonl'
+        guard = subprocess.Popen([sys.executable, str(fixture),
+            '--watch', identity('memory',mem)+':'+str(mempath),
+            '--watch', identity('gpu',gpu)+':'+str(gpupath),
+            '--watch', identity('progress',progress)+':'+str(progresspath),
+            '--target',identity('launcher',launcher),'--target',identity('torchrun',target),
+            '--abort-file',str(tmp_path/'abort'),'--stop-file',str(tmp_path/'stop'),
+            '--log',str(guardlog),'--stale-seconds','.6','--interval-seconds','.05'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE); children.append(guard)
+        time.sleep(1.5)
+        assert guard.poll() is None and launcher.poll() is None and target.poll() is None
+        rows=[json.loads(x) for x in progresspath.read_text().splitlines()]
+        assert len(rows)>=8 and all(not row['gpu_samples'] for row in rows)
+        os.kill(gpu.pid, signal.SIGSTOP)
+        assert guard.wait(timeout=5)==1
+        record=json.loads(guardlog.read_text().splitlines()[-1]); assert record['reason']=='gpu samples stale'
+        assert launcher.wait(timeout=5)==-signal.SIGTERM and target.wait(timeout=5)==-signal.SIGTERM
+    finally:
+        for p in children:
+            if p.poll() is None:
+                try: os.kill(p.pid,signal.SIGCONT)
+                except ProcessLookupError: pass
+                p.terminate()
+        for p in children:
+            try: p.wait(timeout=5)
+            except subprocess.TimeoutExpired: p.kill();p.wait(timeout=5)
