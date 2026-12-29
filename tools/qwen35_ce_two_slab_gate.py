@@ -191,7 +191,8 @@ def run(args):
         # The vendor PyTorch NCCL symmetric-memory backend does not implement
         # handle.barrier. In this isolated process CUDA supplies VMM mappings and
         # system-scope release/acquire barriers. Native NCCL RS remains separate.
-        symm_mem.set_backend("CUDA")
+        if symm_mem.get_backend(device) != "CUDA":
+            symm_mem.set_backend("CUDA")
         slabs = [symm_mem.empty(MAX_INPUT + GUARD_ELEMENTS, dtype=torch.bfloat16, device=device)
                  for _ in range(2)]
         windows = [symm_mem.rendezvous(slab, group=ag_group) for slab in slabs]
@@ -202,7 +203,8 @@ def run(args):
                for slab, buffers in zip(slabs, peer_buffers)):
             raise RuntimeError("Invalid symmetric CUDA source mapping")
     elif args.mode == "ce":
-        symm_mem.set_backend("NCCL")
+        if symm_mem.get_backend(device) != "NCCL":
+            symm_mem.set_backend("NCCL")
         slabs = [symm_mem.empty(MAX_PAYLOAD + GUARD_ELEMENTS, dtype=torch.bfloat16, device=device)
                  for _ in range(2)]
         windows = [symm_mem.rendezvous(slab, group=ag_group) for slab in slabs]
@@ -295,14 +297,14 @@ def run(args):
                     # All ranks publish, then read, then release in the same
                     # deterministic ordinal/slot order. Source refill waits on the
                     # final event, even if this rank finished reading early.
-                    window.barrier(channel=0, timeout_ms=args.timeout_seconds * 1000)
+                    window.barrier(channel=0, timeout_ms=args.timeout_seconds)
                     result = batch_library.peer_batch_memcpy(
                         targets, sources, sizes, len(sizes), ag_stream.cuda_stream,
                     )
                     if result != 0:
                         raise RuntimeError(f"cudaMemcpyBatchAsync: {batch_library.peer_batch_error(result)}")
                     ready = ag_stream.record_event()
-                    window.barrier(channel=1, timeout_ms=args.timeout_seconds * 1000)
+                    window.barrier(channel=1, timeout_ms=args.timeout_seconds)
                     released = ag_stream.record_event()
                 else:
                     dist.all_gather_into_tensor(view, local, group=ag_group, async_op=True).wait()
