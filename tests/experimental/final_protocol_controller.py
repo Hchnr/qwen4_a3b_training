@@ -28,6 +28,7 @@ def main():
     p.add_argument('--cpu-list', required=True, help='CPU affinity allocated on both nodes')
     p.add_argument('--port-base', required=True, type=int)
     p.add_argument('--output', required=True, type=Path)
+    p.add_argument('--guard-mode', choices=('0', 'native4k-ce64'), default='0')
     p.add_argument('--cases', nargs='+', default=['success', 'skip', 'nan', 'pending', 'disappear',
                                                  'bad_marker', 'bad_identity', 'term'])
     args = p.parse_args()
@@ -60,7 +61,7 @@ def main():
                         '--node', str(node), '--master', args.master_ip, '--port', str(args.port_base + index*10),
                         '--peer-port', str(args.port_base + index*10 + 6), '--case', case, '--run-id', run_id,
                         '--token-file', str(token_file), '--work', str(args.bundle/f'case-{case}'),
-                        '--python', args.python]
+                        '--python', args.python, '--guard-mode', args.guard_mode]
                     procs.append(subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', host,
                                                    shlex.join(command)], stdout=subprocess.PIPE, stderr=subprocess.PIPE))
                 for proc in procs:

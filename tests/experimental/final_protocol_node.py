@@ -48,6 +48,7 @@ def main():
     p.add_argument('--token-file', required=True, type=Path)
     p.add_argument('--work', required=True, type=Path)
     p.add_argument('--python', required=True)
+    p.add_argument('--guard-mode', choices=('0', 'native4k-ce64'), default='0')
     args = p.parse_args()
     if not args.work.is_absolute() or not args.work.is_relative_to('/tmp'):
         p.error('work must be an absolute /tmp directory')
@@ -57,7 +58,8 @@ def main():
         QWEN_FLASH_FINAL_GATE_RUN_ID=args.run_id, FINAL_TEST_OUTPUT=str(output), FINAL_TEST_CONTROL=str(args.work),
         FINAL_TEST_CASE=args.case, GLOO_SOCKET_IFNAME='eth0', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
         PYTHONPATH=f'{ROOT / "src"}:{ROOT / "tests/experimental"}:/tmp/qwen4-kickoff-megatron')
-    config = {'qsa_mode': '0', 'local_world_size': 8, 'absolute_timeout_seconds': 110,
+    if args.guard_mode == 'native4k-ce64': env['QWEN_FLASH_CE_CHUNK_TOKENS'] = '64'
+    config = {'qsa_mode': args.guard_mode, 'local_world_size': 8, 'absolute_timeout_seconds': 110,
         'module': 'final_protocol_fake_rank', 'module_args': [],
         'torchrun_args': ['--nnodes=2', '--nproc-per-node=8', f'--node-rank={args.node}',
                           f'--master-addr={args.master}', f'--master-port={args.port}', '--max-restarts=0']}

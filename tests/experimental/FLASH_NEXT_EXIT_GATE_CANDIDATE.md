@@ -65,15 +65,17 @@ Validation completed on CPU only:
   D-state. These tests use fake training and do not reproduce an actual D-state kernel.
 
 The two-node WORLD16 fake-rank driver (`final_protocol_controller.py`,
-`final_protocol_node.py`, `final_protocol_fake_rank.py`) is prepared but has not
-yet run. It invokes the real experimental rank guard and supervisor with all
-GPUs hidden, isolates per-case paths and CPU affinity, transfers per-case peer
-secrets over SSH stdin, collects return codes, and verifies registered-rank
-cleanup. It must run only in a coordinated CPU slot. None of the above proves
-real GPU, NCCL, FSDP, optimizer update, callback teardown, true D-state child
-reaping, or production launcher correctness. A real GPU run requires separate
-source/manifest integration, explicit resource admission and review after the
-CPU faults pass. The existing strict monitoring continues until then.
+`final_protocol_node.py`, `final_protocol_fake_rank.py`) ran in a coordinated
+CPU-only slot. It exercised the real experimental rank guard, supervisor,
+authenticated peer, latch, and cleanup with all GPUs hidden. Success and seven
+fault cases passed on both nodes; see `FINAL_WORLD16_CPU_20261230.md` for
+actual exit codes, cleanup evidence, source hash and limitations. The driver
+isolates per-case paths and CPU affinity and transfers per-case peer secrets
+over SSH stdin without printing them. None of this proves real GPU, NCCL, FSDP,
+optimizer updates, full callback teardown, actual D-state reaping, or production
+launcher correctness. A real GPU run requires separate source/manifest
+integration, explicit resource admission and review. Existing strict
+monitoring continues until then.
 
 ## Native 4K source overlay
 
@@ -84,6 +86,8 @@ snapshot uses direct `timeout ... torchrun`, not the independent v6 rank guard.
 Therefore this branch deliberately does not replace its launcher and cannot run
 the final protocol yet: it still needs an audited 4K-specific guard/launcher
 integration that retains its existing fresh native-4K data gate, peer
-monitoring, identity checks, and no-checkpoint protections. The 26 local CPU
+monitoring, identity checks, and no-checkpoint protections. The separately
+recorded two-node WORLD16 test used the v6 guard's mode 0; this branch's added
+native4k-ce64 mode and rank barrier were not exercised by that test. Local CPU
 unit/contract checks and five WORLD2 Gloo scenarios passed against this source;
-none validates this unintegrated 4K launcher or a GPU run.
+none validates the unintegrated 4K launcher or a GPU run.
