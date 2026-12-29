@@ -4,6 +4,7 @@ No MFU measurement. The 3-layer vision subgraph does not prove 27-layer or
 full-model equivalence. A/B baseline reproducibility is checked before C/A.
 """
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -239,7 +240,8 @@ def _verify_microbatch_rng(rng, expected_rng, update, slot):
         raise RNGMismatch(update,slot,reference,observed)
 
 
-def _run(rank,provider,weights,other_weights,images,group,updates,static_compile,pixel_grads,seed,expected_initial=None,expected_rng=None):
+def _run(rank,provider,weights,other_weights,images,group,updates,static_compile,pixel_grads,seed,expected_initial=None,
+         expected_rng=None, forward_graph=None):
     import torch.distributed as dist
     from megatron.core import tensor_parallel
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -260,25 +262,43 @@ def _run(rank,provider,weights,other_weights,images,group,updates,static_compile
     if not isinstance(owner,FSDPModule) or any(isinstance(x,FSDPModule) for x in owner.modules() if x is not owner):
         raise RuntimeError('vision decoder is not a single FSDP2 unit')
     optim,records=_make_optimizer(stage);outcomes={};rng={};active={'step':None,'slot':None};calls=[]
+    def capture_boundary(index,phase,event,value=None):
+        if forward_graph is not None and phase == 'forward' and index%3 != (0 if event == 'before' else 2):
+            return
+        key=f"{active['step']}/{active['slot']}/{phase}/{index}/{event}"
+        if key in rng:raise RuntimeError(f'duplicate layer event {key}')
+        rng[key]=_rng_digest();calls.append(key)
+        if forward_graph is not None and phase=='forward' and event=='after' and active['step']==0:
+            if not isinstance(value,torch.Tensor):raise RuntimeError('missing group output')
+            rng[f"{active['step']}/{active['slot']}/group_output/{index}"]=hashlib.sha256(_tensor_bytes(value)).hexdigest()
     def make_pre(index):
         @torch.compiler.disable
         def before(_module,_args):
             phase='replay' if torch.is_grad_enabled() else 'forward'
-            key=f"{active['step']}/{active['slot']}/{phase}/{index}/before"
-            if key in rng:raise RuntimeError(f'duplicate layer event {key}')
-            rng[key]=_rng_digest();calls.append(key)
+            capture_boundary(index,phase,'before')
         return before
     def make_post(index):
         @torch.compiler.disable
         def after(_module,_args,_output):
             phase='replay' if torch.is_grad_enabled() else 'forward'
-            key=f"{active['step']}/{active['slot']}/{phase}/{index}/after"
-            if key in rng:raise RuntimeError(f'duplicate layer event {key}')
-            rng[key]=_rng_digest();calls.append(key)
+            capture_boundary(index,phase,'after',_output[0])
         return after
     hooks=[]
     for index,layer in enumerate(owner.layers):
         hooks.extend((layer.register_forward_pre_hook(make_pre(index)),layer.register_forward_hook(make_post(index))))
+    graphs=None
+    if forward_graph:
+        from forward_graph import VisionForwardGraphs
+
+        random=tensor_parallel.random
+        with random._replay_rng_states(*random._get_recompute_rng_states()):
+            donor=_make_stage(provider,weights,other_weights,group,static_compile).vision_model.decoder.layers
+        graphs=VisionForwardGraphs(owner,donor,generation=lambda:active['step'],frames=lambda:active['frames'],
+                                  group_observer=lambda i,event,value:capture_boundary(i*3+(2 if event=='after' else 0),
+                                                                                      'forward',event,value))
+    if forward_graph is not None:
+        torch.cuda.reset_peak_memory_stats()
+        start_retries=torch.cuda.memory_stats()['num_alloc_retries']
     for update in range(updates):
         optim.zero_grad(set_to_none=True)
         for _,param,_ in records:param.grad=None
@@ -287,7 +307,10 @@ def _run(rank,provider,weights,other_weights,images,group,updates,static_compile
             cpu_pixels,cpu_grid=images[(slot+rank)%len(images)]
             pixels=cpu_pixels.to(device='cuda',dtype=torch.bfloat16).detach().requires_grad_(pixel_grads)
             grid=copy_vision_grid(cpu_grid,'cuda')
-            output,deep=wrapper(pixels,grid)
+            if graphs is not None:
+                active['frames']=tuple(h*w for t,h,w in cpu_grid.tolist() for _ in range(t))
+            with (graphs.install() if graphs is not None else nullcontext()):
+                output,deep=wrapper(pixels,grid)
             if deep or not output.numel() or not torch.isfinite(output).all():raise RuntimeError('invalid vision output')
             rng[f'{update}/{slot}/forward']=_rng_digest()
             generator=torch.Generator(device='cuda').manual_seed(9187+seed*137+1009*rank+31*update+slot)
@@ -309,10 +332,14 @@ def _run(rank,provider,weights,other_weights,images,group,updates,static_compile
                 for index in range(len(weights)):
                     for event in ('before','after'):
                         key=f'{update}/{slot}/{phase}/{index}/{event}'
+                        if forward_graph is not None and phase == 'forward' and index%3 != (0 if event=='before' else 2):
+                            continue
                         if key not in rng:raise RuntimeError(f'missing layer event {key}')
             for index in range(len(weights)):
                 for event in ('before','after'):
-                    original=rng[f'{update}/{slot}/forward/{index}/{event}']
+                    original=rng.get(f'{update}/{slot}/forward/{index}/{event}')
+                    if original is None and forward_graph is not None:
+                        continue
                     replay=rng[f'{update}/{slot}/replay/{index}/{event}']
                     if original!=replay:
                         raise RuntimeError(f'layer RNG replay mismatch: group={group}, update={update}, '
@@ -332,6 +359,19 @@ def _run(rank,provider,weights,other_weights,images,group,updates,static_compile
             for key in ('exp_avg','exp_avg_sq'):
                 if state[key].dtype!=torch.float32 or state[key].device.type!='cuda':raise RuntimeError('invalid Adam state')
                 outcomes[f'{update}/{key}/{name}']=state[key].detach().cpu().clone()
+    if graphs is not None:
+        if graphs.hits != updates*4*9 or graphs.fallbacks or graphs.snapshot.refreshes != updates:
+            raise RuntimeError(f'incomplete no-grad graph coverage: {graphs.hits}, {graphs.fallbacks}, {graphs.snapshot.refreshes}')
+        if len(graphs.layouts)!=3 or any(len(layout.graphs)!=9 for layout in graphs.layouts.values()):
+            raise RuntimeError('expected three layouts, each capturing nine groups once')
+        print(json.dumps({'rank':rank,'forward_graph_replays':graphs.hits,'graph_recaptures':0,
+                          'weight_refreshes':graphs.snapshot.refreshes,'weight_snapshot_bytes':graphs.snapshot.bytes}),flush=True)
+    if forward_graph is not None:
+        retries=torch.cuda.memory_stats()['num_alloc_retries']-start_retries
+        print(json.dumps({'rank':rank,'forward_graph':forward_graph,'allocator_retries':retries,
+                          'peak_allocated':torch.cuda.max_memory_allocated(),'peak_reserved':torch.cuda.max_memory_reserved()}),flush=True)
+        if retries:
+            raise RuntimeError('allocator retry during the visual forward graph gate')
     for hook in hooks:hook.remove()
     del optim,wrapper,stage;torch.cuda.synchronize();dist.barrier()
     return outcomes,rng,fingerprint,calls
@@ -441,6 +481,9 @@ def run(args):
             raise ValueError('real pixel fixture SHA256 mismatch')
         fixture=torch.load(args.fixture,map_location='cpu',weights_only=True)
         images=_extract_images(fixture['pixels_full'],fixture['grid_full'],args.layout)
+        if args.forward_graph:
+            # Three distinct frame orders, all using the complete real pack.
+            images=(images[0],images[1],images[-1])
         settings=load_run_settings(args.config)
         if settings.train.vision_recompute_group_size!=3:raise ValueError('expected group3 recipe')
         provider=build_recipe(settings,args.scratch).model
@@ -452,8 +495,12 @@ def run(args):
         if args.diagnostic:
             _diagnostic(args,rank,provider,weights,other_weights,images)
             return
-        a,rng_a,initial,calls_a=_run(rank,provider,weights,other_weights,images,1,args.updates,args.static_compile,args.pixel_grads,3201)
-        b,rng_b,_,calls_b=_run(rank,provider,weights,other_weights,images,1,args.updates,args.static_compile,args.pixel_grads,3201,initial)
+        baseline_group=3 if args.forward_graph else 1
+        baseline_graph_flag=False if args.forward_graph else None
+        a,rng_a,initial,calls_a=_run(rank,provider,weights,other_weights,images,baseline_group,args.updates,
+                                     args.static_compile,args.pixel_grads,3201,forward_graph=baseline_graph_flag)
+        b,rng_b,_,calls_b=_run(rank,provider,weights,other_weights,images,baseline_group,args.updates,
+                               args.static_compile,args.pixel_grads,3201,initial,forward_graph=baseline_graph_flag)
         if a.keys()!=b.keys():raise RuntimeError('baseline tensor names differ')
         comparisons={'baseline':{name:_compare(reference,b[name]) for name,reference in a.items()}}
         baseline_ok=all(x['within_1p5pct_plus_1e-8_rms'] for x in comparisons['baseline'].values())
@@ -463,10 +510,14 @@ def run(args):
         if baseline_failed.item():
             status='INCONCLUSIVE_BASELINE';rng_c=None;calls_c=None;rng_candidate_ok=None
         else:
-            c,rng_c,_,calls_c=_run(rank,provider,weights,other_weights,images,3,args.updates,args.static_compile,args.pixel_grads,3201,initial)
+            c,rng_c,_,calls_c=_run(rank,provider,weights,other_weights,images,3,args.updates,args.static_compile,
+                                   args.pixel_grads,3201,initial,forward_graph=True if args.forward_graph else None)
             if a.keys()!=c.keys():raise RuntimeError('candidate tensor names differ')
             comparisons['candidate']={name:_compare(reference,c[name]) for name,reference in a.items()}
             candidate_ok=all(x['within_1p5pct_plus_1e-8_rms'] for x in comparisons['candidate'].values())
+            if args.forward_graph:
+                candidate_ok=candidate_ok and all(_tensor_bytes(a[k])==_tensor_bytes(c[k])
+                    for k in a if k.startswith('0/') and k.endswith('/output'))
             rng_candidate_ok=rng_a==rng_c
             status='PASS_LOCAL' if candidate_ok and rng_candidate_ok else 'FAIL_CANDIDATE'
         args.scratch.mkdir(parents=True,exist_ok=True)
@@ -474,6 +525,7 @@ def run(args):
                 'fixture_sha256':args.fixture_sha256,'initial_sha256':initial,'static_compile':args.static_compile,
                 'archive_sha256':os.environ.get('Q35_GATE_ARCHIVE_SHA'),
                 'layout':args.layout,'pixel_grads':args.pixel_grads,'upstream':'seeded nonuniform per token/channel',
+                'forward_graph':args.forward_graph,
                 'baseline_rng_equal':rng_baseline_ok,'candidate_rng_equal':rng_candidate_ok,
                 'rng_baseline':rng_a,'rng_baseline_b':rng_b,'rng_candidate':rng_c,
                 'layer_call_order_baseline':calls_a,'layer_call_order_baseline_b':calls_b,'layer_call_order_candidate':calls_c,
@@ -499,9 +551,12 @@ def main():
     parser.add_argument('--layout',choices=('small','full'),default='small')
     parser.add_argument('--layers',type=int,choices=(3,27),default=3)
     parser.add_argument('--diagnostic',action='store_true',help='record A/B/C/D regardless of baseline tolerance; never a PASS')
+    parser.add_argument('--forward-graph',action='store_true',help='try the opt-in initial-forward graphs after native group3 A/B')
     parser.add_argument('--seeds',type=int,nargs='+',default=(143,144,145))
     parser.set_defaults(static_compile=True);args=parser.parse_args()
     if args.updates<2:parser.error('at least two updates required')
+    if args.forward_graph and (args.diagnostic or args.layout!='full' or args.layers!=27 or not args.static_compile):
+        parser.error('forward graph gate requires strict native controls, full images, 27 layers and static compile')
     if args.diagnostic and (len(args.seeds)<3 or len(set(args.seeds))!=len(args.seeds)):
         parser.error('diagnostics require at least three distinct frozen seeds')
     run(args)
