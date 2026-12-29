@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ class MemoryDiagnostic:
     local_output: bool = False
     timing: bool = False
     timing_spec: tuple | None = None
+    exit_phase_run_id: str | None = None
 
     @classmethod
     def from_args(cls, args, settings):
@@ -57,6 +59,11 @@ class MemoryDiagnostic:
                 or output.is_relative_to(init) or init.is_relative_to(output)):
             raise ValueError('memory diagnostic output must be new and disjoint from init')
         timing = bool(getattr(args, 'memory_diagnostic_timing', False))
+        exit_phase_run_id = None
+        if getattr(args, 'diagnostic_exit_grace', False):
+            exit_phase_run_id = os.environ.get('QWEN_DIAGNOSTIC_EXIT_RUN_ID')
+            if not local_output or not isinstance(exit_phase_run_id, str) or not re.fullmatch(r'[0-9a-f]{32}', exit_phase_run_id):
+                raise ValueError('exit grace requires node-local diagnostic and a fresh 32-hex run ID')
         timing_spec = None
         if timing:
             if not local_output:
@@ -68,7 +75,8 @@ class MemoryDiagnostic:
                 raise ValueError('diagnostic timing needs a complete window and a following step before stop')
             timing_spec = (window.first, window.last, window.session)
         return cls(output=output, init=init, proof=proof, stop_step=args.stop_after_step,
-                   local_output=local_output, timing=timing, timing_spec=timing_spec)
+                   local_output=local_output, timing=timing, timing_spec=timing_spec,
+                   exit_phase_run_id=exit_phase_run_id)
 
     def validate_runtime(self, config, callbacks):
         settings = config.data.dataset.settings

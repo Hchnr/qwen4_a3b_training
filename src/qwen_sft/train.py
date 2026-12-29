@@ -100,6 +100,8 @@ def parse_args(argv=None):
                         help="Use independently created node-local /tmp output for a no-save diagnostic")
     parser.add_argument("--memory-diagnostic-timing", action="store_true",
                         help="EXPERIMENTAL: time a complete diagnostic window; never publishes MFU")
+    parser.add_argument("--diagnostic-exit-grace", action="store_true",
+                        help="EXPERIMENTAL: publish WORLD16 exit-phase evidence, not completion")
     args = parser.parse_args(argv)
     if args.import_proof is not None and args.init is None:
         parser.error("--import-proof requires --init")
@@ -146,8 +148,8 @@ def main() -> None:
         if (not args.memory_diagnostic_timing and
                 ('QWEN_FLASH_MFU_WINDOW' in os.environ or 'QWEN_FLASH_MFU_SESSION' in os.environ)):
             raise ValueError('memory diagnostic does not support MFU window callbacks')
-    elif args.memory_diagnostic_timing:
-        raise ValueError('diagnostic timing requires --memory-diagnostic')
+    elif args.memory_diagnostic_timing or args.diagnostic_exit_grace:
+        raise ValueError('diagnostic timing or exit grace requires --memory-diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -176,6 +178,8 @@ def main() -> None:
     if diagnostic is not None and diagnostic.timing:
         first, last, session = diagnostic.timing_spec
         snapshot['diagnostic_timing'] = {'first': first, 'last': last, 'session': session}
+    if diagnostic is not None and diagnostic.exit_phase_run_id is not None:
+        snapshot['diagnostic_exit_phase_run_id'] = diagnostic.exit_phase_run_id
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch

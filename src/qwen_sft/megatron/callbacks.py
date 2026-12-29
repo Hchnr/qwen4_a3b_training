@@ -877,3 +877,9 @@ class ActionTrainCallback(Callback):
                 self.telemetry.flush_step()
             except ValueError:
                 pass
+        diagnostic = getattr(self.runtime, '_memory_diagnostic', None)
+        if self.memory_diagnostic and diagnostic is not None and diagnostic.exit_phase_run_id is not None:
+            from .flash_next.exit_phase import publish_exit_phase
+
+            publish_exit_phase(self.runtime.loader, output=self.out, run_id=diagnostic.exit_phase_run_id,
+                               stop_step=diagnostic.stop_step)
