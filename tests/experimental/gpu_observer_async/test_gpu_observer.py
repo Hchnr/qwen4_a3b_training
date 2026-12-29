@@ -60,6 +60,8 @@ def test_real_stuck_query_produces_bounded_failure_and_no_replacement(tmp_path):
     assert p.returncode==1 and time.monotonic()-begin<3,p.stderr
     rows=[json.loads(x) for x in out.read_text().splitlines()]
     assert rows[-1]['status']=='failed' and all(not isinstance(x['gpus'],list) for x in rows)
+    assert any(isinstance(x['query']['pid'],int) for x in rows)
+    assert any(x['query']['cancelled'] for x in rows)
     # Query may be replaced after the killed child has actually exited; no
     # query can be duplicated while a previous child remains unreaped.
     for pid in map(int,marker.read_text().splitlines()):

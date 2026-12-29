@@ -140,7 +140,10 @@ def main():
                 now = time.monotonic_ns()
                 gpus = query.sample(now)
                 failed = health.check(gpus, now)
+                query_state = {'pid': query.proc.pid if query.proc is not None else None,
+                               'started_monotonic_ns': query.started, 'cancelled': query.cancelled}
                 out.write(json.dumps({'wall_time_ns': time.time_ns(), 'monotonic_ns': now, 'gpus': gpus,
+                                      'query': query_state,
                                       'status': 'failed' if failed else 'observing'}) + '\n')
                 if failed:
                     return 1
