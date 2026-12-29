@@ -97,6 +97,41 @@ def test_no_checkpoint_configuration_and_active_context(tmp_path, monkeypatch):
         require_active_expert_placement((layout, digest))
 
 
+def test_training_entrypoint_attaches_placement_after_no_save_config(tmp_path, monkeypatch):
+    from qwen_sft import train
+    from qwen_sft.megatron import recipe
+    from qwen_sft.megatron.flash_next import memory_diagnostic
+
+    monkeypatch.setenv('RANK', '0'); monkeypatch.setenv('LOCAL_RANK', '0')
+    monkeypatch.setenv('LOCAL_WORLD_SIZE', '1'); monkeypatch.setenv('WORLD_SIZE', '16')
+    monkeypatch.delenv('QWEN_FLASH_MFU_WINDOW', raising=False)
+    monkeypatch.delenv('QWEN_FLASH_MFU_SESSION', raising=False)
+    init = tmp_path / 'init'; init.mkdir()
+    proof = tmp_path / 'proof'; proof.write_text('{}')
+    layout = tmp_path / 'layout.json'; digest = artifact(layout)
+    args = parse_args(['--config', str(CONFIG), '--out', str(tmp_path / 'out'), '--init', str(init),
+                       '--import-proof', str(proof), '--no-checkpoint', '--memory-diagnostic',
+                       '--diagnostic-local-output', '--stop-after-step', '1',
+                       '--diagnostic-expert-placement', str(layout), '--diagnostic-expert-placement-sha256', digest])
+    monkeypatch.setattr(train, 'parse_args', lambda: args)
+    monkeypatch.setattr(train, '_run_snapshot', lambda *_args: {})
+    monkeypatch.setattr(train, '_verify_megatron', lambda: tmp_path)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    config = SimpleNamespace(model=SimpleNamespace(pre_wrap_hooks=[]),
+                             checkpoint=SimpleNamespace(save='must-be-cleared', load=None))
+    monkeypatch.setattr(recipe, 'build_recipe', lambda *_args, **_kwargs: config)
+    class Reached(Exception): pass
+    def inspect(c, diagnostic):
+        assert c is config and c.checkpoint.save is None
+        assert diagnostic.expert_placement == layout and diagnostic.expert_placement_sha256 == digest
+        assert len(c.model.pre_wrap_hooks) == 1  # node-local WORLD identity check remains first
+        raise Reached
+    monkeypatch.setattr(memory_diagnostic, 'configure_expert_placement', inspect)
+    with pytest.raises(Reached): train.main()
+    assert (tmp_path / 'out' / 'DIAGNOSTIC_NOT_RESUMABLE').exists()
+    assert (tmp_path / 'out' / 'expert_placement.json').read_bytes() == layout.read_bytes()
+
+
 def test_real_interface_shape_and_router_hook_preserve_selection():
     # Pinned Megatron MoELayer API surface: router output, config, ep_group,
     # experts.linear_fc{1,2}.get_parameter('weightN'). This fake is not TE/FSDP.

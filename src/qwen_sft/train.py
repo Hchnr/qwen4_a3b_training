@@ -203,10 +203,6 @@ def main() -> None:
         cfg = build_recipe(settings, out, validate_only=True)
         if args.no_checkpoint:
             cfg.checkpoint.save = None
-        if diagnostic is not None and diagnostic.expert_placement_sha256 is not None:
-            from qwen_sft.megatron.flash_next.memory_diagnostic import configure_expert_placement
-
-            configure_expert_placement(cfg, diagnostic)
         cfg.validate()
         print(json.dumps({
             **snapshot, "megatron_checkout": str(checkout),
@@ -261,6 +257,10 @@ def main() -> None:
                 snapshot=snapshot, init=args.init, proof=args.import_proof, output=out))
         if args.no_checkpoint:
             cfg.checkpoint.save = None
+        if diagnostic is not None and diagnostic.expert_placement_sha256 is not None:
+            from qwen_sft.megatron.flash_next.memory_diagnostic import configure_expert_placement
+
+            configure_expert_placement(cfg, diagnostic)
         runtime = cfg.data.dataset._runtime
         if diagnostic is not None:
             runtime._memory_diagnostic = diagnostic
