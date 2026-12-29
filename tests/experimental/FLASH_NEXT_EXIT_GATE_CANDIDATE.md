@@ -65,12 +65,14 @@ Validation completed on CPU only:
   D-state. These tests use fake training and do not reproduce an actual D-state kernel.
 
 The two-node WORLD16 fake-rank driver (`final_protocol_controller.py`,
-`final_protocol_node.py`, `final_protocol_fake_rank.py`) is prepared but has not
-yet run. It invokes the real experimental rank guard and supervisor with all
-GPUs hidden, isolates per-case paths and CPU affinity, transfers per-case peer
-secrets over SSH stdin, collects return codes, and verifies registered-rank
-cleanup. It must run only in a coordinated CPU slot. None of the above proves
-real GPU, NCCL, FSDP, optimizer update, callback teardown, true D-state child
-reaping, or production launcher correctness. A real GPU run requires separate
-source/manifest integration, explicit resource admission and review after the
-CPU faults pass. The existing strict monitoring continues until then.
+`final_protocol_node.py`, `final_protocol_fake_rank.py`) ran in a coordinated
+CPU-only slot. It exercised the real experimental rank guard, supervisor,
+authenticated peer, latch, and cleanup with all GPUs hidden. Success and seven
+fault cases passed on both nodes; see `FINAL_WORLD16_CPU_20261230.md` for
+actual exit codes, cleanup evidence, source hash and limitations. The driver
+isolates per-case paths and CPU affinity and transfers per-case peer secrets
+over SSH stdin without printing them. None of this proves real GPU, NCCL, FSDP,
+optimizer updates, full callback teardown, actual D-state reaping, or production
+launcher correctness. A real GPU run requires separate source/manifest
+integration, explicit resource admission and review. Existing strict
+monitoring continues until then.
