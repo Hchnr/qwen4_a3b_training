@@ -1,0 +1,11 @@
+--- a/rank_gate.py
++++ b/rank_gate.py
+@@ -11,5 +11,8 @@
+ sock.close()
+ module=os.environ['GUARD_MODULE'];args=json.loads(os.environ['GUARD_MODULE_ARGS'])
+ if not isinstance(args,list) or not all(isinstance(x,str) for x in args):raise SystemExit('invalid argv')
++# The rank has registered and received GO; optional profiler keeps its PID.
++from flash_next_nsys_post_guard import exec_if_target
++exec_if_target(module,args)
+ sys.argv=[module,*args]
+ runpy.run_module(module,run_name='__main__',alter_sys=True)
