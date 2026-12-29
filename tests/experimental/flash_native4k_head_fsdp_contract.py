@@ -9,6 +9,8 @@ import gc
 import faulthandler
 from datetime import timedelta
 import time
+import traceback
+import sys
 import json
 import os
 from pathlib import Path
@@ -60,21 +62,42 @@ def stage(rank, name):
     print(f'RANK={rank} MONOTONIC={time.monotonic():.6f} STAGE={name}', flush=True)
 
 
-def tensor_stats(a, b, *, progress=lambda _: None):
-    progress('float_a_start')
-    x = a.float()
-    progress('float_a_done')
-    y = b.float()
-    progress('float_b_done')
-    diff = (x - y).abs()
-    progress('diff_done')
-    maximum = float(diff.max())
-    progress('max_done')
-    mean = float(diff.mean())
-    progress('mean_done')
-    reference_maximum = float(x.abs().max())
-    progress('reference_max_done')
-    return {'max_abs': maximum, 'mean_abs': mean, 'reference_max_abs': reference_maximum}
+def tensor_stats(a, b, *, rtol, atol, progress=lambda _: None):
+    if a.shape != b.shape or a.dtype != b.dtype or a.device != b.device:
+        return {'shape_dtype_device_match': False, 'passed': False}
+    progress('comparison_start')
+    finite_a = torch.isfinite(a)
+    finite_b = torch.isfinite(b)
+    matches = torch.isclose(a, b, rtol=rtol, atol=atol, equal_nan=False)
+    count = a.numel()
+    nonfinite_a = count - int(finite_a.sum())
+    nonfinite_b = count - int(finite_b.sum())
+    mismatches = count - int(matches.sum())
+    result = {'shape_dtype_device_match': True, 'count': count, 'rtol': rtol, 'atol': atol,
+              'nonfinite_reference': nonfinite_a, 'nonfinite_candidate': nonfinite_b,
+              'original_tolerance_mismatches': mismatches,
+              'passed': mismatches == 0 and not nonfinite_a and not nonfinite_b}
+    if count and not nonfinite_a and not nonfinite_b:
+        x, y = a.float(), b.float()
+        diff = x - y
+        norm_x = torch.linalg.vector_norm(x.double())
+        norm_diff = torch.linalg.vector_norm(diff.double())
+        result.update(max_abs=float(diff.abs().max()), reference_max_abs=float(x.abs().max()),
+                      relative_l2=(float(norm_diff / norm_x) if float(norm_x) else (0. if float(norm_diff) == 0 else None)))
+        if a.dtype == torch.bfloat16:
+            bits_a = a.contiguous().view(torch.int16).to(torch.int32) & 65535
+            bits_b = b.contiguous().view(torch.int16).to(torch.int32) & 65535
+            order_a = torch.where((bits_a & 32768) != 0, 65535 - bits_a, bits_a + 32768)
+            order_b = torch.where((bits_b & 32768) != 0, 65535 - bits_b, bits_b + 32768)
+            ulps = (order_a - order_b).abs()
+            result['bf16_ulps'] = {'zero': int((ulps == 0).sum()), 'one': int((ulps == 1).sum()),
+                                   'more_than_one': int((ulps > 1).sum()), 'max': int(ulps.max())}
+    elif count == 0:
+        result.update(max_abs=0., reference_max_abs=0., relative_l2=0.)
+    else:
+        result.update(max_abs=None, reference_max_abs=None, relative_l2=None)
+    progress('comparison_done')
+    return result
 
 
 def compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank, debug_dir=None):
@@ -90,15 +113,11 @@ def compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank, debug_dir
             stage(rank, f'cpu_threads={torch.get_num_threads()},interop={torch.get_num_interop_threads()},affinity={sorted(os.sched_getaffinity(0))}')
             if debug_dir is not None:
                 debug_dir.mkdir(parents=True, exist_ok=True)
-                stage(rank, 'weight_dump_start')
                 torch.save({'reference': a, 'candidate': b}, debug_dir / f'rank{rank}-weight.pt')
-                stage(rank, 'weight_dump_done')
-        comparisons[key] = tensor_stats(a, b, progress=lambda name: stage(rank, f'{key}:stats:{name}')) if a.numel() else {'max_abs':0.,'mean_abs':0.,'reference_max_abs':0.}
-        stage(rank, f'compare_stats_done:{key}')
         atol = {'main_grad': 1e-6, 'mtp_grad': 1e-7, 'weight_grad': 1e-10, 'm': 1e-10, 'v': 1e-15}.get(key, 1e-5)
-        tol = {'rtol': 0.02 if key.endswith('_grad') else 1e-5, 'atol': atol}
-        stage(rank, f'assert_close_start:{key}')
-        torch.testing.assert_close(a, b, **tol)
+        rtol = 0.02 if key.endswith('_grad') else 1e-5
+        comparisons[key] = tensor_stats(a, b, rtol=rtol, atol=atol,
+                                        progress=lambda name: stage(rank, f'{key}:stats:{name}'))
         stage(rank, f'compare_done:{key}')
     return comparisons
 
@@ -115,6 +134,8 @@ def complete_consensus(status_group, output, report, rank, timeout_seconds=120):
     with (output / f'rank{rank}.json').open('x') as out:
         json.dump(report, out, indent=2); out.write('\n')
     stage(rank, 'local_barrier_returned')
+    dist.barrier(group=status_group, async_op=True).wait(timeout=timedelta(seconds=timeout_seconds))
+    stage(rank, 'all_reports_confirmed')
 
 
 def main():
@@ -225,14 +246,26 @@ def main():
         baseline, candidate = one(False), one(True)
         stage(rank, 'both_runs_done')
         comparisons = compare_outputs(baseline, candidate, mask_cpu, mtp_mask_cpu, rank, args.output)
+        local_pass = all(item['passed'] for item in comparisons.values())
+        votes = torch.tensor([int(local_pass)], dtype=torch.int32)
+        stage(rank, 'all_rank_vote_start')
+        dist.all_reduce(votes, op=dist.ReduceOp.MIN, group=status_group)
+        global_pass = bool(votes.item())
+        stage(rank, f'all_rank_vote_done:{global_pass}')
         report = {'rank': rank, 'world': 2, 'kind': 'SYNTHETIC_MEGATRON_FSDP_V2_NCCL_NOT_FULL_MODEL',
                   'sequence': args.sequence, 'vocab': args.vocab, 'hidden':args.hidden, 'slots': args.slots, 'case':args.case,
                   'selections': {k: None if v is None else v.count for k,v in selections.items()},
                   'baseline_memory': baseline['memory'], 'compact_memory': candidate['memory'],
-                  'comparisons': comparisons, 'status': 'LOCAL_COMPARISONS_OK'}
+                  'comparisons': comparisons, 'local_pass': local_pass, 'global_pass': global_pass, 'status': 'LOCAL_COMPARISONS_DONE'}
         # A bounded CPU Gloo barrier gates the local reports. The
         # runner accepts PASS only if both ranks exit successfully and report.
         complete_consensus(status_group, args.output, report, rank)
+        if not global_pass:
+            raise RuntimeError('at least one rank failed original comparison tolerances; see both rank reports')
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+        os._exit(1)
     finally:
         faulthandler.cancel_dump_traceback_later()
         dist.destroy_process_group()

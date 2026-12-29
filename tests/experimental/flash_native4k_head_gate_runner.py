@@ -2,9 +2,17 @@
 import fcntl,hashlib,json,os,signal,socket,subprocess,sys,time
 from pathlib import Path
 
-def reports_valid(reports, case):
+def reports_complete(reports, case):
  return (len(reports)==2 and {r.get('rank') for r in reports}=={0,1}
-         and all(r.get('status')=='BARRIER_RETURNED' and r.get('case')==case and r.get('world')==2 for r in reports))
+         and all(r.get('status')=='BARRIER_RETURNED' and r.get('case')==case and r.get('world')==2 for r in reports)
+         and reports[0].get('global_pass') is reports[1].get('global_pass')
+         and isinstance(reports[0].get('global_pass'), bool)
+         and all(isinstance(r.get('local_pass'), bool) for r in reports))
+
+
+def reports_valid(reports, case):
+ return (reports_complete(reports, case)
+         and all(r.get('global_pass') is True and r.get('local_pass') is True for r in reports))
 
 
 root=Path(__file__).resolve().parents[2]; out=Path(sys.argv[1])
@@ -51,8 +59,11 @@ try:
    if path.is_file():
     with path.open() as f: reports.append(json.load(f))
   valid = reports_valid(reports, case)
-  results.append({'case':case,'rc':rc,'both_rank_reports_pass':valid})
-  if rc or not valid:break
+  complete = reports_complete(reports, case)
+  results.append({'case':case,'rc':rc,'both_rank_reports_pass':valid,'both_rank_reports_complete':complete})
+  # A fully reported numerical failure is not a crash; continue testing the
+  # fallback and boundary cases, while preserving the failing final status.
+  if not complete or (rc and valid):break
  (out/'summary.json').write_text(json.dumps(results,indent=2)+'\n')
  if len(results)!=3 or any(r['rc'] or not r['both_rank_reports_pass'] for r in results):raise SystemExit(1)
 finally:

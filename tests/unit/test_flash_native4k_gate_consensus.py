@@ -22,14 +22,18 @@ def extracted(path, names):
 
 def test_runner_requires_both_distinct_ranks_and_matching_case():
     scope = {}
-    exec(extracted(EXPERIMENTAL / 'flash_native4k_head_gate_runner.py', {'reports_valid'}), scope)
+    exec(extracted(EXPERIMENTAL / 'flash_native4k_head_gate_runner.py', {'reports_valid', 'reports_complete'}), scope)
     valid = scope['reports_valid']
-    reports = [{'rank': i, 'world': 2, 'case': 'mixed', 'status': 'BARRIER_RETURNED'} for i in range(2)]
+    reports = [{'rank': i, 'world': 2, 'case': 'mixed', 'status': 'BARRIER_RETURNED', 'global_pass': True, 'local_pass': True} for i in range(2)]
     assert valid(reports, 'mixed')
     assert not valid(reports[:1], 'mixed')
     assert not valid([reports[0], reports[0]], 'mixed')
     assert not valid(reports, 'fallback_empty')
     assert not valid([reports[0], {**reports[1], 'status': 'LOCAL_COMPARISONS_OK'}], 'mixed')
+    failed = [{**reports[0], 'local_pass': False, 'global_pass': False},
+              {**reports[1], 'global_pass': False}]
+    assert scope['reports_complete'](failed, 'mixed') and not valid(failed, 'mixed')
+    assert not scope['reports_complete']([reports[0], failed[1]], 'mixed')
 
 
 @pytest.mark.parametrize('delayed_rank', [-1, 0, 1])
@@ -84,9 +88,24 @@ def test_cpu_comparisons_check_real_head_shard_dimensions_and_masks():
     assert scope['compare_outputs'](baseline, candidate, mask, mask, 0)['ce']['max_abs'] == 0
     baseline, candidate = sample(), sample()
     candidate['main_grad'][0, 0, 0] = 1e-4
-    with pytest.raises(AssertionError):
-        scope['compare_outputs'](baseline, candidate, mask, mask, 0)
+    assert not scope['compare_outputs'](baseline, candidate, mask, mask, 0)['main_grad']['passed']
     baseline, candidate = sample(), sample()
     candidate['weight_grad'][0] = 1e-8
+    assert not scope['compare_outputs'](baseline, candidate, mask, mask, 0)['weight_grad']['passed']
+
+
+def test_bf16_ulp_statistics_and_original_tolerance():
+    import torch
+    scope = {'torch': torch}
+    exec(extracted(EXPERIMENTAL / 'flash_native4k_head_fsdp_contract.py', {'tensor_stats'}), scope)
+    reference = torch.tensor([0.0308837890625, 0., float('nan')], dtype=torch.bfloat16)
+    candidate = torch.tensor([0.031005859375, 0., 0.], dtype=torch.bfloat16)
+    result = scope['tensor_stats'](reference, candidate, rtol=1e-5, atol=1e-5)
+    assert result['original_tolerance_mismatches'] == 2
+    assert result['nonfinite_reference'] == 1 and not result['passed']
+    result = scope['tensor_stats'](reference[:2], candidate[:2], rtol=1e-5, atol=1e-5)
+    assert result['original_tolerance_mismatches'] == 1
+    assert result['bf16_ulps'] == {'zero': 1, 'one': 1, 'more_than_one': 0, 'max': 1}
+    assert result['relative_l2'] > 0 and not result['passed']
     with pytest.raises(AssertionError):
-        scope['compare_outputs'](baseline, candidate, mask, mask, 0)
+        torch.testing.assert_close(reference[:2], candidate[:2], rtol=1e-5, atol=1e-5)
