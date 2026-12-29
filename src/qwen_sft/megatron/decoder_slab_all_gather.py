@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import json
 import os
 import socket
 from unittest.mock import patch
@@ -60,6 +61,7 @@ class _SlabPool:
             raise RuntimeError("Expected two independent, contiguous BF16 receive slabs")
         self.slots = [_Slot(slab) for slab in slabs]
         self.owner_sizes = tuple(owner_sizes)
+        self.launches = [0] * len(owner_sizes)
         owners = tuple(range(len(owner_sizes)))
         self.order = owners + owners[::-1]
         self.stream = stream
@@ -93,6 +95,7 @@ class _SlabPool:
         lease.output = output
         lease.launched = True
         self.pending = None
+        self.launches[owner] += 1
 
     def consume(self, owner, output):
         for slot in self.slots:
@@ -220,6 +223,7 @@ def decoder_slab_all_gather(layers, shard_group):
         raise RuntimeError("Decoder slab layouts or hosts differ across ranks")
 
     slabs, windows = [], []
+    early_stop = None
     try:
         symm_mem.set_backend("NCCL")
         for _ in range(2):
@@ -230,13 +234,26 @@ def decoder_slab_all_gather(layers, shard_group):
         with ExitStack() as stack:
             for owner, (layer, group) in enumerate(zip(layers, groups)):
                 _attach_owner(stack, layer, group, _DecoderSlabAllGather(pool, owner, shard_group, ag_group))
-            yield
+            try:
+                yield
+            except SystemExit as exc:
+                # Megatron stops at a committed update via sys.exit(0).
+                if exc.code not in (0, None):
+                    raise
+                early_stop = exc
             pool.check_drained()
             torch.cuda.synchronize(device)
             dist.barrier(group=ag_group, device_ids=[device.index])
             dist.destroy_process_group(ag_group)
+            print("decoder_slab_all_gather " + json.dumps({
+                "rank": dist.get_rank(),
+                "owner_launches": pool.launches,
+                "slab_bytes_each": slabs[0].numel() * slabs[0].element_size(),
+            }), flush=True)
     except BaseException:
         # Do not free registered storage under in-flight peer writes or enter
         # another collective after an error. The launcher terminates this attempt.
         _failed_registrations.append((ag_group, slabs, windows))
         raise
+    if early_stop is not None:
+        raise early_stop
