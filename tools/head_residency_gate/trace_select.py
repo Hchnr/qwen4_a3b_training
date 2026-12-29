@@ -10,6 +10,7 @@ def select_training_rows(trace_dir, iteration):
             for line in f:
                 row=json.loads(line)
                 if row['iteration']!=iteration:continue
+                if row['rank']!=owner:raise ValueError(f'trace owner mismatch in {path}')
                 key=(row['execution_rank'],row['execution_microbatch'])
                 if key in selected:raise ValueError(f'duplicate execution coordinate {key}')
                 selected[key]=(path,row)

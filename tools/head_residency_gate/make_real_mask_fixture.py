@@ -42,6 +42,13 @@ def main():
                  max_sequence_length=sft.max_sequence_length)
     cached={};packs=[]
     rows=select_training_rows(args.trace_dir,args.iteration)
+    trace_shas={}
+    for owner in range(8):
+        trace_path=args.trace_dir/f'dp_rank_{owner:05d}.jsonl'
+        hasher=hashlib.sha256()
+        with trace_path.open('rb') as f:
+            while block:=f.read(1024*1024):hasher.update(block)
+        trace_shas[str(trace_path)]=hasher.hexdigest()
     try:
         for rank in range(2):
             for slot in range(4):
@@ -83,11 +90,14 @@ def main():
                 packs.append({'rank':rank,'slot':row['execution_microbatch'],'labels':labels,'mask':mask,
                               'labels_hash':row['labels_hash'],'mask_hash':row['mask_hash'],
                               'trace_path':str(trace),'input_ids_hash':row['input_ids_hash'],
+                              'pixels_hash':row['pixels_hash'],'grid':row['grid'],
+                              'sample_keys':[{'key':x['key'],'source':x['source'],'index':x['index'],
+                                              'epoch':x['epoch'],'chunk':x['chunk']} for x in row['samples']],
                               'num_supervised':int(mask.sum().item())})
     finally:
         reader.close()
     args.output.parent.mkdir(parents=True,exist_ok=True)
-    with args.output.open('xb') as f:torch.save({'iteration':args.iteration,'packs':packs},f)
+    with args.output.open('xb') as f:torch.save({'iteration':args.iteration,'trace_shas':trace_shas,'packs':packs},f)
     h=hashlib.sha256()
     with args.output.open('rb') as f:
         while data:=f.read(1024*1024):h.update(data)

@@ -17,6 +17,6 @@ exec >"$log" 2>&1
 printf 'source_commit=%s utc=%s\n' "$(git -C "$root" rev-parse HEAD)" "$(date -uIs)"
 test "$(git -C /tmp/qwen4-kickoff-megatron rev-parse HEAD)" = 5c5da125f91bad5503894347972bfd876f38e60d
 cd "$root"
-env CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+env CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 Q35_HEAD_RESIDENCY_GA4_GATE=1 \
     PYTHONPATH="$root/src:/tmp/qwen4-kickoff-megatron:$PYTEST_DEPS" \
     "$BF16_PY" -m pytest -q -s --basetemp="/tmp/$label" tests/contract/test_qwen35_masked_head_residency.py

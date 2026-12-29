@@ -5,9 +5,29 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import json
+import math
+import os
 import pytest
 import torch
 from torch import nn
+
+
+def _metric(a,b):
+    if a.shape!=b.shape or a.dtype!=b.dtype:raise ValueError('tensor shape or dtype mismatch')
+    x,y=a.double().flatten(),b.double().flatten()
+    if not (torch.isfinite(x).all() and torch.isfinite(y).all()):raise ValueError('nonfinite')
+    diff=(x-y).norm().item();ref=y.norm().item()
+    return {'max_abs':(x-y).abs().max().item() if x.numel() else 0.0,
+            'relative_l2':diff/max(ref,1e-30),'reference_l2':ref,
+            'pass':diff<=.015*ref+1e-8*math.sqrt(x.numel())}
+
+
+def test_metric_rejects_nonfinite_shape_and_dtype():
+    good=torch.tensor([1.,2.])
+    with pytest.raises(ValueError,match='nonfinite'):_metric(torch.tensor([float('nan'),2.]),good)
+    with pytest.raises(ValueError,match='shape or dtype'):_metric(good[:1],good)
+    with pytest.raises(ValueError,match='shape or dtype'):_metric(good.double(),good)
 
 
 class _Language(nn.Module):
@@ -57,7 +77,7 @@ def _rank(rank, root):
             enable_masked_head([model], chunk_rows=8)
             cfg = SimpleNamespace(transformer_impl='transformer_engine', recompute_granularity='full')
             ddp = SimpleNamespace(reshard_after_forward=True, finalize=lambda: None)
-            observations=[]
+            observations=[]; initial={}
             with ExitStack() as stack:
                 stack.enter_context(_torch_fsdp2_dense_schedule(
                     forward_prefetch=False, accumulate_layers=0, accumulate_vision=False,
@@ -67,6 +87,7 @@ def _rank(rank, root):
                 wrapper=native.TorchFullyShardedDataParallel(cfg, ddp, model, process_group=dist.group.WORLD)
                 head=model.language_model.output_layer
                 optim=torch.optim.AdamW(wrapper.parameters(), lr=1e-3, foreach=False)
+                initial={name:p.to_local().detach().float().clone() for name,p in wrapper.named_parameters()}
                 gather=stack.enter_context(patch.object(dist, 'all_gather_into_tensor', wraps=dist.all_gather_into_tensor))
                 scatter=stack.enter_context(patch.object(dist, 'reduce_scatter_tensor', wraps=dist.reduce_scatter_tensor))
                 for step in range(3):
@@ -78,28 +99,59 @@ def _rank(rank, root):
                         mask=(torch.arange(13).reshape(1,13) % (2+rank) == slot % (2+rank)).float()
                         rows, loss=wrapper(x,labels,mask)
                         (loss / 40).backward()
-                        observations.extend((rows.detach().clone(),loss.detach().clone(),x.grad.clone()))
+                        observations.extend(((f'{step}/{slot}/rows',rows.detach().clone()),
+                                             (f'{step}/{slot}/loss',loss.detach().clone()),
+                                             (f'{step}/{slot}/input_grad',x.grad.clone())))
                         group,=head._get_fsdp_state()._fsdp_param_groups
                         assert group.is_unsharded == (resident and slot < 3), (resident,step,slot)
-                    observations.extend(p.grad.to_local().clone() for p in wrapper.parameters() if p.grad is not None)
+                    observations.extend((f'{step}/grad/{name}',p.grad.to_local().clone())
+                                        for name,p in wrapper.named_parameters() if p.grad is not None)
                     optim.step()
-                    observations.extend(p.to_local().detach().clone() for p in wrapper.parameters())
-                    observations.extend(v.detach().clone() for state in optim.state.values() for v in state.values() if isinstance(v,torch.Tensor))
+                    for name,p in wrapper.named_parameters():
+                        local=p.to_local().detach().clone()
+                        observations.append((f'{step}/weight/{name}',local))
+                        observations.append((f'{step}/update/{name}',local.float()-initial[name]))
+                        for key,v in optim.state[p].items():
+                            if isinstance(v,torch.Tensor):observations.append((f'{step}/adam_{key}/{name}',v.detach().clone()))
                 counts=(sum(c.args[0].numel()==384 for c in gather.call_args_list),
                         sum(c.kwargs['input'].numel()==384 for c in scatter.call_args_list))
             return observations,counts
         with patch('megatron.core.num_microbatches_calculator.get_num_microbatches', return_value=4):
             baseline,bc=run(False)
+            repeated,rc=run(False)
             actual,ac=run(True)
-        assert bc==(12,12),bc
+        assert bc==(12,12) and rc==bc,(bc,rc)
         assert ac==(3,3),ac
         assert len(actual)==len(baseline)
-        for a,b in zip(actual,baseline,strict=True):
-            torch.testing.assert_close(a,b,rtol=.025,atol=.003)
+        def compare(lane,trial):
+            out={};bad=[]
+            for (an,a),(bn,b) in zip(trial,baseline,strict=True):
+                assert an==bn
+                m=_metric(a,b);out[an]=(a,b,m)
+                print(json.dumps({'rank':rank,'lane':lane,'tensor':an,**m}),flush=True)
+                if not m['pass']:bad.append((an,m))
+            return out,bad
+        repeated_by_name,baseline_bad=compare('baseline_repeat',repeated)
+        by_name,candidate_bad=compare('resident',actual)
+        head_grad=next((b for n,(a,b,m) in by_name.items() if '/grad/' in n and 'output_layer.weight' in n),None)
+        head_update=next((b for n,(a,b,m) in by_name.items() if '/update/' in n and 'output_layer.weight' in n),None)
+        assert head_grad is not None and not _metric(torch.zeros_like(head_grad),head_grad)['pass']
+        assert head_update is not None and not _metric(torch.zeros_like(head_update),head_update)['pass']
+        # Synthetic unsynchronized rank contributions: a detector-sensitivity
+        # control, not a claim that native FSDP's sync was disabled and tested.
+        local=torch.full_like(head_grad,float(rank+1));synchronized=local.clone()
+        dist.all_reduce(synchronized);synchronized.div_(2)
+        assert not _metric(local,synchronized)['pass']
+        print(json.dumps({'rank':rank,'baseline_bad':baseline_bad,'candidate_bad':candidate_bad,
+                          'negative_controls':'zero_grad,missing_update,synthetic_unsynchronized'}),flush=True)
+        assert not baseline_bad, ('INCONCLUSIVE_BASELINE',baseline_bad)
+        assert not candidate_bad, ('FAIL_CANDIDATE',candidate_bad)
+
     finally:
         dist.destroy_process_group()
 
 
+@pytest.mark.skipif(os.environ.get('Q35_HEAD_RESIDENCY_GA4_GATE') != '1', reason='explicit two-rank candidate gate; expected to detect current failure')
 def test_masked_direct_head_residency_ga4_contract(tmp_path):
     if not torch.__version__.startswith('2.12.0a0+0291f960b6'):
         pytest.skip('requires pinned FSDP2')
