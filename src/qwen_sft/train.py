@@ -193,6 +193,8 @@ def main() -> None:
         snapshot['diagnostic_output_mode'] = 'node-local'
     if diagnostic_mfu is not None:
         snapshot['diagnostic_mfu'] = diagnostic_mfu
+    if final_gate_run_id is not None:
+        snapshot['diagnostic_final_gate_run_id'] = final_gate_run_id
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
