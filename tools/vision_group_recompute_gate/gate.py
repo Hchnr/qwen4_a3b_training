@@ -211,9 +211,14 @@ def _step_optimizer(optim,records):
         master.grad=_local(param.grad).detach().float().clone()
         total+=master.grad.double().square().sum()
     dist.all_reduce(total,op=dist.ReduceOp.SUM)
-    norm=total.sqrt().item();factor=min(1.0,1.0/(norm+1e-6))
+    norm=total.sqrt().item()
+    if not math.isfinite(norm):raise RuntimeError('nonfinite global gradient norm before optimizer')
+    factor=min(1.0,1.0/(norm+1e-6))
     for _,_,master in records:master.grad.mul_(factor)
     optim.step()
+    states=(tensor for _,_,master in records for tensor in (master,optim.state[master]['exp_avg'],optim.state[master]['exp_avg_sq']))
+    if _distributed_any(_tensors_have_nonfinite(states)):
+        raise RuntimeError('nonfinite master or optimizer state after update')
     with torch.no_grad():
         for _,param,master in records:_local(param).copy_(master.to(torch.bfloat16))
     return norm
@@ -273,6 +278,9 @@ def _run(rank,provider,weights,other_weights,images,group,updates,static_compile
             generator=torch.Generator(device='cuda').manual_seed(9187+seed*137+1009*rank+31*update+slot)
             upstream=torch.randn(output.shape,device='cuda',dtype=torch.float32,generator=generator)/output.numel()**0.5
             (output.float()*upstream/4).sum().backward()
+            grads=(_local(param.grad) for _,param,_ in records if param.grad is not None)
+            if _distributed_any(_tensors_have_nonfinite(grads)):
+                raise RuntimeError(f'nonfinite gradient at update={update}, slot={slot}')
             rng[f'{update}/{slot}/backward']=_rng_digest()
             rng[f'{update}/{slot}/future_samples']=_future_rng_probe()
             outcomes[f'{update}/{slot}/output']=output.detach().cpu().clone()
@@ -318,6 +326,10 @@ def _compare_bundles(reference,trial):
     return {name:_compare(value,trial[name]) for name,value in reference.items()}
 
 
+def _tensors_have_nonfinite(tensors):
+    return any(not torch.isfinite(value).all().item() for value in tensors)
+
+
 def _has_nonfinite(comparisons):
     return any(v['reference_nonfinite'] or v['candidate_nonfinite'] for v in comparisons.values())
 
@@ -342,13 +354,22 @@ def _diagnostic(args,rank,provider,weights,other_weights,images):
                                                 args.static_compile,args.pixel_grads,seed,initial)
             if initial is None:initial=initial_seen
             lanes[lane]=outcome;rngs[lane]=rng;orders[lane]=calls;lane_order.append(lane)
-            nonfinite=_distributed_any(any(not torch.isfinite(value).all().item() for value in outcome.values()))
+            nonfinite=_distributed_any(_tensors_have_nonfinite(outcome.values()))
             if nonfinite:
                 path=args.scratch/f'rank-{rank}-seed-{seed}.json'
                 with path.open('x') as f:
                     json.dump({'status':'HARD_ERROR_NONFINITE_LANE','seed':seed,'rank':rank,
                                'failed_lane':lane,'lane_order':lane_order,'rng':rngs},f,indent=2,allow_nan=False)
                 raise RuntimeError('nonfinite lane: diagnostic stopped immediately')
+            if lane!='A':
+                mismatch=_distributed_any(rngs[lane]!=rngs['A'])
+                if mismatch:
+                    path=args.scratch/f'rank-{rank}-seed-{seed}.json'
+                    with path.open('x') as f:
+                        json.dump({'status':'HARD_ERROR_RNG_MISMATCH','seed':seed,'rank':rank,
+                                   'failed_lane':lane,'lane_order':lane_order,'rng':rngs,
+                                   'layer_call_order':orders},f,indent=2,allow_nan=False)
+                    raise RuntimeError('cross-lane RNG mismatch: diagnostic stopped immediately')
             if lane=='B':
                 baseline=_compare_bundles(lanes['A'],lanes['B'])
                 failed=_distributed_any(_has_nonfinite(baseline))
@@ -358,7 +379,7 @@ def _diagnostic(args,rank,provider,weights,other_weights,images):
                         json.dump({'status':'HARD_ERROR_NONFINITE_BASELINE','seed':seed,'rank':rank,
                                    'comparisons':{'B/A':baseline},'rng':rngs},f,indent=2,allow_nan=False)
                     raise RuntimeError('nonfinite baseline: diagnostic stopped before candidates')
-        pairs=(('B','A'),('C','A'),('D','A'),('D','C'))
+        pairs=(('B','A'),('C','A'),('D','A'),('D','B'),('D','C'))
         comparisons={f'{trial}/{ref}':_compare_bundles(lanes[ref],lanes[trial]) for trial,ref in pairs}
         failed=_distributed_any(any(_has_nonfinite(x) for x in comparisons.values()))
         result={'status':'HARD_ERROR_NONFINITE' if failed else 'INCONCLUSIVE_DIAGNOSTIC',

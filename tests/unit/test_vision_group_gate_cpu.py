@@ -53,6 +53,8 @@ def test_comparison_reports_finite_error_and_fails_closed(monkeypatch):
     assert not changed["within_1p5pct_plus_1e-8_rms"]
     assert changed["max_abs"] == changed["p99_abs"] == 1
     assert changed["max_relative_floor_1e-8"] == 1
+    assert not gate._tensors_have_nonfinite([base])
+    assert gate._tensors_have_nonfinite([base, torch.tensor([float('inf')])])
     nonfinite = gate._compare(base, torch.tensor([float("nan"), 1.0]))
     assert nonfinite["candidate_nonfinite"] == 1 and not nonfinite["within_1p5pct_plus_1e-8_rms"]
     with pytest.raises(ValueError, match="shape or dtype"):
@@ -130,7 +132,7 @@ def test_multiseed_diagnostic_runs_all_lanes_despite_failed_baseline(tmp_path, m
         assert result['status'] == 'INCONCLUSIVE_DIAGNOSTIC'
         assert result['lane_order'] == list('ABCD')
         assert not result['baseline_within_preregistered_limit']
-        assert set(result['comparisons']) == {'B/A', 'C/A', 'D/A', 'D/C'}
+        assert set(result['comparisons']) == {'B/A', 'C/A', 'D/A', 'D/B', 'D/C'}
 
 
 def test_multiseed_diagnostic_stops_immediately_on_nonfinite(tmp_path, monkeypatch):
@@ -154,3 +156,25 @@ def test_multiseed_diagnostic_stops_immediately_on_nonfinite(tmp_path, monkeypat
     assert result['status'] == 'HARD_ERROR_NONFINITE_LANE'
     assert result['failed_lane'] == 'B'
     assert result['lane_order'] == ['A', 'B']
+
+
+def test_multiseed_diagnostic_stops_on_rng_mismatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    gate = _load_gate(monkeypatch)
+    calls = []
+    def fake_run(rank, provider, weights, other_weights, images, group, updates,
+                 static_compile, pixel_grads, seed, expected_initial=None):
+        calls.append(group)
+        return {'0/grad/tensor': torch.tensor([1.0])}, {'rng': len(calls) == 1}, 'initial', []
+    monkeypatch.setattr(gate, '_run', fake_run)
+    monkeypatch.setattr(gate, '_distributed_any', lambda value: value)
+    args = SimpleNamespace(scratch=tmp_path, seeds=(143, 144, 145), updates=3,
+                           static_compile=True, pixel_grads=False, layers=3,
+                           layout='small', fixture_sha256='fixture')
+    with pytest.raises(RuntimeError, match='RNG mismatch'):
+        gate._diagnostic(args, 0, None, [], {}, None)
+    assert calls == [1, 1]
+    result = json.loads((tmp_path / 'rank-0-seed-143.json').read_text())
+    assert result['status'] == 'HARD_ERROR_RNG_MISMATCH'
+    assert result['failed_lane'] == 'B'
+    assert set(result['rng']) == {'A', 'B'}

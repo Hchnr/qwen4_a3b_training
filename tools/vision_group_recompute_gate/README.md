@@ -6,7 +6,7 @@
 
 2026-12-29 的 `master-vision-group3-small-c8a73b4-1229a` 为 `INCONCLUSIVE_BASELINE`，训练与 supervisor 均退出 1，候选组未运行；两 rank 的 690 个 tensor 对比中，第三次更新的 `vision_model.decoder.layers.0.mlp.linear_fc1.layer_norm_weight` 梯度超出预先门槛，relative L2 为 **1.5645% / 1.6378%**，max abs **3.81e-5 / 5.34e-5**；RNG 对照一致。该轮 decoder 权重真实，但 patch/位置/merger 为相同种子初始化，仅是部分真实权重预筛，不能推断 group3 的正确性。完整原始数据和 rank 级尾部位于 `$b/results/master-vision-group3-small-c8a73b4-1229a/`；严格门槛不能通过它继续 full。
 
-另设 `diagnostic` 研究模式：预先固定 **143/144/145** 三个种子，每个 seed 运行两次 native（A/B）和两次 group3（C/D），分别保留 B/A、C/A、D/A、D/C 的同坐标逐 tensor 对照与逐层 RNG，原生 1.5% 门槛是否满足单独记录。即使数据均有限，此模式状态也一律为 **`INCONCLUSIVE_DIAGNOSTIC`**，不得当作严格门槛 PASS 或 full/27 前置条件；硬错误或非有限值会中止，既有阈值不变。各 seed 固定顺序 A→B→C→D，先独立运行每条轨迹的全部更新，以保持完整的 FSDP、Adam 和 RNG 状态；未实现逐更新轮换，可能存在顺序效应，实际顺序记录在结果中。
+另设 `diagnostic` 研究模式：预先固定 **143/144/145** 三个种子，每个 seed 运行两次 native（A/B）和两次 group3（C/D），分别保留 B/A、C/A、D/A、D/B、D/C 的同坐标逐 tensor 对照与逐层 RNG，原生 1.5% 门槛是否满足单独记录。即使数据均有限，此模式状态也一律为 **`INCONCLUSIVE_DIAGNOSTIC`**，不得当作严格门槛 PASS 或 full/27 前置条件；跨 lane RNG 与参考不一致、硬错误或非有限值会中止：每微批检查梯度，每次更新检查全局梯度范数和主权重及 Adam 状态，任一 rank 异常即停；既有阈值不变。各 seed 固定顺序 A→B→C→D，先独立运行每条轨迹的全部更新，以保持完整的 FSDP、Adam 和 RNG 状态；未实现逐更新轮换，可能存在顺序效应，实际顺序记录在结果中。
 
 诊断 hooks、RNG 状态读取、同步与 CPU 快照可能造成 graph break 和大量额外开销；不能拿此结果计算 MFU、判定生产 compile 范围或估计峰值收益。实际峰值与运行时间未知，尤其 27 层会在主机保存大量参数与优化器对照快照；监控内存和各节点退出状态。
 
