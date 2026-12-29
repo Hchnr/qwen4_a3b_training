@@ -203,6 +203,7 @@ class TrainingSettings:
     torch_fsdp2_adam_master_remainders: bool = False
     prewarm_fsdp2_scalar_collectives: bool = False
     torch_fsdp2_copy_engine_all_gather: bool = False
+    torch_fsdp2_decoder_all_gather_max_ctas: int | None = None
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_direct_fc2_positions: tuple[int, ...] = ()
     torch_fsdp2_forward_prefetch: bool = False
@@ -225,6 +226,8 @@ class TrainingSettings:
             omit |= {"vision_dp_when_cp"}
         if not self.torch_fsdp2_copy_engine_all_gather:
             omit |= {"torch_fsdp2_copy_engine_all_gather"}
+        if self.torch_fsdp2_decoder_all_gather_max_ctas is None:
+            omit |= {"torch_fsdp2_decoder_all_gather_max_ctas"}
         if not self.torch_fsdp2_single_weight_all_gather:
             omit |= {"torch_fsdp2_single_weight_all_gather"}
         if not self.torch_fsdp2_direct_fc2_positions:
@@ -274,6 +277,8 @@ class RunSettings:
             del settings["train"]["vision_dp_when_cp"]
         if not self.train.torch_fsdp2_copy_engine_all_gather:
             del settings["train"]["torch_fsdp2_copy_engine_all_gather"]
+        if self.train.torch_fsdp2_decoder_all_gather_max_ctas is None:
+            del settings["train"]["torch_fsdp2_decoder_all_gather_max_ctas"]
         if not self.train.torch_fsdp2_single_weight_all_gather:
             del settings["train"]["torch_fsdp2_single_weight_all_gather"]
         if not self.train.torch_fsdp2_direct_fc2_positions:
@@ -901,6 +906,15 @@ class RunSettings:
             raise ValueError("Torch FSDP2 uses its native optimizer shards")
         reshard_size = train.torch_fsdp2_forward_reshard_size
         copy_engine = train.torch_fsdp2_copy_engine_all_gather
+        decoder_ag_ctas = train.torch_fsdp2_decoder_all_gather_max_ctas
+        if decoder_ag_ctas is not None and (
+            type(decoder_ag_ctas) is not int or decoder_ag_ctas < 0 or not (
+                model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
+                and train.fp8 is None and (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) == (1, 1, 1, 1, 1)
+                and reshard_size is None and not (copy_engine or train.torch_fsdp2_direct_fc2_positions)
+            )
+        ):
+            raise ValueError("Decoder AllGather CTA control requires nonnegative max_ctas and native Qwen3.5 VL BF16 DP FSDP2")
         single_weight = train.torch_fsdp2_single_weight_all_gather
         if type(single_weight) is not bool or single_weight and not (
             model.is_qwen35 and not model.text_only and parallel.torch_fsdp2 and train.precision == "bf16"
