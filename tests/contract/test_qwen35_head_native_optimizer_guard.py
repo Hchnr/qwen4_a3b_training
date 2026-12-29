@@ -84,7 +84,20 @@ def rank_main(rank,root):
                             with pytest.raises(RuntimeError,match='before complete GA4'):outer.step()
                             assert tx.guard.failed
                             return None,counts
+                        if inject=='child_zero' and step==0 and slot==0:
+                            with pytest.raises(RuntimeError,match='model.zero_grad'):stage.language_model.decoder.layers[0].zero_grad()
+                            assert tx.guard.failed
+                            return None,counts
+                        if inject=='raw_step' and step==0 and slot==0:
+                            with pytest.raises(RuntimeError,match='TE optimizer step bypass'):raw.step()
+                            assert tx.guard.failed
+                            return None,counts
                     observations.extend(p.grad.to_local().clone() for p in wrapper.parameters() if p.grad is not None)
+                    if inject=='skipped_step' and step==0:
+                        child.prepare_grads=lambda:True
+                        with pytest.raises(RuntimeError,match='skipped'):outer.step()
+                        assert tx.guard.failed and not raw.state
+                        return None,counts
                     success,_,_=outer.step();assert success is True
                     observations.extend(p.to_local().detach().clone() for p in wrapper.parameters())
                     for state in raw.state.values():
@@ -95,6 +108,7 @@ def rank_main(rank,root):
             a,ac=run(False);b,bc=run(False);c,cc=run(True)
             corrupt,_=run(True,inject='zero_shard')
             run(True,inject='early_zero');run(True,inject='early_step')
+            run(True,inject='child_zero');run(True,inject='raw_step');run(True,inject='skipped_step')
         assert ac==bc=={'ag':12,'rs':12} and cc=={'ag':3,'rs':12},(ac,bc,cc)
         assert len(a)==len(b)==len(c)==len(corrupt)
         assert all(torch.equal(x,y) for x,y in zip(a,b,strict=True))

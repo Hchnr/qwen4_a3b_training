@@ -1,6 +1,7 @@
 """Fail-closed, opt-in integration for the pinned Qwen3.5 head residency experiment."""
 from contextlib import ExitStack, contextmanager
 from functools import wraps
+import math
 
 
 class _OptimizerTransaction:
@@ -77,6 +78,13 @@ class _OptimizerTransaction:
             self._healthy()
             if not self.guard.in_step:self.fail('outer optimizer phase bypass')
             return original(*args,**kwargs)
+        def checked_grad_norm(original,*args,**kwargs):
+            self._healthy()
+            if not self.guard.in_step:self.fail('gradient norm outside optimizer step')
+            norm=original(*args,**kwargs)
+            if not math.isfinite(float(norm)):
+                self.fail('nonfinite gradient norm before clipping and update')
+            return norm
         def child_step_ready(original,*args,**kwargs):
             self._healthy()
             if not self.guard.in_step or self.child_step:self.fail('child optimizer step bypass or reentry')
@@ -97,6 +105,7 @@ class _OptimizerTransaction:
             self._patch(module,'zero_grad',forbidden_model_zero)
         self._patch(self.optimizer,'zero_grad',outer_zero)
         self._patch(self.optimizer,'step',outer_step)
+        self._patch(self.optimizer,'get_grad_norm',checked_grad_norm)
         for name in ('prepare_grads','step_with_ready_grads'):
             self._patch(self.optimizer,name,outer_phase)
         self._patch(self.child,'zero_grad',inner_zero)

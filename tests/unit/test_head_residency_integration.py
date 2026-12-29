@@ -26,12 +26,13 @@ class Child:
 
 
 class Outer:
-    def __init__(self,child):self.child=child;self.success=True;self.throw=False
+    def __init__(self,child):self.child=child;self.success=True;self.throw=False;self.norm=1.
     def zero_grad(self):self.child.zero_grad()
     def prepare_grads(self):return self.child.prepare_grads()
+    def get_grad_norm(self):return self.norm
     def step_with_ready_grads(self):return self.child.step_with_ready_grads()
     def step(self):
-        self.prepare_grads()
+        self.prepare_grads();self.get_grad_norm()
         if self.throw:raise RuntimeError('injected failure')
         if self.success:self.step_with_ready_grads()
         return self.success,1.0,0
@@ -141,3 +142,12 @@ def test_rejects_all_diagnostic_saves_validation_rerun_and_untrusted_callbacks(m
     bad=config();bad.rerun_state_machine.rerun_mode='validate_results'
     with pytest.raises(ValueError,match='rerun'):validate_runtime_paths(bad,[ActionTrainCallback()])
     with pytest.raises(ValueError,match='reviewed'):validate_runtime_paths(ok,[object()])
+
+
+def test_nonfinite_gradient_norm_stops_before_inner_step(monkeypatch):
+    for bad_norm in (float('nan'),float('inf')):
+        g,raw,child,outer,model,tx=build();begin(model,outer)
+        for _ in range(4):micro(g,monkeypatch)
+        outer.norm=bad_norm
+        with pytest.raises(RuntimeError,match='nonfinite gradient norm'):outer.step()
+        assert raw.steps==0 and g.failed
