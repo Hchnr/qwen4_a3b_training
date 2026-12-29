@@ -15,7 +15,7 @@ candidate enabled `qsa_packed_shortcut`, added strict WORLD data eligibility
 validation and associated source/gate changes; it is not a one-line runtime
 change. Both runs recorded chunk=64, the same parallel geometry and the same
 rank-0 model-build/before-first-step PyTorch allocation and reservation:
-46,159.31 / 46,468 MiB before the step. Rank 0–7 trainable/frozen parameter
+46,159.31 / 46,468 MB as reported by the training log. Rank 0–7 trainable/frozen parameter
 and FSDP shard geometry audit fields agree.
 
 Fresh data preflight archives show all 16 ranks' first four 4K updates are
@@ -38,8 +38,8 @@ The following are sample maxima over the complete baseline first step
 | Master GPU1 | 77,437 MiB | 81,005 MiB | 554 MiB of 81,559 |
 | Worker GPU1 | 77,277 MiB | 80,981 MiB | 578 MiB of 81,559 |
 
-On each node GPU1 rose from about 75.7 GiB to about 81.0 GiB across one sample
-interval, while the other seven GPUs were roughly 71–73 GiB at the late
+On each node GPU1 rose from about 75,700 MiB to about 81,000 MiB across one sample
+interval, while the other seven GPUs were roughly 71,000–73,000 MiB at the late
 candidate snapshot. Both nodes show this local-index pattern; it does not
 establish expert load, communicator allocation, fragmentation, or a specific
 kernel as the cause. The two nodes' wall clocks were not independently
