@@ -80,3 +80,19 @@ def test_audit_comparison_requires_all_ranks_and_equal_sample_prefixes(tmp_path)
     path.unlink()
     with pytest.raises(FileNotFoundError):
         compare(base, candidate)
+
+
+def test_targeted_real_probe_preserves_failure_context(tmp_path, monkeypatch):
+    import json
+    import sys
+    from tools.flash_native4k import targeted_real_probe
+
+    output = tmp_path / 'probe.jsonl'
+    monkeypatch.setattr(sys, 'argv', ['targeted_real_probe.py', '--matches', str(tmp_path / 'missing.json'),
+                                    '--trace', str(tmp_path / 'missing-trace.jsonl'), '--output', str(output)])
+    with pytest.raises(FileNotFoundError):
+        targeted_real_probe.main()
+    rows = [json.loads(line) for line in output.read_text().splitlines()]
+    assert rows[0]['event'] == 'start'
+    assert rows[1]['event'] == 'failure' and rows[1]['context']['stage'] == 'setup'
+    assert rows[1]['error_type'] == 'FileNotFoundError' and 'Traceback' in rows[1]['traceback']

@@ -68,3 +68,52 @@ forward and gradients, plus KL/indexer gradients; they include the boundary,
 padding and fallback cases. Production readiness requires actual multi-rank
 4K BF16 forward/backward and optimizer-update equivalence, QSA/backend tracing,
 real data audit, resource admission, and measured effective throughput.
+
+## Bounded rank0 real-window probe
+
+On the controller, 3 fixed rank0 windows from sources 27, 30 and 52 were read
+once and encoded independently at 2048 and 4096 with `truncation=False`. Their
+input, label, mask, image patches and grid matched the archived per-sample
+trace for both budgets. Four reconstructed 2K packs also matched the original
+pack hashes and boundaries. Three 4K packs were formed in memory from repetitions
+of those same 3 windows, with 11,610 non-padding out of 12,288 positions (94.48%)
+and 3,949 CE/MTP supervised positions each. None of the 3 windows overflowed.
+This is a tiny repeated-window result, not an estimate of training coverage,
+WORLD16 behavior, throughput or MFU.
+
+The result log was kept locally at `/tmp/flash-native4k-realprobe-1230.jsonl`,
+SHA-256 `8e23980ba75702ddd9b6eb0736213337043b0098275ca1aec7a63f78dfbeeeda`.
+The input trace SHA-256 was
+`9d0e0a4031eb5bdf7931f97eaa3fb2a13ca00096d17f826ed4514ebac6c4762e`.
+The probe was subsequently amended only to include stage/source/budget context
+on failures; the successful result log remains the original execution.
+
+Reproduce on the controller using the three **explicit** Arrow cache paths
+identified from the training loader's existing memory maps. This reads selected
+metadata batches and only the three window sources; it does not enumerate all 58
+source catalogs or episode directories. It uses a 3-source registry, so it is
+not a substitute for full loader admission. Substitute unique `/tmp` outputs:
+
+```bash
+export CUDA_VISIBLE_DEVICES='' HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export TMPDIR=/tmp OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:src
+PYTHON=/path/to/pinned/venv/bin/python
+TRACE=/path/to/archived/rank0/trace.jsonl
+"$PYTHON" tools/flash_native4k/identify_cached_windows.py --trace "$TRACE" \
+  --cache "$CACHE0" "$CACHE1" "$CACHE2" --output /tmp/native4k-matches.json
+"$PYTHON" tools/flash_native4k/targeted_real_probe.py --trace "$TRACE" \
+  --matches /tmp/native4k-matches.json --output /tmp/native4k-result.jsonl
+```
+
+The full source loader CPU audit remains a separate operation. After current
+training is finished, prepare identical, independently hashed code/config
+snapshots on both nodes and execute `run_cpu_audit_node.sh` once per node for
+2K GA4, then once per node for native 4K GA1, with distinct ports and new local
+output directories. Each invocation uses eight CPU/Gloo processes, 16 total;
+it makes no CUDA calls. Retain both node-local logs and exit codes, collect all
+16 rank JSONLs per configuration, and run `compare_audits.py`. This invokes the
+production loader, including its 58-source validation and episode metadata I/O;
+it must not run concurrently with the current training experiment. A successful
+result checks sampled input identities and denominators, not gradient equivalence
+or a permission to run a GPU training job.
