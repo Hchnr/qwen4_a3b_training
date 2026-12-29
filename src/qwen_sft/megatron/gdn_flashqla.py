@@ -11,6 +11,10 @@ from .gdn_gva import _prepare_grouped_inputs
 class FlashQLAGatedDeltaNetAttention(nn.Module):
     """Adapt the native GDN core interface to the packed FlashQLA training path."""
 
+    def __init__(self, *, reuse_replayed_state=False):
+        super().__init__()
+        self.reuse_replayed_state = reuse_replayed_state
+
     @torch.compiler.disable
     def forward(
         self, q, k, v, g, beta, initial_state=None, output_final_state=False,
@@ -31,6 +35,14 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
         ):
             raise ValueError("FlashQLA GDN requires packed BF16 Qwen3.5 inputs with 16 Q/K and 32 value heads")
 
+        if self.reuse_replayed_state and self.training and torch.is_grad_enabled():
+            from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
+
+            if is_activation_recomputing():
+                from .gdn_flashqla_replay import replay_flashqla_chunk
+
+                return replay_flashqla_chunk(q, k, v, g.float(), beta.float(), cu_seqlens), None
+
         from flash_qla import chunk_gated_delta_rule
 
         # Checkpoint forward can run under no_grad. Keep the kernel's training
@@ -40,7 +52,7 @@ class FlashQLAGatedDeltaNetAttention(nn.Module):
         )
 
 
-def enable_gdn_flashqla(models, *, strided_gate=False):
+def enable_gdn_flashqla(models, *, strided_gate=False, reuse_replayed_state=False):
     """Install FlashQLA after the native GDN projection and replay hooks."""
     from megatron.core.extensions.transformer_engine import TEGatedDeltaNetAttention
     from megatron.core.jit import jit_fuser
@@ -48,6 +60,8 @@ def enable_gdn_flashqla(models, *, strided_gate=False):
     from megatron.core.ssm.gated_delta_net.common import l2norm
 
     model, = models
+    if reuse_replayed_state and torch.cuda.get_device_capability() != (9, 0):
+        raise ValueError("FlashQLA replay state requires the pinned SM90 layout")
     mixers = [module for module in model.language_model.modules() if type(module) is GatedDeltaNet]
     if len(mixers) != 24:
         raise ValueError(f"Expected the 24 Qwen3.5-9B GatedDeltaNet layers, found {len(mixers)}")
@@ -68,7 +82,7 @@ def enable_gdn_flashqla(models, *, strided_gate=False):
             not mixer.config.gdn_gated_output_norm_fusion or mixer.activation not in ("silu", "swish")
         ):
             raise ValueError("FlashQLA strided gate requires native fused RMSNorm and SiLU")
-        core = FlashQLAGatedDeltaNetAttention().train(mixer.training)
+        core = FlashQLAGatedDeltaNetAttention(reuse_replayed_state=reuse_replayed_state).train(mixer.training)
         mixer.core_attention = mixer.gated_delta_rule = core
         mixer._prepare_input_for_gated_delta_rule = partial(prepare, mixer, l2norm, strided_gate=strided_gate)
     return models

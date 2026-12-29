@@ -174,6 +174,7 @@ class TrainingSettings:
     fused_language_absolute_rope: bool = False
     gdn_kernel_backend: str | None = None
     gdn_flashqla: bool = False
+    gdn_flashqla_reuse_replayed_state: bool = False
     gdn_norm_fusion: bool = False
     fused_residual_rmsnorm: bool = False
     decoder_retain_mlp_layers: int = 0
@@ -248,6 +249,8 @@ class TrainingSettings:
             omit |= {"packed_gdn_cuda_conv"}
         if not self.gdn_flashqla:
             omit |= {"gdn_flashqla"}
+        if not self.gdn_flashqla_reuse_replayed_state:
+            omit |= {"gdn_flashqla_reuse_replayed_state"}
         if not self.gdn_input_replay_positions:
             omit |= {"gdn_input_replay_positions"}
         if not self.reuse_terminal_mixer_output:
@@ -297,6 +300,8 @@ class RunSettings:
             del settings["train"]["packed_gdn_cuda_conv"]
         if not self.train.gdn_flashqla:
             del settings["train"]["gdn_flashqla"]
+        if not self.train.gdn_flashqla_reuse_replayed_state:
+            del settings["train"]["gdn_flashqla_reuse_replayed_state"]
         if not self.train.fused_language_absolute_rope:
             del settings["train"]["fused_language_absolute_rope"]
         if not self.train.gdn_input_replay_positions:
@@ -1056,6 +1061,12 @@ class RunSettings:
                 or set(core).intersection(train.gdn_input_replay_positions)):
             raise ValueError("gdn_core_recompute_positions requires Qwen3.5 BF16 FSDP2 TP1 mixers "
                              "with grouped FLA or packed unfused TE")
+        replay_state = train.gdn_flashqla_reuse_replayed_state
+        if type(replay_state) is not bool or replay_state and (
+            not train.gdn_flashqla or not train.strided_gdn_gate or train.fused_gdn_layout
+            or core != tuple(i for i in range(0, 64, 2) if i % 8 != 6)
+        ):
+            raise ValueError("FlashQLA replay state requires the strided gate and all 24 packed GDN core checkpoints")
         attention_core = train.attention_core_recompute_positions
         if (type(attention_core) is not tuple or any(type(i) is not int or i not in range(6, 64, 8)
                                                      for i in attention_core)

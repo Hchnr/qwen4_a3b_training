@@ -204,8 +204,9 @@ def _configure_architecture(model, settings: RunSettings) -> None:
             from .gdn_flashqla import enable_gdn_flashqla
 
             flashqla_hook = enable_gdn_flashqla
-            if settings.train.strided_gdn_gate:
-                flashqla_hook = partial(enable_gdn_flashqla, strided_gate=True)
+            if settings.train.strided_gdn_gate or settings.train.gdn_flashqla_reuse_replayed_state:
+                flashqla_hook = partial(enable_gdn_flashqla, strided_gate=settings.train.strided_gdn_gate,
+                                        reuse_replayed_state=settings.train.gdn_flashqla_reuse_replayed_state)
             model.pre_wrap_hooks.append(flashqla_hook)
         if settings.train.gdn_norm_fusion:
             transformer.gdn_gated_output_norm_fusion = True
