@@ -167,3 +167,22 @@ def test_sigterm_of_observer_does_not_wait_for_query(tmp_path):
         assert state in (None,'Z')
     finally:
         if p.poll() is None:p.kill();p.wait(timeout=5)
+
+
+def test_valid_then_stalled_query_eventually_fails_closed(tmp_path):
+    marker=tmp_path/'query-count'
+    script=f'''if [ ! -e "{marker}" ]; then
+  echo first > "{marker}"
+  for i in 0 1 2 3 4 5 6 7; do echo "$i, GPU-$i, 0, 81559, 0"; done
+else
+  exec sleep 30
+fi
+'''
+    env=fake_env(tmp_path,script);out=tmp_path/'gpu.jsonl';stop=tmp_path/'stop'
+    p=subprocess.run([sys.executable,str(PATH),'--output',str(out),'--stop-file',str(stop),
+                      '--interval-seconds','.05','--error-grace-seconds','.35','--query-timeout-seconds','.1'],
+                     env=env,text=True,capture_output=True,timeout=5)
+    assert p.returncode==1,p.stderr
+    rows=[json.loads(x) for x in out.read_text().splitlines()]
+    assert any(isinstance(x['gpus'],list) for x in rows)
+    assert rows[-1]['status']=='failed' and not isinstance(rows[-1]['gpus'],list)
