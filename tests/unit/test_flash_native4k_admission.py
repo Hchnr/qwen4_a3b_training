@@ -108,6 +108,7 @@ def test_admission_rejects_denominator_error_and_incomplete_audit(tmp_path):
     ('flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml', True),
     ('flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml', True),
     ('flash_next_16gpu_native4k_ga1_diagnostic.toml', True),
+    ('flash_next_16gpu_native4k_ga1_supervised2048_diagnostic.toml', True),
     ('flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml', False),
     ('flash_next_16gpu_native4k_ga2_diagnostic.toml', False),
 ])
@@ -211,3 +212,23 @@ def test_cpu_audit_wrapper_preserves_failure_and_does_not_fabricate_rank_results
     entries = gate.manifest(manifest_path, sha(manifest_path))
     gate.verify_files(root, entries)
     assert not (root / 'results/rank00.jsonl').exists()
+
+
+def test_variant_must_match_fingerprint(tmp_path):
+    audit, target, source_sha, node_shas = bundle(tmp_path)
+    with pytest.raises(ValueError, match='identity or geometry'):
+        gate.check(audit, target, source_sha, node_shas, 'supervised2048')
+    with pytest.raises(ValueError, match='unknown candidate'):
+        gate.check(audit, target, source_sha, node_shas, 'invalid')
+    for node in (0, 1):
+        root = audit / f'candidate/node{node}'
+        for rank in range(node * 8, node * 8 + 8):
+            path = root / f'results/rank{rank:02d}.jsonl'
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0]['settings_fingerprint'] = gate.CANDIDATE_FINGERPRINTS['supervised2048']
+            path.write_text(''.join(json.dumps(row, sort_keys=True) + '\n' for row in rows))
+        files = ['./exit'] + [f'./results/rank{rank:02d}.jsonl' for rank in range(node * 8, node * 8 + 8)]
+        node_shas['candidate'][node] = write_manifest(root, files, audit / f'candidate-node{node}-manifest.sha256')
+    assert gate.check(audit, target, source_sha, node_shas, 'supervised2048')['status'] == 'PASS'
+    with pytest.raises(ValueError, match='identity or geometry'):
+        gate.check(audit, target, source_sha, node_shas)

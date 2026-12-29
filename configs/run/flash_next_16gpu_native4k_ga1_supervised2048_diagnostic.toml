@@ -1,0 +1,6 @@
+# Fixed-slot compact main/MTP output heads; overflow falls back to dense.
+# No-save diagnostic only; requires fresh data audit and correctness gates.
+include = ["flash_next_16gpu_native4k_ga1_diagnostic.toml"]
+
+[train]
+flash_supervised_head_slots = 2048

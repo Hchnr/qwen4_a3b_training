@@ -201,3 +201,29 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     assert model.language_model.output_layer.weight.grad.abs().sum() > 0
     assert all(layer.weight.grad is not None for layer in model.language_model.decoder.layers)
     assert all(p.grad is not None for p in model.mtp.parameters())
+
+    # Same complete native adapter and global denominators with opt-in fixed
+    # slots. Compare the actual masked objective and every parameter gradient;
+    # unmasked loss values deliberately differ and are not the SFT objective.
+    reference_grads = {name: p.grad.detach().clone() for name, p in model.named_parameters() if p.grad is not None}
+    reference_numerator = numerator.detach().clone()
+    model.zero_grad(set_to_none=True)
+    head_rows = []
+    hook = model.language_model.output_layer.register_forward_pre_hook(
+        lambda module, args: head_rows.append(args[0].shape[0]))
+    try:
+        compact, compact_loss_fn = flash_next_forward_step(
+            iter([batch]), model, update_buffer=SimpleNamespace(global_counts=counts),
+            supervised_head_slots=12)
+        compact_numerator, compact_tokens, _ = compact_loss_fn(compact)
+        compact_numerator.backward()
+    finally:
+        hook.remove()
+    assert head_rows == [12, 12]
+    assert compact_tokens.item() == tokens.item()
+    torch.testing.assert_close(compact_numerator, reference_numerator, rtol=1e-6, atol=1e-6)
+    for name, parameter in model.named_parameters():
+        if name in reference_grads:
+            torch.testing.assert_close(parameter.grad, reference_grads[name], rtol=1e-5, atol=1e-6)
+        else:
+            assert parameter.grad is None

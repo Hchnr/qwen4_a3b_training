@@ -39,9 +39,11 @@ case "$node:$stage" in 0:fresh|1:fresh|0:resume|1:resume|0:diagnostic|1:diagnost
 diagnostic_config=0
 diagnostic_ga=0
 diagnostic_native4k=0
+candidate_variant=original
 case "$config_relative" in
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1 ;;
     configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1; diagnostic_native4k=1 ;;
+    configs/run/flash_next_16gpu_native4k_ga1_supervised2048_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1; diagnostic_native4k=1; candidate_variant=supervised2048 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga2_diagnostic.toml) diagnostic_config=1; diagnostic_ga=2 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml) diagnostic_config=1; diagnostic_ga=4 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga8_diagnostic.toml) diagnostic_config=1; diagnostic_ga=8 ;;
@@ -134,7 +136,7 @@ if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 1 ]; then
         exit 2
     fi
     /usr/bin/python3 "$run/native4k_admission.py" --audit-root "$QWEN_FLASH_NATIVE4K_AUDIT_ROOT" \
-       --target-root "$run" --source-sha256 "$QWEN_FLASH_NATIVE4K_SOURCE_SHA256" \
+       --target-root "$run" --source-sha256 "$QWEN_FLASH_NATIVE4K_SOURCE_SHA256" --candidate-variant "$candidate_variant" \
        --reference-node0-sha256 "$QWEN_FLASH_NATIVE4K_REFERENCE_NODE0_SHA256" \
        --reference-node1-sha256 "$QWEN_FLASH_NATIVE4K_REFERENCE_NODE1_SHA256" \
        --candidate-node0-sha256 "$QWEN_FLASH_NATIVE4K_CANDIDATE_NODE0_SHA256" \

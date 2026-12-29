@@ -11,7 +11,12 @@ case "$bundle" in /tmp/*) ;; *) echo 'bundle must be node-local /tmp' >&2; exit 
 case "$node" in 0|1) ;; *) echo 'node must be 0 or 1' >&2; exit 2 ;; esac
 case "$phase" in
  reference) config=configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml ;;
- candidate) config=configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml ;;
+ candidate)
+  config=${QWEN_FLASH_NATIVE4K_CONFIG:-configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml}
+  case "$config" in
+    configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml|configs/run/flash_next_16gpu_native4k_ga1_supervised2048_diagnostic.toml) ;;
+    *) echo "invalid 4K candidate config" >&2; exit 2 ;;
+  esac ;;
  *) echo 'phase must be reference or candidate' >&2; exit 2 ;;
 esac
 run="$bundle/run" audit="$bundle/audit"

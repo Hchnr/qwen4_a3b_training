@@ -20,6 +20,11 @@ IFS= read -r token < "$token_file" || exit 2
 : "${QWEN_FLASH_NATIVE4K_CANDIDATE_NODE0_SHA256:?missing candidate node0 SHA}"
 : "${QWEN_FLASH_NATIVE4K_CANDIDATE_NODE1_SHA256:?missing candidate node1 SHA}"
 : "${QWEN_FLASH_MFU_SESSION:?set a unique MFU session name}"
+config=${QWEN_FLASH_NATIVE4K_CONFIG:-configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml}
+case "$config" in
+  configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml|configs/run/flash_next_16gpu_native4k_ga1_supervised2048_diagnostic.toml) ;;
+  *) echo "invalid 4K config" >&2; exit 2 ;;
+esac
 export QWEN_FLASH_MFU_INTERVAL=1 QWEN_FLASH_MFU_WINDOW=10:59
 exec bash "$run/train_node.sh" "$run" "$node" diagnostic "$port" "$init" "$proof" \
-  configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml "$token" 60
+  "$config" "$token" 60

@@ -13,6 +13,7 @@ FINGERPRINTS = {
     'reference': '3ff089dd20b9476879b7b55d7d1939a521477ede2bbcce4308bd110e1e84a780',
     'candidate': '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d',
 }
+CANDIDATE_FINGERPRINTS = {'original': FINGERPRINTS['candidate'], 'supervised2048': '99536fb2121ccd4855df21fd999702f0094b481304120b5c9f4626005e827e0c'}
 GEOMETRY = {'reference': (2048, 4), 'candidate': (4096, 1)}
 
 
@@ -85,14 +86,15 @@ def load_node(audit, phase, node, expected_sha):
     return root
 
 
-def read_rank(root, phase, rank):
+def read_rank(root, phase, rank, candidate_variant="original"):
+    expected_fingerprint = FINGERPRINTS[phase] if phase == "reference" else CANDIDATE_FINGERPRINTS[candidate_variant]
     seq, ga = GEOMETRY[phase]
     rows = [json.loads(line) for line in (root / 'results' / f'rank{rank:02d}.jsonl').read_text().splitlines()]
     if not rows or rows[0].get('event') != 'start':
         raise ValueError(f'{phase} rank{rank}: missing start')
     start = rows[0]
     if (start.get('rank') != rank or start.get('world_size') != 16 or start.get('ga') != ga
-        or start.get('sequence_length') != seq or start.get('settings_fingerprint') != FINGERPRINTS[phase]
+        or start.get('sequence_length') != seq or start.get('settings_fingerprint') != expected_fingerprint
         or type(start.get('steps')) is not int or not 4 <= start['steps'] <= 32):
         raise ValueError(f'{phase} rank{rank}: audit identity or geometry mismatch')
     if rows[-1] != {'event': 'complete', 'rank': rank, 'steps': start['steps']}:
@@ -127,12 +129,14 @@ def read_rank(root, phase, rank):
     return start, updates, samples
 
 
-def check(audit, target, source_sha, node_shas):
+def check(audit, target, source_sha, node_shas, candidate_variant="original"):
+    if candidate_variant not in CANDIDATE_FINGERPRINTS:
+        raise ValueError("unknown candidate variant")
     verify_source(audit, target, source_sha)
     phases = {}
     for phase in GEOMETRY:
         roots = [load_node(audit, phase, n, node_shas[phase][n]) for n in (0, 1)]
-        ranks = [read_rank(roots[r // 8], phase, r) for r in range(16)]
+        ranks = [read_rank(roots[r // 8], phase, r, candidate_variant) for r in range(16)]
         steps = ranks[0][0]['steps']
         if any(x[0]['steps'] != steps for x in ranks):
             raise ValueError(f'{phase}: ranks disagree on steps')
@@ -161,6 +165,7 @@ def check(audit, target, source_sha, node_shas):
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument('--candidate-variant', choices=tuple(CANDIDATE_FINGERPRINTS), default='original')
     p.add_argument('--audit-root', type=Path, required=True)
     p.add_argument('--target-root', type=Path, required=True)
     p.add_argument('--source-sha256', required=True)
@@ -169,7 +174,7 @@ def main():
             p.add_argument(f'--{phase}-node{node}-sha256', required=True)
     a = p.parse_args()
     shas = {phase: [getattr(a, f'{phase}_node{node}_sha256') for node in (0, 1)] for phase in GEOMETRY}
-    print(json.dumps(check(a.audit_root, a.target_root, a.source_sha256, shas), sort_keys=True))
+    print(json.dumps(check(a.audit_root, a.target_root, a.source_sha256, shas, a.candidate_variant), sort_keys=True))
 
 
 if __name__ == '__main__':

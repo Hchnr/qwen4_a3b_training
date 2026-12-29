@@ -85,3 +85,38 @@ def test_forward_step_forwards_packed_metadata_and_positions(monkeypatch, segmen
                                               update_buffer=SimpleNamespace(global_counts=counts),
                                               packed_gdn_metadata=True)
     assert loss_fn(output)[1].item() == 2
+
+
+def test_forward_step_passes_separate_fixed_main_and_mtp_selections(monkeypatch):
+    batch = SimpleNamespace(input_ids=torch.tensor([[1, 2, 3, 4, 0, 0]]),
+                            labels=torch.tensor([[2, 3, 4, 0, 0, 0]]),
+                            loss_mask=torch.tensor([[0., 1., 0., 1., 0., 0.]]),
+                            lengths=SimpleNamespace(physical=4), segment_lengths=(2, 2, 2),
+                            position_ids=None, pixel_values=torch.ones(4, 8), image_grid_thw=torch.tensor([[1, 2, 2]]))
+    counts = batch_loss_counts(batch)
+    packing = ModuleType('qwen_sft.megatron.packing')
+    packing.action58_packed_seq_params = lambda ids, lengths, retain_host_offsets: None
+    monkeypatch.setitem(sys.modules, packing.__name__, packing)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.))
+        def forward(self, **kwargs):
+            metadata = kwargs['flash_metadata']
+            assert metadata['segment_lengths'] == (2, 2, 2)
+            assert metadata['valid_lengths'] == (2, 2, 0)
+            assert metadata['supervised_heads']['main'].indices.tolist() == [1, 3, 0]
+            assert metadata['supervised_heads']['main'].count == 2
+            assert metadata['supervised_heads']['mtp'].indices.tolist() == [0, 2, 0]
+            assert metadata['supervised_heads']['mtp'].count == 2
+            loss = self.weight * torch.ones((1, 6))
+            return FlashNextLossOutput.create(loss, loss, (self.weight * 0,) * 13, counts.qsa)
+    auxiliary_reports = []
+    output, loss_fn = flash_next_forward_step(iter([batch]), Model(),
+                                              update_buffer=SimpleNamespace(global_counts=counts),
+                                              supervised_head_slots=3, auxiliary_reports=auxiliary_reports)
+    assert loss_fn(output)[1].item() == 2
+    assert auxiliary_reports[0]['head_execution'] == {
+        'main': {'mode': 'fixed_slots', 'projected_rows': 3, 'supervised_rows': 2, 'useful_rows': 2},
+        'mtp': {'mode': 'fixed_slots', 'projected_rows': 3, 'supervised_rows': 2, 'useful_rows': 2}}

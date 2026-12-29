@@ -50,6 +50,21 @@ def test_flash_next_fingerprint_and_batch_validation():
         bad_batch.gradient_accumulation(16)
 
 
+def test_supervised_head_slots_are_opt_in_and_change_run_identity():
+    settings = load_run_settings(RUNS / 'flash_next_16gpu_2k.toml')
+    assert settings.train.flash_supervised_head_slots == 0
+    enabled = replace(settings, train=replace(settings.train, flash_supervised_head_slots=1024))
+    enabled.validate()
+    assert enabled.fingerprint != settings.fingerprint
+    for bad in (-1, True, settings.sft.sequence_length + 1):
+        invalid = replace(settings, train=replace(settings.train, flash_supervised_head_slots=bad))
+        with pytest.raises(ValueError, match='flash_supervised_head_slots'):
+            invalid.validate()
+    old = load_run_settings(RUNS / 'debug8.toml')
+    with pytest.raises(ValueError, match='flash_supervised_head_slots'):
+        replace(old, train=replace(old.train, flash_supervised_head_slots=512)).validate()
+
+
 def test_stable_engram_mode_is_explicit_and_persisted_for_strict_resume():
     from qwen_sft.train import _run_snapshot
 

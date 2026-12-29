@@ -24,7 +24,10 @@ init, proof = args_cli.init, args_cli.proof
 cfg = load_run_settings(args_cli.config)
 if cfg.train.qsa_packed_shortcut:
     raise ValueError('the first 4K proof requires the original QSA path')
-if args_cli.ga == 1 and cfg.fingerprint != '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d':
+if args_cli.ga == 1 and cfg.fingerprint not in (
+    '5f82e1f9e7b836287576ef53f2d62dd5c6c82e3d254f0e1fbcae08a041802a7d',
+    '99536fb2121ccd4855df21fd999702f0094b481304120b5c9f4626005e827e0c',
+):
     raise ValueError('native 4K GA1 resolved settings differ from the pinned recipe')
 assert cfg.train.train_iters == 60 and cfg.gradient_accumulation(16) == args_cli.ga
 assert cfg.sft.sequence_length == 4096 and cfg.sft.max_sequence_length == 4096

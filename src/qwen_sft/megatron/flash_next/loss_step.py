@@ -62,7 +62,7 @@ def mtp_supervision_mask(batch):
 
 
 def flash_next_loss(output, *, batch, global_counts, mtp_weight=0.1, qsa_weight=0.01,
-                    loss_reports=None, auxiliary_reports=None):
+                    loss_reports=None, auxiliary_reports=None, head_execution=None):
     """Return native ``(numerator, local_ce_count, {'lm loss': [sum,count]})``.
 
     The native schedule must use ``calculate_per_token_loss=True``. The caller
@@ -95,7 +95,9 @@ def flash_next_loss(output, *, batch, global_counts, mtp_weight=0.1, qsa_weight=
     if loss_reports is not None:
         loss_reports.append(report)
     if auxiliary_reports is not None:
-        auxiliary_reports.append({'mtp_sum': mtp_sum.detach(), 'mtp_tokens': local.mtp,
-                                  'qsa_sums': tuple(x.detach() for x in qsa_sums),
-                                  'qsa_queries': local.qsa})
+        aux = {'mtp_sum': mtp_sum.detach(), 'mtp_tokens': local.mtp,
+               'qsa_sums': tuple(x.detach() for x in qsa_sums), 'qsa_queries': local.qsa}
+        if head_execution is not None:
+            aux['head_execution'] = head_execution
+        auxiliary_reports.append(aux)
     return numerator, local_tokens, {'lm loss': report}

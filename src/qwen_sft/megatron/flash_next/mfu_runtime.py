@@ -74,6 +74,13 @@ def record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits):
         audit.observe_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
 
 
+def record_head_piece(name, hidden, logits):
+    """Record one compact head's real shape without retaining its logits."""
+    audit = _active.get()
+    if audit is not None:
+        audit.observe_head_piece(name, hidden, logits)
+
+
 class FlashRuntimeAudit:
     def __init__(self, out, interval, *, rank, world_size, dp_rank, dp_size, synchronize=None, clock=None):
         if type(interval) is not int or interval < 1:
@@ -101,6 +108,7 @@ class FlashRuntimeAudit:
         self.qsa = []
         self.vision = []
         self.heads = []
+        self._head_pieces = {}
         self.elapsed = None
         self.iteration = iteration
         if iteration % self.interval:
@@ -168,7 +176,22 @@ class FlashRuntimeAudit:
                            **{name: {'shape': list(t.shape), 'dtype': str(t.dtype),
                                      'requires_grad': t.requires_grad} for name, t in zip(names, tensors, strict=True)}})
 
-    def observe(self, batch, output):
+    def observe_head_piece(self, name, hidden, logits):
+        if name not in ('main', 'mtp') or not isinstance(hidden, torch.Tensor) or not isinstance(logits, torch.Tensor):
+            raise ValueError('invalid compact head observation')
+        slot = len(self.rows)
+        pieces = self._head_pieces.setdefault(slot, {})
+        if name in pieces:
+            raise ValueError('duplicate compact head observation')
+        pieces[name] = {f'{name}_hidden': {'shape': list(hidden.shape), 'dtype': str(hidden.dtype),
+                                         'requires_grad': hidden.requires_grad},
+                        f'{name}_logits': {'shape': list(logits.shape), 'dtype': str(logits.dtype),
+                                         'requires_grad': logits.requires_grad}}
+        if set(pieces) == {'main', 'mtp'}:
+            self.heads.append({'microbatch_index': slot, **pieces['main'], **pieces['mtp']})
+            del self._head_pieces[slot]
+
+    def observe(self, batch, output, *, head_execution=None):
         if not self.active:
             return
         # Staged tensors are CPU resident: no device sync or new autograd edges.
@@ -185,9 +208,13 @@ class FlashRuntimeAudit:
             'mtp_loss_shape': list(output.mtp.shape),
             'qsa_loss_queries': list(output.qsa_queries),
         })
+        if head_execution is not None:
+            self.rows[-1]['head_execution'] = head_execution
 
     def end(self):
         if self.active:
+            if self._head_pieces:
+                raise ValueError('incomplete compact head observation')
             self._sync()
             self.elapsed = self._clock() - self.started
             if not math.isfinite(self.elapsed) or self.elapsed <= 0:
@@ -423,12 +450,37 @@ def _aggregate_forward_observations(by_rank):
             if hs is not None:
                 h = hs[i]
                 values = {}
+                head_execution = row.get('head_execution')
+                projected_rows = {'main': row['physical_tokens'], 'mtp': row['physical_tokens']}
+                if head_execution is not None:
+                    if not isinstance(head_execution, dict) or set(head_execution) != {'main', 'mtp'}:
+                        raise ValueError('invalid head execution metadata')
+                    for head in ('main', 'mtp'):
+                        item = head_execution[head]
+                        expected_supervised = row['supervised_tokens' if head == 'main' else 'mtp_supervised_tokens']
+                        if (not isinstance(item, dict) or set(item) !=
+                                {'mode', 'projected_rows', 'supervised_rows', 'useful_rows'}
+                                or item['mode'] not in ('fixed_slots', 'dense_fallback')
+                                or type(item['projected_rows']) is not int
+                                or type(item['supervised_rows']) is not int
+                                or type(item['useful_rows']) is not int
+                                or item['supervised_rows'] != expected_supervised
+                                or not 1 <= item['projected_rows'] <= row['physical_tokens']
+                                or not 0 <= item['useful_rows'] <= item['projected_rows']
+                                or expected_supervised > item['projected_rows']
+                                or (item['mode'] == 'fixed_slots'
+                                    and item['useful_rows'] != expected_supervised)
+                                or (item['mode'] == 'dense_fallback'
+                                    and item['projected_rows'] != row['physical_tokens'])):
+                            raise ValueError('invalid head projection counts')
+                        projected_rows[head] = item['projected_rows']
                 for name in ('main_hidden', 'mtp_hidden', 'main_logits', 'mtp_logits'):
                     item = h.get(name)
                     if not isinstance(item, dict) or item.get('requires_grad') is not True:
                         raise ValueError('observed head input/output is absent or detached')
                     dims = shape(item.get('shape'))
-                    if len(dims) != 3 or dims[0] * dims[1] != row['physical_tokens']:
+                    head = 'main' if name.startswith('main_') else 'mtp'
+                    if len(dims) != 3 or dims[0] * dims[1] != projected_rows[head]:
                         raise ValueError('observed head projection rows differ from staged batch')
                     values[name] = dims
                 if (values['main_hidden'][:2] != values['main_logits'][:2]
@@ -510,6 +562,20 @@ def _aggregate_forward_observations(by_rank):
     return result, missing
 
 
+def _head_useful_rows(row, mtp_tokens):
+    head_execution = row.get('head_execution')
+    if head_execution is None:
+        return row['nonpadding_tokens'], mtp_tokens
+    useful = []
+    for head, dense_rows in (('main', row['nonpadding_tokens']), ('mtp', mtp_tokens)):
+        item = head_execution[head]
+        expected = item['supervised_rows'] if item['mode'] == 'fixed_slots' else dense_rows
+        if item['useful_rows'] != expected:
+            raise ValueError(f'{head} useful rows disagree with execution mode')
+        useful.append(expected)
+    return tuple(useful)
+
+
 def runtime_to_trace_audits(records, *, iteration, world_size):
     """Translate complete dense-path observations to the existing useful-work schema.
 
@@ -545,12 +611,13 @@ def runtime_to_trace_audits(records, *, iteration, world_size):
                           'selected_block_pairs': q['useful_main_selected_block_pairs'],
                           'teacher_token_pairs': q['kl_teacher_token_pairs']}
                    for name, q in selected.items()}
+            main_rows, mtp_rows = _head_useful_rows(row, mtp)
             batches.append({'global_id': row['global_id'], 'mtp_tokens': mtp,
-                            'lm_head_tokens': row['nonpadding_tokens'], 'mtp_head_tokens': mtp,
+                            'lm_head_tokens': main_rows, 'mtp_head_tokens': mtp_rows,
                             'vision_forwards': 1,
                             'vision': {'grid': v['grid_thw'], 'raw_patches': v['input_shape'][0],
                                        'merged_tokens': v['output_shape'][0]}, 'qsa': qsa})
         result.append({'schema_version': 1, 'rank': record['rank'], 'iteration': iteration,
                        'microbatches': batches,
-                       'provenance': 'observed dense QSA, visual tensors and head shapes; useful rows derived from valid lengths'})
+                       'provenance': 'observed dense QSA, visual tensors and head shapes; useful rows use recorded head mode or valid lengths'})
     return result
