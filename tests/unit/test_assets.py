@@ -17,6 +17,14 @@ def test_roundtrip_compares_values_and_detects_truncated_shard(tmp_path):
     assert report["status"] == "PASS"
     assert report["skipped_mtp"] == ["mtp.weight"]
 
+    missing_mtp = compare_export(original, exported, buffer_size=16, include_mtp=True)
+    assert missing_mtp["status"] == "FAIL"
+    assert missing_mtp["missing"] == ["mtp.weight"]
+    save_file({**weights, "mtp.weight": np.ones(1, dtype=np.float32)}, output)
+    changed_mtp = compare_export(original, exported, buffer_size=16, include_mtp=True)
+    assert changed_mtp["status"] == "FAIL"
+    assert "mtp.weight" in changed_mtp["differences"]
+
     weights["model.weight"][1, -1] = 10
     save_file(weights, output)
     report = compare_export(original, exported, buffer_size=16)
