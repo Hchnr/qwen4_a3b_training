@@ -57,15 +57,22 @@ project-owned offsets are not modified that way.
   This synthetic test does not cover EP8/EDP2 or the full model.
 - The manifest/source and 60-step comparison gates pass synthetic tests and
   reject mutated source/data, missing files and ineligible geometry.
+- The independently rerun shortcut-data audit completed on both nodes with
+  exit 0. The strict data gate passed independently on both nodes for all
+  16 ranks x 60 updates: pack identities, masks, labels, image hashes,
+  geometry and loss denominators exactly matched the baseline 60-step audit;
+  all 960 physical segment sets were eligible (maximum segment 1459). The
+  cross-node evidence archives on the controller are
+  `/tmp/flash-shortcut-proof-s1-node0.tar` and `node1.tar`, SHA256 respectively
+  `891ad623a483612bf3fa943a3e8277037ba02547d8ef964a9e607db4f00ca4ba`
+  and `097c2083d4ddf5004e6a22b4a2a6f7ae0627f26af6b092b89f05a73ba1d28848`.
+  This covers this fixed dataset only; it is not a GPU/model test.
 
 ## Remaining gates
 
-1. Independently run the shortcut config's CPU/Gloo 60-step WORLD16 audit on
-   the same three sources after checking node resources. Both nodes must exit 0.
-2. Compare its 16 rank x 60 pack records with the original 60-step audit using
-   `shortcut_data_gate.py` and pinned per-node manifests. Run the exact recipe
-   proof against both nodes. Do not start 16-GPU training if either fails.
-3. After explicit 16-GPU resource/admission checks, run the isolated 60-step
+1. Bind the completed CPU data gate to both exact training snapshots and run
+   the exact recipe proof on both nodes. Do not start training if any fail.
+2. After explicit 16-GPU resource/admission checks, run the isolated 60-step
    diagnostic. Record early and 10–59 window MFU using the original model-FLOP
    assumptions, compare same-step input hashes, losses, expert histograms and
    norm, and independently inspect both node exit codes and all QSA runtime
