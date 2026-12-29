@@ -36,8 +36,15 @@ def _packed_lengths(metadata, packed_seq_params, total):
     expected = [0]
     for n in lengths:
         expected.append(expected[-1] + n)
+    from qwen_sft.megatron.packing import action58_cpu_offsets, flash_host_offsets_enabled
+    use_host = flash_host_offsets_enabled()
     for offsets in (packed_seq_params.cu_seqlens_q, packed_seq_params.cu_seqlens_kv):
-        if offsets is None or offsets.detach().cpu().tolist() != expected:
+        if offsets is None:
+            raise ValueError('packed offsets differ from Flash-Next segment lengths')
+        metadata = action58_cpu_offsets(offsets) if use_host else None
+        values = (metadata.cpu.tolist() if metadata is not None and metadata.total_tokens == total
+                  else offsets.detach().cpu().tolist())
+        if values != expected:
             raise ValueError('packed offsets differ from Flash-Next segment lengths')
     return lengths, valid
 

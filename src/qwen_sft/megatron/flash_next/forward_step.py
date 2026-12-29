@@ -35,9 +35,9 @@ def flash_next_forward_step(data_iterator, model, *, update_buffer=None, runtime
     kwargs = {'flash_metadata': {'segment_lengths': lengths, 'valid_lengths': tuple(valid)}}
     if batch.position_ids is not None:
         kwargs['position_ids'] = batch.position_ids.to(device, non_blocking=True)
-    from qwen_sft.megatron.packing import action58_packed_seq_params
+    from qwen_sft.megatron.packing import action58_packed_seq_params, flash_host_offsets_enabled
     kwargs['packed_seq_params'] = action58_packed_seq_params(
-        ids, lengths, retain_host_offsets=packed_gdn_metadata)
+        ids, lengths, retain_host_offsets=packed_gdn_metadata or flash_host_offsets_enabled())
     from .mfu_runtime import capture_forward
     audit = getattr(runtime, 'flash_mfu_audit', None) if runtime is not None else None
     with capture_forward(audit):
