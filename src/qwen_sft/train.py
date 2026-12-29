@@ -79,6 +79,11 @@ def parse_args():
     return parser.parse_args()
 
 
+def _apply_checkpoint_cli(cfg, args):
+    if args.no_checkpoint:
+        cfg.checkpoint.save = None
+
+
 def main() -> None:
     args = parse_args()
     settings = load_run_settings(args.config)
@@ -120,8 +125,7 @@ def main() -> None:
 
     if args.validate_config:
         cfg = build_recipe(settings, out)
-        if args.no_checkpoint:
-            cfg.checkpoint.save = None
+        _apply_checkpoint_cli(cfg, args)
         cfg.validate()
         print(json.dumps({
             **snapshot, "megatron_checkout": str(checkout),
@@ -161,8 +165,7 @@ def main() -> None:
 
         cfg = build_recipe(settings, out, init=args.init, resume_checkpoint=resume_checkpoint,
                            resume_iteration=iteration, stop_iteration=stop)
-        if args.no_checkpoint:
-            cfg.checkpoint.save = None
+        _apply_checkpoint_cli(cfg, args)
         runtime = cfg.data.dataset._runtime
         if rank == 0:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")

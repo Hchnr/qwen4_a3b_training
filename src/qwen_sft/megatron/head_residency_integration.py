@@ -144,6 +144,24 @@ def validate_runtime_paths(config,callbacks):
         raise ValueError('head residency permits only the reviewed ActionTrainCallback')
 
 
+def validate_initial_weights(config):
+    """Require the actual FSDP pre-wrap checkpoint loader for this isolated pilot."""
+    from functools import partial
+    from pathlib import Path
+    from .fsdp import prepare_fsdp_model
+    from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
+
+    hooks = [hook for hook in config.model.pre_wrap_hooks
+             if isinstance(hook, partial) and hook.func is prepare_fsdp_model]
+    if len(hooks) != 1 or hooks[0].keywords.get('init') is None:
+        raise ValueError('head residency pilot requires exactly one initialized FSDP pre-wrap loader')
+    if config.model.transformer.perform_initialization:
+        raise ValueError('head residency pilot forbids random initialization')
+    init = Path(hooks[0].keywords['init']).resolve(strict=True)
+    if not init.is_dir() or not Path(resolve_checkpoint_path(init)).is_dir():
+        raise ValueError('head residency pilot requires an existing Bridge checkpoint directory')
+
+
 @contextmanager
 def guarded_training_entry(guards):
     """Bind only after native setup returns; reject alternate training/checkpoint paths."""

@@ -85,8 +85,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     if retain_output:
         if os.environ.get("QWEN35_HEAD_RESIDENCY_PILOT") != "1" or settings.train.train_iters not in (1, 2, 3):
             raise RuntimeError("Retained head parameters require explicit 1–3 step isolated pilot")
-        from .head_residency_integration import validate_runtime_paths
+        from .head_residency_integration import validate_runtime_paths, validate_initial_weights
         validate_runtime_paths(config,callbacks)
+        validate_initial_weights(config)
     with ExitStack() as stack:
         if retain_output:
             from .head_residency_integration import guarded_training_entry
