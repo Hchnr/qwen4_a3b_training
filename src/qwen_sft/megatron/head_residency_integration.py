@@ -151,6 +151,7 @@ def guarded_training_entry(guards):
     from megatron.training import training
     from megatron.core.num_microbatches_calculator import get_num_microbatches
     from megatron.core.optimizer.optimizer import ChainedOptimizer, FP32Optimizer
+    from megatron.core.distributed.torch_fully_sharded_data_parallel import TorchFullyShardedDataParallel
     from transformer_engine.pytorch.optimizers import FusedAdam
     import torch.distributed as dist
 
@@ -160,6 +161,8 @@ def guarded_training_entry(guards):
         if len(model)!=1 or len(guards)!=1 or len(transactions)!=0 or dist.get_world_size()!=8 or get_num_microbatches()!=4:
             raise RuntimeError('head residency requires one model/optimizer, 8 ranks and GA4')
         wrapper=model[0];guard=guards[0]
+        if type(wrapper) is not TorchFullyShardedDataParallel:
+            raise RuntimeError('head residency requires the exact pinned Torch FSDP2 wrapper')
         if getattr(wrapper.module,'_q35_parameter_only_residency_guard',None) is not guard:
             raise RuntimeError('head residency guard not attached to model')
         if type(optim) is not ChainedOptimizer or len(optim.chained_optimizers)!=1:

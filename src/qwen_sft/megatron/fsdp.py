@@ -83,8 +83,8 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
     guards=[]
     retain_output=settings.train.torch_fsdp2_retain_output_parameters
     if retain_output:
-        raise RuntimeError("Guarded head residency integration is disabled pending native optimizer and Gloo validation")
-    if retain_output:
+        if os.environ.get("QWEN35_HEAD_RESIDENCY_PILOT") != "1" or settings.train.train_iters not in (1, 2, 3):
+            raise RuntimeError("Retained head parameters require explicit 1–3 step isolated pilot")
         from .head_residency_integration import validate_runtime_paths
         validate_runtime_paths(config,callbacks)
     with ExitStack() as stack:
