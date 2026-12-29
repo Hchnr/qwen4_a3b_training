@@ -41,6 +41,37 @@ def qsa_proxy(lengths, ratio, budget, mtp=False):
     return counts
 
 
+def head_work(row, geom, mtp, mode):
+    """Return mode-specific useful rows, checking the recorded head choices."""
+    supervised = (row['supervised_tokens'], row['mtp_loss_tokens'])
+    if any(type(n) is not int or n < 0 for n in supervised):
+        raise ValueError('invalid head supervision counts')
+    if supervised[0] > geom['real'] or supervised[1] > mtp:
+        raise ValueError('head supervision exceeds useful document rows')
+    metadata = row.get('head_execution')
+    if mode == 'dense':
+        if metadata is not None:
+            raise ValueError('head metadata present: select recorded head mode')
+        return geom['real'], mtp
+    if mode != 'recorded' or not isinstance(metadata, dict) or set(metadata) != {'main', 'mtp'}:
+        raise ValueError('recorded head mode requires main and MTP head metadata')
+    result = []
+    for name, count, dense in zip(('main', 'mtp'), supervised, (geom['real'], mtp), strict=True):
+        item = metadata[name]
+        if (not isinstance(item, dict) or set(item) != {'mode', 'projected_rows', 'supervised_rows', 'useful_rows'}
+                or item['mode'] not in ('fixed_slots', 'dense_fallback')
+                or any(type(item[k]) is not int for k in ('projected_rows', 'supervised_rows', 'useful_rows'))
+                or item['supervised_rows'] != count or not 1 <= item['projected_rows'] <= geom['physical']
+                or count > item['projected_rows']):
+            raise ValueError('invalid recorded head metadata')
+        expected = count if item['mode'] == 'fixed_slots' else dense
+        if (item['useful_rows'] != expected or expected > item['projected_rows']
+                or (item['mode'] == 'dense_fallback' and item['projected_rows'] != geom['physical'])):
+            raise ValueError('inconsistent recorded head useful rows')
+        result.append(expected)
+    return tuple(result)
+
+
 def run(args):
     if (args.first < 1 or args.last < args.first or args.ga < 1 or args.world < 1
             or args.ranks_per_node < 1 or args.seqlen < 1):
@@ -66,7 +97,8 @@ def run(args):
     allnames = [f'trunk.{i}' for i in range(len(kinds))] + ['mtp.0']
     qnames = [f'trunk.{i}' for i, kind in enumerate(kinds) if kind == 'full_attention'] + ['mtp.0']
     totals = {name: Counter() for name in allnames}
-    vision, observed = Counter(), Counter()
+    vision, observed, head_totals = Counter(), Counter(), Counter()
+    head_mode = getattr(args, 'head_mode', 'dense')
     roots = [Path(s) for s in args.node_training]
     if len(roots) != args.world // args.ranks_per_node or args.world % args.ranks_per_node:
         raise ValueError('need one node training directory per ranks-per-node block')
@@ -101,6 +133,8 @@ def run(args):
                 if geom['physical'] != args.seqlen:
                     raise ValueError(f'physical sequence length mismatch rank {rank} step {step}')
                 mtp = sum(max(0, length - 1) for length in geom['lengths'])
+                head_main, head_mtp = head_work(row, geom, mtp, head_mode)
+                head_totals.update(main=head_main, mtp=head_mtp)
                 real += geom['real']
                 physical += geom['physical']
                 mtp_tokens += mtp
@@ -156,14 +190,23 @@ def run(args):
         seconds = (end - start) / 1e9
         timing_scope = 'provisional coordinator monotonic window, including boundary barriers'
     work = {'layers': [dict(totals[f'trunk.{i}']) for i in range(len(kinds))], 'mtp': dict(totals['mtp.0']),
-            'vision': dict(vision), 'lm_head_tokens': observed['nonpadding'], 'mtp_head_tokens': observed['mtp_useful']}
+            'vision': dict(vision), 'lm_head_tokens': head_totals['main'], 'mtp_head_tokens': head_totals['mtp']}
+    comparison_work = {**work, 'lm_head_tokens': observed['supervised'],
+                       'mtp_head_tokens': observed['mtp_supervised']}
+    comparison = estimate(model, shapes, comparison_work, world_size=args.world, peak_bf16_tflops=args.peak,
+                          seconds=seconds, engram_trainable=args.engram_mode == 'trainable')
     result = estimate(model, shapes, work, world_size=args.world, peak_bf16_tflops=args.peak,
                       seconds=seconds, engram_trainable=args.engram_mode == 'trainable')
     result.update(kind='ASSUMPTION_BASED_ESTIMATE_NOT_AUDITED', window=[args.first, args.last],
                   ga=args.ga, seqlen=args.seqlen, timing_ms=timings, log_interval_seconds=log_seconds,
                   timing=timing_scope,
                   observed=dict(observed), useful_tokens_per_second=observed['nonpadding'] / seconds,
-                  heads='assumed useful trunk and MTP rows; not observed head projection work',
+                  heads='mode-specific useful rows, based on trace metadata or explicitly assumed dense execution',
+                  head_mode=head_mode, mode_specific_head_rows=dict(head_totals),
+                  supervision_only_head_comparison={'head_rows': {'main': observed['supervised'],
+                                                                  'mtp': observed['mtp_supervised']},
+                      'estimate': comparison,
+                      'meaning': 'comparable model-work estimate using supervised head rows in both recipes; not executed FLOPs'},
                   qsa_geometry='assumed useful document geometry; not observed selected pairs or GPU FLOPs',
                   vision_assumption='input grid implies patch/merger shapes and frame attention; dense backward proxy',
                   router='observed top-k no-drop and useful assignment trace; expert GEMM execution assumed',
@@ -189,6 +232,8 @@ def main():
     parser.add_argument('--peak', type=float, default=989.0, help='dense BF16 TFLOP/s per GPU')
     parser.add_argument('--engram-mode', choices=('frozen', 'trainable'), required=True,
                         help='actual Engram table trainability for this run')
+    parser.add_argument('--head-mode', choices=('dense', 'recorded'), default='dense',
+                        help='dense requires no head metadata; recorded requires it on every trace row')
     args = parser.parse_args()
     print(json.dumps(run(args), indent=2, sort_keys=True, allow_nan=False))
 

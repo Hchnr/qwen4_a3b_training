@@ -66,18 +66,23 @@ def describe_selections(batch, slots, selections):
     return result
 
 
-def project_masked_losses(language, hidden, labels, selection, *, project_logits, observe=None):
+def project_masked_losses(language, hidden, labels, selection, *, project_logits, observe=None,
+                          compute_loss=None):
     """Project fixed slots and scatter masked CE back to the original shape.
 
     Only losses at supervised rows are preserved; all other loss positions are
     zero. Callers must apply the same mask as used to prepare ``selection``.
     Dense fallback preserves the original per-position loss values.
     """
+    if compute_loss is None:
+        compute_loss = language.compute_language_model_loss
+    if not callable(compute_loss):
+        raise ValueError('head loss function must be callable')
     if selection is None:
         logits = project_logits(language, hidden, None, None)
         if observe is not None:
             observe(hidden, logits)
-        return language.compute_language_model_loss(labels, logits)
+        return compute_loss(labels, logits)
     if (not isinstance(selection, HeadSelection) or hidden.ndim != 3 or hidden.shape[1] != 1
             or labels.shape != (1, hidden.shape[0]) or selection.indices.ndim != 1
             or selection.indices.dtype != torch.long or selection.indices.device != hidden.device
@@ -88,7 +93,7 @@ def project_masked_losses(language, hidden, labels, selection, *, project_logits
     logits = project_logits(language, selected_hidden, None, None)
     if observe is not None:
         observe(selected_hidden, logits)
-    losses = language.compute_language_model_loss(selected_labels, logits)
+    losses = compute_loss(selected_labels, logits)
     if losses.shape != (1, selection.indices.numel()):
         raise ValueError('projected CE shape does not match selection')
     is_dummy = torch.arange(selection.indices.numel(), device=hidden.device) >= selection.count

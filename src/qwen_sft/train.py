@@ -154,6 +154,14 @@ def main() -> None:
                                                 diagnostic_stop_step=diagnostic.stop_step)
             diagnostic_mfu = {'window': [candidate.first, candidate.last], 'session': candidate.session,
                               'interval': 1}
+    ce_chunk_rows = None
+    if 'QWEN_FLASH_CE_CHUNK_TOKENS' in os.environ:
+        from qwen_sft.megatron.flash_next.chunked_ce import configured_chunk_rows
+
+        ce_chunk_rows = configured_chunk_rows()
+        if (not settings.model.is_flash_next or diagnostic is None or not diagnostic.local_output
+                or settings.parallel.tp != 1):
+            raise ValueError('chunked CE requires a local no-save Flash-Next TP1 diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -181,6 +189,9 @@ def main() -> None:
         snapshot['diagnostic_output_mode'] = 'node-local'
     if diagnostic_mfu is not None:
         snapshot['diagnostic_mfu'] = diagnostic_mfu
+    if ce_chunk_rows is not None:
+        # The existing WORLD identity gate compares the complete snapshot.
+        snapshot['flash_chunked_ce_rows'] = ce_chunk_rows
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch

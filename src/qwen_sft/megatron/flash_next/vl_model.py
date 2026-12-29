@@ -102,24 +102,28 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
                                   rotary_pos_emb=positions, packed_seq_params=packed_seq_params,
                                   segment_lengths=lengths, valid_lengths=valid,
                                   query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
+        from .chunked_ce import chunked_native_ce, configured_chunk_rows
+        chunk_rows = configured_chunk_rows()
+        compute_loss = (language.compute_language_model_loss if chunk_rows is None else
+                        lambda targets, logits: chunked_native_ce(language, targets, logits, chunk_rows))
         heads = flash_metadata.get('supervised_heads')
         if heads is None:
             main_logits = _project_logits(language, main_hidden, None, None)
             mtp_logits = _project_logits(language, mtp_hidden, None, None)
             from .mfu_runtime import record_heads
             record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
-            ce = language.compute_language_model_loss(labels, main_logits)
-            mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+            ce = compute_loss(labels, main_logits)
+            mtp_ce = compute_loss(shifted.labels.unsqueeze(0), mtp_logits)
         else:
             if not isinstance(heads, dict) or set(heads) != {'main', 'mtp'}:
                 raise ValueError('invalid supervised head metadata')
             from .supervised_heads import project_masked_losses
             from .mfu_runtime import record_head_piece
             ce = project_masked_losses(language, main_hidden, labels, heads['main'],
-                                       project_logits=_project_logits,
+                                       project_logits=_project_logits, compute_loss=compute_loss,
                                        observe=lambda h, l: record_head_piece('main', h, l))
             mtp_ce = project_masked_losses(language, mtp_hidden, shifted.labels.unsqueeze(0), heads['mtp'],
-                                           project_logits=_project_logits,
+                                           project_logits=_project_logits, compute_loss=compute_loss,
                                            observe=lambda h, l: record_head_piece('mtp', h, l))
         trunk_count = sum(max(0, n - 3) for n in valid)
         mtp_count = sum(max(0, n - 4) for n in valid)

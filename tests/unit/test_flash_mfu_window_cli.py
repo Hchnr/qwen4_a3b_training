@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.estimate_flash_mfu_window import qsa_proxy, run
+from tools.estimate_flash_mfu_window import head_work, qsa_proxy, run
 
 
 def test_closed_form_qsa_proxy_matches_direct_geometry():
@@ -112,3 +112,47 @@ def test_coordinator_window_is_bound_to_rank_and_steps(tmp_path):
     with patch('tools.estimate_flash_mfu_window.estimate', lambda *args, **kwargs: {}):
         with pytest.raises(ValueError, match='incompatible'):
             run(args)
+
+
+def test_head_accounting_rejects_mixed_or_invalid_trace_metadata():
+    geom = {'real': 8, 'physical': 10}
+    row = {'supervised_tokens': 3, 'mtp_loss_tokens': 5}
+    assert head_work(row, geom, 7, 'dense') == (8, 7)
+    with pytest.raises(ValueError, match='requires'):
+        head_work(row, geom, 7, 'recorded')
+    row['head_execution'] = {
+        'main': {'mode': 'fixed_slots', 'projected_rows': 4, 'supervised_rows': 3, 'useful_rows': 3},
+        'mtp': {'mode': 'dense_fallback', 'projected_rows': 10, 'supervised_rows': 5, 'useful_rows': 7}}
+    assert head_work(row, geom, 7, 'recorded') == (3, 7)
+    with pytest.raises(ValueError, match='metadata present'):
+        head_work(row, geom, 7, 'dense')
+    row['head_execution']['main']['useful_rows'] = 8
+    with pytest.raises(ValueError, match='inconsistent'):
+        head_work(row, geom, 7, 'recorded')
+
+
+def test_comparison_uses_same_supervision_rows_for_dense_and_recorded(tmp_path):
+    args, training = _fixture(tmp_path)
+    calls = []
+
+    def fake_estimate(model, shapes, work, **kwargs):
+        calls.append(copy.deepcopy(work))
+        return {'lm_head_tokens': work['lm_head_tokens'], 'mtp_head_tokens': work['mtp_head_tokens']}
+
+    with patch('tools.estimate_flash_mfu_window.estimate', fake_estimate):
+        dense = run(args)
+    assert dense['supervision_only_head_comparison']['estimate'] == {'lm_head_tokens': 4, 'mtp_head_tokens': 4}
+    assert (calls[1]['lm_head_tokens'], calls[1]['mtp_head_tokens']) == (12, 8)
+    metadata = {'main': {'mode': 'fixed_slots', 'projected_rows': 2, 'supervised_rows': 1, 'useful_rows': 1},
+                'mtp': {'mode': 'dense_fallback', 'projected_rows': 4, 'supervised_rows': 1, 'useful_rows': 2}}
+    for path in (training / 'trace').glob('*.jsonl'):
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            row['head_execution'] = metadata
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    args.head_mode = 'recorded'
+    calls.clear()
+    with patch('tools.estimate_flash_mfu_window.estimate', fake_estimate):
+        compact = run(args)
+    assert compact['supervision_only_head_comparison'] == dense['supervision_only_head_comparison']
+    assert (calls[1]['lm_head_tokens'], calls[1]['mtp_head_tokens']) == (4, 8)
