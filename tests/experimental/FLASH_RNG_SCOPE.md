@@ -1,6 +1,6 @@
 # Native long-pack RNG localization, 2026-12-30
 
-No GPU was used for this investigation. The archived WORLD2 `23293ac` A/A
+The archived WORLD2 `23293ac` A/A
 passed and A/B failed. Within each rank, the initial CPU, CUDA and three named
 Megatron tracker hashes matched between the two paths. During GA4, the default
 CUDA hash changed at each of four forward boundaries; it did not change at
@@ -34,6 +34,16 @@ Static candidates, not conclusions:
   That rules out this one buffer's initialization as the observed later
   forward-boundary advance; it does not rule out unrelated lazy initialization.
 
+The first actual scoped WORLD2 attempt (`e625c1f`) passed two A/A updates with
+the observer on only one side. In all four rank/update reports and all four
+microbatches, the changed leaf scopes formed a continuous RNG-hash chain of
+exactly 15 `TEDotProductAttention` calls: two vision, 12 trunk QSA dense,
+one MTP QSA dense. The A/B then failed on the same CUDA RNG and A_log gates as
+before. A TE module scope includes its hooks and possible inner functions; it
+does not identify the backend or native operator. Complete results are saved
+in `/share-mixed/project/eai_pwm/home/hcr/tmp/flash-native-pack-evidence-e625c1f-1230.tar.gz`
+(SHA256 `437a24f88166e7fe06f5a24ed3ecb6c10dceb85e721f0af460f84bab8f844ad6`).
+
 `flash_rng_scope_observer.py` is an **opt-in** read-only module-hook
 prototype, not installed in the production recipe. The tiny guarded pair may
 enable it with `--rng-scope 1`. Its A/A reference has no observer and its A/A
@@ -42,6 +52,13 @@ requires the unmodified RNG/route/buffer/numeric tests plus complete observer
 scope coverage; only a clean independent audit permits A/B, where both paths
 have observers. Thus A/A directly measures observer disturbance within the
 same FSDP job. The source manifest pins the probe and observer hashes.
+The subsequent revision additionally hooks TE's actual Flash/Fused/Unfused
+child calls and records invocation order, dropout, training mode, Q/K/V shapes
+and packed offsets without tensor contents. It pins the relevant Python source
+hashes from the training venv and Megatron. Its TE native binaries are not
+hash-pinned by this check. The added hooks have passed CPU mock tests only and
+must themselves pass the same two-update GPU A/A control before interpreting
+their backend observations.
 Its injected state reader makes CPU regression possible. CPU tests exercise
 nested deterministic and random modules, outputs, gradients, RNG preservation,
 exceptions, and hook cleanup. They do not test CUDA, TE or MFSDP. No global

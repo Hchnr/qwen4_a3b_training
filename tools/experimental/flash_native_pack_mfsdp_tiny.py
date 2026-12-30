@@ -46,7 +46,7 @@ from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
 from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from flash_native_pack_group import pack_group
-from flash_rng_scope_observer import RNGScopeObserver
+from flash_rng_scope_observer import RNGScopeObserver, attention_metadata
 from flash_native_pack_gate import (buffer_changes, compare_tensor, compare_valid_routes,
                                     rng_fingerprint_changes, small_tensor_difference, small_tensor_record,
                                     warm_vision_rotary)
@@ -194,7 +194,8 @@ def _rng_scope_modules(wrapped):
         if match:layers.add(int(match.group(1)))
         selected=(name.endswith(('.vision_model','.language_model','.mtp'))
                   or bool(re.search(r'\.decoder\.layers\.\d+(?:\.self_attention(?:\.core_attention(?:\.dense_core_attention)?|\.indexer)?|\.mlp(?:\.router)?)?$',name))
-                  or isinstance(module,TopKRouter) or name.endswith('.dense_core_attention'))
+                  or isinstance(module,TopKRouter) or name.endswith(('.dense_core_attention',
+                      '.flash_attention','.fused_attention','.unfused_attention')))
         if isinstance(module,TopKRouter):routers+=1
         if name.endswith('.dense_core_attention'):dense+=1
         if selected:modules[name]=module
@@ -214,7 +215,8 @@ def _run_forward_backward(wrapped,batches,counts,pg,*,route_events,scope_modules
         no_sync=wrapped.no_sync() if i<len(batches)-1 else nullcontext()
         with no_sync:
             before=len(observer.rows)
-            scope=(RNGScopeObserver(lambda:torch.cuda.get_rng_state(torch.cuda.current_device())).attach(scope_modules)
+            scope=(RNGScopeObserver(lambda:torch.cuda.get_rng_state(torch.cuda.current_device()),
+                                    describe=attention_metadata).attach(scope_modules)
                    if scope_modules is not None else None)
             try:
                 output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,runtime=runtime)

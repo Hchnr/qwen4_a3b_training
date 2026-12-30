@@ -45,6 +45,17 @@ def _scope_events(events,microbatches,scope_types):
                 or sum(name.endswith('.dense_core_attention') for name in names)!=13
                 or {int(m.group(1)) for name in names if (m:=re.search(r'\.language_model\.decoder\.layers\.(\d+)$',name))}!=set(range(48))):
             raise ValueError('incomplete executed RNG scope coverage')
+        attention=[row for row in rows if scope_types[row['name']].endswith('.TEDotProductAttention')]
+        if len(attention)!=15:raise ValueError('unexpected TE attention scope count')
+        for parent in attention:
+            meta=parent.get('metadata',{})
+            if (meta.get('class')!=scope_types[parent['name']] or meta.get('training') is not True
+                    or meta.get('attention_dropout')!=0.0 or not isinstance(meta.get('qkv'),list)
+                    or len(meta['qkv'])!=3):
+                raise ValueError('missing TE dropout or QKV input geometry')
+            children=[row for row in rows if row.get('parent')==parent['id'] and row['name'].endswith(
+                ('.flash_attention','.fused_attention','.unfused_attention'))]
+            if len(children)!=1:raise ValueError('TE actual backend invocation not observed')
     if any(type(row.get('micro')) is not int or not 0<=row['micro']<microbatches for row in events):
         raise ValueError('unexpected RNG scope microbatch')
 

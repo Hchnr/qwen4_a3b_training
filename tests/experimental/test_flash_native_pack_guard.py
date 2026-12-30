@@ -26,9 +26,21 @@ def fake_scope(micros):
     names=['@fsdp_root','module.module.vision_model','module.module.language_model','module.module.mtp']
     names += [f'module.module.language_model.decoder.layers.{i}' for i in range(48)]
     names += [f'fake.{i}.dense_core_attention' for i in range(13)]
-    return [{'micro':micro,'id':i,'parent':None if i==0 else 0,'name':name,
-             'before':'b'*64,'after':'b'*64,'changed':False}
-            for micro in range(micros) for i,name in enumerate(names)]
+    names += [f'fake.vision.{i}.core_attention' for i in range(2)]
+    rows=[]
+    for micro in range(micros):
+        for name in names:
+            i=sum(row['micro']==micro for row in rows)
+            row={'micro':micro,'id':i,'parent':None if i==0 else 0,'name':name,
+                 'before':'b'*64,'after':'b'*64,'changed':False}
+            if name.endswith(('.dense_core_attention','.core_attention')):
+                row['metadata']={'class':'fake.TEDotProductAttention','training':True,
+                                 'attention_dropout':0.0,'qkv':[{}, {}, {}]}
+            rows.append(row)
+            if 'metadata' in row:
+                rows.append({'micro':micro,'id':i+1,'parent':i,'name':name+'.fused_attention',
+                             'before':'b'*64,'after':'b'*64,'changed':False})
+    return rows
 
 
 def fake_phase(root,mode):
@@ -115,11 +127,17 @@ class PhaseAudit(unittest.TestCase):
             for step in (1,2):
                 path=self.aa/f'rank-{rank:05d}-step-{step}.json';record=json.loads(path.read_text())
                 record['rng_scope_mode']='1';record['rng_scope_candidate']=fake_scope(4)
-                record['rng_scope_module_types']={x['name']:'fake.Module' for x in record['rng_scope_candidate']}
+                record['rng_scope_module_types']={x['name']:('fake.TEDotProductAttention' if 'metadata' in x else 'fake.Module')
+                                                  for x in record['rng_scope_candidate']}
                 path.write_text(json.dumps(record))
         result=audit_phase.audit(self.aa,mode='baseline_aa',manifest=MANIFEST,recompute='0',prefetch='default',rng_scope='1')
         self.assertEqual(result['status'],'PASS')
         path=self.aa/'rank-00000-step-1.json';record=json.loads(path.read_text())
+        backend=next(x for x in record['rng_scope_candidate'] if x['name'].endswith('.fused_attention'))
+        parent=backend['parent'];backend['parent']=0;path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError,'backend invocation'):
+            audit_phase.audit(self.aa,mode='baseline_aa',manifest=MANIFEST,recompute='0',prefetch='default',rng_scope='1')
+        backend['parent']=parent
         record['rng_scope_reference']=fake_scope(4);path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError,'reference must be uninstrumented'):
             audit_phase.audit(self.aa,mode='baseline_aa',manifest=MANIFEST,recompute='0',prefetch='default',rng_scope='1')
