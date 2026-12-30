@@ -125,7 +125,6 @@ class TrainingSettings:
     strict_dataloader_state_load: bool = True
     router_metrics_interval: int = 0
     activation_recompute: bool = False
-    flash_next_eager_layer: int | None = None
     compile: bool = False
     compile_vision: bool = False
     compile_hyper_connections: bool = False
@@ -193,8 +192,6 @@ class RunSettings:
     @property
     def fingerprint(self) -> str:
         settings = asdict(self)
-        if self.train.flash_next_eager_layer is None:
-            del settings["train"]["flash_next_eager_layer"]
         # Preserve previous run fingerprints unless this numerical change is enabled.
         if not self.train.stable_engram_reduction:
             del settings["train"]["stable_engram_reduction"]
@@ -628,13 +625,6 @@ class RunSettings:
             raise ValueError("Engram count prefetch requires packed Qwen4 Torch FSDP2 with PP=CP=1")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
-        eager_layer = train.flash_next_eager_layer
-        if eager_layer is not None and (
-            type(eager_layer) is not int or not 0 <= eager_layer < 48 or eager_layer == 1
-            or not model.is_flash_next or not train.activation_recompute or model.trainable != "all"
-            or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
-        ):
-            raise ValueError("flash_next_eager_layer requires Flash-Next activation recomputation and one non-PLE decoder index 0..47")
         layers = train.decoder_recompute_layers
         if layers is not None and (
             type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_dense

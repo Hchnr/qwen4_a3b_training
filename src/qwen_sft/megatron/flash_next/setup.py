@@ -71,11 +71,7 @@ def prepare_flash_next_training_config(base, settings, *, init=None, resume_chec
         trainability['stable_engram_reduction'] = True
     model.pre_wrap_hooks.append(partial(enable_flash_next_full_sft, **trainability))
     if settings.train.activation_recompute:
-        if settings.train.flash_next_eager_layer is None:
-            model.pre_wrap_hooks.append(enable_flash_next_recompute)
-        else:
-            model.pre_wrap_hooks.append(partial(enable_flash_next_recompute,
-                                                eager_layer_indices=(settings.train.flash_next_eager_layer,)))
+        model.pre_wrap_hooks.append(enable_flash_next_recompute)
     preparation = dict(init=init, expected_world_size=FLASH_NEXT_WORLD_SIZE,
                        expected_engram_geometry=FLASH_NEXT_ENGRAM_GEOMETRY,
                        expected_stable_engram_reduction=settings.train.stable_engram_reduction,

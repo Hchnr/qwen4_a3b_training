@@ -52,8 +52,6 @@ def _run_snapshot(settings, world_size: int) -> dict:
     # Preserve the settings representation of existing runs when the new
     # numerical mode is disabled; enabled runs must record it for strict resume.
     serialized_settings = asdict(settings)
-    if settings.train.flash_next_eager_layer is None:
-        del serialized_settings["train"]["flash_next_eager_layer"]
     if not settings.train.stable_engram_reduction:
         del serialized_settings["train"]["stable_engram_reduction"]
     if settings.train.cpu_optimizer_bucket_bytes is None:
