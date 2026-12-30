@@ -180,3 +180,29 @@ The launcher preserves the existing 2K path and gate, additionally requiring
 all new 4K source and data checks before it can start GPU work. It requests 60
 fresh no-save steps and the 10–59 measured window. The actual 4K data audit,
 import preflight, resources, memory fit and MFU are not yet verified.
+
+## GA2 audit review
+
+The GA2 data gate checks 60 updates on all 16 ranks for each of 4K GA1 and
+4K GA2. GA1's 60 packs per rank must equal GA2's first 60 packs, while all
+120 GA2 packs per rank are separately checked. This does not compare to 2K;
+the returned `reference_2k_alignment` is `NOT_TESTED`.
+
+Fresh audits from this revision require one real image grid and its matching
+visual tokens, image patch width, original sample hashes and ordered document
+boundaries. The audit logs per-sample MTP counts. The GA2 gate independently
+derives CE, MTP and each of the 13 QSA denominator counts, verifies all-rank
+global sums and sample rank/source identity, and rejects missing or malformed
+records. These checks rely on the pinned encoder source and processor assets:
+the encoder disables truncation and aborts budget overflow. Source-bound logs
+show that the packed tensors match the encoded samples; they are not a
+standalone proof of raw media decoding or model gradient equivalence.
+
+`compare_2k_ga2_admission.py` separately validates fresh 2K GA4 and 4K GA2
+audits and compares the per-rank common prefix of full sample records in
+original order, without requiring equal pack boundaries. Its output states
+how many samples on each side extend past the compared prefix. It is an
+independent data-only check and is not automatically wired into another
+branch's launcher. Updated audit and gate scripts require new node manifests
+and fresh audits; old manifests cannot satisfy the new schema. Do not treat a
+CPU data gate as a GPU memory, numerical stability, or MFU measurement.

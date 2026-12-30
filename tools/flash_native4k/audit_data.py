@@ -19,6 +19,7 @@ import torch.distributed as dist
 from qwen_sft.config import load_run_settings
 from qwen_sft.data.action58 import LoaderRuntime, build_action58_loader
 from qwen_sft.megatron.flash_next.update_batch import UpdateBatchBuffer, batch_loss_counts
+from qwen_sft.sft.conversation import IMAGE_TOKEN_ID, VISION_START_ID, VISION_END_ID
 
 
 def digest(tensor):
@@ -36,6 +37,7 @@ def check_pack(batch, delivered, sequence_length):
         raise ValueError('variable packing requires sample identities')
     cursor = pixels = grids = 0
     ce = mtp = trunk = mtp_qsa = 0
+    sample_mtp = []
     for sample in samples:
         length = sample['sequence_length']
         if length <= 0:
@@ -45,14 +47,34 @@ def check_pack(batch, delivered, sequence_length):
             if digest(getattr(batch, field)[:, cursor:cursor+length]) != sample[key]:
                 raise ValueError(f'sample {sample["key"]}: packed {field} differs from native sample')
         grid = sample['grid']
+        if (not isinstance(grid, list) or len(grid)!=1 or len(grid[0])!=3
+                or any(type(n) is not int for n in grid[0])):
+            raise ValueError('Action58 sample requires one native image grid')
+        t,h,w=grid[0]
+        if t!=1 or h<=0 or w<=0 or h%2 or w%2:
+            raise ValueError('Action58 image grid geometry differs')
+        tokens=t*h*w//4
+        if sample.get('vision_tokens')!=tokens:
+            raise ValueError('sample image token count differs from grid')
         if batch.image_grid_thw[grids:grids+len(grid)].tolist() != grid:
             raise ValueError(f'sample {sample["key"]}: image grid differs')
         n = sum(t*h*w for t, h, w in grid)
+        if batch.pixel_values.ndim!=2 or batch.pixel_values.shape[1]!=3*2*16*16:
+            raise ValueError('native image patch width differs')
         if digest(batch.pixel_values[pixels:pixels+n]) != sample['pixels_hash']:
             raise ValueError(f'sample {sample["key"]}: image patches differ')
         mask = batch.loss_mask[0, cursor:cursor+length]
+        ids=batch.input_ids[0,cursor:cursor+length]
+        positions=ids.eq(IMAGE_TOKEN_ID).nonzero().flatten().tolist()
+        if (len(positions)!=tokens or not positions or positions!=list(range(positions[0],positions[0]+tokens))
+                or positions[0]==0 or positions[-1]+1>=length
+                or int(ids[positions[0]-1])!=VISION_START_ID or int(ids[positions[-1]+1])!=VISION_END_ID
+                or int(ids.eq(VISION_START_ID).sum())!=1 or int(ids.eq(VISION_END_ID).sum())!=1):
+            raise ValueError('sample image tokens or delimiters differ from grid')
+        if sample.get('supervised_tokens')!=int(mask.sum()):
+            raise ValueError('sample supervision differs from actual loss mask')
         ce += int(mask.sum())
-        mtp += int(mask[1:].sum())
+        local_mtp=int(mask[1:].sum());sample_mtp.append(local_mtp);mtp += local_mtp
         trunk += max(0, length - 3)
         mtp_qsa += max(0, length - 4)
         cursor += length
@@ -69,7 +91,8 @@ def check_pack(batch, delivered, sequence_length):
         raise ValueError('CE/MTP/QSA denominators disagree with independent sample counts')
     return {'samples': samples, 'segment_lengths': list(batch.segment_lengths),
             'valid_tokens': cursor, 'padding_tokens': batch.padding_tokens,
-            'ce': ce, 'mtp': mtp, 'qsa': list(counts.qsa), 'image_patches': pixels}
+            'ce': ce, 'mtp': mtp, 'sample_mtp_counts': sample_mtp,
+            'qsa': list(counts.qsa), 'image_patches': pixels}
 
 
 def main():

@@ -17,7 +17,7 @@ def make_sample(rows, answer, index):
     prefix = (10, 248053, *((IMAGE_TOKEN_ID,) * (patches // 4)), 248054, 20)
     ids = (*prefix, answer, CHAT_END_ID, 30)
     batch = collate_one(EncodedSFT(ids, ((IGNORE_INDEX,) * len(prefix)) + (answer, CHAT_END_ID, IGNORE_INDEX),
-                                torch.full((patches, 2), float(answer)), torch.tensor([[1, rows, 2]]),
+                                torch.full((patches, 3 * 2 * 16 * 16), float(answer)), torch.tensor([[1, rows, 2]]),
                                 (16 * rows, 32), SequenceLengths(len(prefix), 2, patches // 4, len(ids) - 1)))
     candidate = Candidate(index, 27, 0, 0, index, index, 0)
     return batch, Delivered(0, candidate, f'key-{index}', 0, _batch_trace(batch), (), 0)
@@ -35,6 +35,19 @@ def test_native4k_audit_checks_exact_samples_and_denominators():
     out = check_pack(pack, delivered, 4096)
     assert out['ce'] == 4 and out['mtp'] == 4
     assert out['image_patches'] == 12 and out['padding_tokens'] == 4096 - pack.lengths.physical
+    assert out['sample_mtp_counts']==[2,2]
+
+
+def test_audit_rejects_fake_visual_geometry_and_supervision_counts():
+    pack,delivered=make_pack()
+    first=delivered.samples[0]
+    for key,value,reason in [('grid',[],'image grid'),('vision_tokens',0,'token count'),
+                             ('supervised_tokens',0,'supervision')]:
+        changed=replace(first,trace={**first.trace,key:value})
+        with pytest.raises(ValueError,match=reason):
+            check_pack(pack,replace(delivered,samples=(changed,*delivered.samples[1:])),4096)
+    with pytest.raises(ValueError,match='patch width'):
+        check_pack(replace(pack,pixel_values=pack.pixel_values[:,:2]),delivered,4096)
 
 
 @pytest.mark.parametrize('field', ['input_ids', 'labels', 'loss_mask', 'pixel_values', 'image_grid_thw'])
