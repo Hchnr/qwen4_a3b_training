@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPERIMENT = ROOT/'tests/experimental/launcher_signal_contract'
@@ -66,6 +67,20 @@ class OuterLocksTest(unittest.TestCase):
             for path in paths[:-1]:
                 probe=os.open(path,os.O_RDWR);fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB);os.close(probe)
         finally:os.close(fd)
+
+    def test_locked_exec_checks_locks_before_rejecting_busy_gpu(self):
+        with mock.patch.object(sys, 'path', [str(EXPERIMENT)]+sys.path):
+            spec=importlib.util.spec_from_file_location('world16_locked_exec', EXPERIMENT/'world16_locked_exec.py')
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        args=['locked_exec','/tmp/bundle','0'*64,'/tmp/flash-ga4-omp16-c90104','0',
+              '/tmp/flash-ga4-omp16-c90104-extra-node0']
+        rows='\n'.join(f'{i}, {5 if i==3 else 0}, 0' for i in range(8))
+        with mock.patch.object(sys,'argv',args), mock.patch.object(module,'verify_bundle'), \
+             mock.patch.object(module,'verify_locks') as v, \
+             mock.patch.object(module.subprocess,'check_output',return_value=rows) as q, \
+             mock.patch.object(module.os,'execv') as execute:
+            with self.assertRaisesRegex(RuntimeError,'GPU resources busy'):module.main()
+        v.assert_called_once();q.assert_called_once();execute.assert_not_called()
 
     def test_nested_inner_kill_reaps_detached_descendant_before_outer_unlock(self):
         orphan=self.base/'orphan.py';orphan.write_text("import os,signal,time\nfrom pathlib import Path\nos.setsid()\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nPath(os.environ['ORPHAN_PID']).write_text(str(os.getpid()))\nwhile True:time.sleep(.1)\n")
