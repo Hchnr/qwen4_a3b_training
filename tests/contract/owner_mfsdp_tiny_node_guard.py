@@ -30,6 +30,7 @@ from owner_mfsdp_tiny_runtime import build_runtime_manifest, validate_runtime_ma
 HEX = re.compile(r'^[0-9a-f]{64}$')
 MAX_FRAME = 65536
 SOURCE_FILES = ('tests/contract/owner_mfsdp_tiny_worker.py',
+                'tests/contract/owner_mfsdp_tiny_optimizer.py',
                 'tests/contract/owner_tiny_tensor_archive.py',
                 'tests/contract/owner_mfsdp_tiny_node_guard.py',
                 'tests/contract/owner_mfsdp_tiny_runtime.py',

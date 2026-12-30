@@ -40,7 +40,6 @@ from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispa
 from megatron.training import training, checkpointing
 from qwen_sft.megatron import callbacks
 from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
-from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from qwen_sft.megatron.flash_next.builder import build_flash_next_vl_model
 from qwen_sft.megatron.flash_next.forward_step import flash_next_forward_step
 from qwen_sft.megatron.flash_next.host_init import world_engram_cpu_initialization
@@ -51,6 +50,7 @@ from qwen_sft.megatron.flash_next.update_batch import LossCounts, batch_loss_cou
 from tools.experimental.flash_next_static_owner_tiny import (LAYER_NAMES, TinyNoCheckpointScope,
                                                                install_tiny_static_owner)
 from owner_tiny_tensor_archive import TensorArchive
+from owner_mfsdp_tiny_optimizer import make_tiny_optimizer_factory
 
 PERMUTED = (0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15)
 EXPERT_NAME = re.compile(r'(\.mlp\.experts\.linear_fc[12]\.weight)(\d+)$')
@@ -287,9 +287,7 @@ def main():
             opt_cfg = OptimizerConfig(optimizer='adam', lr=0.001, weight_decay=0.0, adam_beta1=0.9,
                                       adam_beta2=0.95, adam_eps=1e-8, bf16=True, clip_grad=1.0,
                                       use_precision_aware_optimizer=True)
-            from functools import partial
-            factory = partial(BucketedCPUShardAdamW, bucket_bytes=8 << 20, pageable_master=False,
-                              synchronize_preflight=True, overlap_transfers=False)
+            factory = make_tiny_optimizer_factory()
             guarded_cls = make_cpu_fsdp_optimizer(FullyShardedOptimizer, owner_key='cpu_adamw_owners',
                                                   load_owner_key='cpu_adamw_owners', optimizer_factory=factory,
                                                   enforce_global_finite=True)
