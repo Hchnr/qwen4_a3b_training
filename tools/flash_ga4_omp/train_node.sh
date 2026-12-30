@@ -223,13 +223,22 @@ else
     monitor_pid=$!
     monitor_sample="$run/$stage-monitor-node$node.jsonl"
 fi
+gpu_sample_recent() {
+    "$control_python" -c 'import json,sys,time
+try:
+ rows=[json.loads(line) for line in open(sys.argv[1])]
+ now=time.monotonic_ns()
+ ok=any(row.get("status")=="observing" and isinstance(row.get("monotonic_ns"),int) and 0<=now-row["monotonic_ns"]<=10000000000 for row in rows[-15:])
+except (OSError,ValueError,TypeError): ok=False
+sys.exit(0 if ok else 1)' "$activity_dir/gpu.jsonl"
+}
 for _ in $(seq 1 30); do
-    if [ -s "$monitor_sample" ] && { [ "$stage" != diagnostic ] || [ -s "$activity_dir/gpu.jsonl" ]; }; then break; fi
+    if [ -s "$monitor_sample" ] && { [ "$stage" != diagnostic ] || gpu_sample_recent; }; then break; fi
     if ! kill -0 "$monitor_pid" 2>/dev/null; then echo 'monitor exited during startup' >&2; exit 2; fi
     sleep 1
 done
 if [ ! -s "$monitor_sample" ] || ! kill -0 "$monitor_pid" 2>/dev/null \
-   || { [ "$stage" = diagnostic ] && { [ ! -s "$activity_dir/gpu.jsonl" ] || ! kill -0 "$gpu_observer_pid" 2>/dev/null; }; }; then
+   || { [ "$stage" = diagnostic ] && { ! gpu_sample_recent || ! kill -0 "$gpu_observer_pid" 2>/dev/null; }; }; then
     echo 'monitor failed to produce an initial sample' >&2
     exit 2
 fi
@@ -254,7 +263,7 @@ if [ ! -f "$peer_ready" ] || ! kill -0 "$peer_watch_pid" 2>/dev/null; then
     echo 'peer authentication did not complete' >&2; exit 2
 fi
 if [ "$stage" = diagnostic ] && { [ -e "$activity_dir/memory.abort.json" ] \
-   || ! kill -0 "$monitor_pid" 2>/dev/null || ! kill -0 "$gpu_observer_pid" 2>/dev/null; }; then
+   || ! kill -0 "$monitor_pid" 2>/dev/null || ! kill -0 "$gpu_observer_pid" 2>/dev/null || ! gpu_sample_recent; }; then
     echo 'local resource observers are not healthy before launch' >&2; exit 2
 fi
 printf '%s\n' "$(date -u +%FT%TZ)" > "$node_dir/started-utc"
@@ -275,6 +284,7 @@ job_pid=$!
 guard_launched=1
 "$control_python" "$progress_script" --pid "$job_pid" --train-log "$training_log" \
     --events "$progress_events" --gpu-indices 0,1,2,3,4,5,6,7 \
+    --trace-dir "$train_output/trace" --node "$node" \
     --local-activity-file "$local_activity" --peer-activity-file "$peer_activity" \
     > "$progress_log" 2>&1 &
 progress_watch_pid=$!
