@@ -1,0 +1,12 @@
+# Research only: real short Action58 examples packed to 4K, no synthetic extension.
+# Requires a fresh data/proof gate and explicit node-local no-save diagnostics.
+# A valid config is not evidence of memory capacity, numerical equivalence, or MFU.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml"]
+
+[sft]
+max_sequence_length = 2048
+pack_token_budget = 4096
+
+[train]
+global_batch_size = 16
+train_iters = 12

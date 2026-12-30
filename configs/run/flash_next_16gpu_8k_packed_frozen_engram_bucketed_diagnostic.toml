@@ -1,0 +1,7 @@
+# Research only: real short Action58 examples packed to 8K, no synthetic extension.
+# Do not launch until 4K capacity, source/data gates and 8K GPU memory are qualified.
+# A valid config is not evidence of numerical equivalence, recovery, speed, or MFU.
+include = ["flash_next_16gpu_4k_packed_frozen_engram_bucketed_diagnostic.toml"]
+
+[sft]
+pack_token_budget = 8192

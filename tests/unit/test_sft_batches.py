@@ -68,6 +68,32 @@ def test_variable_pack_keeps_one_document_and_padding_in_bounded_segments():
         collate_microbatch((first,), padding_length=32, max_segment_length=physical - 1)
 
 
+@pytest.mark.skipif(os.environ.get("QWEN_MEGATRON_CPU_CONTRACT") != "1",
+                    reason="requires the pinned Megatron checkout")
+@pytest.mark.parametrize("pack_budget", [4096, 8192])
+def test_long_pack_preserves_per_document_mrope_and_supervision(pack_budget):
+    first, second = sample(2, 40), sample(4, 50)
+    standalone = [collate_microbatch((item,), padding_length=2048, max_segment_length=2048,
+                                    precompute_mrope=True) for item in (first, second)]
+    packed = collate_microbatch((first, second), padding_length=pack_budget, max_segment_length=2048,
+                                precompute_mrope=True)
+    lengths = (first.lengths.physical, second.lengths.physical)
+    total = sum(lengths)
+    assert packed.input_ids.shape == (1, pack_budget)
+    assert packed.segment_lengths[:2] == lengths and sum(packed.segment_lengths) == pack_budget
+    assert max(packed.segment_lengths) <= 2048
+    assert packed.padding_tokens == pack_budget - total
+    for field in ("input_ids", "labels", "loss_mask"):
+        actual = getattr(packed, field)
+        assert torch.equal(actual[:, :lengths[0]], getattr(first, field))
+        assert torch.equal(actual[:, lengths[0]:total], getattr(second, field))
+    assert not packed.loss_mask[0, total:].any()
+    assert torch.equal(packed.image_grid_thw, torch.cat([first.image_grid_thw, second.image_grid_thw]))
+    assert torch.equal(packed.pixel_values, torch.cat([first.pixel_values, second.pixel_values]))
+    assert torch.equal(packed.position_ids[..., :lengths[0]], standalone[0].position_ids[..., :lengths[0]])
+    assert torch.equal(packed.position_ids[..., lengths[0]:total], standalone[1].position_ids[..., :lengths[1]])
+
+
 @pytest.mark.parametrize("alignment", [1, 4])
 def test_compact_padding_preserves_real_documents_and_physical_rows(alignment):
     docs = [sample(rows, 40 + index) for index, rows in enumerate((124, 126, 128, 130))]
