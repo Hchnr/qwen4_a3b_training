@@ -31,6 +31,12 @@ class Linear(torch.nn.Module):
             val = ep_rank * 8 + i + layer * .25 + offset
             self.register_parameter(f'weight{i}', torch.nn.Parameter(torch.tensor([val], dtype=torch.bfloat16)))
 
+    def get_extra_state(self):
+        return torch.empty(0, dtype=torch.uint8)
+
+    def set_extra_state(self, _state):
+        raise RuntimeError('checkpoint restore is outside this fake-module probe')
+
 
 def make_config():
     return SimpleNamespace(moe_token_dispatcher_type='alltoall', moe_megakernel_backend=None,
@@ -38,6 +44,7 @@ def make_config():
                            moe_expert_rank_capacity_factor=None, moe_token_dropping=False,
                            moe_router_padding_for_quantization=False, moe_training_matches_inference=False,
                            moe_single_grouped_weight=False, moe_single_grouped_bias=False,
+                           add_bias_linear=False, moe_apply_probs_on_input=False,
                            fp8=None, fp4=None, num_moe_experts=16, expert_model_parallel_size=2,
                            moe_router_topk=10, params_dtype=torch.bfloat16)
 
@@ -101,6 +108,12 @@ def main():
             linear.weight1 = linear.weight0
         if mode == 'bad_dispatch' and rank == 2:
             layers[1].mlp.token_dispatcher = UnsupportedDispatcher(ep, ep_rank)
+        if mode == 'expert_bias' and rank == 2:
+            layers[1].mlp.experts.linear_fc1.register_parameter(
+                'bias0', torch.nn.Parameter(torch.tensor([1], dtype=torch.bfloat16)))
+        if mode == 'extra_state' and rank == 2:
+            linear = layers[1].mlp.experts.linear_fc1
+            linear.get_extra_state = lambda: torch.tensor([1], dtype=torch.uint8)
         if mode == 'edp_mismatch' and rank == 2:
             with torch.no_grad():
                 layers[0].mlp.experts.linear_fc1.weight0.add_(1)
@@ -125,7 +138,7 @@ def main():
                                                no_save=not (mode == 'nosave' and rank == 2),
                                                fresh_no_optimizer=True)
         except RuntimeError as exc:
-            if (mode not in ('nosave', 'unguarded', 'mismatch', 'alias', 'bad_dispatch', 'edp_mismatch')
+            if (mode not in ('nosave', 'unguarded', 'mismatch', 'alias', 'bad_dispatch', 'edp_mismatch', 'expert_bias', 'extra_state')
                     or 'preflight' not in str(exc) and 'metadata' not in str(exc)):
                 raise
             for layer, old in zip(layers, before, strict=True):

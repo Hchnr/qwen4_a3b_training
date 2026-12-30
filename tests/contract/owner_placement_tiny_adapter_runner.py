@@ -18,7 +18,7 @@ def main():
                 'MKL_NUM_THREADS': '1', 'PYTHONPATH': str(root / 'src') + ':' + str(root),
                 'PYTHONDONTWRITEBYTECODE': '1'})
     results = {}
-    modes = ('normal', 'nosave', 'unguarded', 'mismatch', 'alias', 'bad_dispatch', 'edp_mismatch', 'fatal')
+    modes = ('normal', 'nosave', 'unguarded', 'mismatch', 'alias', 'bad_dispatch', 'expert_bias', 'extra_state', 'edp_mismatch', 'fatal')
     for mode in modes:
         folder = output / mode
         folder.mkdir(mode=0o700)

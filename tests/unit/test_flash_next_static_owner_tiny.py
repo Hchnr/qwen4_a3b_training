@@ -72,6 +72,7 @@ class StaticOwnerGuardTest(unittest.TestCase):
                               moe_expert_rank_capacity_factor=None, moe_token_dropping=False,
                               moe_router_padding_for_quantization=False, moe_training_matches_inference=False,
                               moe_single_grouped_weight=False, moe_single_grouped_bias=False,
+                              add_bias_linear=False, moe_apply_probs_on_input=False,
                               fp8=None, fp4=None, num_moe_experts=16, expert_model_parallel_size=2,
                               moe_router_topk=10, params_dtype=torch.bfloat16)
         class Dispatcher: pass
@@ -80,7 +81,8 @@ class StaticOwnerGuardTest(unittest.TestCase):
                               num_local_experts=8)
         _check_config(moe, Dispatcher)
         for name, value in [('moe_token_dispatcher_type', 'flex'), ('cuda_graph_impl', 'local'),
-                            ('moe_token_dropping', True), ('fp8', 'e4m3'), ('moe_router_topk', 8)]:
+                            ('moe_token_dropping', True), ('fp8', 'e4m3'), ('moe_router_topk', 8),
+                            ('add_bias_linear', True), ('moe_apply_probs_on_input', True)]:
             original = getattr(cfg, name)
             setattr(cfg, name, value)
             with self.subTest(name=name), self.assertRaises(ValueError):

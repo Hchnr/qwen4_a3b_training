@@ -90,6 +90,7 @@ def _check_config(moe, dispatcher_type):
              'moe_expert_rank_capacity_factor': None, 'moe_token_dropping': False,
              'moe_router_padding_for_quantization': False, 'moe_training_matches_inference': False,
              'moe_single_grouped_weight': False, 'moe_single_grouped_bias': False,
+             'add_bias_linear': False, 'moe_apply_probs_on_input': False,
              'fp8': None, 'fp4': None, 'num_moe_experts': EXPERTS,
              'expert_model_parallel_size': EP, 'moe_router_topk': TOPK,
              'params_dtype': torch.bfloat16}
@@ -110,6 +111,15 @@ def _check_config(moe, dispatcher_type):
 def _weights(moe):
     result = []
     for linear in (moe.experts.linear_fc1, moe.experts.linear_fc2):
+        # In the pinned TE base implementation an empty uint8 extra-state is
+        # the BF16/non-FP8 case. Nonempty metadata may encode per-expert state;
+        # this probe cannot remap it and must reject it before mutation.
+        extras = {key: value for key, value in linear.state_dict().items() if 'extra_state' in key}
+        if (len(extras) != 1 or any(not isinstance(value, torch.Tensor) or value.dtype != torch.uint8
+                                    or value.numel() != 0 for value in extras.values())):
+            raise ValueError('tiny adapter requires exactly one empty BF16 TE extra state per grouped linear')
+        if any(name.startswith('bias') for name, _ in linear.named_parameters(recurse=False)):
+            raise ValueError('expert biases are unsupported')
         params = [linear.get_parameter(f'weight{i}') for i in range(EXPERTS // EP)]
         if (any(not isinstance(p, torch.nn.Parameter) or p.is_meta or p.grad is not None for p in params)
                 or any(p.dtype != torch.bfloat16 for p in params)
