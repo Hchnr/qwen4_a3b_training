@@ -350,7 +350,7 @@ class _ResearchBridge:
                 for record, report in zip(records, local_loss, strict=True):
                     metadata = record.to_record()
                     metadata.update(report)
-                    metadata.update(iteration=iteration, lr=callback.learning_rate, loss=loss,
+                    metadata.update(rank=self.session.loader.dp_rank, iteration=iteration, lr=callback.learning_rate, loss=loss,
                                     optimizer_step=iteration, grad_norm=grad_norm,
                                     vision_forwards=callback.vision_forwards, parameter_probes=observations,
                                     cuda_peak_allocated=torch.cuda.max_memory_allocated(),
