@@ -16,7 +16,7 @@ from tools.flash_next_stage4_callback import _ResearchBridge
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 from tools.flash_next_stage4_three_k_binding import bind_occurrences
 from tools.flash_next_stage4_three_k_callback import three_k_callback_scope
-from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding,SameDataLedger,plan_identity
+from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding,SameDataLedger,plan_identity,manifest_from_runtime
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader
 
 
@@ -32,6 +32,18 @@ def make_loader(variant,max_updates=1):
 
 
 class ThreeKCallbackTest(unittest.TestCase):
+    def test_manifest_reads_live_loader_and_runtime_settings(self):
+        loader,session,source=make_loader('B')
+        loader._base._fingerprints={'manifest':'a'*64,'run':'b'*64}
+        settings=replace(source,sft=replace(source.sft,pack_token_budget=3072),train=replace(source.train,global_batch_size=32))
+        with patch('torch.distributed.get_world_size',return_value=16):
+            value=manifest_from_runtime(settings,loader,['a'*64,'b'*64],steps=1,
+                model_identity='c'*64,code_identity='d'*64,runtime_identity='e'*64,run_identity='f'*64)
+            self.assertEqual((value['physical_seqlen'],value['grad_accumulation'],value['global_batch_size']),(3072,2,32))
+            self.assertEqual(value['qsa_mode'],'native_unmodified')
+            with self.assertRaises(ValueError):manifest_from_runtime(settings,loader,['a'*64,'b'*64],steps=2,
+                model_identity='c'*64,code_identity='d'*64,runtime_identity='e'*64,run_identity='f'*64)
+        session.close()
     def test_new_router_audit_uses_3k_not_old_2k(self):
         with TemporaryDirectory() as temp, patch('torch.distributed.get_rank',return_value=0), \
              patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))), \

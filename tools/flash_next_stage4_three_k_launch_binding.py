@@ -196,3 +196,34 @@ def _coordinate_plan_ids(binding,*,world_size,local_world_size):
 
 def coordinate_three_k_plan_ids(binding):
     return _coordinate_plan_ids(binding,world_size=16,local_world_size=8)
+
+
+def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,code_identity,runtime_identity,run_identity):
+    """Derive declarations from actual loader/config, with external evidence IDs.
+
+    External IDs still require independent provenance verification; hashing
+    local fields does not authenticate code, models, data, or anonymize them.
+    """
+    from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,source_settings_for_3k_variant
+    if (type(loader) is not ThreeKNoSaveLoader or loader._closed or type(node_plan_ids) not in (tuple,list)
+            or len(node_plan_ids)!=2 or type(steps) is not int or steps!=loader._max_updates
+            or any(type(x) is not str or _HEX.fullmatch(x) is None for x in
+                   (model_identity,code_identity,runtime_identity,run_identity,*node_plan_ids))
+            or source_settings_for_3k_variant(settings,loader.variant)!=loader._source_settings):
+        raise ValueError('runtime identity rejected')
+    p,t=settings.parallel,settings.train
+    implicit=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')
+    if implicit not in ('0','1'):raise ValueError('runtime identity rejected')
+    source_identity=hashlib.sha256(_canonical(loader._base._fingerprints)).hexdigest()
+    return {'scheme':_SCHEME,'variant':loader.variant,'physical_seqlen':loader.physical,
+        'micro_batch_size':t.micro_batch_size,'grad_accumulation':loader.grad_accumulation,
+        'global_batch_size':t.global_batch_size,'precision':t.precision,'fp8':t.fp8 is not None or t.fp8_param,
+        'expert_topk':10,'expert_parallel':p.ep,'world_size':dist.get_world_size(),
+        'data_parallel':loader.dp_size,'tensor_parallel':p.tp,'pipeline_parallel':p.pp,'context_parallel':p.cp,
+        'expert_tensor_parallel':p.etp,'fsdp_version':p.megatron_fsdp_version,'no_save':True,'resume':False,
+        'data_kind':'private_fixed_whole_samples','router_sample_interval':1,'mfu_sample_interval':1,
+        'timing_definition':_CLOCK,'source_identity':source_identity,'model_identity':model_identity,
+        'code_identity':code_identity,'runtime_identity':runtime_identity,'run_identity':run_identity,
+        'node_plan_ids':list(node_plan_ids),'steps':steps,'repeat_first_update':True,
+        'qsa_mode':'native_unmodified','qsa_force_sparse':False,'qsa_dense_implicit':implicit=='1',
+        'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13}
