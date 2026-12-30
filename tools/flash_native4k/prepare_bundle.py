@@ -49,8 +49,19 @@ def prepare(repo, template, output):
     for src, dst in (('train_node.sh', 'train_node.sh'), ('start_node.sh', 'start-node.sh'),
                      ('audit_node.sh', 'audit-node.sh'),
                      ('native4k_admission.py', 'native4k_admission.py'),
+                     ('ga2_admission.py', 'ga2_admission.py'),
+                     ('ga2_preflight_gate.py', 'ga2_preflight_gate.py'),
+                     ('ga2_audit_node.sh', 'ga2-audit-node.sh'),
                      ('proof_check.py', 'proof-check.py')):
         shutil.copyfile(tool / src, run / dst)
+    (run / 'tools').mkdir(exist_ok=True)
+    for name in ('allocator_boundary.py', 'allocator_patch_pinned.py',
+                 'flash_next_perf_probe.py', 'flash_next_headce_preflight.py',
+                 'flash_next_teardown_guard.py', 'flash_next_teardown_supervisor.py',
+                 'flash_next_overlap_gpu_observer.py', 'flash_next_terminal_evidence.py',
+                 'flash_next_subreap_diagnostic.py', 'flash_next_diagnostic_subreaper.py',
+                 'flash_next_preflight_admission.py'):
+        shutil.copyfile(tool / name, run / 'tools' / name)
     return {'run_source_manifest_sha256': manifest(run), 'audit_source_manifest_sha256': manifest(source),
             'run': str(run), 'audit_root': str(output / 'audit'),
             'resource_admission': 'NOT_CREATED', 'proof_preflight': 'NOT_RUN', 'gpu_launch': 'NOT_RUN'}

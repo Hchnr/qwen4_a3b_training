@@ -1,11 +1,19 @@
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
 
 from tools.flash_native4k import native4k_admission as gate
+
+EXTRA_TOOLS = ('ga2_admission.py','ga2_preflight_gate.py','ga2_audit_node.sh',
+               'allocator_boundary.py','allocator_patch_pinned.py','flash_next_perf_probe.py',
+               'flash_next_headce_preflight.py','flash_next_teardown_guard.py',
+               'flash_next_teardown_supervisor.py','flash_next_overlap_gpu_observer.py',
+               'flash_next_terminal_evidence.py','flash_next_subreap_diagnostic.py',
+               'flash_next_diagnostic_subreaper.py','flash_next_preflight_admission.py')
 
 
 def sha(path):
@@ -105,29 +113,36 @@ def test_admission_rejects_denominator_error_and_incomplete_audit(tmp_path):
 
 
 @pytest.mark.parametrize('name,whitelisted', [
-    ('flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml', True),
-    ('flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml', True),
-    ('flash_next_16gpu_native4k_ga1_diagnostic.toml', True),
+    ('flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml', False),
+    ('flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml', False),
+    ('flash_next_16gpu_native4k_ga1_diagnostic.toml', False),
     ('flash_next_16gpu_native4k_ga1_shortcut_diagnostic.toml', False),
-    ('flash_next_16gpu_native4k_ga2_diagnostic.toml', False),
+    ('flash_next_16gpu_native4k_ga2_diagnostic.toml', True),
 ])
 def test_launcher_whitelist_exits_before_resource_access(tmp_path, name, whitelisted):
     launcher = Path(__file__).resolve().parents[2] / 'tools/flash_native4k/train_node.sh'
+    perf=tmp_path/'perf';(perf/'teardown').mkdir(parents=True);(perf/'allocator').mkdir()
+    env={**os.environ,'FLASH_ALLOCATOR_BOUNDARY_MODE':'reclaim','FLASH_ALLOCATOR_OUTPUT':str(perf/'allocator'),
+         'FLASH_PERF_OUTPUT':str(perf),'FLASH_PERF_TEARDOWN':'1','FLASH_PERF_FIRST':'9','FLASH_PERF_LAST':'11',
+         'FLASH_PERF_NVTX':'0','QWEN_FLASH_HEAD_RECOMPUTE':'1','QWEN_FLASH_CE_CHUNK_TOKENS':'64',
+         'QWEN_FLASH_MFU_INTERVAL':'1'}
+    for key in ('PYTORCH_CUDA_ALLOC_CONF','PYTORCH_ALLOC_CONF','QWEN_FLASH_MFU_WINDOW','QWEN_FLASH_MFU_SESSION',
+                'QWEN_FLASH_QSA_DENSE_IMPLICIT','FLA_TILELANG'):env.pop(key,None)
     result = subprocess.run(['bash', str(launcher), str(tmp_path / 'absent'), '0', 'diagnostic', '39077',
-                             'absent-checkpoint', 'absent-proof', f'configs/run/{name}', '0' * 64, '1'],
-                            text=True, capture_output=True, timeout=5)
+                             'absent-checkpoint', 'absent-proof', f'configs/run/{name}', '0' * 64, '12'],
+                            env=env,text=True, capture_output=True, timeout=5)
     assert result.returncode == 2
     if whitelisted:
         assert 'No such file or directory' in result.stderr
-        assert 'explicit config' not in result.stderr
+        assert 'only the explicit' not in result.stderr
     else:
-        assert 'explicit config' in result.stderr
+        assert 'only the explicit' in result.stderr
 
 
 def test_launcher_rejects_4k_without_fresh_audit_before_gpu_launch(tmp_path):
     root = tmp_path / 'run'
     (root / 'configs/run').mkdir(parents=True)
-    config = root / 'configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml'
+    config = root / 'configs/run/flash_next_16gpu_native4k_ga2_diagnostic.toml'
     config.write_text('valid placeholder for launcher check\n')
     (root / 'diagnostic-admission-node0.ok').write_text('test\n')
     (root / 'diagnostic-admission-node1.ok').write_text('test\n')
@@ -137,11 +152,20 @@ def test_launcher_rejects_4k_without_fresh_audit_before_gpu_launch(tmp_path):
     proof = tmp_path / 'proof.json'
     proof.write_text('{}')
     launcher = Path(__file__).resolve().parents[2] / 'tools/flash_native4k/train_node.sh'
+    perf=tmp_path/'perf-output';(perf/'teardown').mkdir(parents=True);(perf/'allocator').mkdir()
+    for path in (perf,perf/'teardown',perf/'allocator'):path.chmod(0o700)
+    env={**os.environ,'FLASH_ALLOCATOR_BOUNDARY_MODE':'reclaim','FLASH_ALLOCATOR_OUTPUT':str(perf/'allocator'),
+         'FLASH_PERF_OUTPUT':str(perf),'FLASH_PERF_TEARDOWN':'1','FLASH_PERF_FIRST':'9','FLASH_PERF_LAST':'11',
+         'FLASH_PERF_NVTX':'0','QWEN_FLASH_HEAD_RECOMPUTE':'1','QWEN_FLASH_CE_CHUNK_TOKENS':'64',
+         'QWEN_FLASH_MFU_INTERVAL':'1'}
+    for key in ('PYTORCH_CUDA_ALLOC_CONF','PYTORCH_ALLOC_CONF','QWEN_FLASH_MFU_WINDOW','QWEN_FLASH_MFU_SESSION',
+                'QWEN_FLASH_QSA_DENSE_IMPLICIT','FLA_TILELANG','QWEN_FLASH_B759_MANIFEST_SHA256',
+                'QWEN_FLASH_B759_PROOF_SHA256'):env.pop(key,None)
     result = subprocess.run(['bash', str(launcher), str(root), '0', 'diagnostic', '39077',
-                             str(checkpoint), str(proof), f'configs/run/{config.name}', '0' * 64, '1'],
-                            text=True, capture_output=True, timeout=5)
+                             str(checkpoint), str(proof), f'configs/run/{config.name}', '0' * 64, '12'],
+                            env=env,text=True, capture_output=True, timeout=5)
     assert result.returncode == 2
-    assert 'native4k requires pinned fresh source and four node data manifests' in result.stderr
+    assert 'requires the bound source manifest and proof SHA256' in result.stderr
     assert not (root / 'diagnostic-node0' / 'started-utc').exists()
 
 
@@ -153,7 +177,7 @@ def test_prepared_bundle_binds_audit_and_training_source_without_admission(tmp_p
                 'tools/flash_native4k/audit_data.py', 'tools/flash_native4k/train_node.sh',
                 'tools/flash_native4k/start_node.sh', 'tools/flash_native4k/audit_node.sh',
                 'tools/flash_native4k/native4k_admission.py',
-                'tools/flash_native4k/proof_check.py')
+                'tools/flash_native4k/proof_check.py') + tuple('tools/flash_native4k/'+n for n in EXTRA_TOOLS)
     for name in contents:
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,6 +211,7 @@ def test_cpu_audit_wrapper_preserves_failure_and_does_not_fabricate_rank_results
              'tools/flash_native4k/start_node.sh': 'unused\n',
              'tools/flash_native4k/proof_check.py': 'unused\n',
              'tools/flash_native4k/run_cpu_audit_node.sh': '#!/bin/bash\necho simulated_failure >&2\nexit 17\n'}
+    files.update({'tools/flash_native4k/'+name:'placeholder\n' for name in EXTRA_TOOLS})
     for name, contents in files.items():
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)

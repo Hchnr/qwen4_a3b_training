@@ -33,6 +33,33 @@ run=$1 node=$2 stage=$3 port=$4 checkpoint=$5 proof=$6
 config_relative=${7:-configs/run/flash_next_16gpu_2k_frozen_engram.toml}
 peer_token=${8:-}
 diagnostic_steps=${9:-}
+if [ -n "${PYTHONOPTIMIZE:-}" ]; then
+    echo 'b759 GA2 requires Python assertions enabled' >&2; exit 2
+fi
+if [ "$config_relative" != configs/run/flash_next_16gpu_native4k_ga2_diagnostic.toml ]; then
+    echo 'b759 GA2 launcher accepts only the explicit native 4K GA2 configuration' >&2; exit 2
+fi
+if [ -n "${PYTORCH_CUDA_ALLOC_CONF:-}" ] || [ -n "${PYTORCH_ALLOC_CONF:-}" ]; then
+    echo 'allocator diagnostic requires default CUDA allocator configuration' >&2; exit 2
+fi
+if [ "${FLASH_ALLOCATOR_BOUNDARY_MODE:-}" != reclaim ]; then
+    echo 'allocator diagnostic requires reclaim mode' >&2; exit 2
+fi
+if [ -z "${FLASH_ALLOCATOR_OUTPUT:-}" ] || [ ! -d "$FLASH_ALLOCATOR_OUTPUT" ]; then
+    echo 'allocator diagnostic requires an existing node-local evidence directory' >&2; exit 2
+fi
+if [ "${QWEN_FLASH_HEAD_RECOMPUTE:-}" != 1 ] || [ "${QWEN_FLASH_CE_CHUNK_TOKENS:-}" != 64 ] || [ "${QWEN_FLASH_MFU_INTERVAL:-}" != 1 ]; then
+    echo 'head-recompute 4K diagnostic requires HEAD_RECOMPUTE=1, CE_CHUNK_TOKENS=64 and MFU_INTERVAL=1' >&2; exit 2
+fi
+if [ -n "${QWEN_FLASH_MFU_WINDOW:-}" ] || [ -n "${QWEN_FLASH_MFU_SESSION:-}" ] || [ -n "${QWEN_FLASH_QSA_DENSE_IMPLICIT:-}" ] || [ -n "${FLA_TILELANG:-}" ]; then
+    echo 'head-recompute 4K diagnostic rejects unbound runtime options' >&2; exit 2
+fi
+if [ "$stage" != diagnostic ] || [ "$diagnostic_steps" != 12 ] || [ "${FLASH_PERF_TEARDOWN:-0}" != 1 ] || [ -z "${FLASH_PERF_OUTPUT:-}" ] || [ ! -d "$FLASH_PERF_OUTPUT/teardown" ]; then
+    echo 'teardown wrapper requires the explicit 12-step node-local diagnostic' >&2; exit 2
+fi
+if [ "${FLASH_PERF_FIRST:-}" != 9 ] || [ "${FLASH_PERF_LAST:-}" != 11 ] || [ "${FLASH_PERF_NVTX:-0}" != 0 ]; then
+    echo 'b759 GA2 requires the bound 9..11 host probe window without NVTX' >&2; exit 2
+fi
 case "$config_relative" in configs/run/*.toml) ;; *) echo 'invalid snapshot config path' >&2; exit 2 ;; esac
 case "/$config_relative/" in *'/../'*|*'/./'*) echo 'unsafe config path' >&2; exit 2 ;; esac
 case "$node:$stage" in 0:fresh|1:fresh|0:resume|1:resume|0:diagnostic|1:diagnostic) ;; *) exit 2 ;; esac
@@ -42,6 +69,7 @@ diagnostic_native4k=0
 case "$config_relative" in
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1 ;;
     configs/run/flash_next_16gpu_native4k_ga1_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1; diagnostic_native4k=1 ;;
+    configs/run/flash_next_16gpu_native4k_ga2_diagnostic.toml) diagnostic_config=1; diagnostic_ga=2; diagnostic_native4k=2 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga2_diagnostic.toml) diagnostic_config=1; diagnostic_ga=2 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml) diagnostic_config=1; diagnostic_ga=4 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga8_diagnostic.toml) diagnostic_config=1; diagnostic_ga=8 ;;
@@ -62,6 +90,24 @@ if [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then exit 2; fi
 run=$(realpath -e "$run") || exit 2
 checkpoint=$(realpath -e "$checkpoint") || exit 2
 proof=$(realpath -e "$proof") || exit 2
+case "$run" in /tmp/*) ;; *) echo 'b759 GA2 requires a node-local /tmp bundle' >&2; exit 2 ;; esac
+if [ "${FLASH_PERF_OUTPUT:-}" != "$(dirname "$run")/perf-output" ] \
+   || [ "${FLASH_ALLOCATOR_OUTPUT:-}" != "${FLASH_PERF_OUTPUT:-}/allocator" ] \
+   || [ "$(realpath -e "$FLASH_PERF_OUTPUT" 2>/dev/null)" != "$FLASH_PERF_OUTPUT" ] \
+   || [ "$(realpath -e "$FLASH_ALLOCATOR_OUTPUT" 2>/dev/null)" != "$FLASH_ALLOCATOR_OUTPUT" ]; then
+    echo 'b759 GA2 requires canonical node-local telemetry directories' >&2; exit 2
+fi
+/usr/bin/python3 - "$FLASH_PERF_OUTPUT" <<'PY' || exit 2
+import os,stat,sys
+from pathlib import Path
+root=Path(sys.argv[1])
+for path in (root,root/'allocator',root/'teardown'):
+    info=path.lstat()
+    if path.is_symlink() or not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o077:
+        raise SystemExit('b759 GA2 telemetry directories must be private, owned and nonsymlink')
+for path in (root/'allocator',root/'teardown'):
+    if any(path.iterdir()):raise SystemExit('b759 GA2 telemetry directories must be fresh')
+PY
 master=job-7c3019b9-453e-4d8b-8cf6-21aa25efb70a-master-0
 python=/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python
 if [ ! -f "$run/$stage-admission-node0.ok" ] || [ ! -f "$run/$stage-admission-node1.ok" ]; then
@@ -76,6 +122,9 @@ peer_watch_pid=
 progress_watch_pid=
 gpu_observer_pid=
 supervisor_pid=
+supervisor_failed=0
+supervisor_reaped=0
+supervisor_rc=255
 activity_dir=
 local_output_parent=
 finish() {
@@ -99,11 +148,8 @@ finish() {
     if [ -n "$job_pid" ]; then wait "$job_pid" 2>/dev/null || true; fi
     if [ -n "$activity_dir" ]; then
         if [ "$stage" = diagnostic ]; then
-            # Keep local evidence even if the best-effort NFS archive hangs.
-            cp -a -- "$activity_dir" "$node_dir/local-diagnostics" </dev/null >/dev/null 2>&1 &
-            if [ -n "$local_output_parent" ]; then
-                cp -a -- "$local_output_parent" "$node_dir/local-training" </dev/null >/dev/null 2>&1 &
-            fi
+            # Preserve node-local evidence; collect it after the launcher exits.
+            :
         else
             rm -rf -- "$activity_dir"
         fi
@@ -114,6 +160,12 @@ finish() {
 trap finish EXIT
 trap 'exit 143' INT TERM HUP
 cd "$run" || exit 2
+if [[ ! "${QWEN_FLASH_B759_MANIFEST_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+   || [[ ! "${QWEN_FLASH_B759_PROOF_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+   || [ "$(sha256sum source.sha256 | cut -d ' ' -f 1)" != "$QWEN_FLASH_B759_MANIFEST_SHA256" ] \
+   || [ "$(sha256sum "$proof" | cut -d ' ' -f 1)" != "$QWEN_FLASH_B759_PROOF_SHA256" ]; then
+    echo 'b759 GA2 requires the bound source manifest and proof SHA256' >&2; exit 2
+fi
 sha256sum -c source.sha256 > "$node_dir/source-check.log" 2>&1 || exit 2
 if ! grep -Fqx -- "$(sha256sum "$config_relative")" source.sha256; then
     echo 'selected config is not bound by source manifest' >&2
@@ -141,7 +193,74 @@ if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 1 ]; then
        --candidate-node1-sha256 "$QWEN_FLASH_NATIVE4K_CANDIDATE_NODE1_SHA256" \
        > "$node_dir/native4k-data-admission.json" || { echo 'native4k data evidence gate failed' >&2; exit 2; }
 fi
-if [ "$stage" = diagnostic ] && [ "$diagnostic_ga" -gt 1 ]; then
+if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 2 ]; then
+    for required in ga2_admission.py ga2_preflight_gate.py native4k_admission.py proof-check.py \
+        tools/flash_next_perf_probe.py tools/allocator_boundary.py tools/allocator_patch_pinned.py \
+        tools/flash_next_headce_preflight.py \
+        tools/flash_next_teardown_guard.py tools/flash_next_teardown_supervisor.py \
+        tools/flash_next_overlap_gpu_observer.py tools/flash_next_terminal_evidence.py \
+        tools/flash_next_subreap_diagnostic.py tools/flash_next_diagnostic_subreaper.py \
+        tools/flash_next_preflight_admission.py; do
+        if [ ! -f "$run/$required" ] || ! grep -Fqx -- "$(sha256sum "$required")" source.sha256; then
+            echo "missing source-bound GA2/runtime tool: $required" >&2; exit 2
+        fi
+    done
+    /usr/bin/python3 - "$PPID" "$run" "$node" "$port" "$checkpoint" "$proof" "$config_relative" "$peer_token" <<'PY' || exit 2
+import os,sys
+from pathlib import Path
+parent=int(sys.argv[1]);run,node,port,checkpoint,proof,config,token=sys.argv[2:]
+parts=Path(f'/proc/{parent}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+args=[os.fsdecode(x) for x in parts]
+tool=str(Path(run)/'tools/flash_next_subreap_diagnostic.py')
+expected=['/bin/bash',str(Path(run)/'train_node.sh'),run,node,'diagnostic',port,checkpoint,proof,config,token,'12']
+if (len(args)<3 or args[1]!=tool or '--' not in args
+        or args[args.index('--')+1:]!=expected):
+    raise SystemExit('native4k GA2 requires the bound node-local subreaper parent')
+PY
+    if [ -z "${QWEN_FLASH_GA2_AUDIT_ROOT:-}" ] \
+       || [[ ! "${QWEN_FLASH_GA2_SOURCE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_GA2_GA1_NODE0_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_GA2_GA1_NODE1_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_GA2_GA2_NODE0_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_GA2_GA2_NODE1_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo 'native4k GA2 requires pinned source and four GA1/GA2 node manifests' >&2; exit 2
+    fi
+    /usr/bin/python3 "$run/ga2_admission.py" --audit-root "$QWEN_FLASH_GA2_AUDIT_ROOT" \
+        --target-root "$run" --source-sha256 "$QWEN_FLASH_GA2_SOURCE_SHA256" \
+        --ga1-node0-sha256 "$QWEN_FLASH_GA2_GA1_NODE0_SHA256" \
+        --ga1-node1-sha256 "$QWEN_FLASH_GA2_GA1_NODE1_SHA256" \
+        --ga2-node0-sha256 "$QWEN_FLASH_GA2_GA2_NODE0_SHA256" \
+        --ga2-node1-sha256 "$QWEN_FLASH_GA2_GA2_NODE1_SHA256" \
+        > "$node_dir/native4k-ga2-data-admission.json" || { echo 'native4k GA2 data gate failed' >&2; exit 2; }
+    if [ -z "${QWEN_FLASH_B759_PREFLIGHT0:-}" ] || [ -z "${QWEN_FLASH_B759_PREFLIGHT1:-}" ] \
+       || [[ ! "${QWEN_FLASH_B759_PREFLIGHT0_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [[ ! "${QWEN_FLASH_B759_PREFLIGHT1_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] \
+       || [ -z "${QWEN_FLASH_B759_SESSION:-}" ]; then
+        echo 'native4k GA2 requires two bound fresh preflights and a unique session' >&2; exit 2
+    fi
+    probe_sha=$(sha256sum tools/flash_next_perf_probe.py); probe_sha=${probe_sha%% *}
+    preflight_sha=$(sha256sum tools/flash_next_headce_preflight.py); preflight_sha=${preflight_sha%% *}
+    /usr/bin/python3 "$run/ga2_preflight_gate.py" \
+        --node "$node" \
+        --preflight0 "$QWEN_FLASH_B759_PREFLIGHT0" --preflight1 "$QWEN_FLASH_B759_PREFLIGHT1" \
+        --preflight0-sha256 "$QWEN_FLASH_B759_PREFLIGHT0_SHA256" \
+        --preflight1-sha256 "$QWEN_FLASH_B759_PREFLIGHT1_SHA256" \
+        --run "$run" --checkpoint "$checkpoint" --training-python "$python" --session "$QWEN_FLASH_B759_SESSION" \
+        --probe-sha256 "$probe_sha" --preflight-sha256 "$preflight_sha" \
+        --source-sha256 "$QWEN_FLASH_B759_MANIFEST_SHA256" --proof-sha256 "$QWEN_FLASH_B759_PROOF_SHA256" \
+        --audit-sha256 "$QWEN_FLASH_GA2_SOURCE_SHA256" \
+        --ga1-node0-sha256 "$QWEN_FLASH_GA2_GA1_NODE0_SHA256" \
+        --ga1-node1-sha256 "$QWEN_FLASH_GA2_GA1_NODE1_SHA256" \
+        --ga2-node0-sha256 "$QWEN_FLASH_GA2_GA2_NODE0_SHA256" \
+        --ga2-node1-sha256 "$QWEN_FLASH_GA2_GA2_NODE1_SHA256" \
+        > "$node_dir/native4k-ga2-preflight-admission.json" || { echo 'native4k GA2 preflight gate failed' >&2; exit 2; }
+    PYTHONPATH="$run/src:/tmp/qwen4-kickoff-megatron" CUDA_VISIBLE_DEVICES='' \
+       OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+       "$python" "$run/proof-check.py" --config "$run/$config_relative" \
+       --init "$checkpoint" --proof "$proof" --ga 2 --steps 12 \
+       > "$node_dir/native4k-ga2-proof.log" 2>&1 || { echo 'native4k GA2 import proof/recipe failed' >&2; exit 2; }
+fi
+if [ "$stage" = diagnostic ] && [ "$diagnostic_ga" -gt 1 ] && [ "$diagnostic_native4k" != 2 ]; then
     if [ ! -f "$run/ga_admission.py" ] \
        || ! grep -Fqx -- "$(sha256sum ga_admission.py)" source.sha256 \
        || [ -z "${QWEN_FLASH_GA_AUDIT_ROOT:-}" ] \
@@ -197,7 +316,8 @@ if [ "$stage" = diagnostic ]; then
     train_output="$local_output_parent/training"
     train_args+=(--diagnostic-local-output)
     cp "$run/monitor/node_monitor.py" "$run/monitor/gpu_observer.py" "$run/monitor/local_supervisor.py" \
-       "$run/peer_watch.py" "$run/progress_watch.py" "$activity_dir/" || exit 2
+       "$run/peer_watch.py" "$run/progress_watch.py" \
+       "$run/tools/flash_next_teardown_guard.py" "$run/tools/flash_next_teardown_supervisor.py" "$run/tools/flash_next_overlap_gpu_observer.py" "$activity_dir/" || exit 2
     peer_script="$activity_dir/peer_watch.py"
     peer_ready="$activity_dir/peer-ready"
     peer_log="$activity_dir/peer-watch.log"
@@ -226,7 +346,7 @@ if [ "$stage" = diagnostic ]; then
         --stop-file "$activity_dir/memory.stop" --abort-file "$activity_dir/memory.abort.json" \
         --no-checkpoint --skip-gpu-query --local-only > "$activity_dir/memory.log" 2>&1 &
     monitor_pid=$!
-    "$control_python" "$activity_dir/gpu_observer.py" --output "$activity_dir/gpu.jsonl" \
+    "$control_python" "$activity_dir/flash_next_overlap_gpu_observer.py" --collision-events "$activity_dir/gpu-collision.json" --output "$activity_dir/gpu.jsonl" \
         --stop-file "$activity_dir/gpu.stop" > "$activity_dir/gpu.log" 2>&1 &
     gpu_observer_pid=$!
     monitor_sample="$activity_dir/memory.jsonl"
@@ -276,7 +396,7 @@ fi
 printf '%s\n' "$(date -u +%FT%TZ)" > "$node_dir/started-utc"
 timeout --kill-after=60s 48h "$python" -m torch.distributed.run --nnodes=2 --nproc-per-node=8 \
     --node-rank="$node" --master-addr="$master" --master-port="$port" --max-restarts=0 \
-    -m qwen_sft.train --config "$run/$config_relative" \
+    "$run/tools/flash_next_perf_probe.py" --config "$run/$config_relative" \
     --out "$train_output" "${diagnostic_args[@]}" "${train_args[@]}" > "$training_log" 2>&1 &
 job_pid=$!
 "$control_python" "$progress_script" --pid "$job_pid" --train-log "$training_log" \
@@ -288,7 +408,10 @@ if [ "$stage" = diagnostic ]; then
     launcher_start=$(proc_start "$$") && job_start=$(proc_start "$job_pid") \
       && monitor_start=$(proc_start "$monitor_pid") && gpu_start=$(proc_start "$gpu_observer_pid") \
       && progress_start=$(proc_start "$progress_watch_pid") || { kill -TERM "$job_pid" 2>/dev/null || true; exit 2; }
-    coproc LOCAL_SUPERVISOR { exec "$control_python" "$activity_dir/local_supervisor.py" \
+    coproc LOCAL_SUPERVISOR { exec "$control_python" "$activity_dir/flash_next_teardown_supervisor.py" \
+      --completion-dir "$FLASH_PERF_OUTPUT/teardown" --trace-dir "$train_output/trace" \
+      --node "$node" --final-step "$diagnostic_steps" --teardown-grace-seconds 120 \
+      --teardown-events "$activity_dir/teardown-grace.jsonl" \
       --watch "memory:$monitor_pid:$monitor_start:$activity_dir/memory.jsonl" \
       --watch "gpu:$gpu_observer_pid:$gpu_start:$activity_dir/gpu.jsonl" \
       --watch "progress:$progress_watch_pid:$progress_start:$progress_events" \
@@ -296,6 +419,7 @@ if [ "$stage" = diagnostic ]; then
       --abort-file "$activity_dir/memory.abort.json" --stop-file "$activity_dir/supervisor.stop" \
       --log "$activity_dir/supervisor.jsonl" --stale-seconds 30; }
     supervisor_pid=$LOCAL_SUPERVISOR_PID
+    supervisor_start=$(proc_start "$supervisor_pid") || { kill -TERM "$job_pid" 2>/dev/null || true; exit 2; }
     supervisor_fd=${LOCAL_SUPERVISOR[0]}
     read -r uptime_value _ < /proc/uptime
     last_supervisor=${uptime_value%%.*}
@@ -306,20 +430,24 @@ while kill -0 "$job_pid" 2>/dev/null; do
         if ! kill -0 "$supervisor_pid" 2>/dev/null; then
             wait "$supervisor_pid"
             supervisor_rc=$?
+            supervisor_reaped=1
             supervisor_pid=
             # The supervisor returns zero only after the tracked job exits.
             if [ "$supervisor_rc" -eq 0 ]; then break; fi
+            supervisor_failed=1
             printf '%s\n' 'local supervisor failed' >> "$activity_dir/launcher-events.log"
             kill -TERM "$job_pid" 2>/dev/null || true
             break
         fi
         if ! proc_identity_alive "$peer_watch_pid" "$peer_watch_start"; then
+            supervisor_failed=1
             printf '%s\n' 'TCP peer watchdog exited' >> "$activity_dir/launcher-events.log"
             kill -TERM "$job_pid" 2>/dev/null || true
             break
         fi
         if IFS= read -r -t 3 -u "$supervisor_fd" supervisor_line; then
             if [ "$supervisor_line" != healthy ]; then
+                supervisor_failed=1
                 printf '%s\n' 'invalid local supervisor heartbeat' >> "$activity_dir/launcher-events.log"
                 kill -TERM "$job_pid" 2>/dev/null || true
                 break
@@ -329,6 +457,7 @@ while kill -0 "$job_pid" 2>/dev/null; do
         else
             read -r uptime_value _ < /proc/uptime
             if [ $(( ${uptime_value%%.*} - last_supervisor )) -ge 30 ]; then
+                supervisor_failed=1
                 printf '%s\n' 'local supervisor heartbeat stale' >> "$activity_dir/launcher-events.log"
                 kill -TERM "$job_pid" 2>/dev/null || true
                 break
@@ -371,4 +500,97 @@ done
 wait "$job_pid"
 rc=$?
 job_pid=
+if [ "$stage" = diagnostic ]; then
+    printf '%s\n' "$rc" > "$activity_dir/torchrun-wrapper.exit" || exit 1
+    if [ "$supervisor_reaped" -eq 0 ]; then
+        deadline=$((SECONDS + 30))
+        while proc_identity_alive "$supervisor_pid" "$supervisor_start" && [ "$SECONDS" -lt "$deadline" ]; do
+            sleep 1
+        done
+        if proc_identity_alive "$supervisor_pid" "$supervisor_start"; then
+            supervisor_failed=1
+            printf '%s\n' 'supervisor failed to finish after torchrun exit' >> "$activity_dir/launcher-events.log"
+            kill -TERM "$supervisor_pid" 2>/dev/null || true
+            deadline=$((SECONDS + 5))
+            while proc_identity_alive "$supervisor_pid" "$supervisor_start" && [ "$SECONDS" -lt "$deadline" ]; do
+                sleep 1
+            done
+            if proc_identity_alive "$supervisor_pid" "$supervisor_start"; then
+                kill -KILL "$supervisor_pid" 2>/dev/null || true
+            fi
+        fi
+        if proc_identity_alive "$supervisor_pid" "$supervisor_start"; then
+            # Do not block forever on an uninterruptible child; the outer
+            # subreaper must report whether it could drain the process tree.
+            supervisor_rc=124
+        else
+            wait "$supervisor_pid"
+            supervisor_rc=$?
+        fi
+        supervisor_reaped=1
+        supervisor_pid=
+    fi
+    printf '%s\n' "$supervisor_rc" > "$activity_dir/supervisor.exit" || exit 1
+    memory_stop_state=already-exited
+    if proc_identity_alive "$monitor_pid" "$monitor_start"; then
+        if (set -C; : > "$activity_dir/memory.stop") 2>/dev/null; then
+            memory_stop_state=requested
+        else
+            memory_stop_state=stop-file-failed
+        fi
+    fi
+    gpu_stop_state=already-exited
+    if proc_identity_alive "$gpu_observer_pid" "$gpu_start"; then
+        if (set -C; : > "$activity_dir/gpu.stop") 2>/dev/null; then
+            gpu_stop_state=requested
+        else
+            gpu_stop_state=stop-file-failed
+        fi
+    fi
+    deadline=$((SECONDS + 15))
+    while proc_identity_alive "$gpu_observer_pid" "$gpu_start" && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 1
+    done
+    if proc_identity_alive "$gpu_observer_pid" "$gpu_start"; then
+        # The outer subreaper will handle this child without signalling a PID
+        # that could be recycled; the run cannot be accepted as successful.
+        gpu_exit=124
+        gpu_stop_state=timeout
+    else
+        wait "$gpu_observer_pid"
+        gpu_exit=$?
+    fi
+    gpu_observer_pid=
+    printf '%s\n' "$gpu_exit" > "$activity_dir/gpu-observer.exit" || exit 1
+    printf '%s\n' "$gpu_stop_state" > "$activity_dir/gpu-observer.stop" || exit 1
+    deadline=$((SECONDS + 15))
+    while proc_identity_alive "$monitor_pid" "$monitor_start" && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 1
+    done
+    if proc_identity_alive "$monitor_pid" "$monitor_start"; then
+        memory_exit=124
+        memory_stop_state=timeout
+    else
+        wait "$monitor_pid"
+        memory_exit=$?
+    fi
+    monitor_pid=
+    printf '%s\n' "$memory_exit" > "$activity_dir/memory-observer.exit" || exit 1
+    printf '%s\n' "$memory_stop_state" > "$activity_dir/memory-observer.stop" || exit 1
+    deadline=$((SECONDS + 25))
+    while proc_identity_alive "$progress_watch_pid" "$progress_start" && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 1
+    done
+    if proc_identity_alive "$progress_watch_pid" "$progress_start"; then
+        progress_exit=124
+    else
+        wait "$progress_watch_pid"
+        progress_exit=$?
+    fi
+    progress_watch_pid=
+    printf '%s\n' "$progress_exit" > "$activity_dir/progress-observer.exit" || exit 1
+    /usr/bin/python3 "$run/tools/flash_next_terminal_evidence.py" --activity "$activity_dir" \
+        --supervisor-exit "$supervisor_rc" --child-exit "$rc" > "$activity_dir/terminal-validation.json" || supervisor_failed=1
+    if [ "$supervisor_failed" -ne 0 ] && [ "$rc" -eq 0 ]; then rc=1; fi
+fi
 exit "$rc"
