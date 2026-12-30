@@ -7,8 +7,8 @@ import torch
 
 
 @contextmanager
-def observe_qsa(attention_module, native_module, model, *, required_dense=None):
-    """Temporarily observe QSA boundaries; does not retain tensors or synchronize."""
+def observe_qsa(attention_module, native_module, model, *, required_dense=None, capture=None):
+    """Observe QSA boundaries. Optional diagnostic capture can synchronize/copy."""
     records = []
     names = {id(module): name for name, module in model.named_modules()
              if name.endswith('self_attention.indexer')}
@@ -27,6 +27,8 @@ def observe_qsa(attention_module, native_module, model, *, required_dense=None):
         row.update(index_q=meta(index_q), index_keys=[meta(t) for t in index_keys],
                    teacher_q=meta(teacher_q), teacher_k=meta(teacher_k),
                    kl_mtp=kwargs.get('mtp', False), kl_dense_implicit=kwargs.get('dense_implicit', False))
+        if capture is not None:
+            capture(row,index_q,index_keys,teacher_q,teacher_k,args,kwargs)
         return original_loss(index_q, index_keys, teacher_q, teacher_k, *args, **kwargs)
 
     @wraps(original_core)

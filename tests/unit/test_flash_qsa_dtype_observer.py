@@ -30,7 +30,10 @@ class TestObserver(TestCase):
             x = native.qsa_kl_loss(expected, [expected], expected, expected, mtp=False, dense_implicit=True)
             return kw['core_attention'].dense_core_attention(x)
         attention = SimpleNamespace(qsa_core_with_aux=plain_core)
-        with observe_qsa(attention, native, model) as rows:
+        captured=[]
+        def capture(row,q,keys,tq,tk,args,kwargs):
+            captured.append((row['name'],q.dtype,len(keys),kwargs['dense_implicit']))
+        with observe_qsa(attention, native, model, capture=capture) as rows:
             actual = attention.qsa_core_with_aux(indexer=indexer, core_attention=core_module,
                                                  selection=object(), mtp=False)
         self.assertTrue(torch.equal(actual, expected * 4))
@@ -38,6 +41,7 @@ class TestObserver(TestCase):
         self.assertEqual(rows[0]['observed_backend'], 'DENSE_CHILD')
         self.assertEqual(rows[0]['index_q']['dtype'], 'torch.float32')
         self.assertEqual(rows[0]['teacher_k']['shape'], [3, 2])
+        self.assertEqual(captured,[('self_attention.indexer',torch.float32,1,True)])
         self.assertIs(native.qsa_kl_loss, plain_loss)
         self.assertIs(attention.qsa_core_with_aux, plain_core)
         self.assertEqual(len(child._forward_hooks), 0)

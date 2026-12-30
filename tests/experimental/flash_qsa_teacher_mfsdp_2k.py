@@ -134,8 +134,29 @@ arm=out.name
 if arm not in ('a1','a2','b1','b2'): raise RuntimeError('test-only arm must be a1/a2/b1/b2')
 mode=arm[0].upper()
 print(f'rank={rank} START observed forward+backward',flush=True)
+targets=({'language_model.decoder.layers.11.self_attention.indexer':'trunk11'} if rank==0 else
+         {'language_model.decoder.layers.31.self_attention.indexer':'trunk31',
+          'mtp.decoder.layers.0.self_attention.indexer':'mtp'})
+captures={}
+def capture(row,index_q,index_keys,teacher_q,teacher_k,args,kwargs):
+    name=row['name']
+    if row['grad_enabled'] or name not in targets:
+        return
+    label=targets[name]
+    if label in captures or len(args)!=1 or kwargs.get('dense_implicit') is not True:
+        raise RuntimeError('invalid targeted initial-forward QSA capture')
+    tensors={'index_q':index_q.detach().cpu().clone(),
+             'index_keys':[value.detach().cpu().clone() for value in index_keys],
+             'teacher_q':teacher_q.detach().cpu().clone(),'teacher_k':teacher_k.detach().cpu().clone(),
+             'segment_lengths':tuple(args[0]),'valid_lengths':tuple(kwargs['valid_lengths']),
+             'block_size':kwargs['block_size'],'budget_blocks':kwargs['budget_blocks'],
+             'query_chunk':kwargs['query_chunk'],'mtp':kwargs['mtp'],
+             'attention_scale':kwargs['attention_scale'],'dense_implicit':True}
+    path=out/f'rank-{rank}-capture-{label}.pt'
+    torch.save(tensors,path)
+    captures[label]={'name':name,'file':path.name,'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
 with inject_qsa_loss(qsa_native,candidate_loss,mode=mode), \
-     observe_qsa(qsa_attention,qsa_native,model,required_dense=_DENSE_QSA_SELECTION) as qsa_records:
+     observe_qsa(qsa_attention,qsa_native,model,required_dense=_DENSE_QSA_SELECTION,capture=capture) as qsa_records:
     output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,update_buffer=SimpleNamespace(global_counts=counts))
     if not isinstance(output,FlashNextLossOutput) or len(output)!=16:
         raise RuntimeError('invalid loss contract')
@@ -166,6 +187,7 @@ if (len(qsa_records)!=26 or len({r['name'] for r in qsa_records})!=13
         or any(count!=2 for count in Counter(r['name'] for r in qsa_records).values())
         or sum(r['mtp'] for r in qsa_records)!=2):
     raise RuntimeError(f'expected 13 QSA calls plus replay, got {len(qsa_records)}')
+if set(captures)!=set(targets.values()):raise RuntimeError('target QSA captures incomplete')
 module_hashes={}
 for name,module in tuple(sys.modules.items()):
     if not (name.startswith('qwen_sft.') or name.startswith('megatron.bridge.models.qwen.qwen4_exp.')
@@ -186,9 +208,10 @@ report={'rank':rank,'world':dist.get_world_size(),'torch':torch.__version__,'cud
         'tf32_env':{k:os.environ.get(k) for k in ('NVIDIA_TF32_OVERRIDE','TORCH_ALLOW_TF32_CUBLAS_OVERRIDE')},
         'qsa':qsa_records,'loss':loss_values,'sharded_parameters':sharded,'gradient_tensors':len(grads),
         'test_only_mode':mode,'physical_tokens':T,'real_tokens':real,'segment_lengths':segments,
+        'captured_qsa_inputs':captures,
         'cuda_peak_allocated':torch.cuda.max_memory_allocated(),'cuda_peak_reserved':torch.cuda.max_memory_reserved(),
         'module_hashes':module_hashes,'model':'BF16 Float16Module in Megatron MFSDP v2; random tiny',
-        'limitations':['EP1 DP2; synthetic inputs','metadata instrumentation affects timing',
+        'limitations':['EP1 DP2; synthetic inputs','capture synchronizes and may alter execution',
                        'no optimizer step or MFU','test-only shared-teacher injection; production remains disabled']}
 (out/f'rank-{rank}.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
 torch.save(grads,out/f'rank-{rank}-gradients.pt')
