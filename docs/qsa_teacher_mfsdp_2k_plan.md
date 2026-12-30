@@ -74,3 +74,48 @@ loss/gradient tensors are archived at
 SHA-256 `0776c39d24cf0952fb0b6c596250d108be29c179830898f7843d3b8503e0a4a9`.
 The raw tensor files themselves remain node-local under
 `/tmp/qsa-teacher-2k-mfsdp-audit-1230/a1/` and are excluded from that archive.
+
+## A/A, B/B and A/B result, 2026-12-30
+
+A fresh two-GPU run completed the 2K synthetic BF16 MFSDP tiny comparison.
+Both ranks in A1, A2, B1 and B2 exited 0, with empty guarded process trees;
+target GPUs and all cooperative locks were subsequently verified free. The
+original A/A comparison process created one Python bytecode file in the source
+bundle. The B1 source guard correctly rejected that unmanifested file before
+starting a rank. After preserving this failed attempt, the single test-owned
+bytecode file was removed, bytecode generation disabled, and the original
+126-file manifest revalidated before B1/B2 ran in a new directory. A and B
+used the same source manifest, model/input seeds and test-only injection.
+
+Each of the four real model arms observed the actual native dense sentinel,
+dense implicit KL and TE dense child for all 26 QSA forward/replay calls per
+rank, with BF16 index and teacher tensors and TF32 matmul enabled. A/A and B/B
+were each bitwise equal on both ranks for all saved losses and 2,514 gradient
+shards per rank. Their initial parameter/input hashes and QSA metadata matched.
+The separate A/B comparison retained both preset gates:
+
+| Rank | Original bitwise A/B gate | Separate BF16 exploration gate | Details |
+|---:|---|---|---|
+| 0 | **Fail** | Pass | The third QSA KL sum differs by 6.103515625e-5 (552.4610595703125 vs 552.4611206054688); all gradient shards are bitwise equal. All 39 indexer shards on this rank are empty. |
+| 1 | **Fail** | Pass | Loss tensors match; two nonempty FP32 indexer QK-projection gradient shards differ in 50 elements. The indexer aggregate relative L2 error is 2.0116051704913373e-5. |
+
+Rank 1's trunk layer 31 indexer QK-projection gradient differs in 2/12,288
+elements, maximum absolute error 9.5367431640625e-7. Its MTP indexer
+QK-projection gradient differs in 48/12,288 elements, maximum absolute error
+6.103515625e-5. Both gradients are **FP32 shards produced by BF16 model
+computation**. Neither rank has an element outside the preregistered BF16
+gradient tolerance, and all QSA KL sums meet their scalar tolerance. The
+separately reported stricter FP32 elementwise comparison has 14 violations,
+all in the MTP indexer shard. The process comparison exited 1 because the
+original bitwise gate failed; the exploratory pass does not override it.
+
+This is a reduced-width random proxy, synthetic data and a single forward /
+backward, not full-model training, convergence validation, or an MFU or
+throughput result. The candidate remains disabled in production. The
+byte-for-byte source bundle, all guard/arm logs, repeat and A/B comparisons,
+and SHA-256 values for raw loss/gradient tensors are archived at
+`outputs/flash-next.bbCEKuZ4/runs/qsa-teacher-mfsdp-2k-aa-bb-20261230.tar.gz`,
+SHA-256 `06d08054d550972d2393db4f40739109efcce16d2a956167e0e7a8f8700cef09`.
+The raw approximately 59 MiB gradient shards remain on master under
+`/tmp/qsa-teacher-2k-mfsdp-audit-1230-a02/` and
+`/tmp/qsa-teacher-2k-mfsdp-audit-1230-a03/`, and are excluded from the archive.
