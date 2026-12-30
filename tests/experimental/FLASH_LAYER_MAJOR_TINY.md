@@ -151,6 +151,52 @@ mock reduces and accumulates the full layer gradient in BF16; the target
 production path uses FP32 main gradients/reduction and must be tested
 independently. Do not weaken the existing gate or remove the failed A/B result.
 
+### FP32-gradient proxy ablation
+
+Two additional CPU/Gloo ablations use the same samples, update count, clipping
+and thresholds as the failed BF16 A/B. They keep BF16 compute and maintain
+FP32 Adam masters/m/v. Their source and raw JSON fixtures are included; they
+are not production implementations.
+
+* `FLASH_TINY_FP32_SHARD_PROXY=1` changes **only** the three sharded synthetic
+  layer tensors to FP32 autograd leaf/gradient proxies. The full compute tensor
+  is cast to BF16 before each Gloo all-gather and BF16 model values are
+  restored after each master update. The sharded gradient reduction and
+  accumulation are FP32; embedding/vision/head/MTP proxies and their
+  gradients remain BF16. The same gate still **fails**: 10 fields on each
+  rank exceed the threshold, all in vision/head/MTP, versus 19/23 in the
+  original BF16-gradient mock. The greatest clipped-gradient difference is
+  3.05176e-5; first-update MTP BF16 weight maximum difference remains
+  0.00100708. A lack of shard fields exceeding this threshold is not a proof
+  of exact shard gradients or of the production path.
+* `FLASH_TINY_FP32_ALL_PROXY=1` changes **all** synthetic trainable tensors to
+  FP32 autograd proxies. Each forward uses BF16 casts, and each proxy's value
+  is explicitly rounded to BF16 then stored back into FP32 after an update.
+  All gradients and Adam master/m/v are checked as FP32. With the same two
+  updates and gate, both ranks **pass**, all recorded tensors are elementwise
+  equal and the maximum gradient difference is zero in this deterministic
+  CPU run. The tensor proxies themselves occupy FP32 storage; they are not
+  physical BF16 FSDP parameter shards, and no real HBM savings is implied.
+
+The ablations support low-precision gradient accumulation/collective order as
+one contributor in this toy. They do not pinpoint every rounding operation,
+prove equivalence across other seeds or shapes, or justify relaxing any
+threshold. The prior BF16-gradient A/B remains a failure.
+
+The pinned actual OMP2/8 adapter reports `main_params_dtype=BF16`,
+`main_grads_dtype=FP32`, `grad_comm_dtype=None`, and `grad_reduce_in_fp32=True`.
+The pinned `parameter_group.py` resolves the unspecified communication dtype
+to the FP32 main-gradient dtype. Dense and expert strategies are each
+`optim_grads_params`; with the configured one optimizer instance, expert
+shards use the actual expert-DP mesh, which is EDP2 under EP8, whereas dense
+parameters use DP16. This source/log check does not observe every live GPU
+buffer. The toy's FP32 leaves, Gloo full all-reduce/slice, early loss
+normalization, FP64 norm, synthetic routing and absence of CUDA streams do not
+model native BF16 weights, TE/FSDP hooks, EP8 all-to-all, per-microbatch
+inner reduce-scatter or the production final loss normalization and clipping.
+In particular, real QSA, MTP and vision must participate in the BF16 GPU
+comparison before any production acceptance.
+
 The same fixture has three CPU dropout layers. It records the canonical
 sample-major RNG state for each `(sample, layer)` and restores it inside each
 replayed layer; it checks that the reference consumes exactly the reserved

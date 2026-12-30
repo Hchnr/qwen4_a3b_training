@@ -27,6 +27,12 @@ kl_spec.loader.exec_module(kl)
 
 
 class LayerMajorContract(unittest.TestCase):
+    @staticmethod
+    def env(**changes):
+        return {**os.environ,'OMP_NUM_THREADS':'1','FLASH_TINY_BACKEND':'gloo',
+                'FLASH_TINY_COMPARISON':'ab','FLASH_TINY_FP32_SHARD_PROXY':'0',
+                'FLASH_TINY_FP32_ALL_PROXY':'0',**changes}
+
     @classmethod
     def setUpClass(cls):
         cls.old_threads=torch.get_num_threads()
@@ -66,7 +72,7 @@ class LayerMajorContract(unittest.TestCase):
         for dtype in ('float32','float64'):
             with self.subTest(dtype=dtype):
                 result=subprocess.run([sys.executable,str(script)],check=True,capture_output=True,
-                    text=True,timeout=60,env={**os.environ,'OMP_NUM_THREADS':'1','FLASH_TINY_DTYPE':dtype})
+                    text=True,timeout=60,env=self.env(FLASH_TINY_DTYPE=dtype))
                 ranks=json.loads(result.stdout)
                 self.assertEqual(len(ranks),2)
                 for rank in ranks:
@@ -77,7 +83,7 @@ class LayerMajorContract(unittest.TestCase):
                     self.assertEqual(rank['status'],'PASS')
 
     def test_bf16_fp32_master_reports_failure_without_relaxing_threshold(self):
-        env={**os.environ,'OMP_NUM_THREADS':'1','FLASH_TINY_DTYPE':'bfloat16'}
+        env=self.env(FLASH_TINY_DTYPE='bfloat16')
         result=subprocess.run([sys.executable,str(gloo_path)],capture_output=True,text=True,timeout=60,env=env)
         ranks=json.loads(result.stdout)
         self.assertEqual(len(ranks),2)
@@ -91,14 +97,36 @@ class LayerMajorContract(unittest.TestCase):
     def test_bf16_same_schedule_aa_is_elementwise_reproducible(self):
         for comparison in ('baseline_aa','grouped_aa'):
             with self.subTest(comparison=comparison):
-                env={**os.environ,'OMP_NUM_THREADS':'1','FLASH_TINY_DTYPE':'bfloat16',
-                     'FLASH_TINY_COMPARISON':comparison}
+                env=self.env(FLASH_TINY_DTYPE='bfloat16',FLASH_TINY_COMPARISON=comparison)
                 result=subprocess.run([sys.executable,str(gloo_path)],capture_output=True,text=True,timeout=60,env=env)
                 self.assertEqual(result.returncode,0,result.stderr)
                 for rank in json.loads(result.stdout):
                     self.assertEqual(rank['status'],'PASS')
                     self.assertEqual(rank['unequal_field_count'],0)
                     self.assertEqual(rank['optimizer_state_dtypes'],['torch.float32'])
+
+    def test_bf16_with_all_fp32_gradient_proxies(self):
+        env=self.env(FLASH_TINY_DTYPE='bfloat16',FLASH_TINY_FP32_ALL_PROXY='1')
+        result=subprocess.run([sys.executable,str(gloo_path)],capture_output=True,text=True,timeout=60,env=env)
+        self.assertEqual(result.returncode,0,result.stderr)
+        for rank in json.loads(result.stdout):
+            self.assertEqual(rank['status'],'PASS')
+            self.assertEqual(rank['gradient_dtypes'],['torch.float32'])
+            self.assertEqual(rank['optimizer_state_dtypes'],['torch.float32'])
+            self.assertTrue(rank['all_proxy_weights_bf16_quantized'])
+            self.assertEqual(rank['updates'],2)
+
+    def test_bf16_shard_only_proxy_reports_any_remaining_failure(self):
+        env=self.env(FLASH_TINY_DTYPE='bfloat16',FLASH_TINY_FP32_SHARD_PROXY='1')
+        result=subprocess.run([sys.executable,str(gloo_path)],capture_output=True,text=True,timeout=60,env=env)
+        ranks=json.loads(result.stdout)
+        self.assertEqual(result.returncode,0 if all(r['status']=='PASS' for r in ranks) else 2)
+        for rank in ranks:
+            self.assertTrue(rank['fp32_shard_proxy'])
+            self.assertFalse(rank['fp32_all_proxy'])
+            self.assertEqual(rank['optimizer_state_dtypes'],['torch.float32'])
+            self.assertEqual(rank['failure_count'],len(rank['failures']))
+            self.assertTrue(all(f['rtol']==2e-4 and f['atol']==2e-5 for f in rank['failures']))
 
     def test_mock_qsa13_segments_and_teacher_shape_guards(self):
         mask=kl.query_mask(10,(2,5),device='cpu')

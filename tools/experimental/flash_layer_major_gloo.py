@@ -28,8 +28,10 @@ class Counts:
 
 class FP32MasterAdamW:
     """BF16 compute weights with FP32 CPU master, m and v; diagnostic only."""
-    def __init__(self, parameters):
-        self.params=list(parameters)
+    def __init__(self, named_parameters, *, fp32_shard_proxy=False, fp32_all_proxy=False):
+        named=list(named_parameters)
+        self.params=[p for _,p in named]
+        self.proxy_shards={p for name,p in named if fp32_all_proxy or (fp32_shard_proxy and name.startswith('shards.'))}
         self.masters={p:nn.Parameter(p.detach().to(device='cpu',dtype=torch.float32).clone()) for p in self.params}
         self.optimizer=torch.optim.AdamW(list(self.masters.values()),lr=1e-3,weight_decay=.1,fused=True)
 
@@ -39,7 +41,12 @@ class FP32MasterAdamW:
                 self.masters[p].grad=None if p.grad is None else p.grad.detach().to(device='cpu',dtype=torch.float32).clone()
             self.optimizer.step()
             for p in self.params:
-                p.copy_(self.masters[p].to(device=p.device,dtype=p.dtype))
+                target=self.masters[p].to(device=p.device,dtype=p.dtype)
+                if p in self.proxy_shards:
+                    # FP32 autograd proxy, but the next compute sees the same
+                    # BF16 rounding as a BF16 model shard copied from master.
+                    target=target.to(torch.bfloat16).to(p.dtype)
+                p.copy_(target)
 
     def state_for(self,p):
         master=self.masters[p]
@@ -72,7 +79,7 @@ class ShardedLayer(torch.autograd.Function):
         if len(args)!=2*n+1: raise ValueError('invalid grouped inputs')
         ctx.n,ctx.shapes,ctx.counts=n,shapes,counts
         ctx.save_for_backward(*xs,*masks,shard)
-        full=_materialize(shard,counts)
+        full=_materialize(shard.to(dtype=xs[0].dtype),counts)
         params=_views(full,shapes)
         pairs=[_layer(x,mask,*params) for x,mask in zip(xs,masks,strict=True)]
         return (*[y for y,_ in pairs],*[a for _,a in pairs])
@@ -81,8 +88,8 @@ class ShardedLayer(torch.autograd.Function):
     def backward(ctx,*output_grads):
         n=ctx.n
         xs,masks,shard=ctx.saved_tensors[:n],ctx.saved_tensors[n:2*n],ctx.saved_tensors[-1]
-        full=_materialize(shard,ctx.counts)
-        total_grad=torch.zeros_like(full)
+        full=_materialize(shard.to(dtype=xs[0].dtype),ctx.counts)
+        total_grad=torch.zeros_like(full,dtype=shard.dtype)
         input_grads=[]
         for x,mask,dy,da in zip(xs,masks,output_grads[:n],output_grads[n:],strict=True):
             xv=x.detach().requires_grad_(True)
@@ -90,7 +97,7 @@ class ShardedLayer(torch.autograd.Function):
             with torch.enable_grad():
                 y,a=_layer(xv,mask,*_views(pv,ctx.shapes))
                 gx,gp=torch.autograd.grad((y,a),(xv,pv),(dy,da))
-            input_grads.append(gx);total_grad+=gp
+            input_grads.append(gx);total_grad+=gp.to(dtype=total_grad.dtype)
         # Correct but intentionally bandwidth-inefficient Gloo mock: real code
         # must reduce-scatter the full partial gradient and respect FSDP streams.
         dist.all_reduce(total_grad)
@@ -110,7 +117,7 @@ class ShardedBlock(torch.autograd.Function):
         ctx.save_for_backward(*xs,*masks,*shards)
         xs=list(xs);aux=[x.new_zeros(()) for x in xs]
         for i,(shard,shape) in enumerate(zip(shards,shapes,strict=True)):
-            params=_views(_materialize(shard,counts[i]),shape)
+            params=_views(_materialize(shard.to(dtype=xs[0].dtype),counts[i]),shape)
             pairs=[_layer(x,mask,*params) for x,mask in zip(xs,masks,strict=True)]
             xs=[y for y,_ in pairs]
             aux=[old+a for old,(_,a) in zip(aux,pairs,strict=True)]
@@ -132,9 +139,12 @@ class ShardedBlock(torch.autograd.Function):
 
 
 class ShardedTiny(nn.Module):
-    def __init__(self,dtype):
+    def __init__(self,dtype,*,fp32_shard_proxy=False,fp32_all_proxy=False):
         super().__init__()
         base=TinyModel(dtype=dtype)
+        if fp32_all_proxy:base=base.float()
+        self.compute_dtype=dtype
+        self.fp32_all_proxy=fp32_all_proxy
         self.embedding,self.vision,self.head,self.mtp=base.embedding,base.vision,base.head,base.mtp
         self.shapes=[];self.shards=nn.ParameterList();self.counts=[]
         for layer in base.layers:
@@ -142,12 +152,19 @@ class ShardedTiny(nn.Module):
             self.shapes.append(tuple(tuple(x.shape) for x in pieces))
             full=torch.cat([p.detach().reshape(-1) for p in pieces])
             if full.numel()%dist.get_world_size(): raise ValueError('test requires even shards')
-            self.shards.append(nn.Parameter(full.chunk(dist.get_world_size())[dist.get_rank()].clone()))
+            shard=full.chunk(dist.get_world_size())[dist.get_rank()].clone()
+            self.shards.append(nn.Parameter(shard.float() if (fp32_shard_proxy or fp32_all_proxy) else shard))
             self.counts.append(Counts())
 
     def forward_group(self,batches,block_size):
         masks=[b['mask'] for b in batches]
-        xs=[self.embedding(b['ids'])+self.vision(b['pixels']) for b in batches]
+        if self.fp32_all_proxy:
+            xs=[F.embedding(b['ids'],self.embedding.weight.to(self.compute_dtype))
+                + F.linear(b['pixels'],self.vision.weight.to(self.compute_dtype)) for b in batches]
+        else:
+            xs=[self.embedding(b['ids'])+self.vision(b['pixels']) for b in batches]
+        if any(x.dtype!=self.compute_dtype for x in xs):
+            raise RuntimeError('compute activations lost the requested dtype')
         aux=[x.new_zeros(()) for x in xs]
         if block_size:
             for i in range(0,len(self.shards),block_size):
@@ -158,6 +175,10 @@ class ShardedTiny(nn.Module):
             for i,shard in enumerate(self.shards):
                 out=ShardedLayer.apply(len(xs),self.shapes[i],self.counts[i],*xs,*masks,shard)
                 xs=list(out[:len(xs)]);aux=[old+v for old,v in zip(aux,out[len(xs):],strict=True)]
+        if self.fp32_all_proxy:
+            return [(F.linear(x,self.head.weight.to(self.compute_dtype)),
+                     F.linear(x,self.mtp.weight.to(self.compute_dtype)),a)
+                    for x,a in zip(xs,aux,strict=True)]
         return [(self.head(x),self.mtp(x),a) for x,a in zip(xs,aux,strict=True)]
 
 
@@ -218,16 +239,24 @@ def worker(rank,world_size,init_file,result_dir):
     dist.init_process_group(backend,init_method='file://'+init_file,rank=rank,world_size=world_size)
     try:
         dtype={'bfloat16':torch.bfloat16,'float32':torch.float32,'float64':torch.float64}[os.environ.get('FLASH_TINY_DTYPE','float64')]
+        shard_flag=os.environ.get('FLASH_TINY_FP32_SHARD_PROXY','0')
+        all_flag=os.environ.get('FLASH_TINY_FP32_ALL_PROXY','0')
+        if (shard_flag not in ('0','1') or all_flag not in ('0','1')
+                or (shard_flag=='1' and all_flag=='1')
+                or ((shard_flag=='1' or all_flag=='1') and dtype!=torch.bfloat16)):
+            raise ValueError('FP32 proxy requires explicit BF16 and one 0/1 flag')
+        fp32_shard_proxy=shard_flag=='1'
+        fp32_all_proxy=all_flag=='1'
         atol,rtol=(1e-11,1e-10) if dtype==torch.float64 else (2e-5,2e-4)
         comparison=os.environ.get('FLASH_TINY_COMPARISON','ab')
         if comparison not in ('ab','baseline_aa','grouped_aa'):
             raise ValueError('unsupported comparison')
         a_grouped=comparison=='grouped_aa'
         b_grouped=comparison!='baseline_aa'
-        torch.manual_seed(2026);a=ShardedTiny(dtype).to(device)
-        torch.manual_seed(2026);b=ShardedTiny(dtype).to(device)
-        oa=FP32MasterAdamW(a.parameters()) if dtype==torch.bfloat16 else torch.optim.AdamW(a.parameters(),lr=1e-3,weight_decay=.1)
-        ob=FP32MasterAdamW(b.parameters()) if dtype==torch.bfloat16 else torch.optim.AdamW(b.parameters(),lr=1e-3,weight_decay=.1)
+        torch.manual_seed(2026);a=ShardedTiny(dtype,fp32_shard_proxy=fp32_shard_proxy,fp32_all_proxy=fp32_all_proxy).to(device)
+        torch.manual_seed(2026);b=ShardedTiny(dtype,fp32_shard_proxy=fp32_shard_proxy,fp32_all_proxy=fp32_all_proxy).to(device)
+        oa=FP32MasterAdamW(a.named_parameters(),fp32_shard_proxy=fp32_shard_proxy,fp32_all_proxy=fp32_all_proxy) if dtype==torch.bfloat16 else torch.optim.AdamW(a.parameters(),lr=1e-3,weight_decay=.1)
+        ob=FP32MasterAdamW(b.named_parameters(),fp32_shard_proxy=fp32_shard_proxy,fp32_all_proxy=fp32_all_proxy) if dtype==torch.bfloat16 else torch.optim.AdamW(b.parameters(),lr=1e-3,weight_decay=.1)
         batches=make_batches(dtype=dtype)
         for sample in batches:
             sample['ids']=(sample['ids']+rank)%19
@@ -257,7 +286,15 @@ def worker(rank,world_size,init_file,result_dir):
         state_dtypes=sorted({str(t.dtype) for state in sa.values() for t in state.values()})
         if dtype==torch.bfloat16 and state_dtypes!=['torch.float32']:
             raise AssertionError(f'Adam master/state is not FP32: {state_dtypes}')
-        result={'rank':rank,'backend':backend,'dtype':str(dtype),'comparison':comparison,'optimizer_state_dtypes':state_dtypes,'updates':2,'max_grad_abs_difference':max_abs,'clip_factor':ca,
+        gradient_dtypes=sorted({str(t.dtype) for t in ga.values()})
+        if fp32_all_proxy:
+            if gradient_dtypes!=['torch.float32']:
+                raise AssertionError(f'FP32 gradient proxy has wrong dtype: {gradient_dtypes}')
+            for p in (*a.parameters(),*b.parameters()):
+                if p.dtype!=torch.float32 or not torch.equal(p,p.to(torch.bfloat16).to(torch.float32)):
+                    raise AssertionError('FP32 proxy is not exactly BF16-quantized after the update')
+        result={'rank':rank,'backend':backend,'dtype':str(dtype),'comparison':comparison,'fp32_shard_proxy':fp32_shard_proxy,'fp32_all_proxy':fp32_all_proxy,'optimizer_state_dtypes':state_dtypes,'updates':2,'max_grad_abs_difference':max_abs,'clip_factor':ca,
+                'gradient_dtypes':gradient_dtypes,'all_proxy_weights_bf16_quantized':fp32_all_proxy,
                 'unequal_field_count':len(unequal_fields),'unequal_fields':unequal_fields,
                 'status':'PASS' if not failures else 'FAIL','failure_count':len(failures),'failures':failures,
                 'baseline':vars(a.counts[0]),'grouped_block':vars(b.counts[0]),

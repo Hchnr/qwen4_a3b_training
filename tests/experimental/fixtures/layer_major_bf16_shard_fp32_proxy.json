@@ -1,0 +1,688 @@
+[
+  {
+    "rank": 0,
+    "backend": "gloo",
+    "dtype": "torch.bfloat16",
+    "comparison": "ab",
+    "fp32_shard_proxy": true,
+    "optimizer_state_dtypes": [
+      "torch.float32"
+    ],
+    "updates": 2,
+    "max_grad_abs_difference": 3.0517578125e-05,
+    "clip_factor": 0.038553092005113095,
+    "unequal_field_count": 61,
+    "unequal_fields": [
+      {
+        "step": 1,
+        "name": "clip"
+      },
+      {
+        "step": 1,
+        "name": "grad:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "weight:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "master:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "master:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.2"
+      },
+      {
+        "step": 1,
+        "name": "master:shards.2"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:shards.2"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "clip"
+      },
+      {
+        "step": 2,
+        "name": "grad:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "weight:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "weight:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "master:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "master:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "master:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:shards.2"
+      }
+    ],
+    "status": "FAIL",
+    "failure_count": 10,
+    "failures": [
+      {
+        "step": 1,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001007080078125,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0009985556825995445,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:vision.weight",
+        "max_abs": 0.00017189979553222656,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:head.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001312255859375,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0013158838264644146,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      }
+    ],
+    "baseline": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "grouped_block": {
+      "gathers": 6,
+      "reductions": 2
+    },
+    "scope": "WORLD2 synthetic top10; no FSDP/EP/real model or MFU"
+  },
+  {
+    "rank": 1,
+    "backend": "gloo",
+    "dtype": "torch.bfloat16",
+    "comparison": "ab",
+    "fp32_shard_proxy": true,
+    "optimizer_state_dtypes": [
+      "torch.float32"
+    ],
+    "updates": 2,
+    "max_grad_abs_difference": 3.0517578125e-05,
+    "clip_factor": 0.038553092005113095,
+    "unequal_field_count": 61,
+    "unequal_fields": [
+      {
+        "step": 1,
+        "name": "clip"
+      },
+      {
+        "step": 1,
+        "name": "grad:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:embedding.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:vision.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:head.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "weight:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "master:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:mtp.weight"
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "master:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:shards.0"
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "master:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:shards.1"
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.2"
+      },
+      {
+        "step": 1,
+        "name": "master:shards.2"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg:shards.2"
+      },
+      {
+        "step": 1,
+        "name": "exp_avg_sq:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "clip"
+      },
+      {
+        "step": 2,
+        "name": "grad:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:embedding.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "weight:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:vision.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:head.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "weight:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "master:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:mtp.weight"
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "master:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:shards.0"
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "master:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:shards.1"
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "master:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg:shards.2"
+      },
+      {
+        "step": 2,
+        "name": "exp_avg_sq:shards.2"
+      }
+    ],
+    "status": "FAIL",
+    "failure_count": 10,
+    "failures": [
+      {
+        "step": 1,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001007080078125,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0009985556825995445,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:vision.weight",
+        "max_abs": 0.00017189979553222656,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:head.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001312255859375,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0013158838264644146,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      }
+    ],
+    "baseline": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "grouped_block": {
+      "gathers": 6,
+      "reductions": 2
+    },
+    "scope": "WORLD2 synthetic top10; no FSDP/EP/real model or MFU"
+  }
+]
