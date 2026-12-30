@@ -50,7 +50,7 @@ def _launch(args):
         QWEN_FLASH_QSA_PRECAST_TEACHER='0', QWEN_FLASH_MFU_INTERVAL='1',
         QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
         QWEN_THREE_K_STEPS=str(args.steps), QWEN_THREE_K_NONCE=args.nonce,
-        QWEN_THREE_K_OMP_THREADS=str(args.omp_threads))
+        QWEN_THREE_K_OMP_THREADS=str(args.omp_threads), QWEN_THREE_K_PRIVATE_RUN=str(run))
     if args.phase_trace:
         env.update(QWEN_THREE_K_PHASE_TRACE='1',QWEN_THREE_K_NCCL_TIMEOUT_SECONDS='900',
             TORCH_NCCL_TRACE_BUFFER_SIZE='4096',TORCH_NCCL_DUMP_ON_TIMEOUT='1',
