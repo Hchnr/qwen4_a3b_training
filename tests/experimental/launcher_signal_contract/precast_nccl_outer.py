@@ -1,0 +1,43 @@
+"""Own extra cooperative locks until ECHILD while running the NCCL contract."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise ValueError('expected immutable bundle and new node-local output')
+    bundle, out = map(Path, sys.argv[1:])
+    expected_python = '/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
+    if sys.executable != expected_python:
+        raise ValueError('use pinned training venv')
+    if (not out.is_absolute() or not out.is_relative_to('/tmp') or out.exists()
+            or out.parent.resolve(strict=True) != out.parent):
+        raise ValueError('new canonical local output required')
+    if not bundle.is_absolute() or bundle.resolve(strict=True) != bundle or not bundle.is_relative_to('/tmp'):
+        raise ValueError('canonical node-local bundle required')
+    out.mkdir(mode=0o700)
+    outer=out/'outer';outer.mkdir(mode=0o700)
+    sup=bundle/'tools/experimental/diagnostic_supervision'
+    src=bundle/'tests/experimental/launcher_signal_contract'
+    for name in ('launcher_signal_supervisor.py', 'outer_signal_observer.py'):
+        shutil.copyfile(sup/name,outer/name)
+    shutil.copyfile(src/'precast_extra_locks.py',outer/'preheld_gpu_locks.py')
+    binary=outer/'signal_trace_proxy'
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-O2',
+                    str(sup/'signal_trace_proxy.c'),'-o',str(binary)],check=True,timeout=30)
+    digest=hashlib.sha256(binary.read_bytes()).hexdigest()
+    if digest != '3123b7f38b7bd5d9b5f01adb1b483883e7265fb953a1c96f0f6b4ff775bafa2a':
+        raise ValueError('tracer binary differs from audited build')
+    os.environ['QWEN_FLASH_SSH_PEER_OBSERVE']='0'
+    sys.path.insert(0,str(outer))
+    from launcher_signal_supervisor import supervise
+    return supervise(base=out,node=0,proxy=binary,proxy_sha256=digest,
+                     command=[sys.executable,str(src/'precast_nccl_sequence.py'),str(bundle),str(out)],
+                     lock_root=Path('/tmp'),devices=(2,3),expected_parent=os.getppid())
+
+
+if __name__ == '__main__': raise SystemExit(main())
