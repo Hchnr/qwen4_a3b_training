@@ -186,6 +186,8 @@ def main() -> None:
         from qwen_sft.megatron.flash_next.qsa_native import dense_implicit_enabled
         if dense_implicit_enabled() and (diagnostic is None or not diagnostic.local_output):
             raise ValueError('QSA implicit dense experiment requires node-local no-save diagnostic')
+    if settings.train.cpu_optimizer_overlap_transfers and (diagnostic is None or not diagnostic.local_output):
+        raise ValueError('CPU optimizer overlap is restricted to local no-save diagnostics')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
         raise ValueError('bounded CPU optimizer requires checkpoint and progress output')
     if args.resume and (out / 'DIAGNOSTIC_NOT_RESUMABLE').exists():
@@ -392,6 +394,7 @@ def main() -> None:
                 expect_cpu_shard_optimizer=settings.model.is_flash_next and settings.train.optimizer_cpu_offload,
                 expected_cpu_optimizer_bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
                 expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
+                expected_cpu_optimizer_overlap_transfers=settings.train.cpu_optimizer_overlap_transfers,
                 native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
