@@ -122,6 +122,16 @@ def _enable_native_fault_diagnostics():
     faulthandler.enable(all_threads=True)
 
 
+def _diagnostic_head_recompute(settings, diagnostic, environ, ce_chunk_rows):
+    from qwen_sft.megatron.flash_next.head_recompute import head_recompute_enabled
+    if not head_recompute_enabled(environ):
+        return False
+    if (not settings.model.is_flash_next or diagnostic is None or not diagnostic.local_output
+            or settings.parallel.tp != 1 or ce_chunk_rows != 64):
+        raise ValueError('head recompute requires node-local no-save Flash-Next TP1 CE64 diagnostic')
+    return True
+
+
 def main() -> None:
     args = parse_args()
     settings = load_run_settings(args.config)
@@ -162,6 +172,12 @@ def main() -> None:
         if (not settings.model.is_flash_next or diagnostic is None or not diagnostic.local_output
                 or settings.parallel.tp != 1):
             raise ValueError('chunked CE requires a local no-save Flash-Next TP1 diagnostic')
+    head_recompute = _diagnostic_head_recompute(settings, diagnostic, os.environ, ce_chunk_rows)
+    allocator_boundary_mode = os.environ.get('FLASH_ALLOCATOR_BOUNDARY_MODE', 'off')
+    if allocator_boundary_mode not in ('off', 'observe', 'reclaim'):
+        raise ValueError('invalid allocator boundary mode')
+    if allocator_boundary_mode != 'off' and (not head_recompute or diagnostic is None or not diagnostic.local_output or ce_chunk_rows != 64):
+        raise ValueError('allocator boundary requires guarded head-recompute CE64 local diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
@@ -192,6 +208,10 @@ def main() -> None:
     if ce_chunk_rows is not None:
         # The existing WORLD identity gate compares the complete snapshot.
         snapshot['flash_chunked_ce_rows'] = ce_chunk_rows
+    if head_recompute:
+        snapshot['flash_head_recompute'] = True
+    if allocator_boundary_mode != 'off':
+        snapshot['allocator_boundary_mode'] = allocator_boundary_mode
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch

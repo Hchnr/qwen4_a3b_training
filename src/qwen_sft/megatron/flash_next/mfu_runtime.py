@@ -74,6 +74,12 @@ def record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits):
         audit.observe_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
 
 
+def record_head_part(name, hidden, logits):
+    audit = _active.get()
+    if audit is not None:
+        audit.observe_head_part(name, hidden, logits)
+
+
 class FlashRuntimeAudit:
     def __init__(self, out, interval, *, rank, world_size, dp_rank, dp_size, synchronize=None, clock=None):
         if type(interval) is not int or interval < 1:
@@ -101,6 +107,7 @@ class FlashRuntimeAudit:
         self.qsa = []
         self.vision = []
         self.heads = []
+        self._partial_head = None
         self.elapsed = None
         self.iteration = iteration
         if iteration % self.interval:
@@ -168,6 +175,22 @@ class FlashRuntimeAudit:
                            **{name: {'shape': list(t.shape), 'dtype': str(t.dtype),
                                      'requires_grad': t.requires_grad} for name, t in zip(names, tensors, strict=True)}})
 
+    def observe_head_part(self, name, hidden, logits):
+        if name not in ('main', 'mtp') or not all(isinstance(t, torch.Tensor) for t in (hidden, logits)):
+            raise ValueError('invalid individual head observation')
+        index = len(self.rows)
+        if self._partial_head is None:
+            self._partial_head = {'microbatch_index': index}
+        part = self._partial_head
+        if part['microbatch_index'] != index or name + '_hidden' in part:
+            raise ValueError('duplicate or mismatched individual head observation')
+        for key, tensor in ((name + '_hidden', hidden), (name + '_logits', logits)):
+            part[key] = {'shape': list(tensor.shape), 'dtype': str(tensor.dtype),
+                         'requires_grad': tensor.requires_grad}
+        if 'main_hidden' in part and 'mtp_hidden' in part:
+            self.heads.append(part)
+            self._partial_head = None
+
     def observe(self, batch, output):
         if not self.active:
             return
@@ -188,6 +211,8 @@ class FlashRuntimeAudit:
 
     def end(self):
         if self.active:
+            if self._partial_head is not None:
+                raise ValueError('incomplete individual head observations')
             self._sync()
             self.elapsed = self._clock() - self.started
             if not math.isfinite(self.elapsed) or self.elapsed <= 0:
