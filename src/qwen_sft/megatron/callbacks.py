@@ -252,6 +252,7 @@ class ActionTrainCallback(Callback):
             raise ValueError('dedicated frozen lookup group audit requires frozen Engram')
         self.expect_dedicated_frozen_lookup_group = expect_dedicated_frozen_lookup_group
         self._frozen_engram = None
+        self._expert_residency = None
         self._tp_rank = 0
         self._tp_size = 1
 
@@ -296,6 +297,26 @@ class ActionTrainCallback(Callback):
         if context.train_state.iteration != expected or state["iteration"] != expected:
             raise RuntimeError("Model and loader disagree on the starting iteration")
         wrapped_model = context.model[0]
+        # Every fresh diagnostic rank agrees even when the option is absent,
+        # so one misconfigured process cannot silently diverge in collectives.
+        from .flash_next.expert_residency import ENV, agree_diagnostic_residency, install_expert_residency
+        if self.memory_diagnostic:
+            rank,world_size=dist.get_rank(),dist.get_world_size()
+            choice=agree_diagnostic_residency(os.environ,rank=rank,world_size=world_size)
+            if choice is not None:
+                valid=(self.resume_iteration is None and self.expect_frozen_engram
+                       and self.expect_cpu_shard_optimizer and loader.grad_accumulation==4
+                       and len(context.model)==1)
+                contracts=[None]*world_size
+                dist.all_gather_object(contracts,{'rank':rank,'valid':valid})
+                if (any(not isinstance(row,dict) or row.get('valid') is not True for row in contracts)
+                        or [row.get('rank') for row in contracts]!=list(range(world_size))):
+                    raise ValueError('expert residency requires fresh frozen-Engram GA4 CPU-optimizer diagnostic')
+                self._expert_residency=install_expert_residency(
+                    wrapped_model,context.optimizer,mode=choice[0],layer=choice[1],rank=rank,
+                    world_size=world_size,out=self.out)
+        elif ENV in os.environ:
+            raise ValueError('expert residency is restricted to a no-checkpoint memory diagnostic')
         model = unwrap_model(wrapped_model)
         if isinstance(wrapped_model, FullyShardedDataParallelV1):
             # V1's adapter wraps the inner MegatronFSDP engine, whose .module
