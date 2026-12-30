@@ -18,8 +18,8 @@ def main():
            or k == 'GUARD_ENABLE_TEST_INJECTION' for k in os.environ):
         raise ValueError('inherited injection variables forbidden')
     verify(bundle, digest)
-    attempt = Path('/tmp/flash-ga4-omp16-c90104')
-    out = Path(f'/tmp/flash-ga4-omp16-c90104-extra-node{node}')
+    attempt = Path('/tmp/flash-ga4-omp16-c90105')
+    out = Path(f'/tmp/flash-ga4-omp16-c90105-extra-node{node}')
     if out.exists(): raise ValueError('unique output already exists')
     if (attempt/f'launcher-supervisor-result-node{node}.json').exists():
         raise ValueError('attempt already has an inner supervisor result')

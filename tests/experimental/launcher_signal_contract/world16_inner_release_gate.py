@@ -11,7 +11,7 @@ def assess_inner_echild(base, node):
         intent = json.loads(marker.read_text())
         if intent.get('node') != node or type(intent.get('pid')) is not int or intent['pid'] <= 1:
             return 'UNKNOWN'
-        inner = Path('/tmp/flash-ga4-omp16-c90104')
+        inner = Path('/tmp/flash-ga4-omp16-c90105')
         result = inner/f'launcher-supervisor-result-node{node}.json'
         ready = inner/f'launcher-trace-ready-node{node}.json'
         if any(p.is_symlink() or not p.is_file() for p in (result, ready)): return 'UNKNOWN'

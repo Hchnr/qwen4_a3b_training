@@ -35,7 +35,7 @@ def launcher_rendezvous_port(attempt):
 def main():
     if len(sys.argv) != 6: raise ValueError('expected bundle, digest, attempt, node and outer output')
     bundle, digest, attempt, node, out = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
-    if attempt != Path('/tmp/flash-ga4-omp16-c90104') or node not in ('0', '1'):
+    if attempt != Path('/tmp/flash-ga4-omp16-c90105') or node not in ('0', '1'):
         raise ValueError('unexpected production attempt or node')
     verify_bundle(bundle, digest)
     raw = os.environ.get('QWEN_FLASH_SUPERVISOR_LOCK_FDS', '')
@@ -53,7 +53,7 @@ def main():
     for port in range(data_port, data_port + 6):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(('0.0.0.0', port))
-    if out != Path(f'/tmp/flash-ga4-omp16-c90104-extra-node{node}'):
+    if out != Path(f'/tmp/flash-ga4-omp16-c90105-extra-node{node}'):
         raise ValueError('unexpected outer output')
     marker = out / 'inner-intent.json'
     import json
