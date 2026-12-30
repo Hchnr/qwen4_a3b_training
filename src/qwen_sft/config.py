@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ class DataSettings:
     fetch_cache: bool = True
     text_path: str | None = None
     text_sha256: str | None = None
+    flash_context_mode: str = "native"
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,11 @@ class ModelSettings:
         spec = self.spec
         return bool(spec and spec.key == "qwen35")
 
+    @property
+    def is_flash_next(self) -> bool:
+        spec = self.spec
+        return bool(spec and spec.key == "qwen38_flash_next")
+
 
 @dataclass(frozen=True)
 class ParallelSettings:
@@ -118,6 +125,7 @@ class TrainingSettings:
     strict_dataloader_state_load: bool = True
     router_metrics_interval: int = 0
     activation_recompute: bool = False
+    flash_next_eager_layer: int | None = None
     compile: bool = False
     compile_vision: bool = False
     compile_hyper_connections: bool = False
@@ -126,6 +134,9 @@ class TrainingSettings:
     fused_hc_grad: bool = False
     optimizer_cpu_offload: bool = False
     optimizer_offload_fraction: float = 1.0
+    cpu_optimizer_bucket_bytes: int | None = None
+    cpu_optimizer_pageable_master: bool = False
+    flash_streaming_dcp: bool = False
     optimizer_release_cache: bool = True
     te_fused_cross_entropy: bool = False
     supervised_output: bool = False
@@ -165,6 +176,10 @@ class TrainingSettings:
     torch_fsdp2_keep_params: bool = False
     torch_fsdp2_vision_units: bool = True
     torch_fsdp2_engram_count_prefetch: bool = False
+    mtp_loss_weight: float = 0.0
+    qsa_kl_weight: float = 0.0
+    qsa_query_chunk: int = 64
+    stable_engram_reduction: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,6 +193,21 @@ class RunSettings:
     @property
     def fingerprint(self) -> str:
         settings = asdict(self)
+        if self.train.flash_next_eager_layer is None:
+            del settings["train"]["flash_next_eager_layer"]
+        # Preserve previous run fingerprints unless this numerical change is enabled.
+        if not self.train.stable_engram_reduction:
+            del settings["train"]["stable_engram_reduction"]
+        if self.train.cpu_optimizer_bucket_bytes is None:
+            del settings["train"]["cpu_optimizer_bucket_bytes"]
+        if not self.train.cpu_optimizer_pageable_master:
+            del settings["train"]["cpu_optimizer_pageable_master"]
+        if not self.train.flash_streaming_dcp:
+            del settings["train"]["flash_streaming_dcp"]
+        if not self.model.is_flash_next:
+            del settings["data"]["flash_context_mode"]
+            for name in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
+                del settings["train"][name]
         # Transport does not change the samples, cursor, or loss seen by the model.
         if not self.model.text_only:
             del settings["data"]["text_path"], settings["data"]["text_sha256"]
@@ -306,6 +336,8 @@ class RunSettings:
         expert_grid = parallel.etp * parallel.ep * parallel.pp
         if type(world_size) is not int or world_size < 1 or world_size % regular_grid or world_size % expert_grid:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
+        if self.model.is_flash_next and world_size != 16:
+            raise ValueError("Flash-Next production configuration requires 16 ranks")
         if (not self.model.is_dense and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
@@ -320,6 +352,49 @@ class RunSettings:
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if type(train.flash_streaming_dcp) is not bool:
+            raise ValueError('flash_streaming_dcp must be boolean')
+        if train.flash_streaming_dcp and not (model.is_flash_next and parallel.megatron_fsdp
+                and parallel.megatron_fsdp_version == 2 and train.precision == 'bf16' and not train.async_save):
+            raise ValueError('flash_streaming_dcp requires Flash-Next BF16 Megatron FSDP v2 and synchronous saves')
+        if type(train.cpu_optimizer_pageable_master) is not bool:
+            raise ValueError('cpu_optimizer_pageable_master must be boolean')
+        bucket = train.cpu_optimizer_bucket_bytes
+        if bucket is not None and (type(bucket) is not int or bucket < 4 or bucket % 4):
+            raise ValueError('cpu_optimizer_bucket_bytes must be a positive FP32-aligned integer')
+        if train.cpu_optimizer_pageable_master and bucket is None:
+            raise ValueError('pageable CPU master requires bounded optimizer staging')
+        if bucket is not None and not (model.is_flash_next and model.freeze_ngram_embeddings
+                                       and train.optimizer_cpu_offload and parallel.megatron_fsdp
+                                       and parallel.megatron_fsdp_version == 2):
+            raise ValueError('bounded CPU optimizer requires frozen Flash-Next with Megatron FSDP v2')
+        if bucket is not None and (type(train.clip_grad) not in (int, float)
+                                   or not math.isfinite(train.clip_grad) or train.clip_grad <= 0):
+            raise ValueError('bounded CPU optimizer requires finite positive global clipping')
+        if type(train.stable_engram_reduction) is not bool:
+            raise ValueError("stable_engram_reduction must be a boolean")
+        if train.stable_engram_reduction and not model.is_flash_next:
+            raise ValueError("stable_engram_reduction requires the pinned Flash-Next model")
+        if train.stable_engram_reduction and model.freeze_ngram_embeddings:
+            raise ValueError("stable_engram_reduction requires a trainable n-gram table")
+        if data.flash_context_mode not in {"native", "single_4096"}:
+            raise ValueError("Unsupported Flash-Next context mode")
+        if not model.is_flash_next and (data.flash_context_mode != "native" or train.mtp_loss_weight != 0
+                                        or train.qsa_kl_weight != 0 or train.qsa_query_chunk != 64):
+            raise ValueError("Flash-Next settings require its pinned model")
+        if model.is_flash_next:
+            weights = (train.mtp_loss_weight, train.qsa_kl_weight)
+            if (not model.mtp or model.text_only or model.trainable != "all"
+                    or model.ple_embedding_sharding != "world" or not train.host_engram
+                    or not train.optimizer_cpu_offload or train.optimizer_offload_fraction != 1.0
+                    or train.supervised_output or train.fp8 is not None or train.fp8_param
+                    or (parallel.tp, parallel.pp, parallel.cp, parallel.etp, parallel.ep) != (1, 1, 1, 1, 8)
+                    or not parallel.megatron_fsdp or parallel.megatron_fsdp_version != 2 or parallel.torch_fsdp2
+                    or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in weights)
+                    or type(train.qsa_query_chunk) is not int or train.qsa_query_chunk < 1):
+                raise ValueError("Invalid strict Flash-Next training configuration")
+            if data.flash_context_mode == "single_4096" and (sft.max_sequence_length != 4096 or sft.sequence_length != 4096):
+                raise ValueError("single_4096 requires a 4096-token sample and pack")
         if data.mode not in {"weighted", "fixed", "coverage"} or data.camera_policy != "causal_first":
             raise ValueError("Unsupported source mode or camera policy")
         if (data.mode == "fixed") != bool(data.fixed_sources):
@@ -359,9 +434,9 @@ class RunSettings:
                 raise ValueError("Text SFT requires Qwen4 TP1, a hashed text shard and fixed token packing")
         elif data.text_path or data.text_sha256:
             raise ValueError("Text shards require text_only")
-        if (model.mtp or model.trainable not in {"all", "last_block"}
+        if ((model.mtp and not model.is_flash_next) or model.trainable not in {"all", "last_block"}
                 or type(model.freeze_ngram_embeddings) is not bool
-                or model.freeze_ngram_embeddings != (model.trainable == "last_block")
+                or (not model.is_flash_next and model.freeze_ngram_embeddings != (model.trainable == "last_block"))
                 or model.ple_embedding_sharding not in ("ep", "world")
                 or model.hf_revision not in PINNED_MODEL_HASHES):
             raise ValueError("Unsupported model variant or revision")
@@ -553,6 +628,13 @@ class RunSettings:
             raise ValueError("Engram count prefetch requires packed Qwen4 Torch FSDP2 with PP=CP=1")
         if train.activation_recompute and model.trainable != "all":
             raise ValueError("Full-block activation recomputation requires trainable input embeddings")
+        eager_layer = train.flash_next_eager_layer
+        if eager_layer is not None and (
+            type(eager_layer) is not int or not 0 <= eager_layer < 48 or eager_layer == 1
+            or not model.is_flash_next or not train.activation_recompute or model.trainable != "all"
+            or train.decoder_recompute_layers is not None or train.decoder_recompute_group_size is not None
+        ):
+            raise ValueError("flash_next_eager_layer requires Flash-Next activation recomputation and one non-PLE decoder index 0..47")
         layers = train.decoder_recompute_layers
         if layers is not None and (
             type(layers) is not int or not 0 <= layers <= 40 or not train.activation_recompute or model.is_dense

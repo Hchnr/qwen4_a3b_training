@@ -1,0 +1,6 @@
+# Experimental GA4 weighted-data candidate; validate accumulation numerics
+# and real checkpoint recovery before using this for a production run.
+include = ["flash_next_16gpu_2k_weighted_frozen_engram.toml"]
+
+[train]
+global_batch_size = 64

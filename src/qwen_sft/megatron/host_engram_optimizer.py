@@ -30,7 +30,7 @@ class HostEngramOptimizer(MegatronOptimizer):
 
     requires_individual_grad_stats = True
 
-    def __init__(self, owner, config, *, ep_group, reduction_device):
+    def __init__(self, owner, config, *, ep_group, reduction_device, zero_weight_decay=False):
         master, gradient, checkpoint_weight = owner.master, owner.gradient, owner.checkpoint_weight
         if any(tensor.device.type != "cpu" or tensor.shape != master.shape
                for tensor in (master, gradient, checkpoint_weight)):
@@ -48,8 +48,9 @@ class HostEngramOptimizer(MegatronOptimizer):
         if config.dsa_indexer_clip_grad is not None:
             raise ValueError("Host Engram requires a single global gradient clipping norm")
 
+        self.zero_weight_decay = zero_weight_decay
         optimizer = torch.optim.AdamW(
-            [master], lr=config.lr, weight_decay=config.weight_decay,
+            [master], lr=config.lr, weight_decay=0.0 if zero_weight_decay else config.weight_decay,
             betas=(config.adam_beta1, config.adam_beta2), eps=config.adam_eps, fused=True,
         )
         group = optimizer.param_groups[0]
@@ -59,7 +60,7 @@ class HostEngramOptimizer(MegatronOptimizer):
             is_decoupled_lr=config.decoupled_lr is not None,
             default_config=config.decoupled_lr is None,
             lr_mult=1.0,
-            wd_mult=1.0,
+            wd_mult=0.0 if zero_weight_decay else 1.0,
         )
         super().__init__(optimizer, config)
         self.is_stub_optimizer = False
@@ -158,6 +159,8 @@ class HostEngramOptimizer(MegatronOptimizer):
         group = state_dict["param_group"]
         if not isinstance(group, dict) or "params" in group or ("step" in group and group["step"] != step):
             raise ValueError("Invalid host Engram optimizer group in checkpoint")
+        if self.zero_weight_decay and (group.get("weight_decay") != 0.0 or group.get("wd_mult") != 0.0):
+            raise ValueError("Host Engram checkpoint violates zero weight decay")
         state = self._moments()
         shards = {"master_param": self.owner.master, "exp_avg": state["exp_avg"], "exp_avg_sq": state["exp_avg_sq"]}
         for key, dst in shards.items():

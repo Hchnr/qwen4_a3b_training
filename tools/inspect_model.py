@@ -27,15 +27,16 @@ def main() -> int:
     hashes = verify_model_assets(args.hf, revision)
     records = inspect_weights(args.hf)
     shards = sorted({record.shard for record in records.values()})
-    skipped = sorted(name for name in records if name.startswith("mtp."))
-    if (len(records), len(shards), len(skipped)) != model_spec(revision).inventory:
+    mtp_keys = sorted(name for name in records if name.startswith("mtp."))
+    skipped = [] if model_spec(revision).key == "qwen38_flash_next" else mtp_keys
+    if (len(records), len(shards), len(mtp_keys)) != model_spec(revision).inventory:
         raise ValueError("Unexpected snapshot tensor or shard counts")
     args.out.mkdir(parents=True, exist_ok=False)
     with (args.out / "weight_map.json").open("w") as stream:
         json.dump({
             "revision": revision, "tensor_count": len(records), "shard_count": len(shards),
             "tensor_bytes": sum(record.size for record in records.values()),
-            "expected_mapped": len(records) - len(skipped), "skipped_mtp": skipped,
+            "expected_mapped": len(records) - len(skipped), "mtp_keys": mtp_keys, "skipped_mtp": skipped,
             "shard_hashes_requested": args.hash_shards,
             "tensors": {name: asdict(record) for name, record in sorted(records.items())},
         }, stream, indent=2)
@@ -48,9 +49,10 @@ def main() -> int:
                 stream.flush()
     if args.hash_shards:
         (args.out / "shard_hashes_complete.json").write_text(json.dumps({"shard_count": len(shards)}) + "\n")
-    print(f"Header inventory: {len(records)} tensors, {len(shards)} shards, {len(skipped)} MTP entries")
+    print(f"Header inventory: {len(records)} tensors, {len(shards)} shards, "
+          f"{len(mtp_keys)} MTP entries, {len(skipped)} skipped")
     if args.compare_export is not None:
-        report = compare_export(args.hf, args.compare_export)
+        report = compare_export(args.hf, args.compare_export, include_mtp=model_spec(revision).key == "qwen38_flash_next")
         (args.out / "roundtrip.json").write_text(json.dumps(report, indent=2) + "\n")
         print(f"HF export tensor comparison: {report['status']} ({report['matched']}/{report['expected']})")
         return int(report["status"] != "PASS")

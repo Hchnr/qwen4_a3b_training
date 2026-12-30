@@ -1,0 +1,13 @@
+# 58-source weighted Action58 SFT candidate. This configuration is not proof
+# of dataset availability, checkpoint recovery, numerical accuracy or MFU.
+include = ["flash_next_16gpu_weighted.toml"]
+
+[model]
+freeze_ngram_embeddings = true
+
+[sft]
+pack_token_budget = 2048
+
+[train]
+cpu_optimizer_bucket_bytes = 3221225472
+cpu_optimizer_pageable_master = false

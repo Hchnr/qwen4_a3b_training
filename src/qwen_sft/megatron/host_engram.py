@@ -61,6 +61,21 @@ class HostEngramOwner:
         self.master.copy_(self.checkpoint_weight)
 
 
+class FrozenHostEngramOwner:
+    """Read BF16 CPU rows without an optimizer, master or gradient buffer."""
+
+    def __init__(self, weight):
+        if weight.device.type != 'cpu' or weight.dtype != torch.bfloat16 or weight.ndim != 2 or weight.requires_grad:
+            raise ValueError('Frozen Host Engram requires frozen CPU BF16 owner rows')
+        self.checkpoint_weight = weight.detach()
+
+    @torch.no_grad()
+    def lookup(self, row_ids):
+        rows = row_ids.reshape(-1).to('cpu')
+        values = self.checkpoint_weight.index_select(0, rows).to(row_ids.device)
+        return values.reshape(*row_ids.shape, self.checkpoint_weight.shape[1])
+
+
 class _LookupHostRows(torch.autograd.Function):
     @staticmethod
     def forward(ctx, row_ids, master, owner):
@@ -126,4 +141,22 @@ def enable_host_engram(models, *, restore_master_from_model=True):
     embedding.register_state_dict_pre_hook(_refresh_model_weight)
     if restore_master_from_model:
         embedding.register_load_state_dict_post_hook(_restore_model_weight)
+    return models
+
+
+def enable_frozen_host_engram(models):
+    """Preserve frozen CPU owner rows outside FSDP without optimizer storage."""
+    from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+
+    model, = models
+    embedding, = (module for module in model.modules() if isinstance(module, FrozenEPNgramEmbedding))
+    if hasattr(embedding, '_host_engram_owner') or hasattr(embedding, '_frozen_host_engram_owner'):
+        raise ValueError('Engram host ownership is already installed')
+    if embedding.expt_dp_group.size() != 1:
+        raise ValueError('Frozen Host Engram requires one independent owner per shard')
+    owner = FrozenHostEngramOwner(embedding.weight)
+    del embedding.weight
+    embedding.register_buffer('weight', owner.checkpoint_weight)
+    embedding._frozen_host_engram_owner = owner
+    embedding._apply = partial(_apply_with_host_weight, embedding, embedding._apply)
     return models
