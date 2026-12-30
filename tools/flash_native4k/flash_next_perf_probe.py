@@ -26,6 +26,24 @@ import threading
 import time
 
 
+def validate_completed_run(boundary, final_step, output, rank, session, check_candidate):
+    if boundary.steps != final_step:
+        raise RuntimeError('allocator boundary call count differs from completed steps')
+    if final_step == 60 and rank == 0:
+        check_candidate(Path(output) / 'flash_mfu_window' / session / 'candidate.json', session)
+
+
+def invoke_and_validate(function, validate):
+    try:
+        result = function()
+    except SystemExit as exc:
+        if exc.code is None or (type(exc.code) is int and exc.code == 0):
+            validate()
+        raise
+    validate()
+    return result
+
+
 class Recorder:
     def __init__(self, first, last, rank, output, *, nvtx=None, clock=time.perf_counter_ns, probe_sha256=None):
         if not (0 <= first <= last) or rank < 0:
@@ -235,6 +253,10 @@ def main():
     arguments = sys.argv[1:]
     if (any(arguments.count(flag) != 1 for flag in ('--out', '--stop-after-step', '--memory-diagnostic', '--no-checkpoint', '--diagnostic-local-output')) or '--resume' in arguments):
         raise ValueError('allocator diagnostic requires fresh node-local no-save arguments')
+    final_step = int(arguments[arguments.index('--stop-after-step') + 1])
+    from flash_next_ga2_window import check_mode, check_candidate
+    session = os.environ.get('QWEN_FLASH_B759_SESSION')
+    check_mode(final_step, os.environ, session)
     boundary = Boundary(mode=boundary_mode, rank=rank, out=os.environ['FLASH_ALLOCATOR_OUTPUT'],
                         torch_api=torch, diagnostic=True, local_output=True, no_save=True, ce_rows=64)
     pinned = importlib.import_module('megatron.core.distributed.finalize_model_grads')
@@ -261,9 +283,8 @@ def main():
                     ('--out', '--stop-after-step', '--memory-diagnostic', '--no-checkpoint',
                      '--diagnostic-local-output')) or '--resume' in arguments):
                 raise ValueError('teardown grace requires explicit fresh no-save local diagnostic arguments')
-            final_step = int(arguments[arguments.index('--stop-after-step') + 1])
-            if final_step != 12:
-                raise ValueError('teardown grace is restricted to the 12-step diagnostic')
+            if final_step not in (12, 60):
+                raise ValueError('teardown grace is restricted to the 12- or 60-step diagnostic')
             output = Path(arguments[arguments.index('--out') + 1])
             completion = directory / 'teardown'
             if not output.is_absolute() or not output.is_relative_to('/tmp') or not completion.is_dir():
@@ -274,10 +295,8 @@ def main():
             identity = start_rank(completion, rank, int(os.environ['LOCAL_RANK']), int(os.environ['WORLD_SIZE']))
             trace = output / 'trace' / f'dp_rank_{rank:05d}.jsonl'
             def train_with_boundary_check():
-                result = train_main()
-                if boundary.steps != final_step:
-                    raise RuntimeError('allocator boundary call count differs from completed steps')
-                return result
+                return invoke_and_validate(train_main, lambda: validate_completed_run(
+                    boundary, final_step, output, rank, session, check_candidate))
             run_and_mark(train_with_boundary_check, completion, identity, trace, final_step)
         else:
             train_main()

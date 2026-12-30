@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from flash_next_ga2_window import check_mode
 
 
 def digest(path):
@@ -48,6 +49,7 @@ def resource_sample():
 
 def run(args):
     boundary_mode = os.environ.get('FLASH_ALLOCATOR_BOUNDARY_MODE')
+    window=check_mode(args.steps,os.environ,args.session)
     if os.environ.get('PYTHONOPTIMIZE') or sys.flags.optimize:
         raise ValueError('Python assertions must be enabled for preflight')
     if os.environ.get('PYTORCH_CUDA_ALLOC_CONF') or os.environ.get('PYTORCH_ALLOC_CONF'):
@@ -76,8 +78,7 @@ def run(args):
             or os.environ.get('QWEN_FLASH_CE_CHUNK_TOKENS') != '64'
             or os.environ.get('QWEN_FLASH_MFU_INTERVAL') != '1'):
         raise ValueError('head recompute, CE64 and per-step MFU observation must be enabled')
-    if any(os.environ.get(k) for k in ('QWEN_FLASH_MFU_WINDOW', 'QWEN_FLASH_MFU_SESSION',
-                                      'QWEN_FLASH_QSA_DENSE_IMPLICIT', 'FLA_TILELANG')):
+    if any(os.environ.get(k) for k in ('QWEN_FLASH_QSA_DENSE_IMPLICIT', 'FLA_TILELANG')):
         raise ValueError('unbound runtime options must be absent')
     root = Path(args.run).resolve(strict=True)
     checkpoint = Path(args.checkpoint).resolve(strict=True)
@@ -102,9 +103,9 @@ def run(args):
                HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', QWEN_FLASH_CE_CHUNK_TOKENS='64')
     proof_out = command([args.training_python, str(root / 'proof-check.py'), '--config',
                          str(root / 'configs/run/flash_next_16gpu_native4k_ga2_diagnostic.toml'),
-                         '--init', str(checkpoint), '--proof', str(proof), '--ga', '2', '--steps', '12'], env=env)
+                         '--init', str(checkpoint), '--proof', str(proof), '--ga', '2', '--steps', str(args.steps)], env=env)
     if 'NATIVE4K BF16 IMPORT PROOF AND NO-SAVE RECIPE PREFLIGHT PASS' not in proof_out:
-        raise ValueError('12-step proof/recipe gate did not pass')
+        raise ValueError('requested proof/recipe gate did not pass')
     sys.path.insert(0, str(root / 'monitor'))
     from node_monitor import read_key_values, read_pressure, read_scalar
     # Observe GPUs after slow checks, minimizing staleness before handshake.
@@ -147,13 +148,13 @@ def run(args):
                 'checkpoint': str(checkpoint), 'proof_sha256': digest(proof),
                 'preflight_sha256': digest(__file__), 'training_python': args.training_python,
                 'fla_tilelang': os.environ.get('FLA_TILELANG'),
-                'session': args.session, 'ce_chunk_tokens': 64, 'head_recompute': True, 'mfu_interval': 1, 'allocator_boundary_mode': boundary_mode, 'steps': 12, 'sequence_length': 4096, 'ga': 2,
-                'probe_first': 9, 'probe_last': 11, 'mfu_window': None}
+                'session': args.session, 'ce_chunk_tokens': 64, 'head_recompute': True, 'mfu_interval': 1, 'allocator_boundary_mode': boundary_mode, 'steps': args.steps, 'sequence_length': 4096, 'ga': 2,
+                'probe_first': 9, 'probe_last': 11, 'mfu_window': window}
     return {'status': 'PASS', 'training_authorization': False, 'node': args.node,
             'identity': identity, 'data_gate': data_gate, 'resources': samples,
             'memory': {'current': current, 'max': maximum, 'unreclaimable_proxy': proxy,
                        'mem_available': available, 'pressure': pressure, 'events': events},
-            'wall_time_ns': time.time_ns(), 'proof_12': 'PASS',
+            'wall_time_ns': time.time_ns(), f'proof_{args.steps}': 'PASS',
             'limitations': ['resource observation is not a reservation', 'data gate covers only the audited prefix',
                             'GPU training, distributed numerical correctness and recovery are not validated']}
 
@@ -161,6 +162,7 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--node', type=int, choices=(0, 1), required=True)
+    p.add_argument('--steps', type=int, choices=(12, 60), required=True)
     for field in ('run', 'checkpoint', 'proof', 'audit-root', 'manifest-sha256', 'audit-source-sha256',
                   'reference-node0-sha256', 'reference-node1-sha256',
                   'candidate-node0-sha256', 'candidate-node1-sha256', 'session', 'training-python', 'output'):

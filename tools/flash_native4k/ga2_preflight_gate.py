@@ -11,9 +11,10 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def check(paths, shas, *, node, run, checkpoint, training_python, session, probe_sha, preflight_sha,
+def check(paths, shas, *, node, steps, run, checkpoint, training_python, session, probe_sha, preflight_sha,
           source_sha, proof_sha, audit_sha, node_shas, now_ns=None):
     if node not in (0,1):raise ValueError('invalid local node')
+    if type(steps) is not int or steps not in (12,60):raise ValueError('invalid diagnostic horizon')
     local_node=node
     now_ns = time.time_ns() if now_ns is None else now_ns
     rows=[]
@@ -23,7 +24,7 @@ def check(paths, shas, *, node, run, checkpoint, training_python, session, probe
             raise ValueError(f'node{node}: preflight SHA differs')
         row=json.loads(p.read_text())
         if (row.get('node')!=node or row.get('status')!='PASS'
-            or row.get('training_authorization') is not False or row.get('proof_12')!='PASS'
+            or row.get('training_authorization') is not False or row.get(f'proof_{steps}')!='PASS'
             or type(row.get('wall_time_ns')) is not int
             or not 0 <= now_ns-row['wall_time_ns'] <= 900*10**9):
             raise ValueError(f'node{node}: preflight status or freshness differs')
@@ -62,8 +63,8 @@ def check(paths, shas, *, node, run, checkpoint, training_python, session, probe
               'reference_node0_sha256':node_shas['ga1'][0],'reference_node1_sha256':node_shas['ga1'][1],
               'candidate_node0_sha256':node_shas['ga2'][0],'candidate_node1_sha256':node_shas['ga2'][1],
               'ce_chunk_tokens':64,'head_recompute':True,'mfu_interval':1,
-              'allocator_boundary_mode':'reclaim','steps':12,'sequence_length':4096,'ga':2,
-              'probe_first':9,'probe_last':11,'mfu_window':None}
+              'allocator_boundary_mode':'reclaim','steps':steps,'sequence_length':4096,'ga':2,
+              'probe_first':9,'probe_last':11,'mfu_window':'10:59' if steps==60 else None}
     if any(ident.get(k)!=v for k,v in required.items()) or not session:
         raise ValueError('preflight runtime identity differs')
     canonical_sha=[hashlib.sha256(json.dumps(row,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -83,6 +84,7 @@ def check(paths, shas, *, node, run, checkpoint, training_python, session, probe
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--node',type=int,choices=(0,1),required=True)
+    p.add_argument('--steps',type=int,choices=(12,60),required=True)
     for name in ('preflight0','preflight1','preflight0-sha256','preflight1-sha256','run','checkpoint',
                  'training-python','session','probe-sha256','preflight-sha256','source-sha256',
                  'proof-sha256','audit-sha256','ga1-node0-sha256','ga1-node1-sha256',
@@ -90,7 +92,7 @@ def main():
         p.add_argument('--'+name,required=True)
     a=p.parse_args()
     shas={phase:[getattr(a,f'{phase}_node{node}_sha256') for node in (0,1)] for phase in ('ga1','ga2')}
-    result=check([a.preflight0,a.preflight1],[a.preflight0_sha256,a.preflight1_sha256],node=a.node,run=a.run,
+    result=check([a.preflight0,a.preflight1],[a.preflight0_sha256,a.preflight1_sha256],node=a.node,steps=a.steps,run=a.run,
                  checkpoint=a.checkpoint,training_python=a.training_python,session=a.session,
                  probe_sha=a.probe_sha256,preflight_sha=a.preflight_sha256,
                  source_sha=a.source_sha256,proof_sha=a.proof_sha256,audit_sha=a.audit_sha256,node_shas=shas)

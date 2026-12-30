@@ -1,7 +1,7 @@
 """Opt-in bounded teardown grace around the existing local supervisor.
 
 Only GPU *stale samples* may be deferred, after every local rank has completed
-the requested no-save GA1 entrypoint and trace checks. Memory, progress, abort,
+the requested no-save GA2 entrypoint and trace checks. Memory, progress, abort,
 GPU observer death, process identity, heartbeat and real exit status remain
 governed by the original supervisor. A grace event is not a successful run.
 """
@@ -48,7 +48,7 @@ def main():
     parser.add_argument('--completion-dir', type=Path, required=True)
     parser.add_argument('--trace-dir', type=Path, required=True)
     parser.add_argument('--node', type=int, choices=(0, 1), required=True)
-    parser.add_argument('--final-step', type=int, choices=(12,), required=True)
+    parser.add_argument('--final-step', type=int, choices=(12, 60), required=True)
     parser.add_argument('--teardown-grace-seconds', type=float, default=120)
     parser.add_argument('--teardown-events', type=Path, required=True)
     args, rest = parser.parse_known_args()

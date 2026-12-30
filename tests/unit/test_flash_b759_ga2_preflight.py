@@ -24,9 +24,9 @@ def admissions(paths,shas,run,node=0):
         (run/f'diagnostic-admission-node{marker}.ok').write_text(json.dumps(record))
 
 
-def fixture(tmp):
+def fixture(tmp,steps=12):
     now=time.time_ns(); run=str(tmp/'run');checkpoint=str(tmp/'checkpoint')
-    env={'node':0,'run':run,'checkpoint':checkpoint,'training_python':'/tmp/python','session':'session-1',
+    env={'node':0,'steps':steps,'run':run,'checkpoint':checkpoint,'training_python':'/tmp/python','session':'session-1',
          'source_sha':'a'*64,'proof_sha':'b'*64,'audit_sha':'c'*64,
          'probe_sha':'d'*64,'preflight_sha':'e'*64,
          'node_shas':{'ga1':['1'*64,'2'*64],'ga2':['3'*64,'4'*64]},'now_ns':now}
@@ -37,13 +37,13 @@ def fixture(tmp):
         'reference_node0_sha256':'1'*64,'reference_node1_sha256':'2'*64,
         'candidate_node0_sha256':'3'*64,'candidate_node1_sha256':'4'*64,
         'ce_chunk_tokens':64,'head_recompute':True,'mfu_interval':1,
-        'allocator_boundary_mode':'reclaim','steps':12,'sequence_length':4096,'ga':2,
-        'probe_first':9,'probe_last':11,'mfu_window':None}
+        'allocator_boundary_mode':'reclaim','steps':steps,'sequence_length':4096,'ga':2,
+        'probe_first':9,'probe_last':11,'mfu_window':'10:59' if steps==60 else None}
     paths=[]
     for node in (0,1):
         gpus=[{'index':i,'uuid':f'GPU-{node}-{i}','name':'H100 HBM3',
                'memory_used_mib':0,'memory_total_mib':81559,'utilization_percent':0} for i in range(8)]
-        row={'node':node,'status':'PASS','training_authorization':False,'proof_12':'PASS',
+        row={'node':node,'status':'PASS','training_authorization':False,f'proof_{steps}':'PASS',
              'wall_time_ns':now,'identity':identity,
              'data_gate':{'status':'PASS','training_authorization':False,'world_size':16,
                           'sequence_length':4096,'ga1_updates':60,'ga2_updates':60,'ga2_packs':1920},
@@ -62,6 +62,19 @@ def test_complete_matched_preflight_is_data_only(tmp_path):
     paths,shas,kw=fixture(tmp_path)
     assert check(paths,shas,**kw)=={'status':'PASS','world_size':16,'training_authorization':False,
                                   'scope':'fresh source/proof/data/resource identity'}
+
+
+def test_60_step_preflight_cannot_reuse_12_step_evidence(tmp_path):
+    paths,shas,kw=fixture(tmp_path)
+    kw['steps']=60
+    with pytest.raises(ValueError,match='status or freshness'):check(paths,shas,**kw)
+
+
+def test_60_step_preflight_requires_exact_window_and_proof(tmp_path):
+    paths,shas,kw=fixture(tmp_path,steps=60)
+    assert check(paths,shas,**kw)['status']=='PASS'
+    alter(paths,shas,1,lambda row:row['identity'].__setitem__('mfu_window','9:58'))
+    with pytest.raises(ValueError,match='identity differs'):check(paths,shas,**kw)
 
 
 @pytest.mark.parametrize('change,match',[

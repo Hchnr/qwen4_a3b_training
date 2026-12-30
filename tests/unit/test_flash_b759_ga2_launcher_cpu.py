@@ -27,7 +27,7 @@ preflight_fixture=load('test_ga2_preflight_fixture',ROOT/'tests/unit/test_flash_
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run_fixture(tmp):
+def run_fixture(tmp,steps=12):
     audit,run,audit_sha,node_shas=fixture_module.make_bundle(tmp)
     conf='configs/run/flash_next_16gpu_native4k_ga2_diagnostic.toml'
     for root in (run,audit/'source'):
@@ -39,7 +39,8 @@ def run_fixture(tmp):
                  'flash_next_teardown_guard.py','flash_next_teardown_supervisor.py',
                  'flash_next_overlap_gpu_observer.py','flash_next_terminal_evidence.py',
                  'flash_next_subreap_diagnostic.py','flash_next_diagnostic_subreaper.py',
-                 'flash_next_headce_preflight.py','flash_next_preflight_admission.py'):
+                 'flash_next_headce_preflight.py','flash_next_preflight_admission.py',
+                 'flash_next_ga2_window.py','flash_next_ga2_acceptance.py'):
         shutil.copyfile(TOOL/name,run/'tools'/name)
     for name in ('ga2_admission.py','native4k_admission.py','ga2_preflight_gate.py'):
         shutil.copyfile(TOOL/name,run/name)
@@ -56,7 +57,7 @@ def run_fixture(tmp):
     proof=tmp/'proof.json';proof.write_text('{}')
     perf=tmp/'perf-output';(perf/'teardown').mkdir(parents=True);(perf/'allocator').mkdir()
     for p in (perf,perf/'teardown',perf/'allocator'):p.chmod(0o700)
-    paths,pre_sha,kw=preflight_fixture.fixture(tmp)
+    paths,pre_sha,kw=preflight_fixture.fixture(tmp,steps=steps)
     changes={'run':str(run),'checkpoint':str(checkpoint),'training_python':sys.executable,
              'manifest_sha256':source_sha,'proof_sha256':sha(proof),'audit_source_sha256':audit_sha,
              'reference_node0_sha256':node_shas['ga1'][0],'reference_node1_sha256':node_shas['ga1'][1],
@@ -78,9 +79,13 @@ def run_fixture(tmp):
          'QWEN_FLASH_B759_PREFLIGHT0_SHA256':pre_sha[0],'QWEN_FLASH_B759_PREFLIGHT1_SHA256':pre_sha[1]}
     for phase in ('ga1','ga2'):
         for node in (0,1):env[f'QWEN_FLASH_GA2_{phase.upper()}_NODE{node}_SHA256']=node_shas[phase][node]
+    if steps==60:
+        env.update(QWEN_FLASH_MFU_WINDOW='10:59',QWEN_FLASH_MFU_SESSION='session-1')
+    else:
+        env.pop('QWEN_FLASH_MFU_WINDOW',None);env.pop('QWEN_FLASH_MFU_SESSION',None)
     token=hashlib.sha256(str(tmp).encode()).hexdigest()
     command=['/bin/bash',str(run/'train_node.sh'),str(run),'0','diagnostic','39077',str(checkpoint),
-             str(proof),conf,token,'12']
+             str(proof),conf,token,str(steps)]
     return run,env,command
 
 
@@ -97,6 +102,34 @@ def test_matched_gates_reach_synthetic_proof_and_do_not_start_gpu(tmp_path):
     assert 'synthetic proof stopped' in (node/'native4k-ga2-proof.log').read_text()
     assert not (node/'started-utc').exists()
     assert json.loads((tmp_path/'subreaper.json').read_text())['exit_code']==2
+
+
+def test_60_step_matched_gates_reach_synthetic_proof_without_gpu(tmp_path):
+    run,env,command=run_fixture(tmp_path,steps=60)
+    parent=[sys.executable,str(run/'tools/flash_next_subreap_diagnostic.py'),
+            '--output',str(tmp_path/'outer.log'),'--result',str(tmp_path/'subreaper.json'),
+            '--timeout-seconds','30','--',*command]
+    result=subprocess.run(parent,env=env,capture_output=True,text=True,timeout=40)
+    assert result.returncode==2
+    node=run/'diagnostic-node0'
+    assert json.loads((node/'native4k-ga2-data-admission.json').read_text())['status']=='PASS'
+    assert json.loads((node/'native4k-ga2-preflight-admission.json').read_text())['status']=='PASS'
+    assert 'synthetic proof stopped' in (node/'native4k-ga2-proof.log').read_text()
+    assert not (node/'started-utc').exists()
+
+
+@pytest.mark.parametrize('steps,key,value',[
+    (60,'QWEN_FLASH_MFU_WINDOW','9:58'),(60,'QWEN_FLASH_MFU_SESSION','wrong'),
+    (12,'QWEN_FLASH_MFU_WINDOW','10:59'),
+])
+def test_wrong_window_aborts_before_training(tmp_path,steps,key,value):
+    run,env,command=run_fixture(tmp_path,steps=steps);env[key]=value
+    parent=[sys.executable,str(run/'tools/flash_next_subreap_diagnostic.py'),
+            '--output',str(tmp_path/'outer.log'),'--result',str(tmp_path/'subreaper.json'),
+            '--timeout-seconds','30','--',*command]
+    result=subprocess.run(parent,env=env,capture_output=True,text=True,timeout=40)
+    assert result.returncode==2 and 'MFU window' in (tmp_path/'outer.log').read_text()
+    assert not (run/'diagnostic-node0/started-utc').exists()
 
 
 def test_synthetic_successful_proof_reaches_monitor_and_fails_closed(tmp_path):

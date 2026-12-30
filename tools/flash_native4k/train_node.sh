@@ -51,11 +51,21 @@ fi
 if [ "${QWEN_FLASH_HEAD_RECOMPUTE:-}" != 1 ] || [ "${QWEN_FLASH_CE_CHUNK_TOKENS:-}" != 64 ] || [ "${QWEN_FLASH_MFU_INTERVAL:-}" != 1 ]; then
     echo 'head-recompute 4K diagnostic requires HEAD_RECOMPUTE=1, CE_CHUNK_TOKENS=64 and MFU_INTERVAL=1' >&2; exit 2
 fi
-if [ -n "${QWEN_FLASH_MFU_WINDOW:-}" ] || [ -n "${QWEN_FLASH_MFU_SESSION:-}" ] || [ -n "${QWEN_FLASH_QSA_DENSE_IMPLICIT:-}" ] || [ -n "${FLA_TILELANG:-}" ]; then
+if [ -n "${QWEN_FLASH_QSA_DENSE_IMPLICIT:-}" ] || [ -n "${FLA_TILELANG:-}" ]; then
     echo 'head-recompute 4K diagnostic rejects unbound runtime options' >&2; exit 2
 fi
-if [ "$stage" != diagnostic ] || [ "$diagnostic_steps" != 12 ] || [ "${FLASH_PERF_TEARDOWN:-0}" != 1 ] || [ -z "${FLASH_PERF_OUTPUT:-}" ] || [ ! -d "$FLASH_PERF_OUTPUT/teardown" ]; then
-    echo 'teardown wrapper requires the explicit 12-step node-local diagnostic' >&2; exit 2
+if [ "$stage" != diagnostic ] || { [ "$diagnostic_steps" != 12 ] && [ "$diagnostic_steps" != 60 ]; } || [ "${FLASH_PERF_TEARDOWN:-0}" != 1 ] || [ -z "${FLASH_PERF_OUTPUT:-}" ] || [ ! -d "$FLASH_PERF_OUTPUT/teardown" ]; then
+    echo 'teardown wrapper requires the explicit 12- or 60-step node-local diagnostic' >&2; exit 2
+fi
+if [ "$diagnostic_steps" = 12 ]; then
+    if [ "${QWEN_FLASH_MFU_WINDOW+x}" = x ] || [ "${QWEN_FLASH_MFU_SESSION+x}" = x ]; then
+        echo '12-step diagnostic forbids an MFU window' >&2; exit 2
+    fi
+else
+    if [ "${QWEN_FLASH_MFU_WINDOW:-}" != '10:59' ] || [ -z "${QWEN_FLASH_B759_SESSION:-}" ] \
+       || [ "${QWEN_FLASH_MFU_SESSION:-}" != "$QWEN_FLASH_B759_SESSION" ]; then
+        echo '60-step diagnostic requires MFU window 10:59 and the bound session' >&2; exit 2
+    fi
 fi
 if [ "${FLASH_PERF_FIRST:-}" != 9 ] || [ "${FLASH_PERF_LAST:-}" != 11 ] || [ "${FLASH_PERF_NVTX:-0}" != 0 ]; then
     echo 'b759 GA2 requires the bound 9..11 host probe window without NVTX' >&2; exit 2
@@ -200,19 +210,20 @@ if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 2 ]; then
         tools/flash_next_teardown_guard.py tools/flash_next_teardown_supervisor.py \
         tools/flash_next_overlap_gpu_observer.py tools/flash_next_terminal_evidence.py \
         tools/flash_next_subreap_diagnostic.py tools/flash_next_diagnostic_subreaper.py \
-        tools/flash_next_preflight_admission.py; do
+        tools/flash_next_preflight_admission.py tools/flash_next_ga2_window.py \
+        tools/flash_next_ga2_acceptance.py; do
         if [ ! -f "$run/$required" ] || ! grep -Fqx -- "$(sha256sum "$required")" source.sha256; then
             echo "missing source-bound GA2/runtime tool: $required" >&2; exit 2
         fi
     done
-    /usr/bin/python3 - "$PPID" "$run" "$node" "$port" "$checkpoint" "$proof" "$config_relative" "$peer_token" <<'PY' || exit 2
+/usr/bin/python3 - "$PPID" "$run" "$node" "$port" "$checkpoint" "$proof" "$config_relative" "$peer_token" "$diagnostic_steps" <<'PY' || exit 2
 import os,sys
 from pathlib import Path
-parent=int(sys.argv[1]);run,node,port,checkpoint,proof,config,token=sys.argv[2:]
+parent=int(sys.argv[1]);run,node,port,checkpoint,proof,config,token,steps=sys.argv[2:]
 parts=Path(f'/proc/{parent}/cmdline').read_bytes().rstrip(b'\0').split(b'\0')
 args=[os.fsdecode(x) for x in parts]
 tool=str(Path(run)/'tools/flash_next_subreap_diagnostic.py')
-expected=['/bin/bash',str(Path(run)/'train_node.sh'),run,node,'diagnostic',port,checkpoint,proof,config,token,'12']
+expected=['/bin/bash',str(Path(run)/'train_node.sh'),run,node,'diagnostic',port,checkpoint,proof,config,token,steps]
 if (len(args)<3 or args[1]!=tool or '--' not in args
         or args[args.index('--')+1:]!=expected):
     raise SystemExit('native4k GA2 requires the bound node-local subreaper parent')
@@ -241,7 +252,7 @@ PY
     probe_sha=$(sha256sum tools/flash_next_perf_probe.py); probe_sha=${probe_sha%% *}
     preflight_sha=$(sha256sum tools/flash_next_headce_preflight.py); preflight_sha=${preflight_sha%% *}
     /usr/bin/python3 "$run/ga2_preflight_gate.py" \
-        --node "$node" \
+        --node "$node" --steps "$diagnostic_steps" \
         --preflight0 "$QWEN_FLASH_B759_PREFLIGHT0" --preflight1 "$QWEN_FLASH_B759_PREFLIGHT1" \
         --preflight0-sha256 "$QWEN_FLASH_B759_PREFLIGHT0_SHA256" \
         --preflight1-sha256 "$QWEN_FLASH_B759_PREFLIGHT1_SHA256" \
@@ -257,7 +268,7 @@ PY
     PYTHONPATH="$run/src:/tmp/qwen4-kickoff-megatron" CUDA_VISIBLE_DEVICES='' \
        OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
        "$python" "$run/proof-check.py" --config "$run/$config_relative" \
-       --init "$checkpoint" --proof "$proof" --ga 2 --steps 12 \
+       --init "$checkpoint" --proof "$proof" --ga 2 --steps "$diagnostic_steps" \
        > "$node_dir/native4k-ga2-proof.log" 2>&1 || { echo 'native4k GA2 import proof/recipe failed' >&2; exit 2; }
 fi
 if [ "$stage" = diagnostic ] && [ "$diagnostic_ga" -gt 1 ] && [ "$diagnostic_native4k" != 2 ]; then

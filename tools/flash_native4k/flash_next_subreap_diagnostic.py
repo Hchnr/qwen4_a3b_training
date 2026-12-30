@@ -1,4 +1,4 @@
-"""Run one isolated 12-step diagnostic launcher under a Linux subreaper.
+"""Run one isolated 12- or 60-step diagnostic launcher under a Linux subreaper.
 
 This wrapper accepts no arbitrary training mode. It writes the real launcher
 and adopted-child cleanup results separately; an interrupted, timed-out or
@@ -23,8 +23,8 @@ def main():
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if (len(command) != 11 or Path(command[0]).name != 'bash'
             or not Path(command[1]).is_absolute() or not Path(command[1]).is_relative_to('/tmp')
-            or command[3] not in ('0', '1') or command[4] != 'diagnostic' or command[-1] != '12'):
-        parser.error('requires the explicit node-local 12-step diagnostic launcher command')
+            or command[3] not in ('0', '1') or command[4] != 'diagnostic' or command[-1] not in ('12', '60')):
+        parser.error('requires the explicit node-local 12- or 60-step diagnostic launcher command')
     if args.timeout_seconds < 1:
         parser.error('timeout must be positive')
     for path in (args.output, args.result):

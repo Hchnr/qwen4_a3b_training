@@ -13,7 +13,8 @@ EXTRA_TOOLS = ('ga2_admission.py','ga2_preflight_gate.py','ga2_audit_node.sh',
                'flash_next_headce_preflight.py','flash_next_teardown_guard.py',
                'flash_next_teardown_supervisor.py','flash_next_overlap_gpu_observer.py',
                'flash_next_terminal_evidence.py','flash_next_subreap_diagnostic.py',
-               'flash_next_diagnostic_subreaper.py','flash_next_preflight_admission.py')
+               'flash_next_diagnostic_subreaper.py','flash_next_preflight_admission.py',
+               'flash_next_ga2_window.py','flash_next_ga2_acceptance.py')
 
 
 def sha(path):

@@ -60,7 +60,8 @@ def prepare(repo, template, output):
                  'flash_next_teardown_guard.py', 'flash_next_teardown_supervisor.py',
                  'flash_next_overlap_gpu_observer.py', 'flash_next_terminal_evidence.py',
                  'flash_next_subreap_diagnostic.py', 'flash_next_diagnostic_subreaper.py',
-                 'flash_next_preflight_admission.py'):
+                 'flash_next_preflight_admission.py', 'flash_next_ga2_window.py',
+                 'flash_next_ga2_acceptance.py'):
         shutil.copyfile(tool / name, run / 'tools' / name)
     return {'run_source_manifest_sha256': manifest(run), 'audit_source_manifest_sha256': manifest(source),
             'run': str(run), 'audit_root': str(output / 'audit'),
