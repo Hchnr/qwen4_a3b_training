@@ -128,3 +128,26 @@ device and init/barrier stages. a03's source requested local-rank device binding
 but its logs did not record actual per-rank binding, so it cannot prove that
 binding was or was not responsible for the barrier hang. The revised protocol
 has been checked only on CPU/Gloo; no revised NCCL outcome is claimed here.
+
+### Isolated fault observation contract
+
+The independently opt-in `--fault-observe` mode runs **only** the rank-2 fault
+arm. It writes per-rank phase markers to 0600 files in a 0700 node-local output
+directory; each contains rank, phase, monotonic and wall times, and exception
+type only, never tensor contents, environment or arguments. Markers cover
+initialization, barrier, immediately before rank-2's injected raise, nonfaulting
+rank all-reduce before/after, exception, and process-group destroy before/after.
+The launcher separately records its launch and actual ECHILD/timeout result.
+
+Before this GPU experiment, success is fixed as: all four rank records show
+barrier completion; rank2 shows ordered injected raise, exception, before and
+after destroy; launcher logs the injected failure, exits nonzero without the
+outer 180-second timeout/health/interruption, and all descendants reach
+ECHILD. Missing or malformed records, failure to reach injection, timeouts or
+an outer-guard forced stop are FAIL. torchrun may terminate peer ranks after
+the injected rank exits. SIGABRT of rank 2 before it can emit the
+required markers is therefore FAIL even if the overall launcher does terminate.
+The observation is not a complete numeric contract or production recovery
+proof, and logging changes scheduling. Default mode leaves per-rank fault
+observation disabled. On CPU/Gloo the fault-only observation and the normal
+two-arm protocol both passed, while GPU/NCCL fault-only remains untested.

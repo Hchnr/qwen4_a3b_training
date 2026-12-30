@@ -1,5 +1,6 @@
 import fcntl
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -92,6 +93,23 @@ class RunnerAdmissionTest(unittest.TestCase):
         self.assertNotIn('NCCL_SOCKET_IFNAME', env)
         self.assertNotIn('CUDA_LAUNCH_BLOCKING', env)
         self.assertNotIn('RANK', env)
+
+    def test_fault_phase_gate_requires_four_ranks_and_rank2_cleanup(self):
+        with TemporaryDirectory() as name:
+            folder = Path(name)
+            for rank in range(4):
+                phases = ['worker_started', 'after_fault_barrier']
+                if rank == 2:
+                    phases += ['before_injected_raise', 'exception', 'before_destroy', 'after_destroy']
+                (folder / f'rank{rank}.phase.jsonl').write_text(''.join(
+                    json.dumps({'rank': rank, 'phase': phase, 'monotonic_ns': i}) + '\n'
+                    for i, phase in enumerate(phases)))
+            self.assertTrue(runner.fault_phases_pass(folder))
+            rank2 = folder / 'rank2.phase.jsonl'
+            rank2.write_text(rank2.read_text().replace('after_destroy', 'missing_destroy'))
+            self.assertFalse(runner.fault_phases_pass(folder))
+            (folder / 'rank0.phase.jsonl').unlink()
+            self.assertFalse(runner.fault_phases_pass(folder))
 
 
 if __name__ == '__main__':

@@ -99,10 +99,52 @@ def wait_for_echild():
             signal.signal(sig, handler)
 
 
+def append_launcher_phase(path, name, **details):
+    record = {'phase': name, 'monotonic_ns': time.monotonic_ns(), 'wall_ns': time.time_ns(), **details}
+    fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        data = (json.dumps(record, sort_keys=True) + '\n').encode()
+        offset = 0
+        while offset < len(data):
+            count = os.write(fd, data[offset:])
+            if count <= 0:
+                raise OSError('short launcher phase write')
+            offset += count
+    finally:
+        os.close(fd)
+
+
+def fault_phases_pass(folder):
+    """Pre-registered fault-only gate, independent of numeric normal arm."""
+    for rank in range(4):
+        try:
+            with (folder / f'rank{rank}.phase.jsonl').open() as source:
+                records = [json.loads(line) for line in source]
+        except (OSError, ValueError):
+            return False
+        if any(row.get('rank') != rank for row in records):
+            return False
+        times = [row.get('monotonic_ns') for row in records]
+        if any(type(t) is not int for t in times) or times != sorted(times):
+            return False
+        names = [row.get('phase') for row in records]
+        if 'after_fault_barrier' not in names:
+            return False
+        if rank == 2:
+            required = ['before_injected_raise', 'exception', 'before_destroy', 'after_destroy']
+            if any(name not in names for name in required):
+                return False
+            if [names.index(name) for name in required] != sorted(names.index(name) for name in required):
+                return False
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('gloo', 'nccl'), required=True)
     parser.add_argument('--devices', default='', help='four physical GPU indices; NCCL only')
+    parser.add_argument('--fault-observe', action='store_true',
+                        help='run the isolated fault arm with per-rank phase observation')
     args = parser.parse_args()
     if args.backend == 'gloo' and args.devices:
         parser.error('Gloo CPU mode must not name devices')
@@ -118,14 +160,20 @@ def main():
         output = Path(tempfile.mkdtemp(prefix=f'flash-owner-{args.backend}-', dir='/tmp'))
         env = worker_environment(root, args.backend, devices, os.environ)
         results = {}
-        for mode in ('normal', 'fault'):
+        modes = ('fault',) if args.fault_observe else ('normal', 'fault')
+        for mode in modes:
             folder = output / mode
             folder.mkdir(mode=0o700)
             mode_env = {**env, 'OWNER_TEST_MODE': mode, 'OWNER_TEST_OUTPUT': str(folder)}
+            if args.fault_observe:
+                mode_env['OWNER_TEST_FAULT_OBSERVE'] = '1'
             cmd = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc-per-node=4',
                    '--nnodes=1', '--max-restarts=0', str(root / 'tests/contract/owner_placement_nccl_worker.py')]
+            append_launcher_phase(folder / 'launcher-phase.jsonl', 'before_launch')
             code, cleanup = _run_subreaped(cmd, mode_env, folder / 'launcher.log', 180,
                                           grace_seconds=5, drain_seconds=20)
+            append_launcher_phase(folder / 'launcher-phase.jsonl', 'after_reap', exit_code=code,
+                                  echild=cleanup['tree_empty_echild'], timed_out=cleanup['timed_out'])
             if not cleanup['tree_empty_echild']:
                 print(json.dumps({'mode': mode, 'error': 'unreaped_children_locks_retained'}), flush=True)
                 wait_for_echild()
@@ -164,12 +212,15 @@ def main():
                         correct = False
             else:
                 correct = code != 0 and 'INJECTED_RANK_2_FAILURE' in log
+                if args.fault_observe:
+                    correct = correct and fault_phases_pass(folder)
             valid = (correct and not cleanup['timed_out'] and not cleanup['interrupted']
                      and not cleanup['health_abort'])
             results[mode] = {'pass': valid, 'exit_code': code, 'cleanup': cleanup}
             print(json.dumps({'mode': mode, **results[mode]}, sort_keys=True), flush=True)
-        final = {'status': 'PASS' if len(results) == 2 and all(r['pass'] for r in results.values()) else 'FAIL',
-                 'scope': f'synthetic WORLD4 {args.backend}, not Megatron/MFSDP/TE/checkpoint/MFU',
+        final = {'status': 'PASS' if len(results) == len(modes) and all(r['pass'] for r in results.values()) else 'FAIL',
+                 'scope': f'synthetic WORLD4 {args.backend}, fault-only={args.fault_observe}; '
+                          'not Megatron/MFSDP/TE/checkpoint/MFU',
                  'results': results}
         (output / 'summary.json').write_text(json.dumps(final, sort_keys=True) + '\n')
         print(json.dumps({'result': final['status'], 'output': str(output)}, sort_keys=True), flush=True)

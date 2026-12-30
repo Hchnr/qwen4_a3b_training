@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from datetime import timedelta
 import json
+import time
 
 import torch
 import torch.distributed as dist
@@ -21,6 +22,22 @@ MAX_RELATIVE_L2 = 1e-10
 DEVICE = torch.device('cpu')
 EXPERT_DTYPE = torch.float64
 DIFF_STATS = {'comparisons': 0, 'max_absolute': 0.0, 'max_relative_l2': 0.0}
+PHASE_FD = None
+
+
+def phase(name, **details):
+    """Optional local failure observation; no tensor contents or argv."""
+    if PHASE_FD is None:
+        return
+    record = {'phase': name, 'rank': int(os.environ['RANK']),
+              'monotonic_ns': time.monotonic_ns(), 'wall_ns': time.time_ns(), **details}
+    data = (json.dumps(record, sort_keys=True) + '\n').encode()
+    offset = 0
+    while offset < len(data):
+        count = os.write(PHASE_FD, data[offset:])
+        if count <= 0:
+            raise OSError('short phase write')
+        offset += count
 
 
 class DevicePlacement:
@@ -215,7 +232,14 @@ def run_arm(placement, scenario):
 
 
 def main():
-    global RTOL, ATOL, MAX_RELATIVE_L2, DEVICE, EXPERT_DTYPE
+    global RTOL, ATOL, MAX_RELATIVE_L2, DEVICE, EXPERT_DTYPE, PHASE_FD
+    observe = os.environ.get('OWNER_TEST_FAULT_OBSERVE', '0')
+    if observe not in ('0', '1') or (observe == '1' and os.environ.get('OWNER_TEST_MODE') != 'fault'):
+        raise RuntimeError('fault observation is opt-in and fault-only')
+    if observe == '1':
+        path = Path(os.environ['OWNER_TEST_OUTPUT']) / f"rank{int(os.environ['RANK'])}.phase.jsonl"
+        PHASE_FD = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        phase('worker_started')
     backend = os.environ.get('OWNER_TEST_BACKEND')
     if backend == 'gloo':
         if os.environ.get('CUDA_VISIBLE_DEVICES') != '':
@@ -248,19 +272,26 @@ def main():
                       'phase': 'before_init', 'backend': backend,
                       'visible_devices': os.environ['CUDA_VISIBLE_DEVICES'],
                       'current_cuda_device': torch.cuda.current_device() if backend == 'nccl' else None}), flush=True)
+    phase('before_init')
     dist.init_process_group(**group_args)
     rank = dist.get_rank()
     print(json.dumps({'rank': rank, 'phase': 'after_init', 'backend': backend}), flush=True)
+    phase('after_init')
     try:
         if dist.get_world_size() != WORLD:
             raise RuntimeError('WORLD4 required')
         if os.environ['OWNER_TEST_MODE'] == 'fault':
             print(json.dumps({'rank': rank, 'phase': 'before_fault_barrier'}), flush=True)
+            phase('before_fault_barrier')
             dist.barrier()
             print(json.dumps({'rank': rank, 'phase': 'after_fault_barrier'}), flush=True)
+            phase('after_fault_barrier')
             if rank == 2:
+                phase('before_injected_raise')
                 raise RuntimeError('INJECTED_RANK_2_FAILURE')
+            phase('before_fault_all_reduce')
             dist.all_reduce(torch.tensor([rank], dtype=torch.int64, device=DEVICE))
+            phase('after_fault_all_reduce')
             raise RuntimeError('expected missing rank failure')
         if os.environ['OWNER_TEST_MODE'] != 'normal':
             raise ValueError('unknown mode')
@@ -285,8 +316,16 @@ def main():
                                     'backend': backend, 'expert_dtype': str(EXPERT_DTYPE),
                                     'master_dtype': str(torch.float32 if EXPERT_DTYPE == torch.bfloat16 else torch.float64),
                                     'observed_differences': DIFF_STATS}) + '\n')
+    except BaseException as exc:
+        phase('exception', exception_type=type(exc).__name__)
+        raise
     finally:
+        phase('before_destroy')
         dist.destroy_process_group()
+        phase('after_destroy')
+        if PHASE_FD is not None:
+            os.close(PHASE_FD)
+            PHASE_FD = None
 
 
 if __name__ == '__main__':
