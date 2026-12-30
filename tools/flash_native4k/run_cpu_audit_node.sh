@@ -15,9 +15,11 @@ case "$out" in /tmp/*) ;; *) echo 'output must be node-local /tmp' >&2; exit 2 ;
 mkdir -m 700 "$out"
 root=$(cd "$(dirname "$0")/../.." && pwd)
 python=${FLASH_NATIVE4K_PYTHON:?set FLASH_NATIVE4K_PYTHON to the pinned runtime python}
+: "${QWEN_FLASH_AUDIT_SESSION:?set a fresh common audit session on both nodes and phases}"
 export CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$root/src:${FLASH_MEGATRON_CHECKOUT:?set FLASH_MEGATRON_CHECKOUT}"
 exec "$python" -m torch.distributed.run --nnodes=2 --nproc-per-node=8 \
   --node-rank="$node" --master-addr="$master" --master-port="$port" --max-restarts=0 \
-  "$root/tools/flash_native4k/audit_data.py" --config "$config" --output "$out" --steps "$steps"
+  "$root/tools/flash_native4k/audit_data.py" --config "$config" --output "$out" --steps "$steps" \
+  --audit-session "$QWEN_FLASH_AUDIT_SESSION"

@@ -206,3 +206,15 @@ independent data-only check and is not automatically wired into another
 branch's launcher. Updated audit and gate scripts require new node manifests
 and fresh audits; old manifests cannot satisfy the new schema. Do not treat a
 CPU data gate as a GPU memory, numerical stability, or MFU measurement.
+
+For a new audit, create one unique run session identifier (16–128 ASCII
+letters/digits/`_.-`) and record the UTC session start before either phase.
+Set `QWEN_FLASH_AUDIT_SESSION` identically on both nodes and both audit phases;
+the rank start records include that session and an actual UTC start time.
+Both `ga2_admission.py` and `compare_2k_ga2_admission.py` require
+`--audit-session` and `--audit-not-before-utc`, and reject mismatched sessions,
+timestamps before the session start and timestamps over two minutes in the
+future. The launcher and preflight must bind those arguments to the **same
+unique training session and its recorded creation time**; these scripts cannot
+prove that the caller did not reuse a session identifier or supply an old
+cutoff. Missing session/timestamp fields in historical records fail closed.

@@ -13,11 +13,12 @@ import ga2_admission
 from native4k_admission import load_node, read_rank, verify_source
 
 
-def check(base, candidate, target, base_source_sha, candidate_source_sha, base_shas, candidate_shas):
-    ga2=ga2_admission.check(candidate,target,candidate_source_sha,candidate_shas)
+def check(base, candidate, target, base_source_sha, candidate_source_sha, base_shas, candidate_shas, *, session, not_before):
+    ga2=ga2_admission.check(candidate,target,candidate_source_sha,candidate_shas,session=session,not_before=not_before)
     verify_source(base,target,base_source_sha)
     roots=[load_node(base,'reference',node,base_shas[node]) for node in (0,1)]
     ranks=[read_rank(roots[rank//8],'reference',rank) for rank in range(16)]
+    for start,_,_ in ranks:ga2_admission.check_freshness(start,session,not_before)
     steps=ranks[0][0]['steps']
     if any(start['steps']!=steps for start,_,_ in ranks):
         raise ValueError('2K ranks disagree on step count')
@@ -52,13 +53,15 @@ def main():
     for name in ('base-root','candidate-root','target-root'):
         p.add_argument('--'+name,type=Path,required=True)
     for name in ('base-source-sha256','candidate-source-sha256','base-node0-sha256','base-node1-sha256',
-                 'ga1-node0-sha256','ga1-node1-sha256','ga2-node0-sha256','ga2-node1-sha256'):
+                 'ga1-node0-sha256','ga1-node1-sha256','ga2-node0-sha256','ga2-node1-sha256',
+                 'audit-session','audit-not-before-utc'):
         p.add_argument('--'+name,required=True)
     a=p.parse_args()
     result=check(a.base_root,a.candidate_root,a.target_root,a.base_source_sha256,a.candidate_source_sha256,
                  [a.base_node0_sha256,a.base_node1_sha256],
                  {'ga1':[a.ga1_node0_sha256,a.ga1_node1_sha256],
-                  'ga2':[a.ga2_node0_sha256,a.ga2_node1_sha256]})
+                  'ga2':[a.ga2_node0_sha256,a.ga2_node1_sha256]},
+                 session=a.audit_session,not_before=a.audit_not_before_utc)
     print(json.dumps(result,sort_keys=True))
 
 
