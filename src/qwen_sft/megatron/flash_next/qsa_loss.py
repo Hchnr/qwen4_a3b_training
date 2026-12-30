@@ -35,7 +35,8 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
                 valid_lengths: list[int] | tuple[int, ...] | None = None, block_size: int = 4,
                 budget_blocks: int = 512, query_chunk: int = 64, mtp: bool = False,
                 attention_scale: float | None = None, record_selections: bool = False,
-                selected_block_ids: list[torch.Tensor] | None = None, dense_implicit: bool = False) -> QSAKLLoss:
+                selected_block_ids: list[torch.Tensor] | None = None, dense_implicit: bool = False,
+                teacher_shared_keys: bool = False) -> QSAKLLoss:
     """Compute the unnormalized KL over true queries in packed documents.
 
     ``index_q`` is [T,index_heads,index_dim] and ``index_keys`` contains one
@@ -85,6 +86,8 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
         raise ValueError("attention scale must be positive and finite")
     if type(dense_implicit) is not bool:
         raise ValueError("dense_implicit must be bool")
+    if type(teacher_shared_keys) is not bool or (teacher_shared_keys and not dense_implicit):
+        raise ValueError("shared teacher keys require implicit dense selection")
     if dense_implicit and (selected_block_ids is not None or record_selections
                            or any(real // block_size > budget_blocks for real in valid)):
         raise ValueError("implicit dense selection requires all real blocks within budget")
@@ -158,8 +161,17 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
                 token_ids = torch.cat((tokens, tail), dim=1).clamp(max=max(real - 1, 0))
                 token_mask = torch.cat((block_mask, tail_mask), dim=1)
                 q = tq[offset + start:offset + stop].to(dtype).reshape(stop - start, kv_heads, heads // kv_heads, dim)
-                k = tk[offset + token_ids].to(dtype)
-                logits = torch.einsum("cghd,ctgd->cght", q, k).reshape(stop - start, heads, -1) * scale
+                if teacher_shared_keys:
+                    # All dense-selected tokens and each query's tail lie in
+                    # this prefix. Project against K once per document chunk,
+                    # then gather scores instead of duplicating K per query.
+                    key_count = min(real, stop + block_size - 1)
+                    k = tk[offset:offset + key_count].to(dtype)
+                    logits = torch.einsum("cghd,tgd->cght", q, k).reshape(stop - start, heads, key_count)
+                    logits = logits.gather(2, token_ids.unsqueeze(1).expand(-1, heads, -1)) * scale
+                else:
+                    k = tk[offset + token_ids].to(dtype)
+                    logits = torch.einsum("cghd,ctgd->cght", q, k).reshape(stop - start, heads, -1) * scale
                 logits = logits.masked_fill(~token_mask.unsqueeze(1), -torch.inf)
                 probabilities = logits.softmax(-1).mean(1)
                 pooled = probabilities[:, :n_select * block_size].reshape(stop - start, n_select, block_size).amax(-1)

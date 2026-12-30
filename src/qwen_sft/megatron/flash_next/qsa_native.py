@@ -13,6 +13,7 @@ import torch
 
 from .qsa_indexer import project_indexer_features
 from .qsa_loss import qsa_kl_loss
+from .qsa_shared_teacher import mode_after_world_preflight
 
 
 _DENSE_MODE = None
@@ -144,6 +145,7 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
     if dense_implicit_enabled():
         from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import _DENSE_QSA_SELECTION
         dense_implicit = selection is _DENSE_QSA_SELECTION
+    shared_teacher = mode_after_world_preflight(is_dense=dense_implicit)
     ids = selected_blocks_from_native(
         selection, lengths, valid, block_size=indexer.compress_ratio,
         budget=indexer.token_budget // indexer.compress_ratio, device=query.device)
@@ -162,5 +164,6 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
                         query_chunk=query_chunk, mtp=mtp,
                         selected_block_ids=None if dense_implicit else list(ids),
                         dense_implicit=dense_implicit,
+                        teacher_shared_keys=shared_teacher,
                         attention_scale=getattr(core_attention, 'softmax_scale', None))
     return QSACoreResult(output, stats.loss_sum, stats.valid_queries, stats.pruned_queries)

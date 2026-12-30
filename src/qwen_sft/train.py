@@ -72,6 +72,10 @@ def _run_snapshot(settings, world_size: int) -> dict:
                'qwen_sft.megatron.flash_next.qsa_native', fromlist=['dense_implicit_enabled']
            ).dense_implicit_enabled()}
            if settings.model.is_flash_next and 'QWEN_FLASH_QSA_DENSE_IMPLICIT' in os.environ else {}),
+        **({"qsa_shared_teacher": True}
+           if settings.model.is_flash_next and __import__(
+               'qwen_sft.megatron.flash_next.qsa_shared_teacher', fromlist=['shared_teacher_enabled']
+           ).shared_teacher_enabled() else {}),
         **({"frozen_engram_lookup_group": "dedicated_world"}
            if settings.model.is_flash_next and settings.model.freeze_ngram_embeddings else {}),
         **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
@@ -171,8 +175,11 @@ def main() -> None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if settings.model.is_flash_next:
         from qwen_sft.megatron.flash_next.qsa_native import dense_implicit_enabled
+        from qwen_sft.megatron.flash_next.qsa_shared_teacher import shared_teacher_enabled
         if dense_implicit_enabled() and (diagnostic is None or not diagnostic.local_output):
             raise ValueError('QSA implicit dense experiment requires node-local no-save diagnostic')
+        if shared_teacher_enabled() and (diagnostic is None or not diagnostic.local_output):
+            raise ValueError('QSA shared teacher requires node-local no-save diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
         raise ValueError('bounded CPU optimizer requires checkpoint and progress output')
     if args.resume and (out / 'DIAGNOSTIC_NOT_RESUMABLE').exists():

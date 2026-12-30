@@ -119,6 +119,8 @@ def verify_local_diagnostic_world(models, *, snapshot, init, proof, output):
     if len(set(hosts)) != len(hosts) or any(
             reports[i]['host'] != hosts[i // local_world] for i in range(len(reports))):
         raise RuntimeError('local diagnostic rank-to-node mapping differs across WORLD')
+    from .qsa_shared_teacher import mark_verified
+    mark_verified(snapshot)
     return models
 
 
