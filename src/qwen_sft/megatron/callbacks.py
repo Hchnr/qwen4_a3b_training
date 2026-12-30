@@ -259,6 +259,7 @@ class ActionTrainCallback(Callback):
                  expect_cpu_shard_optimizer: bool = False, flash_mfu_interval: int = 0,
                  expected_cpu_optimizer_bucket_bytes: int | None = None,
                  expected_cpu_optimizer_pageable_master: bool = False,
+                 expected_cpu_optimizer_overlap_transfers: bool = False,
                  native_fault_diagnostics: bool = False,
                  memory_diagnostic: bool = False):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
@@ -299,6 +300,11 @@ class ActionTrainCallback(Callback):
             raise ValueError('bounded optimizer audit requires a CPU shard optimizer')
         self.expected_cpu_optimizer_bucket_bytes = expected_cpu_optimizer_bucket_bytes
         self.expected_cpu_optimizer_pageable_master = expected_cpu_optimizer_pageable_master
+        if type(expected_cpu_optimizer_overlap_transfers) is not bool:
+            raise ValueError('expected CPU optimizer overlap must be boolean')
+        if expected_cpu_optimizer_overlap_transfers and expected_cpu_optimizer_bucket_bytes is None:
+            raise ValueError('overlap audit requires bounded CPU optimizer')
+        self.expected_cpu_optimizer_overlap_transfers = expected_cpu_optimizer_overlap_transfers
         self._cpu_optimizer_audit = None
         self.expect_frozen_engram = expect_frozen_engram
         if type(expect_dedicated_frozen_lookup_group) is not bool:
@@ -450,7 +456,8 @@ class ActionTrainCallback(Callback):
 
                 self._cpu_optimizer_audit = CPUOptimizerAudit(
                     context.optimizer, expected_bucket_bytes=self.expected_cpu_optimizer_bucket_bytes,
-                    expected_pageable_master=self.expected_cpu_optimizer_pageable_master)
+                    expected_pageable_master=self.expected_cpu_optimizer_pageable_master,
+                    expected_overlap_transfers=self.expected_cpu_optimizer_overlap_transfers)
                 parameter_counts['cpu_optimizer'] = {
                     'wrapper_class': 'CPUFullyShardedOptimizer',
                     'optimizer_class': type(self._cpu_optimizer_audit.owners[0]).__name__,

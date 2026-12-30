@@ -87,6 +87,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         config.checkpoint, dense=settings.model.is_dense,
         bucket_bytes=settings.train.cpu_optimizer_bucket_bytes,
         pageable_master=settings.train.cpu_optimizer_pageable_master,
+        overlap_transfers=settings.train.cpu_optimizer_overlap_transfers,
         diagnostic_output=None if diagnostic is None else diagnostic.output,
     ) if cpu_owners else nullcontext())
     owned_engram = (
@@ -557,7 +558,8 @@ def _torch_fsdp2_global_shard_norm():
     return patch.object(optimizer, "get_grad_norm_fp32", norm)
 
 
-def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False, diagnostic_output=None):
+def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=False,
+                    overlap_transfers=False, diagnostic_output=None):
     from megatron.core import optimizer
 
     from .fsdp_optimizer import (
@@ -577,6 +579,10 @@ def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=Fal
         legacy = f"optimizer.{QWEN4_CPU_ADAMW_OWNER_KEY}."
         if not any(key.startswith(current) for key in state_keys) and any(key.startswith(legacy) for key in state_keys):
             load_owner_key = QWEN4_CPU_ADAMW_OWNER_KEY
+    if type(overlap_transfers) is not bool:
+        raise ValueError('CPU optimizer overlap must be boolean')
+    if overlap_transfers and (diagnostic_output is None or bucket_bytes is None or pageable_master):
+        raise ValueError('CPU optimizer overlap requires a bounded pinned local diagnostic')
     kwargs = {}
     if bucket_bytes is not None:
         from .flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
@@ -585,6 +591,7 @@ def _fsdp_cpu_adamw(checkpoint, *, dense, bucket_bytes=None, pageable_master=Fal
         progress = optimizer_progress_writer(checkpoint.save, diagnostic_output=diagnostic_output)
         kwargs = {'optimizer_factory': partial(BucketedCPUShardAdamW, bucket_bytes=bucket_bytes,
                                               pageable_master=pageable_master, progress=progress,
+                                              overlap_transfers=overlap_transfers,
                                               synchronize_preflight=True),
                   'enforce_global_finite': True}
     adapter = make_cpu_fsdp_optimizer(
