@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
-PROBE_SHA = 'a4f276b41312b55480b0de68a64203619b2e50eed8ecc73983eedaf54cf9f23e'
+PROBE_SHA = 'f1e7e95ee6fa99fda37a7ac8a5ede0243ce41420426d5b68caf511a0db187a72'
 CONFIG_PATH = Path('/share-mixed/project/eai_pwm/models/Qwen3.8-Flash-Next--de4b8e4/config.json')
 CONFIG_SHA = '889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b'
 MCORE = Path('/tmp/qwen4-kickoff-megatron')

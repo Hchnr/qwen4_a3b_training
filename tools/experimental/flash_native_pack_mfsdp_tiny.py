@@ -295,7 +295,7 @@ def main():
         # A/A and A/B are separate processes. Bind the CPU generator too so
         # their recorded starting state is comparable; CUDA trackers are then
         # explicitly reset by Megatron's native rank-aware seeding routine.
-        torch.manual_seed(2026+rank)
+        torch.random.default_generator.manual_seed(2026+rank)
         tensor_parallel.model_parallel_cuda_manual_seed(2026)
         raw=json.loads(Path('/share-mixed/project/eai_pwm/models/Qwen3.8-Flash-Next--de4b8e4/config.json').read_text())
         cfg=proxy_config(raw)
