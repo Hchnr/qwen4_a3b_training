@@ -15,7 +15,8 @@ from test_stage4_three_k_binding import fixture
 from tools.flash_next_stage4_callback import _ResearchBridge
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 from tools.flash_next_stage4_three_k_binding import bind_occurrences
-from tools.flash_next_stage4_three_k_callback import three_k_callback_scope
+from tools.flash_next_stage4_three_k_callback import three_k_callback_scope,ThreeKResearchBridge,_preflight_aprime
+from qwen_sft.megatron.flash_next.three_k_qsa_admission import ThreeKQSAObserved
 from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding,SameDataLedger,plan_identity,manifest_from_runtime
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader
 
@@ -32,6 +33,35 @@ def make_loader(variant,max_updates=1):
 
 
 class ThreeKCallbackTest(unittest.TestCase):
+    def test_live_observer_gate_runs_after_staging_and_before_return(self):
+        for variant,physical in (('A_prime',2048),('B',3072)):
+            loader,session,_=make_loader(variant)
+            model=torch.nn.Module();callback=object();events=[]
+            observer=SimpleNamespace(_model=model,observe=lambda:ThreeKQSAObserved(
+                physical_tokens=physical,accumulation=loader.grad_accumulation))
+            token=ThreeKResearchBinding(0,'a'*64,'b'*64,variant,physical,1,'c'*64)
+            bridge=ThreeKResearchBridge(session,callback,object(),observer,token)
+            def gate(_session,checked,**kwargs):
+                self.assertEqual(checked.observe().physical_tokens,physical);events.append('gate')
+            with patch.object(_ResearchBridge,'begin_step',side_effect=lambda *_:(events.append('stage') or 'counts')), \
+                 patch('tools.flash_next_stage4_three_k_callback.preflight_observed_update',side_effect=gate), \
+                 patch('tools.flash_next_stage4_three_k_callback._preflight_aprime',side_effect=gate):
+                self.assertEqual(bridge.begin_step(callback,SimpleNamespace(model=[model])),'counts')
+                self.assertEqual(events,['stage','gate'])
+                with self.assertRaisesRegex(RuntimeError,'QSA WORLD preflight rejected'):
+                    bridge.begin_step(callback,SimpleNamespace(model=[torch.nn.Module()]))
+                self.assertTrue(session._closed)
+
+    def test_aprime_staged_gate_rejects_bad_batch(self):
+        loader,session,_=make_loader('A_prime')
+        with patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))), \
+             patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}), \
+             patch('tools.flash_next_stage4_three_k_callback.preflight_observed_model'):
+            session.check_no_save_start(0,no_save=True);session.begin_update()
+            _preflight_aprime(session,object())
+            session.buffer.batches=session.buffer.batches[:-1]
+            with self.assertRaisesRegex(RuntimeError,'preflight rejected'):_preflight_aprime(session,object())
+            self.assertTrue(session._closed)
     def test_manifest_reads_live_loader_and_runtime_settings(self):
         loader,session,source=make_loader('B')
         loader._base._fingerprints={'manifest':'a'*64,'run':'b'*64}
@@ -83,14 +113,18 @@ class ThreeKCallbackTest(unittest.TestCase):
             token=ThreeKResearchBinding(0,'a'*64,'b'*64,'B',3072,1,plan_identity(loader._binding,0))
             ledger=SameDataLedger()
             ledger._complete(ThreeKResearchBinding(0,'c'*64,'b'*64,'A_prime',2048,1,token.node_plan_id))
+            class FakeObserver:
+                def __init__(self,loaded):self._loader=loaded
+            observer=FakeObserver(loader)
             with patch('torch.distributed.is_initialized',return_value=True), \
                  patch('torch.distributed.get_world_size',return_value=16), \
                  patch('torch.distributed.get_rank',return_value=0), \
                  patch('torch.distributed.get_backend',return_value='gloo'), \
                  patch('torch.distributed.all_reduce') as vote, \
+                 patch('tools.flash_next_stage4_three_k_callback.ThreeKQSAModelObserver',FakeObserver), \
                  patch('tools.flash_next_stage4_three_k_callback._validate_native_callback_binding'), \
                  patch.object(MemoryDiagnostic,'validate_runtime'):
-                with three_k_callback_scope(callback,session,token,comparison_check=ledger,diagnostic=diagnostic,
+                with three_k_callback_scope(callback,session,token,comparison_check=ledger,observer=observer,diagnostic=diagnostic,
                         config=config,callbacks=[callback],training=training,dcp=dcp,callbacks_module=callbacks_module):
                     self.assertTrue(callback._no_save_research_bridge.active)
                     with self.assertRaises(RuntimeError):training.save_checkpoint()
@@ -102,13 +136,15 @@ class ThreeKCallbackTest(unittest.TestCase):
             loader2,session2,source2=make_loader('B')
             callback.runtime=SimpleNamespace(loader=loader2,update_buffer=session2.buffer)
             bad=ThreeKResearchBinding(0,'a'*64,'b'*64,'B',3072,1,'0'*64)
+            observer2=FakeObserver(loader2)
             with patch('torch.distributed.is_initialized',return_value=True), \
                  patch('torch.distributed.get_world_size',return_value=16), \
                  patch('torch.distributed.get_rank',return_value=0), \
                  patch('torch.distributed.get_backend',return_value='gloo'), \
+                 patch('tools.flash_next_stage4_three_k_callback.ThreeKQSAModelObserver',FakeObserver), \
                  patch('torch.distributed.all_reduce') as vote:
                 with self.assertRaisesRegex(RuntimeError,'rejected on WORLD'):
-                    with three_k_callback_scope(callback,session2,bad,comparison_check=SameDataLedger(),diagnostic=diagnostic,
+                    with three_k_callback_scope(callback,session2,bad,comparison_check=SameDataLedger(),observer=observer2,diagnostic=diagnostic,
                             config=config,callbacks=[callback],training=training,dcp=dcp,callbacks_module=callbacks_module):
                         self.fail('invalid identity accepted')
                 self.assertEqual(vote.call_count,1);self.assertTrue(session2._closed)

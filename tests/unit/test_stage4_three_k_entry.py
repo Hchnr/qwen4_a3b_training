@@ -11,7 +11,7 @@ class EntryTest(unittest.TestCase):
         actions=[];base=SimpleNamespace(abort=lambda:actions.append('base_abort'))
         runtime=SimpleNamespace(loader=base,update_buffer=None,close=lambda:actions.append('close'))
         settings=object();source=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False));binding=object();callback=object();loader=object()
-        session=SimpleNamespace(buffer=object(),abort=lambda:actions.append('session_abort'))
+        session=SimpleNamespace(buffer=SimpleNamespace(device='cpu'),abort=lambda:actions.append('session_abort'))
         ids=('a'*64,'b'*64)
         def manifest_factory(got):
             self.assertEqual(got,ids)
@@ -34,6 +34,8 @@ class EntryTest(unittest.TestCase):
              patch('tools.flash_next_stage4_three_k_entry.coordinate_three_k_plan_ids',return_value=ids), \
              patch('tools.flash_next_stage4_three_k_entry.ThreeKNoSaveLoader',side_effect=init), \
              patch('tools.flash_next_stage4_three_k_entry.NoSaveReplaySession',return_value=session), \
+             patch('tools.flash_next_stage4_three_k_entry._require_unwrapped_model'), \
+             patch('tools.flash_next_stage4_three_k_entry.create_world16_model_observer',return_value='observer'), \
              patch('tools.flash_next_stage4_three_k_entry.validate_three_k_launcher_binding',return_value='token'), \
              patch('tools.flash_next_stage4_three_k_entry.three_k_callback_scope',side_effect=scope):
             def run():
@@ -42,7 +44,7 @@ class EntryTest(unittest.TestCase):
                     manifest_factory=manifest_factory,verify_private_evidence=lambda *_:True,
                     callback_factory=lambda _:callback,diagnostic=None,
                     config=SimpleNamespace(data=SimpleNamespace(dataset=SimpleNamespace(settings=settings))),
-                    training=None,dcp=None,callbacks_module=None,on_progress=lambda *a:None) as values:
+                    training=None,dcp=None,callbacks_module=None,on_progress=lambda *a:None,prewrap_model=object()) as values:
                     self.assertEqual(values,(callback,session,'bridge'))
             if bad_manifest or bad_init:
                 with self.assertRaisesRegex(RuntimeError,'research entry failed'):run()

@@ -1,5 +1,6 @@
 """Pinned native callback, two 2K/3K repeated synthetic CPU updates only."""
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -11,7 +12,13 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'unit'))
 from test_stage4_callback_bridge import OptimizerAudit,consume,make,fetch
 from test_stage4_three_k_callback import make_loader
 from qwen_sft.megatron.callbacks import ActionTrainCallback
-from tools.flash_next_stage4_callback import _ResearchBridge,_validate_native_callback_binding
+from tools.flash_next_stage4_callback import _validate_native_callback_binding
+from tools.flash_next_stage4_three_k_callback import ThreeKResearchBridge
+from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding
+from qwen_sft.megatron.flash_next.three_k_qsa_model_observer import ThreeKQSAModelObserver
+from qwen_sft.megatron.flash_next.three_k_qsa_admission import check_staged_batches
+from qwen_sft.megatron.flash_next import qsa_native
+from stage4_three_k_qsa_observer_cpu import make as make_qsa_model
 import qwen_sft.megatron.callbacks as native_callbacks
 
 
@@ -23,12 +30,22 @@ def run(variant):
         callback=ActionTrainCallback(fixture.runtime,Path(temp),None,loss_reports=[],auxiliary_reports=[],
                                      memory_diagnostic=True,flash_mfu_interval=1)
         _validate_native_callback_binding(callback,native_callbacks)
-        bridge=_ResearchBridge(session,callback,native_callbacks)
+        model,_=make_qsa_model(variant)
+        observer=ThreeKQSAModelObserver(model,loader)
+        research=ThreeKResearchBinding(0,'a'*64,'b'*64,variant,loader.physical,2,'c'*64)
+        bridge=ThreeKResearchBridge(session,callback,native_callbacks,observer,research)
         callback._no_save_research_bridge=bridge
-        context.model=[torch.nn.Module()]
+        wrapper=torch.nn.Module();wrapper.add_module('module',model);context.model=[wrapper]
+        def model_gate(_session,checked,*,device):
+            assert checked.observe().physical_tokens==loader.physical
+        def update_gate(current,checked,*,device):
+            model_gate(current,checked,device=device)
+            check_staged_batches(current.buffer.batches)
         with patch('torch.distributed.get_rank',return_value=0), \
              patch('torch.distributed.get_world_size',return_value=1), \
              patch('torch.cuda.synchronize',return_value=None), \
+             patch('tools.flash_next_stage4_three_k_callback.preflight_observed_model',side_effect=model_gate), \
+             patch('tools.flash_next_stage4_three_k_callback.preflight_observed_update',side_effect=update_gate), \
              patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))), \
              patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}):
             callback.on_train_start(context)
@@ -54,6 +71,7 @@ def run(variant):
 
 
 def main():
+    os.environ['QWEN_FLASH_QSA_DENSE_IMPLICIT']='0';qsa_native._DENSE_MODE=None
     run('A_prime');run('B')
     print(json.dumps({'status':'PASS','scope':'pinned native callback synthetic 2K/GA4 and 3K/GA2 CPU lifecycle'}))
 

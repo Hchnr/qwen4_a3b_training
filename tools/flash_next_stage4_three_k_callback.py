@@ -11,6 +11,9 @@ import os
 import torch
 import torch.distributed as dist
 from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic,forbid_checkpoint_publication
+from qwen_sft.megatron.flash_next.three_k_qsa_model_observer import (ThreeKQSAModelObserver,
+    preflight_observed_model,preflight_observed_update)
+from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
 from tools.flash_next_stage4_callback import _ResearchBridge,_validate_native_callback_binding
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,source_settings_for_3k_variant
@@ -29,10 +32,11 @@ def _vote(failed):
     return value.item()==0
 
 
-def _validate(callback,session,research,comparison_check,diagnostic,config,callbacks,callbacks_module):
+def _validate(callback,session,research,comparison_check,observer,diagnostic,config,callbacks,callbacks_module):
     if (not isinstance(diagnostic,MemoryDiagnostic) or type(callback) is not callbacks_module.ActionTrainCallback
             or not isinstance(session,NoSaveReplaySession) or session._closed
             or not isinstance(session.loader,ThreeKNoSaveLoader) or type(research) is not ThreeKResearchBinding
+            or type(observer) is not ThreeKQSAModelObserver or observer._loader is not session.loader
             or getattr(callback,'_no_save_research_bridge',None) is not None or callback.resume_iteration is not None
             or not callback.memory_diagnostic or type(callbacks) is not list or len(callbacks)!=1
             or callbacks[0] is not callback
@@ -57,18 +61,77 @@ def _validate(callback,session,research,comparison_check,diagnostic,config,callb
     p,train=settings.parallel,settings.train
     if ((p.tp,p.pp,p.cp,p.ep,p.etp)!=(1,1,1,8,1) or not p.megatron_fsdp or p.megatron_fsdp_version!=2
             or train.precision!='bf16' or train.fp8 is not None or train.fp8_param
-            or not dist.is_initialized() or dist.get_world_size()!=16 or dist.get_world_size(session.dp_group)!=16
+            or not dist.is_initialized() or dist.get_world_size()!=16 or session.dp_group is not dist.group.WORLD
+            or dist.get_world_size(session.dp_group)!=16
             or dist.get_rank(session.dp_group)!=dist.get_rank() or loader.dp_rank!=dist.get_rank() or loader.dp_size!=16):
         raise ValueError('research topology rejected')
     _validate_native_callback_binding(callback,callbacks_module)
     diagnostic.validate_runtime(config,callbacks)
 
 
+class _CheckedObserver:
+    """Recheck live model identity and bound QSA mode before each forward."""
+    def __init__(self,observer,research,context):
+        self.observer,self.research,self.context=observer,research,context
+    def observe(self):
+        models=self.context.model
+        if (type(models) not in (list,tuple) or len(models)!=1 or not isinstance(models[0],torch.nn.Module)
+                or not any(module is self.observer._model for module in models[0].modules())):
+            raise ValueError('wrapped model does not retain observed model')
+        observed=self.observer.observe()
+        if (observed.packed_shortcut is not False or observed.implicit_dense!=self.research.qsa_dense_implicit
+                or observed.physical_tokens!=self.research.physical):
+            raise ValueError('live QSA mode differs from research identity')
+        return observed
+
+
+def _preflight_aprime(session,observer):
+    """Match B's WORLD model+batch votes using the actual four A-prime packs."""
+    preflight_observed_model(session,observer,device=session.buffer.device)
+    failed=False
+    try:
+        buffer,loader=session.buffer,session.loader
+        if (session._closed or session.dp_group is not dist.group.WORLD or buffer.loader is not loader
+                or buffer.global_counts is None or buffer.cursor!=0 or buffer.accumulation!=4
+                or loader.variant!='A_prime' or loader.grad_accumulation!=4 or loader.physical!=2048
+                or len(buffer.batches)!=4):raise ValueError('invalid staged A-prime')
+        for batch in buffer.batches:
+            if (batch.input_ids.shape!=(1,2048) or not batch.segment_lengths
+                    or any(type(n) is not int or not 0<n<=2048 for n in batch.segment_lengths)
+                    or batch.pixel_values.numel()==0 or batch.image_grid_thw.numel()==0
+                    or batch.image_grid_thw.ndim!=2 or batch.image_grid_thw.shape[1]!=3
+                    or not bool((batch.image_grid_thw>0).all())):raise ValueError('invalid staged A-prime')
+            batch_loss_counts(batch)
+    except Exception:failed=True
+    try:accepted=session._agree(failed)
+    except Exception:
+        session.abort();raise RuntimeError('A-prime WORLD preflight failed') from None
+    if failed or not accepted:
+        session.abort();raise RuntimeError('A-prime WORLD preflight rejected')
+
+
+class ThreeKResearchBridge(_ResearchBridge):
+    def __init__(self,session,callback,callback_module,observer,research):
+        super().__init__(session,callback,callback_module)
+        self._qsa_observer,self._qsa_research=observer,research
+    def begin_step(self,callback,context):
+        result=super().begin_step(callback,context)
+        checked=_CheckedObserver(self._qsa_observer,self._qsa_research,context)
+        try:
+            if self.session.loader.variant=='B':
+                preflight_observed_update(self.session,checked,device=self.session.buffer.device)
+            else:
+                _preflight_aprime(self.session,checked)
+        except Exception:
+            self._abort();raise RuntimeError('QSA WORLD preflight rejected; no retry') from None
+        return result
+
+
 @contextmanager
-def three_k_callback_scope(callback,session,research,*,comparison_check,diagnostic,config,callbacks,training,dcp,callbacks_module):
+def three_k_callback_scope(callback,session,research,*,comparison_check,observer,diagnostic,config,callbacks,training,dcp,callbacks_module):
     """Coordinate admission and cleanup; first-update repetition stays explicit."""
     local_error=False
-    try:_validate(callback,session,research,comparison_check,diagnostic,config,callbacks,callbacks_module)
+    try:_validate(callback,session,research,comparison_check,observer,diagnostic,config,callbacks,callbacks_module)
     except Exception:local_error=True
     try:
         accepted=_vote(local_error)
@@ -82,7 +145,7 @@ def three_k_callback_scope(callback,session,research,*,comparison_check,diagnost
         except Exception:local_error=True
         accepted=_vote(local_error)
         if local_error or not accepted:raise RuntimeError('peer rejected no-save scope')
-        bridge=_ResearchBridge(session,callback,callbacks_module)
+        bridge=ThreeKResearchBridge(session,callback,callbacks_module,observer,research)
         bridge._enforce_cuda_synchronize=True
         callback._no_save_research_bridge=bridge
         try:

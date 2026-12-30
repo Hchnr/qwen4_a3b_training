@@ -8,6 +8,7 @@ No production entry point imports this module. No metrics are declared complete.
 """
 from contextlib import contextmanager
 import torch.distributed as dist
+from qwen_sft.megatron.flash_next.three_k_qsa_model_observer import create_world16_model_observer
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 from tools.flash_next_stage4_three_k_callback import three_k_callback_scope
 from tools.flash_next_stage4_three_k_launch_binding import (coordinate_three_k_plan_ids,
@@ -26,17 +27,25 @@ def _phase(operation):
     return value
 
 
+def _require_unwrapped_model(model):
+    from qwen_sft.megatron.flash_next.vl_model import FlashNextVLModel
+    if type(model) is not FlashNextVLModel:
+        raise ValueError('requires the unwrapped Flash-Next model before FSDP')
+
+
 @contextmanager
 def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node_group,dp_group,
         reduction_device,steps,ledger,manifest_factory,verify_private_evidence,callback_factory,
-        diagnostic,config,training,dcp,callbacks_module,on_progress):
+        diagnostic,config,training,dcp,callbacks_module,on_progress,prewrap_model):
     """Compose fresh provider, identity, no-save session and pinned callback.
 
     ``manifest_factory(node_plan_ids)`` must derive two dictionaries (declared,
     observed) and a node-identity digest from actual runtime evidence; the
     independent verifier must confirm that evidence. Neither identity nor
     private plan material may be logged. Any failed phase is voted across WORLD.
-    The loader/session and runtime readers are closed on every exit.
+    ``prewrap_model`` must be the live unwrapped model before FSDP; the observer
+    checks the same object remains inside the later training wrapper. The
+    loader/session and runtime readers are closed on every exit.
     """
     if not dist.is_initialized() or dist.get_world_size()!=16:
         raise RuntimeError('research WORLD unavailable')
@@ -59,6 +68,8 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
             runtime.loader=loader;runtime.update_buffer=session.buffer
             return callback_factory(runtime)
         callback=_phase(initialize)
+        _phase(lambda:_require_unwrapped_model(prewrap_model))
+        observer=_phase(lambda:create_world16_model_observer(prewrap_model,loader,device=session.buffer.device))
         def identity_inputs():
             values=manifest_factory(node_plan_ids)
             if type(values) is not tuple or len(values)!=3:raise ValueError('invalid identity inputs')
@@ -71,7 +82,7 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
         rank=dist.get_rank()
         research=validate_three_k_launcher_binding(manifest,observed,verify_private_evidence,binding,
                                                    local_rank=rank%8,node_identity=node_identity)
-        with three_k_callback_scope(callback,session,research,comparison_check=ledger,diagnostic=diagnostic,
+        with three_k_callback_scope(callback,session,research,comparison_check=ledger,observer=observer,diagnostic=diagnostic,
                 config=config,callbacks=[callback],training=training,dcp=dcp,callbacks_module=callbacks_module) as bridge:
             yield callback,session,bridge
     except Exception:
