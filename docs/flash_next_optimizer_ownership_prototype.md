@@ -78,3 +78,49 @@ state budget. At 8.059B elements/rank with all gradients present, each step move
 When two GPUs are available, build an isolated NCCL implementation and start two processes, one GPU each. Use distinct unevenly sized BF16 parameter shards per rank, at least two optimizer groups with different learning rates and weight decay, FP32 clipped gradients, and deterministic initial state. Compare against independent per-origin FP32-master AdamW for at least 100 updates, varying zero, `None`, sparse-use/dense-gradient patterns and parameters smaller than group size. Check all BF16 weights and FP32 masters/moments/step values every update with declared tolerances; track max absolute/relative error, and test small and large values near BF16 rounding boundaries. Compare a synchronized global norm and skip on nonfinite gradients. Include an FSDP-wrapped tiny model, a multi-microbatch accumulation test, allocation/lifetime checks, and repeated stream-order tests.
 
 Test injected failure before collective admission, at each transfer/update stage, and at commit; verify no subsequent forward uses a partial update and that recovery reloads a complete checkpoint. Test save/reload both same topology and any supported remapping. These tests require explicit timeouts and must not leave peers blocked. Only after they pass should the unchanged-data 16-GPU baseline/experiment compare effective tokens/s, measured MFU, peak memory, allocation retries, and loss/gradient behavior without profiler. Node-local interconnect and NCCL environment must be recorded. No result from the CPU mock establishes GPU correctness, fit, or performance.
+
+## Alternative: direct GPU updates with CPU-stored state
+
+`tools/flash_next_gpu_streamed_adamw_proto.py` is a synchronous single-tensor
+experiment: FP32 master and moments stay in CPU memory and are copied in
+bounded chunks to the same GPU as the BF16 model shard and FP32 gradient. Fused
+AdamW updates the GPU chunks, then the three FP32 state arrays are copied back.
+It does not implement NCCL, Megatron/FSDP, overlapping streams, grouped
+parameters, multi-rank nonfinite handling, asynchronous commit, or recovery;
+it must not be used for training. A mid-update exception poisons the instance.
+
+For 8.059B local elements and all gradients active, it moves approximately
+96.71 GB in **each direction** per step for FP32 master/m/v, excluding overhead.
+The existing CPU optimizer transfers FP32 gradients to CPU and updated model
+weights back; the two schemes have different traffic and overlap properties.
+This byte calculation alone does not establish throughput or an improvement.
+Pinned CPU state may also worsen host-memory pressure. Phase-specific device
+memory, pageable/pinned placement, CPU NUMA and actual PCIe bandwidth need
+measurement before a full-model attempt.
+
+The CPU reference test performs 100 iterations including 15 `None`-gradient
+skips, and compares BF16 values and FP32 master/m/v/step against whole-tensor
+CPU fused AdamW. On the recorded CPU run max absolute master/moment/BF16 errors
+were 1.19e-7 / 9.31e-9 / 0. The CUDA test is **not yet run**; it uses the same
+reference and predeclared tolerances. When a GPU is idle and reserved:
+
+```sh
+FLASH_STREAMED_ADAM_DEVICE=cuda OMP_NUM_THREADS=1 PYTHONPATH=src:. \
+  python -m unittest discover -s tests/unit -p test_flash_next_gpu_streamed_adamw_proto.py -v
+```
+
+After that passes, a separate one-GPU transfer microbenchmark may compare two
+synchronous implementations on the same synthetic tensor. It does not measure
+model MFU or prove a full training speedup. Reserve resources and select an
+appropriately bounded allocation before using `--confirm-reserved-gpu`:
+
+```sh
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src:. python tools/flash_next_gpu_streamed_adamw_bench.py \
+  --confirm-reserved-gpu --elements 16777216 --chunk 4194304 --threads 8 --steps 10
+```
+
+Both variants report per-step samples and declared payload sizes, plus actual
+numerical differences. If its numerical comparison fails, the script reports
+errors and exits nonzero; performance results from that run are not accepted.
+A tiny/synthetic pass is insufficient to establish real-FSDP correctness,
+memory fit, host pressure, or end-to-end throughput.
