@@ -159,6 +159,9 @@ def main() -> None:
     from qwen_sft.megatron.flash_next.diagnostic_threads import requested_diagnostic_threads
 
     diagnostic_threads = requested_diagnostic_threads()
+    from qwen_sft.megatron.flash_next.diagnostic_affinity import requested_affinity
+
+    diagnostic_affinity = requested_affinity()
     if diagnostic_threads is not None and (not settings.model.is_flash_next or diagnostic is None
                                            or not diagnostic.local_output or diagnostic.stop_step != 60
                                            or settings.sft.sequence_length != 2048
@@ -167,6 +170,8 @@ def main() -> None:
                                            or (settings.parallel.tp, settings.parallel.pp, settings.parallel.cp,
                                                settings.parallel.ep, settings.parallel.etp) != (1, 1, 1, 8, 1)):
         raise ValueError('diagnostic OMP threads require the 60-step local 2K GA4 diagnostic')
+    if diagnostic_affinity is not None and diagnostic_threads != 8:
+        raise ValueError('CPU affinity diagnostic requires the 60-step OMP8 diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if settings.model.is_flash_next:
@@ -206,6 +211,8 @@ def main() -> None:
             raise ValueError('diagnostic OMP threads require WORLD16')
         verify_actual_threads(diagnostic_threads, torch)
         snapshot['flash_diagnostic_omp_threads'] = diagnostic_threads
+        if diagnostic_affinity is not None:
+            snapshot['flash_diagnostic_cpu_affinity'] = diagnostic_affinity
     checkout = _verify_megatron()
     if not args.validate_config:
         import torch
@@ -266,6 +273,10 @@ def main() -> None:
 
             cfg.model.pre_wrap_hooks.insert(0, partial(verify_local_diagnostic_world,
                 snapshot=snapshot, init=args.init, proof=args.import_proof, output=out))
+            if diagnostic_affinity is not None:
+                from qwen_sft.megatron.flash_next.diagnostic_affinity import bind_diagnostic_affinity
+
+                cfg.model.pre_wrap_hooks.insert(1, partial(bind_diagnostic_affinity, output=out))
         if args.no_checkpoint:
             cfg.checkpoint.save = None
         runtime = cfg.data.dataset._runtime

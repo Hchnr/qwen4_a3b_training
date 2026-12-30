@@ -97,6 +97,9 @@ class BucketedCPUShardAdamW(CPUShardAdamW):
                 if not self.synchronize_preflight:
                     raise RuntimeError('diagnostic OMP threads require WORLD optimizer preflight')
                 verify_actual_threads(requested_threads, torch)
+                from .diagnostic_affinity import verify_main_affinity
+
+                verify_main_affinity()
             for group in self.param_groups:
                 for parameter in group['params']:
                     local = _local(parameter)
