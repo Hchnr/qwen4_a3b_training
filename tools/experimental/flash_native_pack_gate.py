@@ -60,6 +60,18 @@ def small_tensor_record(value):
             'l2':float(torch.linalg.vector_norm(value.double()))}
 
 
+def small_tensor_difference(reference,candidate):
+    a=reference.detach().cpu().double();b=candidate.detach().cpu().double()
+    if a.shape!=b.shape or a.numel()>64 or not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
+        raise ValueError('small tensor difference requires equal finite shapes, <=64 elements')
+    diff=b-a;reference_l2=float(torch.linalg.vector_norm(a));diff_l2=float(torch.linalg.vector_norm(diff))
+    return {'reference_l2':reference_l2,'difference_l2':diff_l2,
+            'relative_l2':diff_l2/reference_l2 if reference_l2 else (0.0 if not diff_l2 else None),
+            'max_abs':float(diff.abs().max()) if diff.numel() else 0.0,
+            'signed_difference':diff.reshape(-1).tolist(),
+            'opposite_sign_count':int(((a<0)&(b>0)|(a>0)&(b<0)).sum())}
+
+
 def compare_tensor(name,reference,candidate,*,rtol,absolute_limit=None,absolute_floor=1e-7):
     a=reference.detach().cpu().double();b=candidate.detach().cpu().double()
     if a.shape!=b.shape or not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):

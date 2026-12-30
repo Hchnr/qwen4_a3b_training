@@ -170,6 +170,10 @@ class PackingGroupContract(unittest.TestCase):
         record=gate.small_tensor_record(x)
         self.assertEqual(record['shape'],[3]);self.assertEqual(record['values'],[0.,0.5,-0.25])
         self.assertAlmostEqual(record['l2'],(0.5**2+0.25**2)**0.5)
+        stats=gate.small_tensor_difference(torch.tensor([1.,-2.]),torch.tensor([1.5,2.]))
+        self.assertEqual(stats['signed_difference'],[0.5,4.]);self.assertEqual(stats['opposite_sign_count'],1)
+        self.assertAlmostEqual(stats['relative_l2'],(0.5**2+4**2)**0.5/(1+4)**0.5)
+        self.assertIsNone(gate.small_tensor_difference(torch.zeros(1),torch.ones(1))['relative_l2'])
         with self.assertRaises(ValueError):gate.small_tensor_record(torch.ones(65))
         with self.assertRaises(ValueError):gate.small_tensor_record(torch.tensor([float('nan')]))
 

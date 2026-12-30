@@ -46,7 +46,8 @@ from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdam
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from flash_native_pack_group import pack_group
 from flash_native_pack_gate import (buffer_changes, compare_tensor, compare_valid_routes,
-                                    rng_fingerprint_changes, small_tensor_record, warm_vision_rotary)
+                                    rng_fingerprint_changes, small_tensor_difference, small_tensor_record,
+                                    warm_vision_rotary)
 
 # Fixed prior to any GPU run; no automatic tolerance adjustment.
 GRAD_REL=0.05
@@ -493,7 +494,10 @@ def main():
                     'm_a':small_tensor_record(ref_opt.state[p]['exp_avg']),
                     'm_b':small_tensor_record(candidate_opt.state[p]['exp_avg']),
                     'v_a':small_tensor_record(ref_opt.state[p]['exp_avg_sq']),
-                    'v_b':small_tensor_record(candidate_opt.state[p]['exp_avg_sq'])})
+                    'v_b':small_tensor_record(candidate_opt.state[p]['exp_avg_sq']),
+                    'gradient_difference':small_tensor_difference(grad_a[p],grad_b[p]) if p in grad_a and p in grad_b else None,
+                    'weight_difference':small_tensor_difference(ref_weights[p],local(p)),
+                    'master_difference':small_tensor_difference(ref_opt.state[p]['master_param'],candidate_opt.state[p]['master_param'])})
             if item:=compare_tensor('grad_norm',torch.as_tensor(first[1]),torch.as_tensor(second[1]),
                                     rtol=GRAD_REL):failures.append(item)
             if set(clipped_a)!=set(clipped_b):failures.append({'name':'clipped_gradient_presence'})
