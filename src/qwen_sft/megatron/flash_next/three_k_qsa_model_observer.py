@@ -47,7 +47,8 @@ class ThreeKQSAModelObserver:
                     qsa_attention.qsa_attention_forward, qsa_attention.qsa_core_with_aux,
                     qsa_native.qsa_core_with_aux, qsa_native.dense_implicit_enabled,
                     *(item for attention in attentions
-                      for item in (attention, attention.indexer, attention.core_attention, attention.config)))
+                      for item in (attention, attention.indexer, attention.core_attention, attention.config,
+                                   attention.indexer.config, attention.core_attention.config)))
         except (AttributeError, IndexError, TypeError) as exc:
             raise ValueError('invalid Flash-Next QSA model structure') from exc
         return refs
@@ -73,11 +74,17 @@ class ThreeKQSAModelObserver:
                 params = tuple(indexer.parameters())
                 geometry = (indexer.compress_ratio, indexer.token_budget, indexer.block_topk,
                             config.tensor_model_parallel_size, config.context_parallel_size)
+                index_config, core_config = indexer.config, attention.core_attention.config
                 if (not params or any(not p.requires_grad for p in params)
                         or any(type(value) is not int for value in geometry)
                         or geometry != (4, 2048, 512, 1, 1)
                         or config.qsa_force_sparse is not False
-                        or config.sequence_parallel is not False):
+                        or config.sequence_parallel is not False
+                        or type(index_config.tensor_model_parallel_size) is not int
+                        or type(index_config.context_parallel_size) is not int
+                        or index_config.tensor_model_parallel_size != 1
+                        or index_config.context_parallel_size != 1
+                        or core_config.qsa_force_sparse is not False):
                     raise ValueError('QSA indexer, trainability or topology drift')
             expected = {'A_prime': (2048, 4), 'B': (3072, 2)}.get(loader.variant)
             if (expected is None or type(loader.physical) is not int

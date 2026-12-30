@@ -20,6 +20,8 @@ def attention():
     module.core_attention = nn.Identity()
     module.config = SimpleNamespace(qsa_force_sparse=False, tensor_model_parallel_size=1,
                                     context_parallel_size=1, sequence_parallel=False)
+    module.indexer.config = module.config
+    module.core_attention.config = module.config
     return module
 
 
@@ -71,6 +73,9 @@ def main():
         attention0.indexer.block_topk = 511
         rejected(observer.observe)
         attention0.indexer.block_topk = 512
+        attention0.indexer.config.tensor_model_parallel_size = 2
+        rejected(observer.observe)
+        attention0.indexer.config.tensor_model_parallel_size = 1
         model.mtp.decoder.layers[0].self_attention._flash_qsa_packed_shortcut = True
         rejected(observer.observe)
         model.mtp.decoder.layers[0].self_attention._flash_qsa_packed_shortcut = False
