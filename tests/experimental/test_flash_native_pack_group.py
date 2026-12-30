@@ -153,6 +153,14 @@ class PackingGroupContract(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'boundaries'):
             pack_module.assert_packed_identity(self.samples,self.packed,self.sources)
 
+    def test_buffer_diagnostic_retains_every_stage_without_mutation(self):
+        original={'cache':('float32',(2,),'a'*64),'constant':('int64',(1,),'c'*64)}
+        updated={**original,'cache':('float32',(4,),'b'*64)}
+        changes=gate.buffer_changes(original,updated,updated,updated)
+        self.assertEqual(changes,[{'name':'cache','stages':[original['cache']]+[updated['cache']]*3}])
+        self.assertEqual(original['cache'][1],(2,))
+        self.assertEqual(gate.buffer_changes(original,original),[])
+
     def test_causal_attention_never_crosses_original_documents(self):
         whole=causal_mask(self.packed)
         for source,batch in zip(self.sources,self.samples,strict=True):

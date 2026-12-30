@@ -44,7 +44,7 @@ from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
 from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from flash_native_pack_group import pack_group
-from flash_native_pack_gate import compare_tensor, compare_valid_routes
+from flash_native_pack_gate import buffer_changes, compare_tensor, compare_valid_routes
 
 # Fixed prior to any GPU run; no automatic tolerance adjustment.
 GRAD_REL=0.05
@@ -380,6 +380,7 @@ def main():
             buffers_a=_buffer_digest(wrapped)
             candidate.zero_grad(set_to_none=True);captures.clear()
             _restore_weights(weights_b,wrapped,device);_restore_rng(rng,device)
+            buffers_before_b=_buffer_digest(wrapped)
             b_losses,b_backend=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures)
             b_routes={k:list(v) for k,v in captures.items()}
             grad_b=_snap_grads(candidate_opt)
@@ -390,7 +391,9 @@ def main():
             failures=[]
             if not _same_rng(rng_a,rng_b):failures.append({'name':'rng_state_after_backward'})
             if buffers_before!=buffers_a or buffers_before!=buffers_b:
-                failures.append({'name':'registered_buffer_mutated'})
+                failures.append({'name':'registered_buffer_mutated',
+                    'stages':['before_reference','after_reference','before_candidate','after_candidate'],
+                    'changes':buffer_changes(buffers_before,buffers_a,buffers_before_b,buffers_b)})
             if set(grad_a)!=set(grad_b):failures.append({'name':'gradient_presence'})
             for p in grad_a.keys()&grad_b.keys():
                 if item:=compare_tensor('grad:'+names[id(p)],grad_a[p],grad_b[p],rtol=GRAD_REL):failures.append(item)

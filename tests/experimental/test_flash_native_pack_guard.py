@@ -101,6 +101,19 @@ class FakeProc:
 
 
 class PairOrder(unittest.TestCase):
+    def test_aa_only_never_spawns_ab_after_passing(self):
+        with tempfile.TemporaryDirectory(prefix='flash-pack-pair-',dir='/tmp') as tmp:
+            output=Path(tmp)/'pair'
+            args=['pair.py','--out',str(output),'--manifest-sha256',MANIFEST,'--base-port','44537',
+                  '--recompute','0','--prefetch','default','--node','1','--aa-only']
+            with mock.patch.object(sys,'argv',args),mock.patch.object(pair.verify_sources,'verify_bundle',return_value={}),\
+                 mock.patch.object(pair.subprocess,'Popen',return_value=FakeProc(0)) as spawn,\
+                 mock.patch.object(pair.audit_phase,'audit',return_value={'status':'PASS'}):
+                self.assertEqual(pair.main(),0)
+            self.assertEqual(spawn.call_count,1)
+            self.assertFalse((output/'ab').exists())
+            self.assertEqual(json.loads((output/'pair-result.json').read_text())['status'],'AA_PASS')
+
     def test_ab_never_runs_when_aa_guard_fails(self):
         with tempfile.TemporaryDirectory(prefix='flash-pack-pair-',dir='/tmp') as tmp:
             output=Path(tmp)/'pair'

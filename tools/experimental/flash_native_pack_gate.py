@@ -3,6 +3,13 @@ from __future__ import annotations
 import torch
 
 
+def buffer_changes(*snapshots):
+    """Record changed registered-buffer metadata without modifying snapshots."""
+    keys=sorted(set().union(*(set(row) for row in snapshots)))
+    return [{'name':name,'stages':[row.get(name) for row in snapshots]}
+            for name in keys if len({repr(row.get(name)) for row in snapshots})>1]
+
+
 def compare_tensor(name,reference,candidate,*,rtol,absolute_limit=None,absolute_floor=1e-7):
     a=reference.detach().cpu().double();b=candidate.detach().cpu().double()
     if a.shape!=b.shape or not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
