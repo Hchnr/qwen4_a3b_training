@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import shlex
 import signal
 import shutil
 import socket
@@ -31,6 +32,8 @@ HEX = re.compile(r'^[0-9a-f]{64}$')
 MAX_FRAME = 65536
 SOURCE_FILES = ('tests/contract/owner_mfsdp_tiny_worker.py',
                 'tests/contract/owner_mfsdp_tiny_optimizer.py',
+                'tests/contract/owner_mfsdp_tiny_ptxas_op.py',
+                'tests/contract/owner_mfsdp_tiny_ptxas_op_runner.py',
                 'tests/contract/owner_tiny_tensor_archive.py',
                 'tests/contract/owner_mfsdp_tiny_node_guard.py',
                 'tests/contract/owner_mfsdp_tiny_runtime.py',
@@ -39,6 +42,8 @@ SOURCE_FILES = ('tests/contract/owner_mfsdp_tiny_worker.py',
 SOURCE_TREES = ('src/qwen_sft', 'tools/experimental')
 IDENTITY_KEYS = {'version', 'session', 'arm', 'source_sha256', 'config_sha256',
                  'python_sha256', 'megatron_sha256', 'runtime_sha256', 'mapping_sha256',
+                 'ptxas_path', 'ptxas_sha256', 'ptxas_version',
+                 'cuda_include_path', 'cuda_headers_sha256', 'cc_path', 'cc_sha256',
                  'master_addr', 'master_port', 'control_port', 'world_size',
                  'local_world_size', 'no_checkpoint', 'synthetic_only', 'timeout_seconds'}
 
@@ -95,13 +100,17 @@ def check_identity(identity):
     if not isinstance(identity, dict) or set(identity) != IDENTITY_KEYS:
         raise ValueError('identity fields differ from prescribed contract')
     for key in ('session', 'source_sha256', 'config_sha256', 'python_sha256',
-                'megatron_sha256', 'runtime_sha256', 'mapping_sha256'):
+                'megatron_sha256', 'runtime_sha256', 'mapping_sha256', 'ptxas_sha256',
+                'cuda_headers_sha256', 'cc_sha256'):
         if not isinstance(identity[key], str) or not HEX.fullmatch(identity[key]):
             raise ValueError(f'invalid identity {key}')
     if (identity['version'] != 'owner-mfsdp-tiny-v1' or identity['arm'] not in ('A1', 'A2', 'B')
             or type(identity['world_size']) is not int or identity['world_size'] != 4
             or type(identity['local_world_size']) is not int or identity['local_world_size'] != 2
             or identity['no_checkpoint'] is not True or identity['synthetic_only'] is not True
+            or any(not isinstance(identity[key], str) or not Path(identity[key]).is_absolute()
+                   for key in ('ptxas_path', 'cuda_include_path', 'cc_path'))
+            or not isinstance(identity['ptxas_version'], str) or not re.fullmatch(r'V[0-9]+\.[0-9]+\.[0-9]+', identity['ptxas_version'])
             or not isinstance(identity['master_addr'], str) or not identity['master_addr']
             or type(identity['master_port']) is not int or not 1024 <= identity['master_port'] <= 65535
             or type(identity['control_port']) is not int or not 1024 <= identity['control_port'] <= 65535
@@ -148,7 +157,7 @@ def receive_one(sock, token):
 def authenticated_exchange(sock, token, node, identity, preflight):
     check_identity(identity)
     hash_keys = ('source_sha256', 'config_sha256', 'python_sha256', 'megatron_sha256',
-                 'runtime_sha256', 'mapping_sha256')
+                 'runtime_sha256', 'mapping_sha256', 'ptxas_sha256', 'cuda_headers_sha256', 'cc_sha256')
     if (node not in (0, 1) or not isinstance(preflight, dict) or preflight.get('status') != 'PASS'
             or preflight.get('node') != node or preflight.get('no_checkpoint') is not True
             or preflight.get('synthetic_only') is not True or not isinstance(preflight.get('final_host'), dict)
@@ -328,6 +337,59 @@ def mapping_hash(arm):
                                      'ep_size': 2, 'physical_to_logical': [permutation] * 49})).hexdigest()
 
 
+def validate_ptxas(identity):
+    path = Path(identity['ptxas_path'])
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError('ptxas must be an executable, non-symlink file')
+    if file_hash(path) != identity['ptxas_sha256']:
+        raise ValueError('ptxas SHA mismatch')
+    output = subprocess.check_output([str(path), '--version'], stderr=subprocess.STDOUT, text=True,
+                                     timeout=15, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+    versions = re.findall(r'\bV[0-9]+\.[0-9]+\.[0-9]+\b', output)
+    if versions != [identity['ptxas_version']]:
+        raise ValueError('ptxas version mismatch')
+    return {'ptxas_sha256': identity['ptxas_sha256'], 'ptxas_path': str(path),
+            'ptxas_version': identity['ptxas_version']}
+
+
+def compute_cuda_headers_digest(include_path, cc_path):
+    root = Path(include_path)
+    compiler = Path(cc_path)
+    if root.is_symlink() or not root.is_dir() or compiler.is_symlink() or not compiler.is_file() or not os.access(compiler, os.X_OK):
+        raise ValueError('CUDA include root or C compiler unavailable')
+    root = root.resolve(strict=True)
+    source = '#include <cuda.h>\n#include <cuda_runtime_api.h>\n'
+    output = subprocess.check_output([str(compiler), '-MM', '-I' + str(root), '-xc', '-'], input=source,
+                                     text=True, stderr=subprocess.STDOUT, timeout=20,
+                                     env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+    # GCC Makefile dependency output contains escaped line continuations.
+    tokens = shlex.split(output.replace('\\\n', ' '))
+    if not tokens or not tokens[0].endswith(':'):
+        raise ValueError('invalid CUDA header dependency output')
+    paths = []
+    for name in tokens[1:]:
+        path = Path(name)
+        if path.is_symlink() or not path.is_file() or not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError('CUDA header dependency outside pinned include root')
+        paths.append(path.resolve(strict=True))
+    if len(set(paths)) != len(paths) or not {root / 'cuda.h', root / 'cuda_runtime_api.h'} <= set(paths):
+        raise ValueError('CUDA header dependency coverage mismatch')
+    hashes = {str(path.relative_to(root)): file_hash(path) for path in paths}
+    return hashlib.sha256(canonical(hashes)).hexdigest()
+
+
+def validate_cuda_headers(identity):
+    compiler = Path(identity['cc_path'])
+    if compiler.is_symlink() or not compiler.is_file() or not os.access(compiler, os.X_OK):
+        raise ValueError('C compiler missing or symbolic')
+    if file_hash(compiler) != identity['cc_sha256']:
+        raise ValueError('C compiler SHA mismatch')
+    actual = compute_cuda_headers_digest(identity['cuda_include_path'], identity['cc_path'])
+    if actual != identity['cuda_headers_sha256']:
+        raise ValueError('CUDA headers SHA mismatch')
+    return {'cuda_headers_sha256': actual, 'cc_sha256': identity['cc_sha256']}
+
+
 def source_preflight(identity, root, config, python, megatron_root, runtime_root):
     root, megatron_root = map(lambda p: Path(p).resolve(strict=True), (root, megatron_root))
     config, python = Path(config).resolve(strict=True), Path(python).resolve(strict=True)
@@ -338,6 +400,8 @@ def source_preflight(identity, root, config, python, megatron_root, runtime_root
               'config_sha256': file_hash(config), 'python_sha256': file_hash(python),
               'megatron_sha256': tree_hash(megatron_root, (), ('megatron',)),
               'mapping_sha256': mapping_hash(identity['arm'])}
+    actual['ptxas_sha256'] = validate_ptxas(identity)['ptxas_sha256']
+    actual.update(validate_cuda_headers(identity))
     if any(actual[key] != identity[key] for key in actual):
         raise ValueError('source, runtime, config or mapping SHA mismatch')
     return actual
@@ -346,7 +410,9 @@ def source_preflight(identity, root, config, python, megatron_root, runtime_root
 def make_worker_env(source, *, identity, node, devices, root, config, megatron_root):
     rejected = ('RANK', 'WORLD', 'LOCAL', 'GROUP', 'MASTER', 'TORCHELASTIC_', 'OWNER_',
                 'CUDA_', 'NCCL_', 'TORCH_', 'PYTHON', 'LD_', 'TRITON_', 'CUDNN_', 'CUBLAS_',
-                'QWEN_', 'FLASH_')
+                'QWEN_', 'FLASH_', 'PTXAS_', 'DISABLE_PTXAS_OPT', 'NVPTX_', 'LLVM_',
+                'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'COMPILER_PATH', 'GCC_EXEC_PREFIX',
+                'CFLAGS', 'CPPFLAGS', 'LDFLAGS', 'LIBRARY_PATH')
     env = {key: value for key, value in source.items() if not key.startswith(rejected)}
     env.update({'CUDA_VISIBLE_DEVICES': ','.join(map(str, devices)),
                 'OWNER_TINY_ARM': identity['arm'], 'OWNER_TINY_NO_CHECKPOINT': '1',
@@ -356,8 +422,26 @@ def make_worker_env(source, *, identity, node, devices, root, config, megatron_r
                 'PYTHONPATH': ':'.join((str(Path(root).resolve() / 'src'), str(Path(root).resolve()),
                                         str(Path(megatron_root).resolve()))),
                 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONHASHSEED': '0', 'PYTHONNOUSERSITE': '1',
-                'TORCH_NCCL_BLOCKING_WAIT': '0', 'TORCH_NCCL_DUMP_ON_TIMEOUT': '0', 'NCCL_DEBUG': 'WARN'})
+                'TORCH_NCCL_BLOCKING_WAIT': '0', 'TORCH_NCCL_DUMP_ON_TIMEOUT': '0', 'NCCL_DEBUG': 'WARN',
+                'TRITON_PTXAS_PATH': identity['ptxas_path'],
+                'TRITON_CUDACRT_PATH': identity['cuda_include_path'],
+                'TRITON_CUDART_PATH': identity['cuda_include_path'], 'CC': identity['cc_path']})
     return env
+
+
+def validate_driver_compile(identity, runtime, python, env):
+    # Compile exactly the Triton NVIDIA driver C source with no cache or GPU.
+    driver = Path(runtime['manifest']['packages']['triton']['root']) / 'backends/nvidia/driver.c'
+    if driver.is_symlink() or not driver.is_file():
+        raise ValueError('pinned Triton NVIDIA driver source missing')
+    python_include = subprocess.check_output([str(Path(python).absolute()), '-c',
+        "import sysconfig; print(sysconfig.get_paths()['include'])"], env=env, text=True, timeout=20).strip()
+    if not Path(python_include, 'Python.h').is_file():
+        raise ValueError('Python C headers missing')
+    subprocess.check_output([identity['cc_path'], '-fsyntax-only', '-I' + identity['cuda_include_path'],
+                             '-I' + python_include, str(driver)], stderr=subprocess.STDOUT,
+                            env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}, timeout=30)
+    return {'status': 'PASS', 'driver_sha256': file_hash(driver)}
 
 
 def drain_owned_children(grace_seconds=5):
@@ -434,11 +518,13 @@ def guard_run(*, node, identity, token, devices, root, config, python, megatron_
         if runtime['runtime_sha256'] != identity['runtime_sha256']:
             raise ValueError('runtime SHA mismatch')
         hashes['runtime_sha256'] = runtime['runtime_sha256']
+        driver_compile = validate_driver_compile(identity, runtime, python, env)
         checks = []
         for _ in range(2):
             checks.append(host_preflight()); ensure_gpu_idle(devices); time.sleep(.2)
         preflight = {'status': 'PASS', 'node': node, 'hashes': hashes, 'host': checks,
                      'physical_devices': devices, 'runtime_module_origins': runtime['origins'],
+                     'driver_compile': driver_compile,
                      'no_checkpoint': True, 'synthetic_only': True}
         sock = connect_peer(node, identity['master_addr'], identity['control_port'])
         # Last local checks precede READY; GO requires authenticated READY on both nodes.

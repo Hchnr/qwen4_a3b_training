@@ -18,7 +18,7 @@ def main():
     identity = check_identity(json.loads(private_file(args.identity).read_text()))
     token = read_secret(args.secret)
     keys = ('source_sha256', 'config_sha256', 'python_sha256', 'megatron_sha256',
-            'runtime_sha256', 'mapping_sha256')
+            'runtime_sha256', 'mapping_sha256', 'ptxas_sha256', 'cuda_headers_sha256', 'cc_sha256')
     preflight = {'status': 'PASS', 'node': args.node, 'no_checkpoint': True, 'synthetic_only': True,
                  'hashes': {key: identity[key] for key in keys}, 'final_host': {'cpu_dryrun': True}}
     with connect_peer(args.node, identity['master_addr'], identity['control_port'], timeout=90) as sock:

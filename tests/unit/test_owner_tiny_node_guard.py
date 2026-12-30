@@ -29,6 +29,9 @@ def identity(**changes):
              'source_sha256': '2' * 64, 'config_sha256': '3' * 64,
              'python_sha256': '4' * 64, 'megatron_sha256': '5' * 64,
              'runtime_sha256': '6' * 64, 'mapping_sha256': '7' * 64,
+             'ptxas_path': '/tmp/mock-ptxas', 'ptxas_sha256': '8' * 64, 'ptxas_version': 'V13.2.78',
+             'cuda_include_path': '/tmp/mock-cuda-include', 'cuda_headers_sha256': '9' * 64,
+             'cc_path': '/tmp/mock-cc', 'cc_sha256': 'a' * 64,
              'master_addr': '127.0.0.1', 'master_port': 29530, 'control_port': 29531,
              'world_size': 4, 'local_world_size': 2, 'no_checkpoint': True,
              'synthetic_only': True, 'timeout_seconds': 60}
@@ -44,7 +47,8 @@ def run_exchange(left_identity=None, right_identity=None, left_token=TOKEN, righ
     identities = (left_identity or identity(), right_identity or identity())
     def preflight(node):
         keys = ('source_sha256', 'config_sha256', 'python_sha256',
-                'megatron_sha256', 'runtime_sha256', 'mapping_sha256')
+                'megatron_sha256', 'runtime_sha256', 'mapping_sha256', 'ptxas_sha256',
+                'cuda_headers_sha256', 'cc_sha256')
         return {'status': 'PASS', 'node': node, 'no_checkpoint': True,
                 'synthetic_only': True, 'hashes': {k: identities[node][k] for k in keys},
                 'final_host': {'headroom': 1}}
@@ -162,7 +166,8 @@ class AdmissionContract(unittest.TestCase):
 
     def test_mismatched_local_preflight_rejected(self):
         keys = ('source_sha256', 'config_sha256', 'python_sha256',
-                'megatron_sha256', 'runtime_sha256', 'mapping_sha256')
+                'megatron_sha256', 'runtime_sha256', 'mapping_sha256', 'ptxas_sha256',
+                'cuda_headers_sha256', 'cc_sha256')
         base = {'status': 'PASS', 'node': 1, 'no_checkpoint': True,
                 'synthetic_only': True, 'hashes': {k: identity()[k] for k in keys},
                 'final_host': {'headroom': 1}}
@@ -339,6 +344,9 @@ GUARD_PROCESS = textwrap.dedent('''
     ident = {'version':'owner-mfsdp-tiny-v1','session':session,'arm':'A1',
         'source_sha256':'2'*64,'config_sha256':'3'*64,'python_sha256':'4'*64,
         'megatron_sha256':'5'*64,'runtime_sha256':'6'*64,'mapping_sha256':'7'*64,
+        'ptxas_path':'/tmp/mock-ptxas','ptxas_sha256':'8'*64,'ptxas_version':'V13.2.78',
+        'cuda_include_path':'/tmp/mock-cuda-include','cuda_headers_sha256':'9'*64,
+        'cc_path':'/tmp/mock-cc','cc_sha256':'a'*64,
         'master_addr':'127.0.0.1','master_port':29530,'control_port':29531,
         'world_size':4,'local_world_size':2,'no_checkpoint':True,
         'synthetic_only':True,'timeout_seconds':60}
@@ -358,6 +366,11 @@ GUARD_PROCESS = textwrap.dedent('''
     guard.ensure_running_gpu_exclusive = lambda _devices: None
     guard.validate_runtime_origins = lambda *_args: {
         'runtime_sha256': ident['runtime_sha256'], 'origins': {'mock': 'isolated-test'}}
+    guard.validate_ptxas = lambda _identity: {key: ident[key] for key in
+                                              ('ptxas_sha256', 'ptxas_path', 'ptxas_version')}
+    guard.validate_cuda_headers = lambda _identity: {key: ident[key] for key in
+        ('cuda_include_path', 'cuda_headers_sha256', 'cc_path', 'cc_sha256')}
+    guard.validate_driver_compile = lambda *_args: {'status': 'PASS', 'driver_sha256': '9'*64}
     guard.connect_peer = lambda *_args, **_kwargs: Sock()
     guard.PeerMonitor = Monitor
     guard.source_preflight = lambda *_args: {'source_sha256': ident['source_sha256']}
