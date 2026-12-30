@@ -1,4 +1,4 @@
-"""Two GPU EP1/DP2 Megatron FSDP-v2 Flash-Next proxy, three OMP2/OMP8 CPU AdamW updates.
+"""Two GPU EP1/DP2 Megatron FSDP-v2 Flash-Next proxy, three configurable OMP2/OMP8/OMP16 CPU AdamW updates.
 
 Diagnostic: random tiny weights/images, no checkpoint, with production clipping, no replay,
 no full-size model, no sixteen-rank topology and no production recipe path.
@@ -41,9 +41,13 @@ from qwen_sft.megatron.host_engram_optimizer import HostEngramOptimizer
 from qwen_sft.megatron.packing import action58_packed_seq_params
 
 rank=int(os.environ['RANK']); local_rank=int(os.environ['LOCAL_RANK']); out=Path(os.environ['FLASH_TINY_RUN'])
+ref_threads=int(os.environ.get('FLASH_TINY_REFERENCE_THREADS','2'))
+candidate_threads=int(os.environ.get('FLASH_TINY_CANDIDATE_THREADS','8'))
+if ref_threads not in (2,8,16) or candidate_threads not in (2,8,16) or ref_threads==candidate_threads:
+    raise ValueError('test threads must be different counts from 2, 8, 16')
 assert int(os.environ['WORLD_SIZE'])==2 and local_rank in (0,1)
 torch.cuda.set_device(local_rank); device=torch.device('cuda', local_rank)
-torch.set_num_threads(2)
+torch.set_num_threads(ref_threads)
 dist.init_process_group('nccl',device_id=device)
 parallel_state.initialize_model_parallel(tensor_model_parallel_size=1,pipeline_model_parallel_size=1,
                                          expert_model_parallel_size=1,expert_tensor_parallel_size=1)
@@ -144,7 +148,7 @@ for step in range(3):
     grads={p:local(p.grad).detach().cpu().clone() for p in ref_opt.state if p.grad is not None}
     if not grads or any(not bool(torch.isfinite(g).all()) for g in grads.values()):raise RuntimeError('invalid grads')
     initial={p:local(p).detach().cpu().clone() for p in ref_opt.state}
-    os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS']='2';os.environ['OMP_NUM_THREADS']='2';torch.set_num_threads(2)
+    os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS']=str(ref_threads);os.environ['OMP_NUM_THREADS']=str(ref_threads);torch.set_num_threads(ref_threads)
     first=reference.step();torch.cuda.synchronize()
     if not first[0]:raise RuntimeError('baseline skipped')
     clipped={p:local(p.grad).detach().cpu().clone() for p in grads}
@@ -152,7 +156,7 @@ for step in range(3):
     for p in ref_opt.state:local(p).data.copy_(initial[p])
     for p,g in grads.items():local(p.grad).data.copy_(g)
     torch.cuda.synchronize()
-    os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS']='8';os.environ['OMP_NUM_THREADS']='8';torch.set_num_threads(8)
+    os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS']=str(candidate_threads);os.environ['OMP_NUM_THREADS']=str(candidate_threads);torch.set_num_threads(candidate_threads)
     second=candidate.step();torch.cuda.synchronize()
     errors=[]
     if not second[0] or float(first[1])!=float(second[1]):errors.append('skip or grad norm mismatch')
@@ -163,7 +167,7 @@ for step in range(3):
         for key in ('master_param','exp_avg','exp_avg_sq','step'):
             if not torch.equal(ref_opt.state[p][key],candidate_opt.state[p][key]):errors.append(f'{key} mismatch')
     actual=[(e.get("diagnostic_omp_requested"),e.get("diagnostic_omp_actual")) for e in thread_events if e.get("phase")=="bucket_updates_start"]
-    if actual != [(2,2),(8,8)] * (step+1): errors.append(f"thread event mismatch {actual}")
+    if actual != [(ref_threads,ref_threads),(candidate_threads,candidate_threads)] * (step+1): errors.append(f"thread event mismatch {actual}")
     reports=[None]*dist.get_world_size();dist.all_gather_object(reports,errors)
     if any(reports):raise RuntimeError(f'OMP numerical mismatch across WORLD: {reports}')
     if candidate_opt.poisoned or candidate_opt.pending_global_commit:raise RuntimeError('candidate not committed')
@@ -175,7 +179,7 @@ for step in range(3):
             'all_gradients_weights_master_m_v_step_match':True,'frozen_sha256':table_after}
     results.append(result)
     print(f'rank={rank} GUARDED_STEP={step+1} result={json.dumps(result)}',flush=True)
-report={'rank':rank,'world':2,'steps':results,'omp_threads_compared':[2,8],'candidate_bucket_bytes':candidate_opt.bucket_bytes,
+report={'rank':rank,'world':2,'steps':results,'omp_threads_compared':[ref_threads,candidate_threads],'candidate_bucket_bytes':candidate_opt.bucket_bytes,
         'candidate_peak_staging_bytes':candidate_opt.peak_staging_bytes,
         'adamw_group_modes':candidate_modes, 'actual_thread_events':actual,
         'torch_cuda_max_allocated':torch.cuda.max_memory_allocated(),

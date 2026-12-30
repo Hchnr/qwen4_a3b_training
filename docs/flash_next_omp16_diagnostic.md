@@ -55,5 +55,11 @@ nodes' CPU utilization, cgroup memory/PSI/OOM, GPU memory and allocator retries.
    full raw logs, and audit both node exit statuses. Do not call a timed window
    normal completion if a monitor later terminates it.
 
-No GPU has been used for this candidate. It has not passed a small Megatron
-FSDP v2 GPU test, or WORLD16 end-to-end correctness, or MFU measurement.
+No GPU has been used for this candidate. The existing tiny Megatron FSDP v2
+test now accepts `FLASH_TINY_REFERENCE_THREADS=8` and
+`FLASH_TINY_CANDIDATE_THREADS=16` (defaults remain 2 and 8), checks actual
+thread events and compares clipped gradients, BF16 weights, FP32 master/m/v and
+step. Run only after reserving two idle GPUs, with the pinned runtime and an
+independent output directory; this tiny test is not a performance benchmark.
+It has not yet run for 8/16. WORLD16 end-to-end correctness and MFU also remain
+unmeasured.
