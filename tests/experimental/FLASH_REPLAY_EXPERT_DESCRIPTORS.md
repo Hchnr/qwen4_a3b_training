@@ -36,6 +36,29 @@ real model weights. It does not execute the actual Bridge, EP8 communication,
 real 16-rank export order, node-broadcast collectives, source proof or full
 fresh replay. PLE owner validation remains unchanged and out of scope.
 
+The separate CPU transport integration test runs four local Gloo processes,
+simulates two nodes and eight virtual EP owners, and routes the generated
+interleaved expert descriptors through `verify_window8`:
+
+```sh
+PYTHONPATH=. OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CUDA_VISIBLE_DEVICES='' TMPDIR=/tmp \
+  python tests/unit/test_flash_replay_expert_broadcast.py -v
+```
+
+Its two sources contain 16 experts each, split into 80 blocks and ten windows.
+The four synthetic processes have different expert ownership and local
+enumeration orders, but agree on the supplied export sequence and plan; each
+independently compares all 32 virtual experts, including experts assigned to a
+different process. The toy's synthetic gather reconstructs complete exported
+weights on every rank; it is **not** a real EP8 or Bridge collective. The
+leaders read 1,344 logical bytes in aggregate, and the four ranks compare
+2,688 bytes. Tests reject missing/duplicated synthetic ownership, a rank-local
+missing or corrupted expert, a source read failure, a missing descriptor and
+different node references even when both local ranks match the wrong reference.
+All four ranks observe the same failure; no GPU or real source is opened.
+This only demonstrates ownership independence **given an already agreed
+export order**; the real Bridge's rank-by-rank order still requires validation.
+
 Before a real two-node audit, actual rank-by-rank Bridge task/export order must
 be captured without changing its collectives; the caller must prove agreement
 and map actual data and source descriptors for every rank. Source payload and
