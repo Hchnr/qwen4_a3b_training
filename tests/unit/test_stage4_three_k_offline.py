@@ -16,3 +16,16 @@ class ThreeKTest(unittest.TestCase):
         with self.assertRaises(ValueError): independently_verify(((2048,100,16),),1024,[((),(0,))],[16])
 
 if __name__=='__main__': unittest.main()
+
+class CertificateTest(unittest.TestCase):
+    def test_independent_certificate_and_missing_occurrence(self):
+        import json
+        from tools.flash_next_stage4_three_k_certificate_verify import verify
+        types=((1024,100,32),)
+        patterns=generate_patterns(types,1024)
+        proof=[]
+        independently_verify(types,1024,patterns,[16 if a==(0,) and b==(0,) else 0 for a,b in patterns],proof_out=proof)
+        data=json.loads(json.dumps(proof[0]))
+        self.assertTrue(verify(data,types)['verified'])
+        data['ranks'][0][0][0][0]=data['ranks'][0][0][1][0]
+        with self.assertRaises(ValueError): verify(data,types)

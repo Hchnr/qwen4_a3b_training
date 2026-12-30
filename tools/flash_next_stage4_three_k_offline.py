@@ -8,6 +8,9 @@ from collections import Counter, deque
 from itertools import combinations, combinations_with_replacement
 import json
 import math
+import os
+from pathlib import Path
+import tempfile
 import time
 
 
@@ -41,7 +44,7 @@ def generate_patterns(types, cap, maxdocs=6):
     return patterns
 
 
-def independently_verify(types, cap, patterns, counts, maxdocs=6):
+def independently_verify(types, cap, patterns, counts, maxdocs=6, proof_out=None):
     if len(patterns)!=len(counts) or any(type(x) is not int or x<0 or x>16 for x in counts):
         raise ValueError('invalid result')
     selected=[pair for pair,n in zip(patterns,counts) for _ in range(n)]
@@ -76,13 +79,16 @@ def independently_verify(types, cap, patterns, counts, maxdocs=6):
         aprime=[segment for segments,*_ in b for segment in segments]
         if len(b)!=2 or len(aprime)!=4 or tuple(x for segments,*_ in b for s in segments for x in s)!=tuple(x for s in aprime for x in s):
             raise ValueError('rank order mismatch')
+    if proof_out is not None:
+        proof_out.append({'schema':'private-3k-geometry-v1', 'types':types, 'vision_cap':cap,
+                          'ranks':[[packs[i*2][0],packs[i*2+1][0]] for i in range(8)]})
     return {'peak_b_vision':max(x[2] for x in packs), 'peak_b_tokens':max(x[1] for x in packs),
             'peak_b_documents':max(x[3] for x in packs),
             'peak_aprime_vision':max(sum(types[x[0]][1] for x in segment)
                                      for segments,*_ in packs for segment in segments)}
 
 
-def solve(types,cap,seconds=25,diagnostics=None):
+def solve(types,cap,seconds=25,diagnostics=None,proof_out=None):
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import lil_matrix
@@ -107,7 +113,7 @@ def solve(types,cap,seconds=25,diagnostics=None):
                             'incumbent_returned':res.x is not None})
     if res.x is None or not np.all(np.isfinite(res.x)) or np.max(np.abs(res.x-np.rint(res.x)))>1e-7:
         return None
-    return independently_verify(types,cap,patterns,[int(x) for x in np.rint(res.x)])
+    return independently_verify(types,cap,patterns,[int(x) for x in np.rint(res.x)],proof_out=proof_out)
 
 
 def main():
@@ -115,10 +121,15 @@ def main():
     from tools.flash_next_stage4_certificate_match import load_private_certificate
     start=time.monotonic()
     try:
-        cap=int(sys.argv[1]); types=load_private_certificate().types; diag={}
-        outcome=solve(types,cap,diagnostics=diag)
+        cap=int(sys.argv[1]); types=load_private_certificate().types; diag={}; proof=[]
+        outcome=solve(types,cap,diagnostics=diag,proof_out=proof)
         result={'cap':cap,'status':'found' if outcome else 'unknown','elapsed_seconds':round(time.monotonic()-start,2),**diag}
-        if outcome: result.update(outcome)
+        if outcome:
+            directory=Path(tempfile.mkdtemp(prefix='flash-ga3-three-k-proof-',dir='/tmp'))
+            fd=os.open(directory/'certificate.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'w') as stream: json.dump(proof[0],stream,sort_keys=True)
+            result.update(outcome)
+            result['private_certificate_directory']=str(directory)
         print(json.dumps(result),flush=True)
         return 0
     except BaseException:
