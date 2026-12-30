@@ -1,5 +1,37 @@
 # Flash-Next: optimizer ownership prototype
 
+## CORRECTION: ownership does not divide total optimizer state by eight
+
+The 11.19–11.26 GiB/rank estimate in the previous version was wrong and must not be used.
+Each optimizer owner receives one eighth of **each of eight distinct origin
+shards**, so it holds about one whole original rank's worth of optimizer state,
+not one eighth. Repartitioning without eliminating proven replicas preserves
+total state. This proposal does **not** make a fully GPU-resident FP32 AdamW fit.
+
+The actual a02 16-rank initialization events total 128,799,735,664 FP32 master
+values. The audited BF16 checkpoint contains 179,999,981,424 values, of which
+the frozen Engram table contains 51,200,245,760: the remaining number is exactly
+128,799,735,664. Equal totals are consistent with one global copy and leave no
+net surplus, but do **not** prove individual global-coordinate coverage: an
+explicit name/placement/offset audit is still needed to exclude canceling
+overlap and omission. In particular, assuming an additional EDP2 factor would
+require proving duplicated optimizer coordinates, not just identical shapes.
+
+The measured master plus two moment arrays total 720.43/719.02 GiB across
+nodes 0/1, or 90.05/89.88 GiB per GPU after ideal *node-local* balancing; the
+measured capacities are 637.18 GiB/node. Across all 16 GPUs those arrays total
+1,439.45 GiB, versus 1,274.36 GiB of physical HBM, before model weights,
+gradients, communication, activations or allocator overhead. Thus even a
+perfectly balanced WORLD16 redistribution of these states cannot fit without
+proven deduplication or changing storage/precision semantics.
+
+A bounded ownership exchange prototype was explored on CPU/Gloo, but is not
+being pursued as an all-GPU path: bounding staging does not change persistent
+state size. The existing CPU/Gloo grouped prototype remains a mathematical
+ownership test, not a recommendation to deploy ownership. No full-model FSDP
+or GPU test has run.
+
+
 This document describes an experiment, not an implemented GPU optimizer or a measured speedup. The CPU/Gloo mock at `tools/flash_next_optimizer_owner_mock.py` tests the ownership mapping. It is synchronous, allocates full CPU send/receive buffers, uses Python metadata collectives and individual optimizers, and has no FSDP integration, CUDA, checkpointing, or recovery.
 
 `tools/flash_next_optimizer_owner_grouped_proto.py` additionally implements a
@@ -36,9 +68,10 @@ This preserves the AdamW formula and precision, not necessarily bitwise equality
 
 ## Memory and communication accounting
 
-The existing 16-rank 2K GA4 run reports 8.01–8.06 billion local optimizer elements per rank and 89.52–90.06 GiB of CPU FP32 master plus moments per rank. With balanced 8-way ownership, these three arrays require approximately 11.19–11.26 GiB/rank before metadata, padding, optimizer workspace or staging. This is a layout estimate, not an allocation measurement. Peak observed PyTorch allocation was 59.88 GiB/rank in that run, and sampled device use reached up to 80,165 MiB of 81,559 MiB. Reserved memory may be reusable; it is not evidence that the additional state fits. Measure active, reserved and non-PyTorch allocations per phase on all ranks, including initialization and worst-case data, and reserve workspace before testing. The 4K recipe has already OOMed.
+The existing 16-rank 2K GA4 run reports 8.01–8.06 billion local optimizer elements per rank and 89.52–90.06 GiB of CPU FP32 master plus moments per rank. Balanced ownership moves, but does not divide, these distinct origin shards: see the correction above. Peak observed PyTorch allocation was 59.88 GiB/rank in that run, and sampled device use reached up to 80,165 MiB of 81,559 MiB. Reserved memory may be reusable; it is not evidence that additional state fits. Any hybrid streaming design must measure active, reserved and non-PyTorch allocations per phase on all ranks and bound staging and workspace. The 4K recipe has already OOMed.
 
-At 8.059B elements/rank with all gradients present, each step moves approximately 32.235 GB of FP32 gradients and 16.118 GB of BF16 parameters through the ownership exchange per rank, counting all destinations. Excluding the 1/8 locally retained payload gives approximately 42.3 GB transmitted per rank, plus an equal receive volume, padding, headers and any staging copies. These are payload calculations, not timing or speedup predictions. Cap buffers explicitly; for example, sequential FP32 send/receive buffers of 512 MiB each consume up to 1 GiB, while the BF16 return can reuse them only after the correct stream events. Reusing original FSDP gradient storage requires proving every alias and lifetime against Megatron's flat buffers.
+The amounts below describe redistribution payload, not a workable all-GPU
+state budget. At 8.059B elements/rank with all gradients present, each step moves approximately 32.235 GB of FP32 gradients and 16.118 GB of BF16 parameters through the ownership exchange per rank, counting all destinations. Excluding the 1/8 locally retained payload gives approximately 42.3 GB transmitted per rank, plus an equal receive volume, padding, headers and any staging copies. These are payload calculations, not timing or speedup predictions. Cap buffers explicitly; for example, sequential FP32 send/receive buffers of 512 MiB each consume up to 1 GiB, while the BF16 return can reuse them only after the correct stream events. Reusing original FSDP gradient storage requires proving every alias and lifetime against Megatron's flat buffers.
 
 ## Minimum two-GPU correctness gate
 
