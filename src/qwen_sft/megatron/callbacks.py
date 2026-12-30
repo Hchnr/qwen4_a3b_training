@@ -206,10 +206,18 @@ class ActionTrainCallback(Callback):
                  expected_cpu_optimizer_bucket_bytes: int | None = None,
                  expected_cpu_optimizer_pageable_master: bool = False,
                  native_fault_diagnostics: bool = False,
-                 memory_diagnostic: bool = False):
+                 memory_diagnostic: bool = False, router_micro_metrics: bool = False):
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
             raise ValueError('memory diagnostic callback cannot resume')
+        if type(router_micro_metrics) is not bool:
+            raise ValueError('router micro metrics must be boolean')
+        if (router_micro_metrics and (not memory_diagnostic or resume_iteration is not None
+                                      or type(router_metrics_interval) is not int or router_metrics_interval < 1)):
+            raise ValueError('router micro metrics require a sampled, no-resume memory diagnostic')
         self.memory_diagnostic = memory_diagnostic
+        self.router_micro_metrics = router_micro_metrics
+        self.router_micro_trace = None
+        self._router_micro_counts = {}
         self.telemetry = telemetry
         if type(native_fault_diagnostics) is not bool:
             raise ValueError('native fault diagnostics must be boolean')
@@ -445,6 +453,8 @@ class ActionTrainCallback(Callback):
 
         routers = {}
         flash = getattr(self.runtime, "update_buffer", None) is not None
+        if self.router_micro_metrics and (not flash or self._tp_size != 1 or self._tp_rank != 0):
+            raise RuntimeError('router micro metrics require Flash-Next with TP=1 and a staged update buffer')
         for path, module in model.named_modules():
             if not isinstance(module, TopKRouter):
                 continue
@@ -479,6 +489,11 @@ class ActionTrainCallback(Callback):
         if self.resume_iteration is not None:
             truncate_trace(self.router_trace, expected, expected_slots=expected // self.router_metrics_interval)
         self.router_trace.touch(exist_ok=True)
+        if self.router_micro_metrics:
+            self.router_micro_trace = self._trace_directory("router_micro_metrics") / f"dp_rank_{rank:05d}.jsonl"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            fd = os.open(self.router_micro_trace, flags, 0o600)
+            os.close(fd)
         self._router_topk = {layer: module.topk for layer, module in routers.items()}
         self._router_keys = {module: layer for layer, module in routers.items()}
         self._router_hooks = [module.register_forward_hook(self._count_routes, with_kwargs=True)
@@ -526,6 +541,12 @@ class ActionTrainCallback(Callback):
                 offset = end
             if offset != physical:
                 raise RuntimeError("Segments do not cover the physical sequence")
+        if self.router_micro_metrics:
+            from .flash_next.router_micro_metrics import capture
+
+            self._router_micro_counts[layer].append(capture(
+                layer=layer, slot=slot, routing_map=routing_map, experts=experts, topk=module.topk,
+                nonpadding_tokens=real, mtp_eligible_mask=useful, physical_counts=counts))
         selected = routing_map[useful]
         useful_assignments = (selected.sum(dtype=torch.int64) if selected.dtype == torch.bool
                               else selected.ge(0).sum(dtype=torch.int64))
@@ -600,6 +621,9 @@ class ActionTrainCallback(Callback):
             iteration = context.train_state.iteration + 1
             self._observe_routers = iteration % self.router_metrics_interval == 0
             self._router_counts = {layer: [] for layer in self._router_topk} if self._observe_routers else {}
+            if self.router_micro_metrics:
+                self._router_micro_counts = ({layer: [] for layer in self._router_topk}
+                                             if self._observe_routers else {})
         buffer = getattr(self.runtime, "update_buffer", None)
         if buffer is not None:
             if buffer.loader is not self.runtime.loader:
@@ -703,8 +727,20 @@ class ActionTrainCallback(Callback):
                 report.update(mtp_loss_sum=values[0], mtp_loss_tokens=mtp_tokens,
                               qsa_loss_sums=values[1:], qsa_loss_queries=list(qsa_queries))
         router_record = self._router_record(loader, iteration) if self._observe_routers else None
+        micro_record = None
+        if self.router_micro_metrics and self._observe_routers:
+            from .flash_next.router_micro_metrics import build_record
+
+            micro_record = build_record(iteration=iteration, rank=loader.dp_rank,
+                                        world_rank=dist.get_rank(),
+                                        expected_layers=list(self._router_topk),
+                                        microbatches=loader.grad_accumulation,
+                                        observations=[item for layer in self._router_topk
+                                                      for item in self._router_micro_counts[layer]])
         self._observe_routers = False
         self._router_counts.clear()
+        if self.router_micro_metrics:
+            self._router_micro_counts.clear()
         buffer = getattr(self.runtime, "update_buffer", None)
         if buffer is not None and (buffer.loader is not loader or buffer.global_counts is None
                                    or buffer.cursor != buffer.accumulation):
@@ -739,6 +775,10 @@ class ActionTrainCallback(Callback):
         if router_record is not None:
             with self.router_trace.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(router_record, allow_nan=False) + "\n")
+        if micro_record is not None:
+            from .flash_next.router_micro_metrics import append_private
+
+            append_private(self.router_micro_trace, micro_record)
         if self.telemetry is not None and self.telemetry.enabled:
             self._record_telemetry(loader, iteration, loss, grad_norm, telemetry_rows)
 

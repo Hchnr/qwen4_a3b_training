@@ -156,6 +156,17 @@ def main() -> None:
                                                 diagnostic_stop_step=diagnostic.stop_step)
             diagnostic_mfu = {'window': [candidate.first, candidate.last], 'session': candidate.session,
                               'interval': 1}
+    router_micro_metrics = False
+    if 'QWEN_FLASH_ROUTER_MICRO_METRICS' in os.environ:
+        from qwen_sft.megatron.flash_next.router_micro_metrics import enabled_from_environment
+
+        router_micro_metrics = enabled_from_environment(os.environ)
+    if router_micro_metrics and (not settings.model.is_flash_next or diagnostic is None
+                                 or not diagnostic.local_output
+                                 or (settings.parallel.tp, settings.parallel.pp, settings.parallel.cp,
+                                     settings.parallel.ep, settings.parallel.etp) != (1, 1, 1, 8, 1)
+                                 or settings.train.router_metrics_interval < 1):
+        raise ValueError('router micro metrics require a node-local no-save Flash-Next TP1/PP1/CP1/EP8/ETP1 diagnostic with router sampling')
     from qwen_sft.megatron.flash_next.diagnostic_threads import requested_diagnostic_threads
 
     diagnostic_threads = requested_diagnostic_threads()
@@ -191,6 +202,8 @@ def main() -> None:
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    if router_micro_metrics and world_size != 16:
+        raise ValueError('router micro metrics require WORLD16')
     snapshot = _run_snapshot(settings, world_size)
     if args.native_fault_diagnostics:
         snapshot['native_fault_diagnostics'] = True
@@ -198,6 +211,8 @@ def main() -> None:
         snapshot['diagnostic_output_mode'] = 'node-local'
     if diagnostic_mfu is not None:
         snapshot['diagnostic_mfu'] = diagnostic_mfu
+    if router_micro_metrics:
+        snapshot['flash_router_micro_metrics'] = True
     if diagnostic_threads is not None:
         import torch
         from qwen_sft.megatron.flash_next.diagnostic_threads import verify_actual_threads
@@ -341,6 +356,7 @@ def main() -> None:
                 expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
                 native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
+                router_micro_metrics=router_micro_metrics,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
                                     if settings.model.is_flash_next else 0),
             )
