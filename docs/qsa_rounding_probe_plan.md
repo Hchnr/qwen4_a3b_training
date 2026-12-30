@@ -52,3 +52,43 @@ synthetic input on CPU, **not** the prior GPU tiny's captured tensors; it does
 not reproduce or explain the GPU divergence, prove GPU correctness, or provide
 performance data. The controlled GPU capture and replay remain pending while
 the target devices are occupied.
+
+## Captured GPU replay, 2026-12-30
+
+A1/B1 on master 2/3 completed with per-rank exits 0 and guard ECHILD.
+All captured A/B inputs matched bitwise and replay reproduced both original
+uninstrumented A/B QSA losses exactly at all three targets, under TF32 on.
+At rank 0 trunk11, rank 1 trunk31, rank 1 MTP, valid teacher logits differ
+by at most 1.907e-6, 3.815e-6, 2.861e-6 and target probabilities by at most
+2.235e-8, 2.980e-8, 2.980e-8. The first valid differing element in each
+sample matches a direct FP64 dot for baseline, while shared differs by an
+ULP-scale amount. This is a sample, not an accuracy bound. The trunk11 KL
+shift is reproduced (6.103515625e-5). Isolated index Q/K gradients matched
+bitwise at all three targets; the earlier complete-model projection gradient
+differences remain unexplained. Original shared-K strict gate still fails.
+
+The pre-cast variant matched loss and input gradients bitwise in these three
+isolated replays, with within-arm repeats exact. Ten staged synthetic-input
+single-GPU trials give baseline/precast medians in ms of 22.357/22.045,
+22.161/21.660, and 21.920/21.537, respectively; peak allocated 99,055,616 /
+97,926,656 bytes for the first two and 98,980,352 / 97,926,656 bytes for MTP.
+These short captured-input microbenchmarks are not training throughput or MFU.
+Replay logs, captures, source and guard results are archived as
+`outputs/flash-next.bbCEKuZ4/runs/qsa-rounding-capture-a01-20261230.tar.gz`
+SHA256 `bd9afc2c4c77c8e87eef963856e64f80a2ff9152c004a1684e95be9be2919169`.
+Original full gradients remain node-local and their hashes are in the archive.
+
+## Preregistered independent precast full-tiny gate
+
+Run four fresh isolated processes A1/A2/B1/B2 with original capture probe,
+unchanged synthetic BF16 2048 multi-document MFSDP2 EP1 tiny, native dense
+sentinel and MTP checks. The only A/B change is selecting the test-only
+precast teacher function with `precast_teacher=False/True`; source, full model,
+weights, input hashes, geometry, dtype, TF32 settings, and environment must
+match. A/A and B/B loss/gradient dictionaries must match bitwise and A1/B1
+loss and every gradient tensor must match bitwise with all recorded invariants
+matching, using existing `flash_qsa_teacher_compare_2k.py` without weakening.
+Both ranks and guards must exit normally. Preserve failed gates and don't
+integrate the candidate. Only if the full-tiny strict gate passes may a further
+precast microbenchmark be run; it cannot establish end-to-end MFU or certify
+full-scale 16-rank training. The past shared-K gate remains failed regardless.
