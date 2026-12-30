@@ -9,6 +9,10 @@ input/provenance admission are deliberately absent.
 """
 from collections import Counter
 from dataclasses import dataclass
+import math
+import resource
+import sys
+import time
 
 from qwen_sft.data.loader import Delivered
 
@@ -63,6 +67,7 @@ def _validated_source(source_packs, node, iteration):
             lengths.append(length); visions.append(vision)
         if (sum(lengths) > 2048 or pack.trace.get('sequence_length') != sum(lengths)
                 or pack.trace.get('vision_tokens') != sum(visions)
+                or pack.trace.get('supervised_tokens') != sum(s.trace['supervised_tokens'] for s in pack.samples)
                 or pack.trace.get('physical_sequence_length') != 2048
                 or pack.trace.get('padding_tokens') != 2048 - sum(lengths)):
             raise ValueError('source pack geometry mismatch')
@@ -258,3 +263,256 @@ def read_fresh_research_packs(plan, *, variant, rank):
     else:
         ids = (plan.aprime if variant == 'A_prime' else plan.b)[rank % 8]
     return tuple(tuple(sources[ident] for ident in pack) for pack in ids)
+
+
+def validate_project_action58_binding(base_loader, runtime, settings):
+    """Match the fresh loader to the project's fixed Action58 provider recipe.
+
+    This checks recipe and provider provenance, not OS isolation, legal
+    permission, or protection against malicious in-process monkeypatching.
+    ``build_action58_loader`` has already checked the published manifest,
+    training-eligible source contracts and rank metadata when it was built.
+    """
+    import re
+    from qwen_sft.assets import MEGATRON_REVISION
+    from qwen_sft.config import RunSettings
+    from qwen_sft.data.action58 import LoaderRuntime
+    from qwen_sft.data.catalogs import EXPECTED_MANIFEST_SHA256, EXPECTED_TOML_SHA256
+    from qwen_sft.data.loader import TransactionalLoader
+
+    project_manifest = ('/share-mixed/project/eai_pwm/home/hcr/repos/cosmos-framework-pwm/'
+                        'examples/toml/sft_config/action128_pretrain_state_h1_58src_192gpu.toml')
+    if type(settings) is not RunSettings or type(runtime) is not LoaderRuntime:
+        raise ValueError('project Action58 runtime and settings required')
+    settings.validate()
+    data, sft, parallel = settings.data, settings.sft, settings.parallel
+    if (type(base_loader) is not TransactionalLoader or runtime.loader is not base_loader
+            or not runtime.readers or data.manifest_toml != project_manifest
+            or data.manifest_sha256 != EXPECTED_TOML_SHA256
+            or data.ordered_pairs_sha256 != EXPECTED_MANIFEST_SHA256
+            or data.expected_sources != 58 or data.mode != 'fixed'
+            or tuple(data.fixed_sources) != (27, 30, 52) or data.physical_workers or data.prefetch_limit
+            or sft.sequence_length != 2048 or not sft.packing or not sft.fixed_length_padding
+            or sft.pack_token_budget != 2048 or settings.gradient_accumulation(16) != 4
+            or base_loader._fingerprints.get('run') != settings.fingerprint
+            or base_loader._fingerprints.get('manifest') != EXPECTED_MANIFEST_SHA256
+            or base_loader._fingerprints.get('megatron') != MEGATRON_REVISION
+            or base_loader._fingerprints.get('hf') != settings.model.hf_revision
+            or any(not isinstance(base_loader._fingerprints.get(key), str)
+                   or re.fullmatch('[0-9a-f]{64}', base_loader._fingerprints[key]) is None
+                   for key in ('source_specs', 'episode_metadata'))
+            or base_loader.schedule.mode != 'fixed' or base_loader.schedule.seed != data.seed
+            or tuple(base_loader.schedule.fixed_sources) != tuple(data.fixed_sources)
+            or base_loader._schedule_identity != base_loader.schedule.identity()
+            or base_loader._execution.get('settings') != {key: getattr(parallel, key)
+                                                           for key in ('tp', 'pp', 'cp', 'ep', 'etp')}
+            or getattr(base_loader.fetch, '__module__', None) != 'qwen_sft.data.action58'
+            or getattr(base_loader.fetch, '__qualname__', None) != 'build_action58_loader.<locals>.fetch'
+            or getattr(base_loader.collate, '__module__', None) != 'qwen_sft.data.action58'
+            or getattr(base_loader.collate, '__qualname__', None) != 'build_action58_loader.<locals>.collate'):
+        raise ValueError('project Action58 source binding mismatch')
+    return True
+
+
+@dataclass(frozen=True)
+class NodePreparationMetrics:
+    capture_elapsed_ns: tuple
+    peak_process_rss_bytes: tuple
+    total_elapsed_ns: int
+    coordination_elapsed_ns: int = 0
+    status: str = 'INCOMPLETE_PROCESS_LIFETIME_RSS'
+
+
+def _process_peak_rss_bytes():
+    if sys.platform != 'linux':
+        raise RuntimeError('Linux process peak RSS is required')
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def rebuild_node_without_private_transport(base_loader, *, runtime, settings, precompute_mrope,
+                                           max_prepare_seconds, max_capture_seconds, max_rss_bytes):
+    """Independently re-fetch all 8 same-node sources; no record transfer.
+
+    The base loader must come directly from the project Action58 provider.
+    Every rank can construct the same plan from its own access to the existing
+    dataset, so no private occurrence is serialized or sent between ranks.
+    This deliberately performs up to 8x the single-rank preparation work;
+    launcher must account for its I/O and cannot call it a measured train step.
+    The caller owns and must close the base loader's runtime/readers. Limits
+    are sampled before/after each source capture; an external watchdog and
+    memory limit are required to interrupt a blocked or runaway capture.
+    """
+    from qwen_sft.data.loader import TransactionalLoader
+
+    if (type(base_loader) is not TransactionalLoader or base_loader.dp_size != 16
+            or base_loader.grad_accumulation != 4 or base_loader.schedule.mode != 'fixed'
+            or base_loader.physical_workers or base_loader.prefetch_limit or base_loader.iteration != 0
+            or base_loader.pending or base_loader._started or base_loader._closed
+            or base_loader.pack_token_budget != 2048 or type(precompute_mrope) is not bool
+            or type(max_rss_bytes) is not int or max_rss_bytes <= 0
+            or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0
+                   for x in (max_prepare_seconds, max_capture_seconds))
+            or max_capture_seconds > max_prepare_seconds):
+        raise ValueError('requires an untouched project Action58 source loader')
+    validate_project_action58_binding(base_loader, runtime, settings)
+    if precompute_mrope is not settings.data.precompute_mrope:
+        raise ValueError('mRoPE preparation differs from the project source recipe')
+    node = base_loader.dp_rank // 8
+    captures, elapsed, rss = [], [], []
+    started = time.monotonic_ns()
+    deadline = started + int(max_prepare_seconds * 1e9)
+    def check_budget():
+        now = time.monotonic_ns()
+        peak = _process_peak_rss_bytes()
+        if now >= deadline or peak > max_rss_bytes:
+            raise RuntimeError('node preparation time or process peak RSS limit exceeded')
+        return now, peak
+    try:
+        for rank in range(node * 8, node * 8 + 8):
+            capture_started, _ = check_budget()
+            peer = TransactionalLoader(
+                base_loader.schedule, {key: sharder.blocks for key, sharder in base_loader._sharders.items()},
+                base_loader.fetch, dp_rank=rank, dp_size=16, grad_accumulation=4,
+                fingerprints=base_loader._fingerprints, execution=base_loader._execution['settings'],
+                logical_workers=base_loader._workers, max_candidate_skips=base_loader.max_candidate_skips,
+                physical_workers=0, prefetch_limit=0,
+                samples_per_microbatch=base_loader.samples_per_microbatch,
+                pack_token_budget=base_loader.pack_token_budget, collate=base_loader.collate,
+            )
+            captures.append(capture_fresh_action58_update(peer, precompute_mrope=precompute_mrope))
+            finished, peak = check_budget()
+            if finished - capture_started > max_capture_seconds * 1e9:
+                raise RuntimeError('single source capture time limit exceeded')
+            elapsed.append(finished - capture_started)
+            rss.append(peak)
+        plan = assemble_fresh_node(captures, node=node)
+        finished, _ = check_budget()
+        return plan, NodePreparationMetrics(tuple(elapsed), tuple(rss), finished - started)
+    except Exception:
+        raise RuntimeError('independent node source preparation rejected') from None
+
+
+def _plan_fingerprint(plan):
+    """Hash every in-memory record and assignment; the hash remains sensitive."""
+    import hashlib
+    import struct
+    h = hashlib.sha256()
+
+    def visit(value):
+        if value is None:
+            h.update(b'n')
+        elif type(value) is bool:
+            h.update(b't' if value else b'f')
+        elif type(value) is int:
+            raw = str(value).encode('ascii')
+            h.update(b'i' + len(raw).to_bytes(8, 'big') + raw)
+        elif type(value) is float:
+            if not math.isfinite(value):
+                raise ValueError('non-finite private source field')
+            h.update(b'd' + struct.pack('!d', value))
+        elif type(value) is str:
+            raw = value.encode('utf-8')
+            h.update(b's' + len(raw).to_bytes(8, 'big') + raw)
+        elif type(value) in (list, tuple):
+            h.update(b'l' + len(value).to_bytes(8, 'big'))
+            for item in value:
+                visit(item)
+        elif type(value) is dict:
+            if any(type(key) is not str for key in value):
+                raise ValueError('unsupported private source mapping')
+            h.update(b'm' + len(value).to_bytes(8, 'big'))
+            for key in sorted(value):
+                visit(key); visit(value[key])
+        else:
+            raise ValueError('unsupported private source field')
+    visit(plan.node); visit(plan.iteration)
+    for pack in plan.source_packs:
+        visit(pack.to_record())
+    visit(plan.aprime); visit(plan.b)
+    return h.digest()
+
+
+def _coordinated_node_preparation(prepare, *, node_group, world_size, node_size):
+    """Fail closed across WORLD; send only a sensitive 32-byte node digest.
+
+    Process-group creation must already have completed in identical order.
+    The process group needs a bounded timeout and external supervisor. These
+    votes cannot rescue a hard-dead or blocked rank. Hashes are not anonymous.
+    """
+    import torch
+    import torch.distributed as dist
+
+    if (not dist.is_initialized() or dist.get_world_size() != world_size
+            or type(node_size) is not int or node_size < 1 or world_size % node_size):
+        raise RuntimeError('research node preparation group unavailable')
+    backend = dist.get_backend()
+    if backend == 'gloo':
+        device = torch.device('cpu')
+    elif backend == 'nccl':
+        device = torch.device('cuda', torch.cuda.current_device())
+    else:
+        raise RuntimeError('research node preparation backend unsupported')
+    rank = dist.get_rank()
+    coordinated_started = time.monotonic_ns()
+
+    def agree(failed):
+        vote = torch.tensor([int(failed)], dtype=torch.int64, device=device)
+        try:
+            dist.all_reduce(vote)
+            return vote.item() == 0
+        except Exception:
+            raise RuntimeError('research node preparation WORLD vote failed') from None
+
+    failed = False
+    try:
+        ranks = list(dist.get_process_group_ranks(node_group))
+        expected = list(range((rank // node_size) * node_size, (rank // node_size + 1) * node_size))
+        if (ranks != expected or dist.get_backend(node_group) != backend
+                or dist.get_rank(node_group) != rank % node_size or not callable(prepare)):
+            raise ValueError('node group differs from WORLD topology')
+    except Exception:
+        failed = True
+    if not agree(failed):
+        raise RuntimeError('research node preparation rejected on WORLD')
+    failed = False
+    try:
+        plan, metrics = prepare()
+        if (type(metrics) is not NodePreparationMetrics or plan.node != rank // node_size
+                or len(metrics.capture_elapsed_ns) != 8 or len(metrics.peak_process_rss_bytes) != 8
+                or type(metrics.total_elapsed_ns) is not int or metrics.total_elapsed_ns <= 0
+                or any(type(v) is not int or v < 0 for v in (*metrics.capture_elapsed_ns,
+                                                                *metrics.peak_process_rss_bytes))):
+            raise ValueError('invalid private node preparation')
+        audit_fresh_node(plan)
+        digest = _plan_fingerprint(plan)
+    except Exception:
+        failed = True
+        plan = metrics = None
+        digest = bytes(32)
+    if not agree(failed):
+        raise RuntimeError('research node preparation rejected on WORLD')
+    failed = False
+    try:
+        send = torch.tensor(list(digest), dtype=torch.uint8, device=device)
+        gathered = [torch.empty_like(send) for _ in range(node_size)]
+        dist.all_gather(gathered, send, group=node_group)
+        values = [bytes(item.cpu().tolist()) for item in gathered]
+        if any(value != digest for value in values):
+            raise ValueError('private node plans differ')
+    except Exception:
+        failed = True
+    if not agree(failed):
+        raise RuntimeError('research node preparation rejected on WORLD')
+    from dataclasses import replace
+    metrics = replace(metrics, coordination_elapsed_ns=time.monotonic_ns() - coordinated_started)
+    return plan, metrics
+
+
+def coordinated_node_preparation(prepare, *, node_group):
+    """Check independently rebuilt plans on WORLD16 / 2x8 before any training.
+
+    Call only after independent recipe/source authorization and rank identity
+    validation. This is not wired to a trainer, does not admit training, and
+    never persists or logs the potentially sensitive node fingerprint.
+    """
+    return _coordinated_node_preparation(prepare, node_group=node_group, world_size=16, node_size=8)

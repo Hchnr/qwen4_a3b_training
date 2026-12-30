@@ -6,10 +6,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from qwen_sft.data.schedule import SourceSchedule
+from qwen_sft.config import load_run_settings
+from qwen_sft.assets import MEGATRON_REVISION
+from qwen_sft.data.action58 import LoaderRuntime
 
 from qwen_sft.data.loader import Candidate, Delivered, TransactionalLoader
 from tools.flash_next_stage4_fresh_plan import (FreshSourceCapture, assemble_fresh_node, audit_fresh_node,
-    build_fresh_node, capture_fresh_action58_update, read_fresh_research_packs)
+    build_fresh_node, capture_fresh_action58_update, read_fresh_research_packs,
+    rebuild_node_without_private_transport, validate_project_action58_binding)
 
 
 def sources():
@@ -23,7 +28,7 @@ def sources():
                     {'sequence_length': 400, 'vision_tokens': 100, 'supervised_tokens': 50}, (), 0))
             rows.append(Delivered(rank, replace(samples[0].candidate, global_id=slot), 'synthetic', 0,
                 {'sequence_length': 800, 'vision_tokens': 200, 'physical_sequence_length': 2048,
-                 'padding_tokens': 1248}, (), 0, tuple(samples)))
+                 'padding_tokens': 1248, 'supervised_tokens': 100}, (), 0, tuple(samples)))
     return tuple(rows)
 
 
@@ -72,6 +77,72 @@ class FreshPlanTest(unittest.TestCase):
             assemble_fresh_node(changed, node=0)
         with self.assertRaises(ValueError):
             assemble_fresh_node(captures[:-1] + [captures[0]], node=0)
+
+    def test_project_provider_binding_matches_fixed_source_recipe(self):
+        settings = load_run_settings('configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml')
+        schedule = SourceSchedule([1] * 58, seed=settings.data.seed, mode='fixed', fixed_sources=[27, 30, 52])
+        def fetch(_candidate): pass
+        def collate(_samples): pass
+        fetch.__module__, fetch.__qualname__ = 'qwen_sft.data.action58', 'build_action58_loader.<locals>.fetch'
+        collate.__module__, collate.__qualname__ = 'qwen_sft.data.action58', 'build_action58_loader.<locals>.collate'
+        p = settings.parallel
+        base = TransactionalLoader(schedule, {k: [(i, 1) for i in range(32)] for k in (27, 30, 52)},
+            fetch, dp_rank=0, dp_size=16, grad_accumulation=4,
+            fingerprints={'run': settings.fingerprint, 'manifest': settings.data.ordered_pairs_sha256,
+                          'source_specs': 'a' * 64, 'episode_metadata': 'b' * 64,
+                          'megatron': MEGATRON_REVISION, 'hf': settings.model.hf_revision},
+            execution={k: getattr(p, k) for k in ('tp', 'pp', 'cp', 'ep', 'etp')},
+            pack_token_budget=2048, collate=collate)
+        runtime = LoaderRuntime(loader=base, readers=[object()])
+        self.assertTrue(validate_project_action58_binding(base, runtime, settings))
+        base._fingerprints['manifest'] = 'c' * 64
+        with self.assertRaisesRegex(ValueError, 'source binding mismatch'):
+            validate_project_action58_binding(base, runtime, settings)
+        base.abort()
+
+    def test_independent_node_rebuild_uses_same_provider_without_transfer(self):
+        rows = sources()
+        schedule = SourceSchedule([1], seed=0, mode='fixed', fixed_sources=[0])
+        fingerprints = {key: 'synthetic' for key in
+            ('run', 'manifest', 'source_specs', 'episode_metadata', 'megatron', 'hf')}
+        fetch = lambda candidate: None
+        collate = lambda samples: None
+        base = TransactionalLoader(schedule, {0: [(i, 1) for i in range(32)]}, fetch,
+            dp_rank=0, dp_size=16, grad_accumulation=4, fingerprints=fingerprints,
+            logical_workers=[1], pack_token_budget=2048, collate=collate)
+        seen = []
+        def capture(peer, *, precompute_mrope):
+            self.assertIs(peer.fetch, fetch)
+            self.assertIs(peer.collate, collate)
+            self.assertIs(peer.schedule, schedule)
+            self.assertTrue(precompute_mrope)
+            seen.append(peer.dp_rank)
+            return FreshSourceCapture(peer.dp_rank, rows[peer.dp_rank * 4:peer.dp_rank * 4 + 4],
+                                      tuple(sorted(fingerprints.items())))
+        with patch('tools.flash_next_stage4_fresh_plan.capture_fresh_action58_update', capture), \
+             patch('tools.flash_next_stage4_fresh_plan.validate_project_action58_binding', return_value=True):
+            plan, metrics = rebuild_node_without_private_transport(base, runtime=None, settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=True)), precompute_mrope=True,
+                max_prepare_seconds=60, max_capture_seconds=30, max_rss_bytes=8 << 30)
+        self.assertEqual(seen, list(range(8)))
+        self.assertEqual(len(metrics.capture_elapsed_ns), 8)
+        self.assertTrue(audit_fresh_node(plan))
+        self.assertFalse(base._started)
+        with patch('tools.flash_next_stage4_fresh_plan._process_peak_rss_bytes', return_value=1024), \
+             patch('tools.flash_next_stage4_fresh_plan.validate_project_action58_binding', return_value=True):
+            with self.assertRaisesRegex(RuntimeError, 'preparation rejected'):
+                rebuild_node_without_private_transport(base, runtime=None, settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=True)), precompute_mrope=True,
+                    max_prepare_seconds=60, max_capture_seconds=30, max_rss_bytes=10)
+        with patch('tools.flash_next_stage4_fresh_plan.capture_fresh_action58_update', capture), \
+             patch('tools.flash_next_stage4_fresh_plan.validate_project_action58_binding', return_value=True), \
+             patch('tools.flash_next_stage4_fresh_plan.time.monotonic_ns',
+                   side_effect=(1, 2, 1_000_000_004)):
+            with self.assertRaisesRegex(RuntimeError, 'preparation rejected'):
+                rebuild_node_without_private_transport(base, runtime=None, settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=True)), precompute_mrope=True,
+                    max_prepare_seconds=60, max_capture_seconds=0.1, max_rss_bytes=8 << 30)
+        base.abort()
+        with self.assertRaises(ValueError):
+            rebuild_node_without_private_transport(base, runtime=None, settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=True)), precompute_mrope=True,
+                max_prepare_seconds=60, max_capture_seconds=30, max_rss_bytes=8 << 30)
 
     def test_real_loader_type_capture_rechecks_every_pack_and_aborts(self):
         rows = sources()[:4]
@@ -125,7 +196,7 @@ class FreshPlanTest(unittest.TestCase):
     def test_insufficient_documents_and_invalid_source_are_rejected(self):
         rows = sources()
         singleton = tuple(replace(p, samples=p.samples[:1], trace={**p.trace, 'sequence_length': 400,
-                         'vision_tokens': 100, 'padding_tokens': 1648}) for p in rows)
+                         'vision_tokens': 100, 'padding_tokens': 1648, 'supervised_tokens': 50}) for p in rows)
         with self.assertRaises(ValueError):
             build_fresh_node(singleton, node=0, iteration=1)
         with self.assertRaisesRegex(RuntimeError, 'source capture rejected'):
