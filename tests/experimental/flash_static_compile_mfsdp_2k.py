@@ -7,6 +7,7 @@ The metadata observer and cold compilation alter execution; never time MFU here.
 import json
 import os
 import atexit
+from contextlib import nullcontext
 from types import SimpleNamespace
 from pathlib import Path
 from types import MethodType
@@ -165,7 +166,24 @@ arm=out.name
 if arm not in ('a1','a2','b1','b2'): raise RuntimeError('test-only arm must be a1/a2/b1/b2')
 mode=arm[0].upper()
 print(f'rank={rank} START observed forward+backward',flush=True)
-with observe_qsa(qsa_attention,qsa_native,model,required_dense=_DENSE_QSA_SELECTION) as qsa_records:
+kind=Path(__file__).with_name('kind.txt').read_text().strip()
+if kind not in ('model', 'capture'):
+    raise RuntimeError('invalid MFSDP probe kind')
+if kind == 'capture':
+    from flash_static_compile_capture import capture_initial_forward
+    from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+    def rng_provider():
+        states={'cpu':torch.random.get_rng_state(), 'cuda':torch.cuda.get_rng_state(device)}
+        tracker=get_cuda_rng_tracker().get_states()
+        if not isinstance(tracker,dict): raise RuntimeError('invalid Megatron RNG tracker state')
+        states.update({f'tracker.{key}':value for key,value in tracker.items()})
+        return states
+    capture_context=capture_initial_forward(model,rank=rank,out=out,rng_provider=rng_provider)
+else:
+    capture_context=nullcontext(None)
+with capture_context as capture, \
+     observe_qsa(qsa_attention,qsa_native,model,required_dense=_DENSE_QSA_SELECTION,
+                 capture=None if capture is None else capture.qsa) as qsa_records:
     output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,update_buffer=SimpleNamespace(global_counts=counts))
     if not isinstance(output,FlashNextLossOutput) or len(output)!=16:
         raise RuntimeError('invalid loss contract')
@@ -182,6 +200,7 @@ with observe_qsa(qsa_attention,qsa_native,model,required_dense=_DENSE_QSA_SELECT
     loss_tensors.update({f'qsa_{i}':value.detach().cpu().clone() for i,value in enumerate(output.qsa_sums)})
     numerator.backward()
     finalize_model_grads([wrapped],num_tokens=None,pg_collection=pg)
+capture_result=None if capture is None else capture.finish()
 torch.cuda.synchronize()
 def local(value): return value.to_local() if isinstance(value,DTensor) else value
 grads={}; sharded=0
@@ -226,6 +245,7 @@ report={'rank':rank,'world':dist.get_world_size(),'torch':torch.__version__,'cud
         'dynamo_unique_graphs':graphs,
         'dynamo_graph_breaks':{str(k)[:240]:int(v) for k,v in counters['graph_break'].items()},
         'dynamo_frames':{str(k):int(v) for k,v in counters['frames'].items()},
+        'capture':capture_result,
         'cuda_peak_allocated':torch.cuda.max_memory_allocated(),'cuda_peak_reserved':torch.cuda.max_memory_reserved(),
         'module_hashes':module_hashes,'model':'BF16 Float16Module in Megatron MFSDP v2; random tiny',
         'limitations':['EP1 DP2; synthetic inputs','QSA observer can affect graph capture',

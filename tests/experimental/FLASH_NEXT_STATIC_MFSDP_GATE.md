@@ -61,6 +61,30 @@ python tools/prepare_static_compile_probe.py --repo "$PWD" \
   --output /tmp/UNIQUE_BUNDLE --commit FULL_COMMIT_ID
 ```
 
+For a **separate, opt-in** `--kind capture` bundle, each arm adds hooks on the
+first three GDN modules, the first four router gating/forward calls and the
+first QSA indexer. These synchronously copy synthetic GDN inputs/outputs,
+router logits/probabilities/per-token routing map and QSA Q/K inputs to CPU;
+the CPU, CUDA and Megatron RNG tracker states are also captured at the forward
+and QSA boundaries. Captures are per-rank local 0600 files under the fresh
+0700 result directory. No real training sample or credential is captured.
+Instrumentation changes graph boundaries and scheduling. The separate capture
+gate must first verify four-arm repeats **and** reproduce each corresponding
+uninstrumented b01 arm's complete loss, gradients, input/weight hashes and
+module content hashes bitwise. Matching module bytes are compared independent
+of the two isolated bundle paths. Even if this passes, snapshot ordering only
+describes the instrumented run; it does not prove kernel order or causality.
+If reproduction fails, retain the data and do not attribute the original
+compile difference. The existing A/B strict compile gate remains FAIL even if
+this separate capture diagnostic reproduces the prior failure.
+
+The 24 uninstrumented b01 rank JSON/gradient/loss files must be retained in a
+node-local reference directory; the separate sorted SHA manifest has digest
+`d952262bc8be3672445077b49c6bdaad890331a259380b520bc1819530cb45f2`.
+The capture runner requires this manifest and verifies all 24 files before
+starting. Its final exit 0 only means the *capture reproduction* passed; it
+does not turn the separate static-compile A/B gate into PASS.
+
 The output must be copied or built on the master node, where its pinned
 Megatron checkout, CUDA software and the pinned venv are present. Record the
 manifest SHA from the builder; never substitute an existing output directory.
@@ -71,6 +95,10 @@ devices 2/3 plus all cooperative locks are free, launch exactly once:
 setsid bash /tmp/UNIQUE_BUNDLE/runner.sh /tmp/UNIQUE_BUNDLE \
   /tmp/UNIQUE_RESULT MANIFEST_SHA256
 ```
+
+For `--kind capture`, append the node-local reference directory and node-local
+reference SHA manifest to that command. Preserve the original b01 before any
+new run and never overwrite its files. Capture results must remain synthetic.
 
 The outer runner holds per-device and paired cooperative locks; the guard
 atomically holds the selective locks, checks target NVML state before each arm,

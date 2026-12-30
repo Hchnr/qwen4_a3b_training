@@ -27,6 +27,8 @@ class BundleTest(unittest.TestCase):
                      'tests/experimental/flash_static_compile_stream_cuda.py',
                      'tests/experimental/flash_static_compile_gate.py',
                      'tests/experimental/flash_static_compile_moe_boundary.py',
+                     'tests/experimental/flash_static_compile_capture.py',
+                     'tests/experimental/flash_static_compile_capture_gate.py',
                      'tests/experimental/flash_qsa_dtype_observer.py',
                      'tests/experimental/flash_qsa_dtype_compare.py',
                      'tests/experimental/flash_qsa_teacher_compare_2k.py',
@@ -56,6 +58,11 @@ class BundleTest(unittest.TestCase):
                 stream_result = builder.prepare(repo, guard, stream_out, commit, kind='stream')
                 self.assertEqual(stream_result['kind'], 'stream')
                 self.assertEqual((stream_out / 'kind.txt').read_text(), 'stream\n')
+                capture_out = root / 'capture-bundle'
+                capture_result = builder.prepare(repo, guard, capture_out, commit, kind='capture')
+                self.assertEqual(capture_result['kind'], 'capture')
+                self.assertEqual(capture_result['probe_sha256'], result['probe_sha256'])
+                self.assertEqual((capture_out / 'kind.txt').read_text(), 'capture\n')
                 with self.assertRaises(FileExistsError):
                     builder.prepare(repo, guard, out, commit)
                 (guard / 'start.sh').write_text('tampered\n')

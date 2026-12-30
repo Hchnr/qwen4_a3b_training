@@ -34,7 +34,7 @@ def prepare(repo, reference, output, commit, *, kind='model'):
         raise ValueError('bundle must be a fresh path under node-local /tmp')
     if not re.fullmatch('[0-9a-f]{40}', commit):
         raise ValueError('a full immutable commit id is required')
-    if kind not in ('model', 'stream'):
+    if kind not in ('model', 'stream', 'capture'):
         raise ValueError('unknown probe kind')
     actual = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', f'{commit}^{{commit}}'], text=True).strip()
     if actual != commit:
@@ -48,6 +48,8 @@ def prepare(repo, reference, output, commit, *, kind='model'):
              'tests/experimental/flash_static_compile_stream_cuda.py',
              'tests/experimental/flash_static_compile_gate.py',
              'tests/experimental/flash_static_compile_moe_boundary.py',
+             'tests/experimental/flash_static_compile_capture.py',
+             'tests/experimental/flash_static_compile_capture_gate.py',
              'tests/experimental/flash_qsa_dtype_observer.py',
              'tests/experimental/flash_qsa_dtype_compare.py',
              'tests/experimental/flash_qsa_teacher_compare_2k.py',
@@ -60,10 +62,12 @@ def prepare(repo, reference, output, commit, *, kind='model'):
         if any(item.is_symlink() for item in output.rglob('*')):
             raise ValueError('source symlinks are forbidden')
         tests = output / 'tests' / 'experimental'
-        probes = {'model': 'flash_static_compile_mfsdp_2k.py', 'stream': 'flash_static_compile_stream_cuda.py'}
+        probes = {'model': 'flash_static_compile_mfsdp_2k.py', 'stream': 'flash_static_compile_stream_cuda.py',
+                  'capture': 'flash_static_compile_mfsdp_2k.py'}
         shutil.move(tests / probes[kind], output / 'probe.py')
-        (tests / probes['stream' if kind == 'model' else 'model']).unlink()
-        for name in ('flash_static_compile_gate.py', 'flash_static_compile_moe_boundary.py', 'flash_qsa_dtype_observer.py',
+        (tests / probes['model' if kind == 'stream' else 'stream']).unlink()
+        for name in ('flash_static_compile_gate.py', 'flash_static_compile_moe_boundary.py',
+                     'flash_static_compile_capture.py', 'flash_static_compile_capture_gate.py', 'flash_qsa_dtype_observer.py',
                      'flash_qsa_dtype_compare.py', 'flash_qsa_teacher_compare_2k.py'):
             shutil.move(tests / name, output / 'src' / name)
         shutil.move(tests / 'run_flash_static_compile_mfsdp_2k.sh', output / 'runner.sh')
@@ -100,7 +104,7 @@ def main():
     parser.add_argument('--guard-reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--commit', required=True)
-    parser.add_argument('--kind', choices=('model', 'stream'), default='model')
+    parser.add_argument('--kind', choices=('model', 'stream', 'capture'), default='model')
     args = parser.parse_args()
     print(json.dumps(prepare(args.repo, args.guard_reference, args.output, args.commit, kind=args.kind), indent=2))
 

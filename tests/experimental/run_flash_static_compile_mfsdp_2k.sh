@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Opt-in synthetic diagnostic only. Run as the leader of a new process group.
 set -u -o pipefail
-if [[ $# != 3 ]]; then
-  echo 'usage: setsid bash BUNDLE/runner.sh BUNDLE /tmp/NEW_OUTPUT MANIFEST_SHA256' >&2
+if [[ $# != 3 && $# != 5 ]]; then
+  echo 'usage: setsid bash BUNDLE/runner.sh BUNDLE /tmp/NEW_OUTPUT MANIFEST_SHA256 [REFERENCE_DIR REFERENCE_MANIFEST]' >&2
   exit 2
 fi
 bundle=$1
@@ -27,7 +27,20 @@ if ! awk '/^MemAvailable:/ {exit !($2 > 16777216)}' /proc/meminfo; then echo HOS
 if ! awk '/^some / {split($2,a,"=");exit !(a[2]<10)}' /proc/pressure/io; then echo IO_PRESSURE_HIGH; exit 2; fi
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 kind=$(cat "$bundle/kind.txt")
-case "$kind" in model) arms=(a1 a2 b1 b2);; stream) arms=(a1);; *) echo INVALID_KIND; exit 2;; esac
+case "$kind" in
+  model) [[ $# == 3 ]] || exit 2; arms=(a1 a2 b1 b2);;
+  stream) [[ $# == 3 ]] || exit 2; arms=(a1);;
+  capture)
+    [[ $# == 5 ]] || { echo REFERENCE_REQUIRED; exit 2; }
+    reference=$4
+    reference_manifest=$5
+    [[ "$reference" == /tmp/* && "$reference_manifest" == /tmp/* && ! -L "$reference" && ! -L "$reference_manifest" ]] || exit 2
+    [[ "$(realpath -- "$reference")" == "$reference" && "$(realpath -- "$reference_manifest")" == "$reference_manifest" ]] || exit 2
+    [[ "$(sha256sum "$reference_manifest" | cut -d ' ' -f 1)" == d952262bc8be3672445077b49c6bdaad890331a259380b520bc1819530cb45f2 ]] || { echo REFERENCE_MANIFEST_MISMATCH; exit 2; }
+    (cd "$reference" && sha256sum --check --status "$reference_manifest") || { echo REFERENCE_DATA_MISMATCH; exit 2; }
+    arms=(a1 a2 b1 b2);;
+  *) echo INVALID_KIND; exit 2;;
+esac
 for arm in "${arms[@]}"; do
   case "$arm" in a1) port=29542;; a2) port=29543;; b1) port=29544;; b2) port=29545;; esac
   echo "BEGIN_${arm} $(date -u -Iseconds)"
@@ -61,4 +74,11 @@ export PYTHONPATH="$bundle/src"
 rc=$?
 echo "$rc" > "$state/gate.exit"
 echo "GATE_EXIT $rc $(date -u -Iseconds)"
+if [[ "$kind" == capture ]]; then
+  "$python" "$bundle/src/flash_static_compile_capture_gate.py" "$state" "$reference" >"$state/capture-gate.json" 2>"$state/capture-gate.stderr"
+  capture_rc=$?
+  echo "$capture_rc" > "$state/capture-gate.exit"
+  echo "CAPTURE_DIAGNOSTIC_EXIT $capture_rc $(date -u -Iseconds); original strict gate remains $rc"
+  exit "$capture_rc"
+fi
 exit "$rc"
