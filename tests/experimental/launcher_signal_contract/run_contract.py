@@ -39,7 +39,7 @@ def wait_locks_free(lockroot, devices):
         for fd in held: os.close(fd)
 
 
-def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_peer_term=False, precast_mode='0'):
+def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_peer_term=False, precast_mode='0', world_mode_case='consistent'):
     case = out / name; case.mkdir(mode=0o700)
     (case/'supervisor.ready').touch(mode=0o600)
     cfg = {'local_world_size': 2, 'qsa_mode': '1', 'qsa_precast_mode': precast_mode, 'absolute_timeout_seconds': 120,
@@ -48,6 +48,7 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_p
     (case/'config.json').write_text(json.dumps(cfg))
     env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_QSA_PRECAST_TEACHER=precast_mode, QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1',
                SIGNAL_CONTRACT_BACKEND=backend, SIGNAL_CONTRACT_OUT=str(case), SIGNAL_CONTRACT_HOLD='0',
+               SIGNAL_CONTRACT_WORLD_MODE=world_mode_case,
                CUDA_VISIBLE_DEVICES=','.join(map(str,devices)) if backend=='nccl' else '', PYTHONPATH=str(runner),
                CONTRACT_DEVICES=','.join(map(str,devices)),
                OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='1', CONTRACT_CASE=str(case),
@@ -68,6 +69,13 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_p
                 if int((case/'runtime.pid').read_text()) != shell: raise RuntimeError('shell exec changed PID')
                 wait_path(case/'ready.json', proc)
                 for rank in range(2): wait_path(case/f'workload-rank-{rank}.json', proc)
+                observations=[json.loads((case/f'workload-rank-{rank}.json').read_text()) for rank in range(2)]
+                expected='rejected' if world_mode_case=='mixed' else 'accepted'
+                if any(x.get('mode_result')!=expected or x.get('training_entered') is not False for x in observations):
+                    raise RuntimeError('WORLD precast check did not match expected result')
+                expected_modes={precast_mode} if world_mode_case=='consistent' else {'0','1'}
+                if {x.get('precast_actual') for x in observations}!=expected_modes:
+                    raise RuntimeError('WORLD precast test did not exercise expected modes')
                 inner = json.loads((case/'ready.json').read_text())
                 status = Path(f"/proc/{inner['agent']}/status").read_text()
                 if int(next(x.split()[1] for x in status.splitlines() if x.startswith('TracerPid:'))) != inner['tracer']:
@@ -130,7 +138,13 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_p
                 raise RuntimeError('launcher-to-outer signal propagation missing')
     if name != 'proof_term':
         rows = [json.loads((case/f'workload-rank-{r}.json').read_text()) for r in range(2)]
-        if any(x != {'rank':r,'world':2,'sum':3,'backend':backend,'tracer_pid':0} for r,x in enumerate(rows)):
+        expected_mode_result='rejected' if world_mode_case=='mixed' else 'accepted'
+        def expected_row(rank):
+            actual = ('0' if precast_mode == '1' else '1') if world_mode_case == 'mixed' and rank == 1 else precast_mode
+            return {'rank':rank,'world':2,'sum':3,'backend':backend,'tracer_pid':0,
+                    'precast_actual':actual,'mode_result':expected_mode_result,
+                    'world_mode_case':world_mode_case,'training_entered':False}
+        if any(row != expected_row(rank) for rank,row in enumerate(rows)):
             raise RuntimeError('rank collective result or tracer identity mismatch')
     if os.environ.get('QWEN_FLASH_SSH_PEER_OBSERVE') == '1':
         peer = json.loads((case/'peer-snapshot-status-node0.json').read_text())
@@ -168,7 +182,7 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_p
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');ap.add_argument('--precast-mode',choices=('0','1'),default='0');ap.add_argument('--inject-peer-worker-term',action='store_true');a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');ap.add_argument('--precast-mode',choices=('0','1'),default='0');ap.add_argument('--world-mode-case',choices=('consistent','mixed'),default='consistent');ap.add_argument('--inject-peer-worker-term',action='store_true');a=ap.parse_args()
     devices=tuple(int(x) for x in a.devices.split(','))
     if len(devices)!=2 or len(set(devices))!=2 or any(x<0 or x>7 for x in devices): raise ValueError('expected two distinct device indexes')
     if sys.executable != EXPECTED_PYTHON: raise ValueError('use exact pinned venv python')
@@ -180,6 +194,7 @@ def main():
                  'ssh_peer_async.py','ssh_peer_worker.py','ssh_peer_snapshot.py','signal_sender_snapshot.py'):
         shutil.copyfile(SUPERVISION/name,runner/name)
     shutil.copyfile(WORKLOAD,runner/'rank_workload.py')
+    shutil.copyfile(ROOT/'src/qwen_sft/megatron/flash_next/world_modes.py',runner/'world_modes.py')
     binary=runner/'signal_trace_proxy'
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-O2',str(SUPERVISION/'signal_trace_proxy.c'),'-o',str(binary)],check=True,timeout=30)
     digest=hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -189,8 +204,9 @@ def main():
     (runner/'runtime.sh').write_text('''#!/usr/bin/env bash\nset -u\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/runtime.pid"\njob=\nfinish() { rc=$?; trap - EXIT TERM INT HUP; if [ -n "$job" ]; then kill -TERM "$job" 2>/dev/null || :; wait "$job" 2>/dev/null || :; fi; exit "$rc"; }\ntrap finish EXIT\ntrap 'exit 143' TERM INT HUP\nQWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$CONTRACT_PYTHON" "$CONTRACT_RUNNER/signal_wait_outer_guard.py" "$CONTRACT_CASE" "$CONTRACT_CASE/config.json" > "$CONTRACT_CASE/outer.log" 2>&1 &\njob=$!\nwait "$job"; rc=$?; job=\nexit "$rc"\n''')
     if a.backend=='gloo': lockroot=a.out/'locks';lockroot.mkdir(mode=0o700)
     else: lockroot=Path('/tmp')
-    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices,a.inject_peer_worker_term,a.precast_mode) for name in ('proof_term','normal','train_term')}
-    summary={'status':'PASS','backend':a.backend,'qsa_precast_mode':a.precast_mode,'binary_sha256':digest,'cases':results,
+    cases=('normal',) if a.world_mode_case=='mixed' else ('proof_term','normal','train_term')
+    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices,a.inject_peer_worker_term,a.precast_mode,a.world_mode_case) for name in cases}
+    summary={'status':'PASS','backend':a.backend,'qsa_precast_mode':a.precast_mode,'world_mode_case':a.world_mode_case,'binary_sha256':digest,'cases':results,
              'scope':'two ranks tiny collective; no model or MFU', 'shell_scope':'leader only; no descendant tracing',
              'supervisor_sigkill':'unknown; independently verify descendants and locks'}
     (a.out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n'); print(json.dumps(summary))
