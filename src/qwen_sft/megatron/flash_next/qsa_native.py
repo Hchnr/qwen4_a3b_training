@@ -16,6 +16,22 @@ from .qsa_loss import qsa_kl_loss
 
 
 _DENSE_MODE = None
+_PRECAST_TEACHER = None
+
+
+def precast_teacher_enabled():
+    """Opt-in cast reuse is fixed for the lifetime of a training process."""
+    global _PRECAST_TEACHER
+    value = os.environ.get('QWEN_FLASH_QSA_PRECAST_TEACHER', '0')
+    if value not in ('0', '1'):
+        raise ValueError('QWEN_FLASH_QSA_PRECAST_TEACHER must be 0 or 1')
+    enabled = value == '1'
+    if _PRECAST_TEACHER is None:
+        _PRECAST_TEACHER = enabled
+    elif _PRECAST_TEACHER != enabled:
+        raise RuntimeError('QSA teacher cast mode cannot change within a process')
+    return enabled
+
 
 def dense_implicit_enabled():
     """Opt-in mode is fixed at first read and included in run snapshots."""
@@ -162,5 +178,6 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
                         query_chunk=query_chunk, mtp=mtp,
                         selected_block_ids=None if dense_implicit else list(ids),
                         dense_implicit=dense_implicit,
+                        precast_teacher=precast_teacher_enabled(),
                         attention_scale=getattr(core_attention, 'softmax_scale', None))
     return QSACoreResult(output, stats.loss_sum, stats.valid_queries, stats.pruned_queries)
