@@ -10,6 +10,15 @@ NCCL OOM. Extra synchronization, telemetry, file I/O and cache refills perturb
 timing and may worsen peak usage or throughput. Host times include action and
 post-sync and are not GPU-kernel times; compare identical observe/release runs.
 
+**This is not the b759 boundary.** This launcher acts before the complete
+`finalize_model_grads` call, before that function invokes FSDP
+`finish_grad_sync`. b759 injected its action inside the pinned finalizer, after
+gradient synchronization and immediately before the token all-reduce. Its
+measured CUDA free increase (median 8.951 to 20.392 GiB) applies only to b759's
+later boundary and workload; it cannot be attributed to this earlier launcher.
+Changing the boundary and enabling cache release simultaneously would confound
+comparison. Any earlier-boundary result requires its own observe/release A/B.
+
 The launcher binds its own hash and pinned Megatron training and schedule
 hashes, requires fresh local no-save diagnostics, one model, MBS1, non-pipeline
 schedule, no combined overlap schedule and a matching finalize hook. WORLD16
