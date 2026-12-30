@@ -114,7 +114,7 @@ def append_launcher_phase(path, name, **details):
         os.close(fd)
 
 
-def fault_phases_pass(folder):
+def fault_phases_pass(folder, *, fail_fast=False):
     """Pre-registered fault-only gate, independent of numeric normal arm."""
     for rank in range(4):
         try:
@@ -131,10 +131,13 @@ def fault_phases_pass(folder):
         if 'after_fault_barrier' not in names:
             return False
         if rank == 2:
-            required = ['before_injected_raise', 'exception', 'before_destroy', 'after_destroy']
+            required = (['before_injected_raise', 'exception', 'skip_destroy_on_error'] if fail_fast
+                        else ['before_injected_raise', 'exception', 'before_destroy', 'after_destroy'])
             if any(name not in names for name in required):
                 return False
             if [names.index(name) for name in required] != sorted(names.index(name) for name in required):
+                return False
+            if fail_fast and ('before_destroy' in names or 'after_destroy' in names):
                 return False
     return True
 
@@ -145,7 +148,11 @@ def main():
     parser.add_argument('--devices', default='', help='four physical GPU indices; NCCL only')
     parser.add_argument('--fault-observe', action='store_true',
                         help='run the isolated fault arm with per-rank phase observation')
+    parser.add_argument('--fault-fail-fast', action='store_true',
+                        help='fault-only: propagate exceptions without an explicit process-group destroy')
     args = parser.parse_args()
+    if args.fault_fail_fast and not args.fault_observe:
+        parser.error('fault-fail-fast requires fault-observe')
     if args.backend == 'gloo' and args.devices:
         parser.error('Gloo CPU mode must not name devices')
     try:
@@ -167,6 +174,8 @@ def main():
             mode_env = {**env, 'OWNER_TEST_MODE': mode, 'OWNER_TEST_OUTPUT': str(folder)}
             if args.fault_observe:
                 mode_env['OWNER_TEST_FAULT_OBSERVE'] = '1'
+            if args.fault_fail_fast:
+                mode_env['OWNER_TEST_FAULT_FAIL_FAST'] = '1'
             cmd = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc-per-node=4',
                    '--nnodes=1', '--max-restarts=0', str(root / 'tests/contract/owner_placement_nccl_worker.py')]
             append_launcher_phase(folder / 'launcher-phase.jsonl', 'before_launch')
@@ -213,13 +222,14 @@ def main():
             else:
                 correct = code != 0 and 'INJECTED_RANK_2_FAILURE' in log
                 if args.fault_observe:
-                    correct = correct and fault_phases_pass(folder)
+                    correct = correct and fault_phases_pass(folder, fail_fast=args.fault_fail_fast)
             valid = (correct and not cleanup['timed_out'] and not cleanup['interrupted']
                      and not cleanup['health_abort'])
             results[mode] = {'pass': valid, 'exit_code': code, 'cleanup': cleanup}
             print(json.dumps({'mode': mode, **results[mode]}, sort_keys=True), flush=True)
         final = {'status': 'PASS' if len(results) == len(modes) and all(r['pass'] for r in results.values()) else 'FAIL',
-                 'scope': f'synthetic WORLD4 {args.backend}, fault-only={args.fault_observe}; '
+                 'scope': f'synthetic WORLD4 {args.backend}, fault-only={args.fault_observe}, '
+                          f'fail-fast={args.fault_fail_fast}; '
                           'not Megatron/MFSDP/TE/checkpoint/MFU',
                  'results': results}
         (output / 'summary.json').write_text(json.dumps(final, sort_keys=True) + '\n')

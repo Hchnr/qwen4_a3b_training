@@ -150,4 +150,27 @@ required markers is therefore FAIL even if the overall launcher does terminate.
 The observation is not a complete numeric contract or production recovery
 proof, and logging changes scheduling. Default mode leaves per-rank fault
 observation disabled. On CPU/Gloo the fault-only observation and the normal
-two-arm protocol both passed, while GPU/NCCL fault-only remains untested.
+two-arm protocol both passed. The GPU/NCCL c01 fault-only observation failed:
+all four ranks recorded `before_destroy`, none recorded `after_destroy`, and
+the 180-second outer guard timed out; ECHILD was reached only after termination.
+
+### Isolated fail-fast fault experiment (pre-registered)
+
+After the recorded c01 failure, a **test-only**, explicit
+`--fault-observe --fault-fail-fast` option skips the Python-level synchronous
+`destroy_process_group()` in a rank that raises, records
+`skip_destroy_on_error`, and immediately rethrows the original error to
+torchrun. The default and the full numerical contract retain the previous
+behavior. This does not change or demonstrate the correct failure path of a
+real training launcher, nor does it guarantee interpreter/NCCL cleanup. The
+four-rank experiment remains no-save, synthetic and non-performance.
+
+Its pass criteria are fixed before running: all ranks record barrier return;
+rank2 records `before_injected_raise`, `exception` and
+`skip_destroy_on_error` in that order, without either destroy marker; torchrun
+emits `INJECTED_RANK_2_FAILURE` and exits nonzero; the outer guard does not time
+out, receive an external interruption or trigger a health stop; all children
+reach ECHILD. Missing phase markers, SIGKILL of the guard, missing injected
+marker, or outer timeout remain FAIL. torchrun may terminate other ranks.
+This experiment has not run on NCCL; it cannot retroactively change a03, b01,
+or c01, and no NCCL recovery or production correctness is inferred.

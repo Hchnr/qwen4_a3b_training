@@ -111,6 +111,30 @@ class RunnerAdmissionTest(unittest.TestCase):
             (folder / 'rank0.phase.jsonl').unlink()
             self.assertFalse(runner.fault_phases_pass(folder))
 
+    def test_fail_fast_phase_gate_requires_skip_and_forbids_destroy(self):
+        with TemporaryDirectory() as name:
+            folder = Path(name)
+            for rank in range(4):
+                phases = ['worker_started', 'after_fault_barrier']
+                if rank == 2:
+                    phases += ['before_injected_raise', 'exception', 'skip_destroy_on_error']
+                (folder / f'rank{rank}.phase.jsonl').write_text(''.join(
+                    json.dumps({'rank': rank, 'phase': phase, 'monotonic_ns': i}) + '\n'
+                    for i, phase in enumerate(phases)))
+            self.assertTrue(runner.fault_phases_pass(folder, fail_fast=True))
+            self.assertFalse(runner.fault_phases_pass(folder))
+            rank2 = folder / 'rank2.phase.jsonl'
+            with rank2.open('a') as output:
+                output.write(json.dumps({'rank': 2, 'phase': 'before_destroy', 'monotonic_ns': 10}) + '\n')
+            self.assertFalse(runner.fault_phases_pass(folder, fail_fast=True))
+
+    def test_fail_fast_requires_fault_observation(self):
+        result = subprocess.run([sys.executable, str(CONTRACT / 'owner_placement_nccl_runner.py'),
+                                 '--backend', 'gloo', '--fault-fail-fast'],
+                                capture_output=True, text=True, timeout=20, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('fault-fail-fast requires fault-observe', result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

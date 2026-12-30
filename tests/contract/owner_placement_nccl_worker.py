@@ -236,6 +236,9 @@ def main():
     observe = os.environ.get('OWNER_TEST_FAULT_OBSERVE', '0')
     if observe not in ('0', '1') or (observe == '1' and os.environ.get('OWNER_TEST_MODE') != 'fault'):
         raise RuntimeError('fault observation is opt-in and fault-only')
+    fail_fast = os.environ.get('OWNER_TEST_FAULT_FAIL_FAST', '0')
+    if fail_fast not in ('0', '1') or (fail_fast == '1' and observe != '1'):
+        raise RuntimeError('fault fail-fast requires opt-in fault observation')
     if observe == '1':
         path = Path(os.environ['OWNER_TEST_OUTPUT']) / f"rank{int(os.environ['RANK'])}.phase.jsonl"
         PHASE_FD = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
@@ -277,6 +280,7 @@ def main():
     rank = dist.get_rank()
     print(json.dumps({'rank': rank, 'phase': 'after_init', 'backend': backend}), flush=True)
     phase('after_init')
+    failed = False
     try:
         if dist.get_world_size() != WORLD:
             raise RuntimeError('WORLD4 required')
@@ -317,12 +321,19 @@ def main():
                                     'master_dtype': str(torch.float32 if EXPERT_DTYPE == torch.bfloat16 else torch.float64),
                                     'observed_differences': DIFF_STATS}) + '\n')
     except BaseException as exc:
+        failed = True
         phase('exception', exception_type=type(exc).__name__)
         raise
     finally:
-        phase('before_destroy')
-        dist.destroy_process_group()
-        phase('after_destroy')
+        if failed and fail_fast == '1':
+            # Diagnostic fault-only path: let torchrun see the original rank
+            # failure before attempting a potentially collective PG destroy.
+            # This is not used by the training code or the numeric contract.
+            phase('skip_destroy_on_error')
+        else:
+            phase('before_destroy')
+            dist.destroy_process_group()
+            phase('after_destroy')
         if PHASE_FD is not None:
             os.close(PHASE_FD)
             PHASE_FD = None
