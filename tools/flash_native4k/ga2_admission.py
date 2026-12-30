@@ -12,6 +12,37 @@ FINGERPRINTS = {
 }
 
 
+def validate_pack(pack, rank):
+    """Independently recheck per-sample visual geometry and loss counts."""
+    samples=pack['samples']
+    sample_mtp=pack.get('sample_mtp_counts')
+    if not isinstance(sample_mtp,list) or len(sample_mtp)!=len(samples):
+        raise ValueError('missing per-sample MTP counts')
+    ce=mtp=patches=trunk=mtp_qsa=0
+    for sample,local_mtp in zip(samples,sample_mtp,strict=True):
+        if (sample.get('rank')!=rank or sample.get('source') not in (27,30,52)
+                or not isinstance(sample.get('key'),str) or not sample['key']
+                or any(type(sample.get(k)) is not int or sample[k]<0
+                       for k in ('global_id','epoch','position','index','worker','chunk'))
+                or sample.get('skips')!=[]):
+            raise ValueError('sample rank, source or identity differs')
+        grid=sample.get('grid');n=sample['sequence_length'];supervised=sample.get('supervised_tokens')
+        if (not isinstance(grid,list) or len(grid)!=1 or not isinstance(grid[0],list) or len(grid[0])!=3
+                or any(type(x) is not int for x in grid[0])):
+            raise ValueError('sample missing Action58 image geometry')
+        t,h,w=grid[0]
+        if (t!=1 or h<=0 or w<=0 or h%2 or w%2 or sample.get('vision_tokens')!=t*h*w//4):
+            raise ValueError('sample image grid or visual token count differs')
+        if (type(supervised) is not int or not 0<=supervised<=n or type(local_mtp) is not int
+                or not max(0,supervised-1)<=local_mtp<=supervised):
+            raise ValueError('sample CE/MTP count differs')
+        ce+=supervised;mtp+=local_mtp;patches+=t*h*w
+        trunk+=max(0,n-3);mtp_qsa+=max(0,n-4)
+    if (pack.get('ce')!=ce or pack.get('mtp')!=mtp or pack.get('image_patches')!=patches
+            or pack.get('qsa')!=[trunk]*12+[mtp_qsa]):
+        raise ValueError('pack CE/MTP/13 QSA/image counts differ from source samples')
+
+
 def check(audit, target, source_sha, node_shas):
     verify_source(audit, target, source_sha)
     phases = {}
@@ -21,8 +52,9 @@ def check(audit, target, source_sha, node_shas):
                            fingerprint=FINGERPRINTS[phase], exact_steps=60) for rank in range(16)]
         for step in range(60):
             expected = [0] * 15
-            for _, updates, _ in ranks:
+            for rank,(_, updates, _) in enumerate(ranks):
                 for pack in updates[step]['packs']:
+                    validate_pack(pack,rank)
                     for index, value in enumerate([pack['ce'], pack['mtp'], *pack['qsa']]):
                         if type(value) is not int or value < 0:
                             raise ValueError(f'{phase}: invalid denominator')
@@ -40,6 +72,7 @@ def check(audit, target, source_sha, node_shas):
             'ga1_updates': 60, 'ga2_updates': 60, 'ga2_packs': 1920,
             'compared_common_packs_per_rank': 60,
             'scope': 'source-bound real-data packs, common prefix and loss denominators',
+            'reference_2k_alignment': 'NOT_TESTED',
             'gradient_equivalence': 'NOT_TESTED', 'gpu_memory': 'NOT_TESTED',
             'training_authorization': False}
 
