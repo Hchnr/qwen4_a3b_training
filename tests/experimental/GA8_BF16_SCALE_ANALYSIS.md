@@ -1,0 +1,75 @@
+# GA8 BF16 gradient comparison: scale position
+
+The archived 48-layer, EP1/DP2 two-GPU proxy ran eight synthetic microbatches
+per rank, with BF16 model computation and FP32 main-gradient storage. It first
+backpropagated the native per-token **numerator**, reduced gradients, then
+`finalize_model_grads` divided by the global supervised CE count. Its other
+path independently computed CE, MTP and QSA sums and divided each by its own
+global count before backward. Both used the same model, data, RNG resets and
+`no_sync` schedule. FP32 output-level loss derivative checks matched, while
+the expert-group gradient relative L2 versus the early-normalized reference
+was 5.1664% and 5.1194% on ranks 0 and 1. The native same-path repeat was
+identical. Those are recorded failures of the predeclared 5% diagnostic
+threshold and remain failures; the experiment does not identify the more
+accurate model gradient.
+
+The relative L2 is `sqrt(sum((native-reference)^2)/sum(reference^2))` over
+local shards in a parameter group. Most expert error energy was in nonzero
+reference magnitudes between 1e-6 and 1e-4; it was not confined to nearly zero
+reference values. From the probe's explicit masks, each rank had 632 CE tokens,
+so this GA8 instance had a global CE denominator of 1264. Its gradient error
+cannot be inferred from that number alone.
+
+`tools/flash_next_bf16_scaling_probe.py` is a separate reproducible CPU toy,
+not the model test. It uses 48 BF16 residual layers and eight synthetic
+microbatches; per-microbatch parameter gradients are accumulated in FP32. Its
+FP64 comparison keeps the *identical* quantized forward values but treats BF16
+rounds as straight-through during the backward; it is an idealized backward,
+not a high-precision run of the real model. With the fixed seed and CPU here,
+all forward outputs matched exactly:
+
+| Denominator | Early versus late relative L2 | Early versus FP64 STE | Late versus FP64 STE |
+| ---: | ---: | ---: | ---: |
+| 1024 | 0 | 0.5827% | 0.5827% |
+| 1264 | 0.8659% | 0.6559% | 0.5827% |
+| 2048 | 0 | 0.5827% | 0.5827% |
+
+This demonstrates that moving a non-power-of-two division through BF16
+backward can produce a measurable difference even with FP32 accumulation. It
+does not establish the source of the real model's 5.1% discrepancy, compare
+real expert/indexer/GDN kernels, or justify raising the tolerance. BF16 has a
+wide exponent, but very small gradients and mixed auxiliary weights can still
+underflow; conversely increasing an already unnormalized loss or gradient can
+overflow or create nonfinite intermediates. Both must be measured per layer.
+
+For an update define global counts `C` for CE, `M` for MTP and `Q_i` for each
+of 13 QSA indexers. The intended objective is
+`S_C/C + w_m S_M/M + (w_q/13) sum_i S_i/Q_i` (zero-count auxiliary terms are
+zero). The native numerator is `S_C + w_m(C/M)S_M + (w_q/13)sum_i(C/Q_i)S_i`,
+followed by a **single global** gradient division by `C`. Counts are staged
+across ranks and all microbatches before backward. Replacing a denominator
+with local counts, GA, or one shared CE count changes the objective.
+
+A *diagnostic only* two-GPU matched-scaling probe is provided in
+`tests/experimental/flash_next_ga8_matched_scaling.py`. It preserves the same
+5% threshold and independent mask/math but multiplies its reference loss by
+`C` before backward, then subjects both paths to the same final global divisor.
+Compare that with the untouched archived early-normalized test; a matched
+result checks objective/denominators at similar BF16 gradient scale, not
+accuracy against FP64 and not equivalence to the original reference. It has
+not yet run on GPUs, must use the original snapshot, fresh resource admission,
+separate output and identical seed, and is not an authorization to launch.
+
+Potential precision work requires new measurements rather than a changed
+threshold: (1) capture actual per-layer BF16 inputs, upstream gradients and
+expert routing under both paths; (2) compare selected backward kernels and
+layer slices against an FP64 or FP32 oracle on the same quantized forward and
+fixed routing, including zero/underflow/overflow and CE/MTP/QSA terms; and
+(3) test selective FP32 accumulation/intermediate gradients where supported,
+measuring memory and actual MFU. FP32 FSDP *main-gradient storage* by itself
+does not make all preceding BF16 backward intermediates FP32. A power-of-two
+loss scale may protect dynamic range but does not remove ordinary BF16
+rounding and cannot be claimed to improve this error without an experiment.
+Any such change needs an exact inverse scale applied once after collective
+aggregation and before clipping/optimizer update, plus finite/skip and empty
+count tests, so that all three objective denominators remain unchanged.
