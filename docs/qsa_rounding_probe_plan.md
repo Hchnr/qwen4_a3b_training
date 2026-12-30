@@ -34,3 +34,9 @@ indexing. It trades memory and data movement for fewer repeated casts; it does
 not eliminate gathered K, and it is not assumed faster. Do not enable it in
 production or change either the previous strict gate or exploratory criteria.
 Any performance test must be separately labeled and cannot count as MFU.
+The offline tool's optional pre-cast microbenchmark runs only if strict
+baseline/pre-cast equality, within-arm repeats and (when supplied) original
+baseline-loss reproduction pass. It stages captured synthetic tensors on the
+device, alternates the two paths after warmup, and reports synchronized wall
+time, CUDA event span and allocator peak. It is neither whole-model timing nor
+evidence that the previously failed shared-K gate passed.

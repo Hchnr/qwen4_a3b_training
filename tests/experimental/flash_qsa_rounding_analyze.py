@@ -1,6 +1,8 @@
 """Offline analysis of two captured tiny QSA inputs; never a training switch."""
 import argparse
 import json
+import statistics
+import time
 from pathlib import Path
 
 import torch
@@ -99,11 +101,14 @@ def main():
     parser.add_argument('--device',choices=('cpu','cuda'),default='cuda')
     parser.add_argument('--baseline-report',type=Path);parser.add_argument('--candidate-report',type=Path)
     parser.add_argument('--qsa-index',type=int)
+    parser.add_argument('--benchmark-precast',action='store_true',
+                        help='after strict replay passes, time synthetic captured-input A/precast only')
     args=parser.parse_args()
     if any(x is not None for x in (args.baseline_report,args.candidate_report,args.qsa_index)) and not all(
             x is not None for x in (args.baseline_report,args.candidate_report,args.qsa_index)):
         parser.error('both original reports and a QSA index are required together')
     if args.device=='cuda' and not torch.cuda.is_available():raise SystemExit('CUDA required')
+    if args.benchmark_precast and args.device!='cuda':parser.error('precast benchmark requires CUDA')
     a=torch.load(args.baseline,map_location='cpu',weights_only=True)
     b=torch.load(args.candidate,map_location='cpu',weights_only=True)
     same=captures_equal(a,b)
@@ -131,6 +136,32 @@ def main():
         report['previous_full_run']={'qsa_index':args.qsa_index,'baseline':reference,'shared':changed,
             'baseline_reproduced_bitwise':bitwise(torch.tensor(reference,dtype=torch.float32),results['baseline'][0].cpu()),
             'shared_reproduced_bitwise':bitwise(torch.tensor(changed,dtype=torch.float32),results['shared'][0].cpu())}
+    if args.benchmark_precast:
+        exact=(bitwise(results['baseline'][0],results['precast'][0]) and
+               all(bitwise(x,y) for x,y in zip(results['baseline'][1],results['precast'][1],strict=True)))
+        prior=report.get('previous_full_run')
+        if not exact or not all(repeat_exact.values()) or (prior is not None and not prior['baseline_reproduced_bitwise']):
+            report['precast_benchmark']={'status':'NOT_RUN_STRICT_OR_REPLAY_GATE_FAILED'}
+        else:
+            staged=dict(a)
+            for key in ('index_q','teacher_q','teacher_k'):staged[key]=a[key].to(args.device)
+            staged['index_keys']=[x.to(args.device) for x in a['index_keys']]
+            del results,repeated
+            torch.cuda.synchronize()
+            timings={'baseline':[],'precast':[]};event_spans={'baseline':[],'precast':[]};peaks={'baseline':[],'precast':[]}
+            for iteration in range(13):
+                order=('baseline','precast') if iteration%2==0 else ('precast','baseline')
+                for name in order:
+                    torch.cuda.synchronize();torch.cuda.reset_peak_memory_stats()
+                    begin=torch.cuda.Event(enable_timing=True);end=torch.cuda.Event(enable_timing=True)
+                    started=time.perf_counter();begin.record();value=reproduce(staged,args.device,name);end.record()
+                    torch.cuda.synchronize();elapsed=time.perf_counter()-started
+                    peak=torch.cuda.max_memory_allocated();span=begin.elapsed_time(end)/1000
+                    del value
+                    if iteration>=3:timings[name].append(elapsed);event_spans[name].append(span);peaks[name].append(peak)
+            report['precast_benchmark']={'status':'SYNTHETIC_CAPTURED_INPUT_ONLY','warmups':3,'repeats':10,
+                'wall_seconds':timings,'cuda_event_span_seconds':event_spans,'peak_allocated_bytes':peaks,
+                'median_wall_seconds':{k:statistics.median(v) for k,v in timings.items()}}
     print(json.dumps(report,sort_keys=True,allow_nan=False))
     if not all(repeat_exact.values()):raise SystemExit(1)
 
