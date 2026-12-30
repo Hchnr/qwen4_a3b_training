@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 
 import torch
 import torch.distributed as dist
@@ -23,6 +24,26 @@ class Counts:
     def __init__(self):
         self.gathers=0
         self.reductions=0
+
+
+class FP32MasterAdamW:
+    """BF16 compute weights with FP32 CPU master, m and v; diagnostic only."""
+    def __init__(self, parameters):
+        self.params=list(parameters)
+        self.masters={p:nn.Parameter(p.detach().to(device='cpu',dtype=torch.float32).clone()) for p in self.params}
+        self.optimizer=torch.optim.AdamW(list(self.masters.values()),lr=1e-3,weight_decay=.1,fused=True)
+
+    def step(self):
+        with torch.no_grad():
+            for p in self.params:
+                self.masters[p].grad=None if p.grad is None else p.grad.detach().to(device='cpu',dtype=torch.float32).clone()
+            self.optimizer.step()
+            for p in self.params:
+                p.copy_(self.masters[p].to(device=p.device,dtype=p.dtype))
+
+    def state_for(self,p):
+        master=self.masters[p]
+        return {'master':master.detach().clone(),**{k:v.detach().clone() for k,v in self.optimizer.state[master].items()}}
 
 
 def _materialize(shard, counts):
@@ -143,7 +164,7 @@ class ShardedTiny(nn.Module):
 def _update(model,optimizer,batches,grouped):
     local=torch.tensor([sum(float(b['supervised'].sum()) for b in batches),
                         sum(float(b['mtp_mask'].sum()) for b in batches),
-                        sum(float(b['mask'].sum()) for b in batches)*len(model.shards)],dtype=torch.float64)
+                        sum(float(b['mask'].sum()) for b in batches)*len(model.shards)],dtype=torch.float64,device=model.shards[0].device)
     dist.all_reduce(local)
     model.zero_grad(set_to_none=True)
     total=0.0
@@ -162,7 +183,7 @@ def _update(model,optimizer,batches,grouped):
         if not name.startswith('shards.'):
             dist.all_reduce(p.grad)
     # Replicated weights count only once; each local shard contributes once.
-    norm_squared=torch.zeros((),dtype=torch.float64)
+    norm_squared=torch.zeros((),dtype=torch.float64,device=model.shards[0].device)
     for name,p in model.named_parameters():
         if name.startswith('shards.') or dist.get_rank()==0:
             norm_squared+=(p.grad.to(torch.float64).square()).sum()
@@ -172,44 +193,75 @@ def _update(model,optimizer,batches,grouped):
         p.grad.mul_(clip_factor)
     grads={n:p.grad.detach().clone() for n,p in model.named_parameters()}
     optimizer.step()
-    states={n:{k:v.detach().clone() for k,v in optimizer.state[p].items()}
+    states={n:(optimizer.state_for(p) if isinstance(optimizer,FP32MasterAdamW)
+               else {k:v.detach().clone() for k,v in optimizer.state[p].items()})
             for n,p in model.named_parameters()}
     return total,grads,states,clip_factor
+
+
+def validate_backend(backend,dtype_name):
+    """Pure CPU argument gate; it does not allocate CUDA or prove availability."""
+    if backend not in ('gloo','nccl'):
+        raise ValueError('unsupported backend')
+    if backend=='nccl' and dtype_name!='bfloat16':
+        raise ValueError('NCCL diagnostic requires explicit BF16')
 
 
 def worker(rank,world_size,init_file,result_dir):
     os.environ['OMP_NUM_THREADS']='1'
     torch.set_num_threads(1)
-    dist.init_process_group('gloo',init_method='file://'+init_file,rank=rank,world_size=world_size)
+    backend=os.environ.get('FLASH_TINY_BACKEND','gloo')
+    validate_backend(backend,os.environ.get('FLASH_TINY_DTYPE'))
+    if backend=='nccl':
+        torch.cuda.set_device(rank)
+    device=torch.device('cuda',rank) if backend=='nccl' else torch.device('cpu')
+    dist.init_process_group(backend,init_method='file://'+init_file,rank=rank,world_size=world_size)
     try:
-        dtype={'float32':torch.float32,'float64':torch.float64}[os.environ.get('FLASH_TINY_DTYPE','float64')]
+        dtype={'bfloat16':torch.bfloat16,'float32':torch.float32,'float64':torch.float64}[os.environ.get('FLASH_TINY_DTYPE','float64')]
         atol,rtol=(1e-11,1e-10) if dtype==torch.float64 else (2e-5,2e-4)
-        torch.manual_seed(2026);a=ShardedTiny(dtype)
-        torch.manual_seed(2026);b=ShardedTiny(dtype)
-        oa=torch.optim.AdamW(a.parameters(),lr=1e-3,weight_decay=.1)
-        ob=torch.optim.AdamW(b.parameters(),lr=1e-3,weight_decay=.1)
+        comparison=os.environ.get('FLASH_TINY_COMPARISON','ab')
+        if comparison not in ('ab','baseline_aa','grouped_aa'):
+            raise ValueError('unsupported comparison')
+        a_grouped=comparison=='grouped_aa'
+        b_grouped=comparison!='baseline_aa'
+        torch.manual_seed(2026);a=ShardedTiny(dtype).to(device)
+        torch.manual_seed(2026);b=ShardedTiny(dtype).to(device)
+        oa=FP32MasterAdamW(a.parameters()) if dtype==torch.bfloat16 else torch.optim.AdamW(a.parameters(),lr=1e-3,weight_decay=.1)
+        ob=FP32MasterAdamW(b.parameters()) if dtype==torch.bfloat16 else torch.optim.AdamW(b.parameters(),lr=1e-3,weight_decay=.1)
         batches=make_batches(dtype=dtype)
         for sample in batches:
             sample['ids']=(sample['ids']+rank)%19
             sample['labels']=(sample['labels']+rank)%19
             sample['pixels']=sample['pixels']+rank*.1
-        max_abs=0.0
-        for _ in range(2):
-            la,ga,sa,ca=_update(a,oa,batches,False)
-            lb,gb,sb,cb=_update(b,ob,batches,True)
+            for key in sample:sample[key]=sample[key].to(device)
+        max_abs=0.0;failures=[];unequal_fields=[]
+        def check(name,x,y,step):
+            if not torch.equal(x.detach(),y.detach()):unequal_fields.append({'step':step,'name':name})
+            x=x.detach().to(torch.float64);y=y.detach().to(torch.float64)
+            diff=(x-y).abs()
+            if not bool(torch.isfinite(x).all() and torch.isfinite(y).all()) or not bool((diff<=atol+rtol*x.abs()).all()):
+                failures.append({'step':step,'name':name,'max_abs':float(diff.max()),'rtol':rtol,'atol':atol})
+        for step in range(1,3):
+            la,ga,sa,ca=_update(a,oa,batches,a_grouped)
+            lb,gb,sb,cb=_update(b,ob,batches,b_grouped)
             if ca>=1 or cb>=1: raise AssertionError('clipping scenario not exercised')
-            torch.testing.assert_close(torch.tensor(la,dtype=torch.float64),torch.tensor(lb,dtype=torch.float64),rtol=rtol,atol=atol)
-            torch.testing.assert_close(torch.tensor(ca,dtype=torch.float64),torch.tensor(cb,dtype=torch.float64),rtol=rtol,atol=atol)
+            check('loss',torch.tensor(la,dtype=torch.float64),torch.tensor(lb,dtype=torch.float64),step)
+            check('clip',torch.tensor(ca,dtype=torch.float64),torch.tensor(cb,dtype=torch.float64),step)
             for (name,pa),(name2,pb) in zip(a.named_parameters(),b.named_parameters(),strict=True):
                 assert name==name2
                 max_abs=max(max_abs,float((ga[name]-gb[name]).abs().max()))
-                torch.testing.assert_close(ga[name],gb[name],rtol=rtol,atol=atol)
-                torch.testing.assert_close(pa,pb,rtol=rtol,atol=atol)
-                for k in ('step','exp_avg','exp_avg_sq'):
-                    torch.testing.assert_close(sa[name][k],sb[name][k],rtol=rtol,atol=atol)
-        result={'rank':rank,'dtype':str(dtype),'updates':2,'max_grad_abs_difference':max_abs,'clip_factor':ca,
+                check('grad:'+name,ga[name],gb[name],step)
+                check('weight:'+name,pa,pb,step)
+                for k in (('master','step','exp_avg','exp_avg_sq') if dtype==torch.bfloat16 else ('step','exp_avg','exp_avg_sq')):
+                    check(k+':'+name,sa[name][k],sb[name][k],step)
+        state_dtypes=sorted({str(t.dtype) for state in sa.values() for t in state.values()})
+        if dtype==torch.bfloat16 and state_dtypes!=['torch.float32']:
+            raise AssertionError(f'Adam master/state is not FP32: {state_dtypes}')
+        result={'rank':rank,'backend':backend,'dtype':str(dtype),'comparison':comparison,'optimizer_state_dtypes':state_dtypes,'updates':2,'max_grad_abs_difference':max_abs,'clip_factor':ca,
+                'unequal_field_count':len(unequal_fields),'unequal_fields':unequal_fields,
+                'status':'PASS' if not failures else 'FAIL','failure_count':len(failures),'failures':failures,
                 'baseline':vars(a.counts[0]),'grouped_block':vars(b.counts[0]),
-                'scope':'CPU Gloo WORLD2, synthetic top10; not FSDP/EP/NCCL/GPU or MFU'}
+                'scope':'WORLD2 synthetic top10; no FSDP/EP/real model or MFU'}
         Path(result_dir,f'rank-{rank}.json').write_text(json.dumps(result,indent=2))
     finally:
         dist.destroy_process_group()
@@ -219,4 +271,6 @@ if __name__=='__main__':
     with tempfile.TemporaryDirectory(prefix='flash-layer-major-gloo-') as tmp:
         path=str(Path(tmp)/'init')
         mp.spawn(worker,args=(2,path,tmp),nprocs=2,join=True)
-        print(json.dumps([json.loads(Path(tmp,f'rank-{r}.json').read_text()) for r in range(2)],indent=2))
+        results=[json.loads(Path(tmp,f'rank-{r}.json').read_text()) for r in range(2)]
+        print(json.dumps(results,indent=2))
+        if any(row['status']!='PASS' for row in results): sys.exit(2)

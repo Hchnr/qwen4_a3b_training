@@ -1,0 +1,336 @@
+[
+  {
+    "rank": 0,
+    "dtype": "torch.bfloat16",
+    "updates": 2,
+    "max_grad_abs_difference": 6.103515625e-05,
+    "clip_factor": 0.03854145774901095,
+    "status": "FAIL",
+    "failure_count": 19,
+    "failures": [
+      {
+        "step": 1,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001007080078125,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0009985556825995445,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.0",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.1",
+        "max_abs": 6.103515625e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:vision.weight",
+        "max_abs": 0.00017189979553222656,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:head.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001312255859375,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0013158838264644146,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.0",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:shards.0",
+        "max_abs": 0.000244140625,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:shards.0",
+        "max_abs": 0.00012359023094177246,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.1",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:shards.1",
+        "max_abs": 0.0003662109375,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:shards.1",
+        "max_abs": 0.0004057008773088455,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:shards.2",
+        "max_abs": 6.905198097229004e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      }
+    ],
+    "baseline": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "grouped_block": {
+      "gathers": 6,
+      "reductions": 2
+    },
+    "scope": "CPU Gloo WORLD2, synthetic top10; not FSDP/EP/NCCL/GPU or MFU"
+  },
+  {
+    "rank": 1,
+    "dtype": "torch.bfloat16",
+    "updates": 2,
+    "max_grad_abs_difference": 6.103515625e-05,
+    "clip_factor": 0.03854145774901095,
+    "status": "FAIL",
+    "failure_count": 23,
+    "failures": [
+      {
+        "step": 1,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001007080078125,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0009985556825995445,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.0",
+        "max_abs": 6.103515625e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "weight:shards.0",
+        "max_abs": 0.0009765625,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "master:shards.0",
+        "max_abs": 0.0009665191173553467,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.1",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 1,
+        "name": "grad:shards.2",
+        "max_abs": 6.103515625e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:vision.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:vision.weight",
+        "max_abs": 0.00017189979553222656,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:head.weight",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:mtp.weight",
+        "max_abs": 2.288818359375e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:mtp.weight",
+        "max_abs": 0.001312255859375,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:mtp.weight",
+        "max_abs": 0.0013158838264644146,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.0",
+        "max_abs": 6.103515625e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:shards.0",
+        "max_abs": 0.0009765625,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:shards.0",
+        "max_abs": 0.0010807663202285767,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.1",
+        "max_abs": 6.103515625e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:shards.1",
+        "max_abs": 3.0517578125e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "grad:shards.2",
+        "max_abs": 6.103515625e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "weight:shards.2",
+        "max_abs": 0.000244140625,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      },
+      {
+        "step": 2,
+        "name": "master:shards.2",
+        "max_abs": 8.575990796089172e-05,
+        "rtol": 0.0002,
+        "atol": 2e-05
+      }
+    ],
+    "baseline": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "grouped_block": {
+      "gathers": 6,
+      "reductions": 2
+    },
+    "scope": "CPU Gloo WORLD2, synthetic top10; not FSDP/EP/NCCL/GPU or MFU"
+  }
+]

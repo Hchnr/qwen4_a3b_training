@@ -1,0 +1,54 @@
+[
+  {
+    "rank": 0,
+    "backend": "gloo",
+    "dtype": "torch.bfloat16",
+    "comparison": "baseline_aa",
+    "optimizer_state_dtypes": [
+      "torch.float32"
+    ],
+    "updates": 2,
+    "max_grad_abs_difference": 0.0,
+    "clip_factor": 0.03854145774901095,
+    "unequal_field_count": 0,
+    "unequal_fields": [],
+    "status": "PASS",
+    "failure_count": 0,
+    "failures": [],
+    "baseline": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "grouped_block": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "scope": "WORLD2 synthetic top10; no FSDP/EP/real model or MFU"
+  },
+  {
+    "rank": 1,
+    "backend": "gloo",
+    "dtype": "torch.bfloat16",
+    "comparison": "baseline_aa",
+    "optimizer_state_dtypes": [
+      "torch.float32"
+    ],
+    "updates": 2,
+    "max_grad_abs_difference": 0.0,
+    "clip_factor": 0.03854145774901095,
+    "unequal_field_count": 0,
+    "unequal_fields": [],
+    "status": "PASS",
+    "failure_count": 0,
+    "failures": [],
+    "baseline": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "grouped_block": {
+      "gathers": 16,
+      "reductions": 8
+    },
+    "scope": "WORLD2 synthetic top10; no FSDP/EP/real model or MFU"
+  }
+]

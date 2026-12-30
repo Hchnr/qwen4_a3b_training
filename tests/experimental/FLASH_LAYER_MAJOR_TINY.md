@@ -107,3 +107,81 @@ The reference remains 16×H100, BF16, the current nonpadding-token model-FLOP
 convention. At the existing GA4 workload, the 20% target implies a 16.5×
 throughput improvement over the approximately 1.212% best conditional result;
 the estimates above are not a prediction that grouped scheduling achieves it.
+
+## BF16 gate, RNG replay and 13 mock KL terms
+
+The same WORLD2 CPU/Gloo sharded prototype also has a BF16 compute-weight
+mode with separate **FP32 CPU master, m, v and Adam step**. Its existing
+float32 gate is unchanged: elementwise `rtol=2e-4, atol=2e-5` for loss,
+clipped gradients, parameters and every FP32 Adam state, for two updates. The
+experiment **fails** that gate, with 19/23 failed fields on rank 0/1, maximum
+clipped-gradient absolute difference 6.10352e-5 and first-update MTP BF16
+weight maximum difference 0.00100708. Raw results are retained in
+`tests/experimental/fixtures/layer_major_bf16_initial_failure.json`. The
+reported threshold is the prior toy float32 elementwise threshold, not a
+pre-existing production BF16 acceptance criterion. The failure is not
+waived or attributed to any specific operation.
+
+This BF16 CPU toy accumulates/all-reduces its layer gradient in BF16. It does
+**not** model the pinned production MFSDP's FP32 gradient/reduction path, so
+the result neither proves nor rules out a real BF16 implementation. The Adam
+masters and moments are verified to be FP32. Its main entry point exits 2 when
+either rank fails the numerical gate. `test_bf16_fp32_master_reports_failure...`
+passes when reporting and exit status correctly reflect the actual result; it
+must not be interpreted as a passing BF16 numerical comparison.
+
+`flash_layer_major_rng_kl.py` independently exercises 13 synthetic KL heads
+with `[sequence, 13, classes]` teacher tensors, 12 trunk query masks and one
+shifted MTP mask. It all-reduces each head's own denominator across two Gloo
+ranks. The fixture uses independent packed-document segments and padding;
+across its eight sequences the global counts are `[19]*12+[12]`. Teacher
+values are detached and all 13 student/indexer heads have finite nonzero
+gradients. Two FP32 AdamW updates, loss, gradients and all optimizer states
+pass the same `2e-4/2e-5` gate; the observed maximum gradient difference is
+9.31323e-10.
+
+For the same CPU BF16 mock, each schedule has also been compared with itself
+over two updates (`FLASH_TINY_COMPARISON=baseline_aa` and `grouped_aa`). Both
+two-rank A/A pairs had zero elementwise-unequal recorded fields and zero
+gradient difference; their raw results are in the adjacent `fixtures`
+directory. This identifies a scheduling-associated difference in this
+deterministic CPU mock, but does not isolate the specific arithmetic operation
+or show that production BF16/GPU has the same behavior. In particular, the
+mock reduces and accumulates the full layer gradient in BF16; the target
+production path uses FP32 main gradients/reduction and must be tested
+independently. Do not weaken the existing gate or remove the failed A/B result.
+
+The same fixture has three CPU dropout layers. It records the canonical
+sample-major RNG state for each `(sample, layer)` and restores it inside each
+replayed layer; it checks that the reference consumes exactly the reserved
+sequence and recomputation does not change the caller's final RNG state. This
+contract assumes the toy's entire dropout stream is known and fixed; it is not
+evidence of correct CUDA/Transformer Engine RNG tracker handling. The KL is
+computed from synthetic logits with segment-shaped masks, not real QSA
+selection, compressed teacher probabilities, mHC, or attention kernels. It
+does not supersede the full-model numerical acceptance gate.
+
+The sharded prototype includes an explicit NCCL/BF16 code path with two CUDA
+devices and FP32 CPU master/state. It has only passed CPU argument-gate and
+syntax tests and **has not run on GPU**. It is deliberately not a complete
+launcher: only run it after independently obtaining and verifying exclusive
+GPU locks and a process/memory guard; the raw command below provides no such
+protection and is included to identify the future entry point, not as proof of
+readiness:
+
+```bash
+FLASH_TINY_BACKEND=nccl FLASH_TINY_DTYPE=bfloat16 OMP_NUM_THREADS=1 \
+  python tools/experimental/flash_layer_major_gloo.py
+```
+
+Before real MFSDP integration, in addition to the requirements above, replace
+the toy's detached leaf proxies with an owner-aware autograd protocol. Make
+the production FP32 main-gradient accumulation and reduction semantics
+explicit; preserve FSDP's original parameter objects, per-group
+`post_accumulate_grad` hooks, delayed weight-gradient ordering, `no_sync`
+inner/outer reduction rules, `finish_grad_sync` and optimizer shard binding.
+The all-reduce/slice in this toy must become a correctly ordered asynchronous
+reduce-scatter, with one WORLD-consistent collective order per process group
+and CUDA event/storage lifetimes covered by failure injection. Pass the real
+13 KL geometry, CUDA/TE RNG and multi-step BF16 tensor comparisons before
+performing any 16-GPU MFU trial.
