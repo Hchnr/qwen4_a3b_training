@@ -20,6 +20,7 @@ class StaticCompileGateTest(unittest.TestCase):
                 paths[arm].mkdir()
                 compiled = arm.startswith('b')
                 report = {'static_compile_enabled': compiled, 'qsa_precast_teacher': False,
+                          'static_moe_boundary': True,
                           'static_compile_dynamic': False if compiled else None,
                           'static_compile_fullgraph': False if compiled else None,
                           'dynamo_unique_graphs': int(compiled)}
@@ -41,6 +42,7 @@ class StaticCompileGateTest(unittest.TestCase):
                 paths[arm].mkdir()
                 compiled = arm.startswith('b')
                 report = {'static_compile_enabled': compiled, 'qsa_precast_teacher': False,
+                          'static_moe_boundary': True,
                           'static_compile_dynamic': False if compiled else None,
                           'static_compile_fullgraph': False if compiled else None,
                           'dynamo_unique_graphs': int(compiled)}

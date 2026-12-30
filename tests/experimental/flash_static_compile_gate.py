@@ -21,6 +21,8 @@ def validate_modes(directories):
                 raise ValueError(f'{arm} rank {rank}: incorrect compile mode')
             if data['qsa_precast_teacher'] is not False:
                 raise ValueError(f'{arm} rank {rank}: unrelated QSA candidate enabled')
+            if data['static_moe_boundary'] is not True:
+                raise ValueError(f'{arm} rank {rank}: metadata boundary missing')
             if expected and (data['static_compile_dynamic'] is not False
                              or data['static_compile_fullgraph'] is not False
                              or type(data['dynamo_unique_graphs']) is not int

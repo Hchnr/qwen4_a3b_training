@@ -125,6 +125,14 @@ torch._dynamo.config.suppress_errors = False
 compiler_boundaries = megatron_compiler_boundaries(qwen4=False)
 compiler_boundaries.__enter__()
 atexit.register(compiler_boundaries.__exit__, None, None, None)
+# Test-only workaround for the observed a01 record_stream tracing failure.
+# Both arms execute the exact original helper inside the existing side-stream
+# scope; only its tracing is disabled. No TE or production code is patched.
+from megatron.core.transformer.moe import token_dispatcher
+from flash_static_compile_moe_boundary import eager_moe_metadata_transfer
+metadata_boundary = eager_moe_metadata_transfer(token_dispatcher, enabled=True)
+metadata_boundary.__enter__()
+atexit.register(metadata_boundary.__exit__, None, None, None)
 if compiled:
     compile_model([model], dynamic=False, vision=False)
 if (getattr(model.language_model, '_compiled_call_impl', None) is not None) != compiled:
@@ -212,6 +220,7 @@ report={'rank':rank,'world':dist.get_world_size(),'torch':torch.__version__,'cud
         'tf32_env':{k:os.environ.get(k) for k in ('NVIDIA_TF32_OVERRIDE','TORCH_ALLOW_TF32_CUBLAS_OVERRIDE')},
         'qsa':qsa_records,'loss':loss_values,'sharded_parameters':sharded,'gradient_tensors':len(grads),
         'test_only_mode':mode,'physical_tokens':T,'real_tokens':real,'segment_lengths':segments,
+        'static_moe_boundary':True,
         'static_compile_enabled':compiled,'static_compile_dynamic':False if compiled else None,
         'static_compile_fullgraph':False if compiled else None,
         'dynamo_unique_graphs':graphs,

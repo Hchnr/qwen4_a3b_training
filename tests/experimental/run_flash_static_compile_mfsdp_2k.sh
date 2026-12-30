@@ -26,7 +26,9 @@ done
 if ! awk '/^MemAvailable:/ {exit !($2 > 16777216)}' /proc/meminfo; then echo HOST_MEMORY_LOW; exit 2; fi
 if ! awk '/^some / {split($2,a,"=");exit !(a[2]<10)}' /proc/pressure/io; then echo IO_PRESSURE_HIGH; exit 2; fi
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-for arm in a1 a2 b1 b2; do
+kind=$(cat "$bundle/kind.txt")
+case "$kind" in model) arms=(a1 a2 b1 b2);; stream) arms=(a1);; *) echo INVALID_KIND; exit 2;; esac
+for arm in "${arms[@]}"; do
   case "$arm" in a1) port=29542;; a2) port=29543;; b1) port=29544;; b2) port=29545;; esac
   echo "BEGIN_${arm} $(date -u -Iseconds)"
   bash "$bundle/guard/start.sh" "$state/$arm" "$port" "$manifest" >"$state/$arm-launch.log" 2>&1
@@ -35,6 +37,25 @@ for arm in a1 a2 b1 b2; do
   echo "END_${arm} $rc $(date -u -Iseconds)"
   if [[ "$rc" != 0 ]]; then echo ARM_FAILED; exit "$rc"; fi
 done
+if [[ "$kind" == stream ]]; then
+  "$python" - "$state" <<'PY'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1])/'a1'
+expected={(a,b,c) for a in (False,True) for b in (False,True) for c in (False,True)}
+for rank in (0,1):
+ data=json.loads((p/f'rank-{rank}-stream-contract.json').read_text())
+ rows=data['rows']
+ if (data['rank']!=rank or data['world']!=2 or data['status']!='PASS' or len(rows)!=8
+     or {(r['enabled'],r['as_numpy'],r['record_stream']) for r in rows}!=expected
+     or any(r['pass'] is not True for r in rows)):
+  raise SystemExit('stream contract report failed')
+print('STREAM_CONTRACT_PASS')
+PY
+  rc=$?
+  echo "$rc" > "$state/stream-gate.exit"
+  exit "$rc"
+fi
 export PYTHONPATH="$bundle/src"
 "$python" "$bundle/src/flash_static_compile_gate.py" "$state/a1" "$state/a2" "$state/b1" "$state/b2" >"$state/gate.json" 2>"$state/gate.stderr"
 rc=$?

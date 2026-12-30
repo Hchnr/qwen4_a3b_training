@@ -17,6 +17,21 @@ see 13 QSA layers and their 13 checkpoint replays on the actual native dense
 sentinel. MTP and vision use the same tiny synthetic input as the prior
 integrated QSA experiment, with a frozen CPU Engram owner.
 
+The initial a01 probe used these conditions and its B1 failed during MoE
+metadata `record_stream` tracing. The subsequent candidate adds a test-only,
+default-off boundary around the alias `token_dispatcher.maybe_move_tensor_to_cpu`
+in **all** four arms. It calls the unchanged original function with the same
+arguments from the original side-stream context. Do not assume it fixes other
+graph breaks; the a01 failure remains recorded.
+
+Before the new four-arm run, build the same commit with `--kind stream` and
+run its separate two-rank guard. It compares the original and disabled-alias
+helpers on real CUDA side streams for all combinations of `as_numpy` and
+`record_stream`, verifies the side stream and original arguments, waits for
+the copy event and compares the result. The source remains alive until the
+event, so this is **not** a proof of all asynchronous allocator lifetimes.
+Any failure stops the model run. The model bundle uses `--kind model`.
+
 The existing four-arm comparator is unchanged. A/A and B/B must be bitwise
 repeatable, and every A/B loss and recorded gradient tensor must be bitwise
 equal, with all input/weight/backend/QSA metadata matching. Both candidate

@@ -24,7 +24,9 @@ class BundleTest(unittest.TestCase):
             subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.invalid'], check=True)
             files = ['src/qwen_sft/__init__.py',
                      'tests/experimental/flash_static_compile_mfsdp_2k.py',
+                     'tests/experimental/flash_static_compile_stream_cuda.py',
                      'tests/experimental/flash_static_compile_gate.py',
+                     'tests/experimental/flash_static_compile_moe_boundary.py',
                      'tests/experimental/flash_qsa_dtype_observer.py',
                      'tests/experimental/flash_qsa_dtype_compare.py',
                      'tests/experimental/flash_qsa_teacher_compare_2k.py',
@@ -50,6 +52,10 @@ class BundleTest(unittest.TestCase):
                 self.assertEqual((out / 'probe.py').read_text(), 'synthetic committed source\n')
                 self.assertIn(result['probe_sha256'], (out / 'guard' / 'verify_sources.py').read_text())
                 self.assertEqual(builder.digest(out / 'source.sha256'), result['manifest_sha256'])
+                stream_out = root / 'stream-bundle'
+                stream_result = builder.prepare(repo, guard, stream_out, commit, kind='stream')
+                self.assertEqual(stream_result['kind'], 'stream')
+                self.assertEqual((stream_out / 'kind.txt').read_text(), 'stream\n')
                 with self.assertRaises(FileExistsError):
                     builder.prepare(repo, guard, out, commit)
                 (guard / 'start.sh').write_text('tampered\n')
