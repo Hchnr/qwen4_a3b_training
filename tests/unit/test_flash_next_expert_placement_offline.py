@@ -51,3 +51,8 @@ class TestExpertPlacement(unittest.TestCase):
             file.write_text(json.dumps(record) + "\n")
             with self.assertRaisesRegex(ValueError, "invalid router counts"):
                 module.load_counts([node], steps=1, experts=4, layers=1, ranks_per_node=1, microbatches=1)
+            record["layers"][0].update(expected_assignments=4, tokens=2, topk=1)
+            file.write_text(json.dumps(record) + "\n")
+            with self.assertRaisesRegex(ValueError, "invalid router counts"):
+                module.load_counts([node], steps=1, experts=4, layers=1, ranks_per_node=1,
+                                   microbatches=1, expected_tokens=2, expected_topk=2)

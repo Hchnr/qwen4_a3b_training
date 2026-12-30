@@ -14,7 +14,8 @@ from pathlib import Path
 import numpy as np
 
 
-def load_counts(node_dirs, *, steps, experts, layers, ranks_per_node, microbatches):
+def load_counts(node_dirs, *, steps, experts, layers, ranks_per_node, microbatches,
+                expected_tokens=None, expected_topk=None):
     counts = np.zeros((steps, len(node_dirs), layers, experts), dtype=np.int64)
     layer_names = None
     for node, directory in enumerate(node_dirs):
@@ -30,7 +31,7 @@ def load_counts(node_dirs, *, steps, experts, layers, ranks_per_node, microbatch
                     row = json.loads(line)
                     rank, step = row["rank"], row["iteration"]
                     if file_rank is None:
-                        if rank in actual_ranks:
+                        if rank in actual_ranks or path.name != f"dp_rank_{rank:05d}.jsonl":
                             raise ValueError(f"duplicate rank in {path}")
                         file_rank = rank
                         actual_ranks.add(rank)
@@ -50,7 +51,12 @@ def load_counts(node_dirs, *, steps, experts, layers, ranks_per_node, microbatch
                         if (values.shape != (experts,) or np.any(values < 0)
                                 or values.sum() != entry["actual_assignments"]
                                 or entry["actual_assignments"] != entry["expected_assignments"]
-                                or entry["omitted_assignments"] != 0):
+                                or entry["omitted_assignments"] != 0
+                                or (expected_tokens is not None and entry.get("tokens") != expected_tokens)
+                                or (expected_topk is not None and entry.get("topk") != expected_topk)
+                                or (expected_tokens is not None and expected_topk is not None
+                                    and entry["actual_assignments"] != expected_tokens * expected_topk)
+                                or entry.get("invalid_token_rows", 0) != 0):
                             raise ValueError(f"invalid router counts in {path}, step {step}")
                         counts[step - 1, node, layer] += values
             if seen_steps != set(range(1, steps + 1)):
@@ -118,7 +124,7 @@ def main():
     if not (1 <= args.fit_first <= args.fit_last < args.holdout_first <= args.holdout_last <= args.steps):
         parser.error("fit and holdout must be nonempty, ordered, disjoint, and within the trace")
     x, layers = load_counts(args.node_dirs, steps=args.steps, experts=512, layers=49,
-                            ranks_per_node=8, microbatches=4)
+                            ranks_per_node=8, microbatches=4, expected_tokens=8192, expected_topk=10)
     fit = x[args.fit_first - 1:args.fit_last]
     holdout = x[args.holdout_first - 1:args.holdout_last]
     contiguous = np.broadcast_to(np.arange(512).reshape(1, 8, 64), (49, 8, 64))
