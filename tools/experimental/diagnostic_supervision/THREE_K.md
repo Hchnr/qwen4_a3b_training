@@ -22,9 +22,11 @@ The 3K proof checker `tools.flash_next_stage4_three_k_proof_check` uses the
 original import proof and verifies the no-save BF16 recipe; its real proof and
 two-node preflight still require a pinned runtime smoke. Copy the dedicated node
 script, launcher, and preflight to their expected root names in the immutable
-bundle, replacing the GA4 versions; build that bundle with explicit source and
-component hashes and authenticate its identity on both nodes. A suitable 3K
-bundle builder and post-run collector have not yet been validated. Pairing
+bundle, replacing the GA4 versions. `tools.flash_next_stage4_three_k_bundle`
+builds it from a pinned base manifest, the immutable 3K Git revision, and the
+pinned watchdog Git revision; it creates no credentials or admission markers.
+The builder has CPU contracts, but the actual node-local deployment, pinned
+runtime preflight and post-run collector still require validation. Pairing
 receipts are intentionally absent for this standalone B arm.
 
 Run contract: `QWEN_THREE_K_VARIANT=B`,
