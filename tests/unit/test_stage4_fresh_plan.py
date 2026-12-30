@@ -10,6 +10,7 @@ from qwen_sft.data.schedule import SourceSchedule
 from qwen_sft.config import load_run_settings
 from qwen_sft.assets import MEGATRON_REVISION
 from qwen_sft.data.action58 import LoaderRuntime
+from tools.flash_next_stage4_fresh_single_probe import partition_three
 
 from qwen_sft.data.loader import Candidate, Delivered, TransactionalLoader
 from tools.flash_next_stage4_fresh_plan import (FreshSourceCapture, assemble_fresh_node, audit_fresh_node,
@@ -77,6 +78,15 @@ class FreshPlanTest(unittest.TestCase):
             assemble_fresh_node(changed, node=0)
         with self.assertRaises(ValueError):
             assemble_fresh_node(captures[:-1] + [captures[0]], node=0)
+
+    def test_single_rank_three_pack_partition_preserves_whole_order(self):
+        original = [s for pack in sources()[:4] for s in pack.samples]
+        groups = partition_three(sources()[:4])
+        self.assertEqual(len(groups), 3)
+        self.assertEqual([s for group in groups for s in group], original)
+        self.assertTrue(all(len(group) <= 3 for group in groups))
+        with self.assertRaises(ValueError):
+            partition_three(sources()[:1])
 
     def test_project_provider_binding_matches_fixed_source_recipe(self):
         settings = load_run_settings('configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml')
