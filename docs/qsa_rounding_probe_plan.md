@@ -130,3 +130,18 @@ TE backend, data, MTP, checkpoint replay, optimizer update, and explicit
 memory/grad/numerical audit. Independently measure a clean steady-step window
 and calculate effective MFU from the original accounting; the tiny result and
 isolated GPU timings establish neither full-scale correctness nor MFU gain.
+
+## Preregistered integrated entrypoint gate
+
+Run four fresh processes with identical weights, data and config through the
+actual modified `qsa_native` and `qsa_loss`; the sole configuration difference
+is A: precast=0 versus B: precast=1. No injection or monkeypatch of QSA loss is
+allowed; the observation hook remains read-only. Both ranks must confirm the
+requested mode and native dense sentinel, all source and input hashes must
+match, A/A and B/B must be strictly bitwise repeatable, and all rank-local
+losses and gradients must be strictly bitwise A/B equal using the existing
+unchanged four-arm comparator. Require clean rank and guard exits. A failure
+stops work and the candidate remains disabled. CPU/Gloo contracts cover mode
+agreement and sparse requests to the loss reject the fast path; separately
+validate actual non-dense fallback before any full-size use. No optimizer,
+full model, EP8, throughput or MFU inference can be drawn from these arms.
