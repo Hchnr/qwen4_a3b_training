@@ -2,7 +2,7 @@
 
 This is an experimental **CPU-only data transform**, not a training recipe.
 It merges the real prefixes of multiple fixed-length MBS=1 inputs in original
-order and appends a single padding segment to a fixed target length. It never
+order and appends bounded padding segments to a fixed target length. It never
 truncates real tokens. It keeps every original document boundary, CE labels,
 supervision mask, explicit mRoPE positions, image-grid order and visual-patch
 order. Images are not moved between ranks; the `PackSource` spans make all
@@ -25,12 +25,15 @@ The CPU tests cover variable-length, multi-document, padded toy inputs and:
 * the actual project `shift_mtp_inputs` and `mtp_supervision_mask` at every
   real position, CE values and gradients on preassigned logits, and the actual
   `batch_loss_counts` CE/MTP/13-QSA denominators;
+* production `TokenBatch` and multi-document `collate_microbatch` padding,
+  CPU native QSA block selection per document, and rejection of deliberately
+  crossed document IDs or noncausal bits. These do not run QSA GPU attention;
 * explicit rejection when the target length would truncate a valid token,
   missing mRoPE, inconsistent image grids or misaligned visual patches.
 
 The images and inputs are synthetic. No real vision encoding, mRoPE kernel,
 QSA block selection or KL, GDN recurrence, routing, FSDP, GPU or MFU is tested.
-A one-segment padding tail still causes compute and expert routing; excluding
+Padding still causes compute and expert routing; excluding
 padding from the loss does not demonstrate that it is free.
 
 ## Pending real MFSDP tiny probe
@@ -69,9 +72,17 @@ builder, Megatron MFSDP v2, BF16 model weights, FP32 main gradient and gradient
 communication, native `flash_next_forward_step`, native mixed-loss numerators
 and `finalize_model_grads` with the real global CE divisor. WORLD=2×EP with
 EP=1, 2 or 8 and EDP2 is accepted; topology is checked after initialization.
-Each rank constructs four fixed 96-slot synthetic microbatches with different
-valid lengths and visual patches, and repacks them into one fixed 384-slot
-sequence. Trainable vision, PLE outside the frozen table, MTP, all 13 QSA
+Each rank constructs four fixed 96-slot synthetic `TokenBatch` microbatches
+with two independently shifted image-containing documents, real lengths
+88/80/72/64 and per-document mRoPE resets, and repacks them into one fixed
+384-slot sequence. The four inputs have 304 nonpadding tokens and 80 padding
+slots; repacking preserves both totals while repartitioning the padding.
+The source max segments are 44/40/36/32; the packed padding segments are
+44/36 and the packed max is 44. Previous one-piece tail would have made the
+max 80, potentially changing the QSA dispatch; this is physical work, not
+extra effective tokens. Per-rank reports record actual native selection type
+and whether the dense child was observed; `SPARSE_OR_UNKNOWN` must not be
+reported as a specific sparse backend. Trainable vision, PLE outside the frozen table, MTP, all 13 QSA
 indexers and actual Top10 routers are required. Tiny QSA may fall back to
 dense and the inputs are not Action58.
 
@@ -90,6 +101,14 @@ gates include gradient relative L2 and per-tensor max of 5%, weight/master
 relative L2 of 1% and max absolute 0.0021, m 5%, v 10%, and loss relative
 L2 0.5% plus max absolute 1e-5. These gates are deliberately stringent;
 failure is preserved rather than made to pass by retuning thresholds.
+
+The tiny `TokenBatch` uses the same fields as Action58's collator but synthetic
+images, supervision and positions; it does not read Action58, and the output
+of the experimental packing helper is a minimal forward-compatible object,
+not a production `TokenBatch` or transactional data-loader integration.
+Real collator inputs may have variable numbers of documents/images, variable
+grid geometries, and precomputed or absent mRoPE. The prototype currently
+rejects absent mRoPE and empty visual inputs instead of silently guessing.
 
 The script accesses real model/FSDP internals and performs a standalone pair
 of optimizer updates; it still lacks a GPU-verified launcher, GPU failure-injection

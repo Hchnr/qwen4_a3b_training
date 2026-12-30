@@ -38,6 +38,8 @@ from qwen_sft.megatron.flash_next.forward_step import flash_next_forward_step
 from qwen_sft.megatron.flash_next.loss_step import FlashNextLossOutput
 from qwen_sft.megatron.flash_next.update_batch import LossCounts, batch_loss_counts
 from qwen_sft.megatron.flash_next.builder import build_flash_next_vl_model
+from qwen_sft.sft.collate import TokenBatch
+from qwen_sft.sft.conversation import SequenceLengths
 from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
 from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
@@ -91,26 +93,31 @@ def _rng_fingerprint(state):
 def _make_batch(rank,micro,model_config):
     generator=torch.Generator(device='cpu').manual_seed(312+rank*29+micro)
     physical=(88,80,72,64)[micro]
+    first=physical//2
     ids=torch.randint(20,120,(1,SEQ),generator=generator)
-    ids[0,1]=model_config.vision_start_token_id
-    ids[0,2]=model_config.image_token_id
-    ids[0,3]=model_config.vision_end_token_id
-    for position,token in ((1,model_config.vision_start_token_id),(2,model_config.image_token_id),
-                           (3,model_config.vision_end_token_id)):
+    for start in (0,first):
+        ids[0,start+1]=model_config.vision_start_token_id
+        ids[0,start+2]=model_config.image_token_id
+        ids[0,start+3]=model_config.vision_end_token_id
+    for offset,token in ((1,model_config.vision_start_token_id),(2,model_config.image_token_id),
+                         (3,model_config.vision_end_token_id)):
         found=(ids[0]==token).nonzero().flatten().tolist()
-        if found!=[position] or position>=physical:
+        if found!=[offset,first+offset] or first+offset>=physical:
             raise RuntimeError('synthetic image markers are ambiguous or outside the real prefix')
-    labels=torch.randint(20,120,(1,SEQ),generator=generator)
+    labels=torch.zeros((1,SEQ),dtype=torch.long)
     mask=torch.zeros((1,SEQ),dtype=torch.float32)
-    mask[0,4:physical]=1
-    mask[0,5+micro:physical:7]=0
-    pixels=torch.randn((4,3*2*16*16),generator=generator,dtype=torch.float32)
-    grid=torch.tensor([[1,2,2]],dtype=torch.long)
-    pos=torch.arange(SEQ).reshape(1,1,SEQ).expand(3,1,SEQ).contiguous()
-    return SimpleNamespace(input_ids=ids,labels=labels,loss_mask=mask,
-                           lengths=SimpleNamespace(physical=physical),
-                           segment_lengths=(physical,SEQ-physical),position_ids=pos,
-                           pixel_values=pixels,image_grid_thw=grid)
+    for start,end in ((0,first),(first,physical)):
+        # Each independently shifted document masks its final position.
+        mask[0,start+4:end-1]=1
+        mask[0,start+5+micro:end-1:7]=0
+        labels[0,start:end-1]=ids[0,start+1:end]
+    labels.masked_fill_(mask==0,0)
+    pixels=torch.randn((8,3*2*16*16),generator=generator,dtype=torch.float32)
+    grid=torch.tensor([[1,2,2],[1,2,2]],dtype=torch.long)
+    positions=torch.cat((torch.arange(first),torch.arange(physical-first),torch.arange(SEQ-physical)))
+    pos=positions.reshape(1,1,SEQ).expand(3,1,SEQ).contiguous()
+    answer=int(mask.sum());lengths=SequenceLengths(physical-answer,answer,2,physical)
+    return TokenBatch(ids,labels,mask,pixels,grid,lengths,(first,physical-first,SEQ-physical),pos)
 
 
 def _global_counts(batches,group,device):
@@ -151,13 +158,30 @@ def _buffer_digest(module):
     return result
 
 
+class _BackendObserver:
+    """Capture native selection and observed dense child, not MFU or timing."""
+    active=True
+    def __init__(self):self.rows=[]
+    def observe_qsa(self,indexer,selected_ids,valid_lengths,*,selection=None,**kwargs):
+        row={'selection_type':type(selection).__name__,'main_attention_backend':'UNOBSERVED',
+             'valid_lengths':list(valid_lengths)}
+        self.rows.append(row)
+        return row
+    def observe_vision(self,*args):pass
+    def observe_heads(self,*args):pass
+    def observe(self,*args):pass
+
+
 def _run_forward_backward(wrapped,batches,counts,pg,*,route_events):
     active=SimpleNamespace(global_counts=counts)
+    observer=_BackendObserver();runtime=SimpleNamespace(update_buffer=active,flash_mfu_audit=observer)
     losses=[];local_tokens=None
     for i,batch in enumerate(batches):
         no_sync=wrapped.no_sync() if i<len(batches)-1 else nullcontext()
         with no_sync:
-            output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,update_buffer=active)
+            before=len(observer.rows)
+            output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,runtime=runtime)
+            if len(observer.rows)-before!=13:raise RuntimeError('expected 13 observed native QSA calls')
             if not isinstance(output,FlashNextLossOutput):raise RuntimeError('invalid output contract')
             numerator,tokens,_=loss_fn(output)
             if not bool(torch.isfinite(numerator)):raise RuntimeError('nonfinite loss')
@@ -171,7 +195,7 @@ def _run_forward_backward(wrapped,batches,counts,pg,*,route_events):
     finalize_model_grads([wrapped],num_tokens=local_tokens,pg_collection=pg)
     torch.cuda.synchronize()
     if local_tokens is None:raise RuntimeError('missing token count')
-    return losses
+    return losses,observer.rows
 
 
 def _snap_grads(optimizer):
@@ -349,14 +373,14 @@ def main():
             if step==1:initial_rng_fingerprint=_rng_fingerprint(rng)
             buffers_before=_buffer_digest(wrapped)
             reference.zero_grad(set_to_none=True);captures.clear()
-            a_losses=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures)
+            a_losses,a_backend=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures)
             a_routes={k:list(v) for k,v in captures.items()}
             grad_a=_snap_grads(ref_opt)
             rng_a=_capture_rng(device)
             buffers_a=_buffer_digest(wrapped)
             candidate.zero_grad(set_to_none=True);captures.clear()
             _restore_weights(weights_b,wrapped,device);_restore_rng(rng,device)
-            b_losses=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures)
+            b_losses,b_backend=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures)
             b_routes={k:list(v) for k,v in captures.items()}
             grad_b=_snap_grads(candidate_opt)
             rng_b=_capture_rng(device)
@@ -433,6 +457,12 @@ def main():
                     'initial_rng_sha256':initial_rng_fingerprint,'frozen_table_sha256':table_before,
                     'checked_parameters':len(ref_opt.state),'checked_gradient_shards':len(grad_a),
                     'global_counts':{'ce':counts.ce,'mtp':counts.mtp,'qsa':counts.qsa},
+                    'physical_geometry':{'baseline_slots':sum(x.input_ids.numel() for x in batches),
+                         'packed_slots':packed.input_ids.numel(),'real_tokens':packed.lengths.physical,
+                         'baseline_max_segments':[max(x.segment_lengths) for x in batches],
+                         'packed_max_segment':max(packed.segment_lengths),
+                         'packed_padding_segments':list(packed.segment_lengths[len([n for x in sources for n in x.segments]):])},
+                    'qsa_backend_reference':a_backend,'qsa_backend_candidate':b_backend,
                     'max_allocated':torch.cuda.max_memory_allocated(),'max_reserved':torch.cuda.max_memory_reserved(),
                     'limits':{'grad_rel':GRAD_REL,'weight_rel':WEIGHT_REL,'weight_max':WEIGHT_MAX,
                               'm_rel':M_REL,'v_rel':V_REL,'loss_rtol':LOSS_RTOL,'loss_atol':LOSS_ATOL,

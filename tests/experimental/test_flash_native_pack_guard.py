@@ -32,7 +32,7 @@ def fake_phase(root,mode):
     (root/'source-preflight.json').write_text(json.dumps({'source':source,'runtime':{**runtime,'python_packages':{'torch':'fake'}}}))
     (root/'source-postflight.json').write_text(json.dumps({'source':source,'runtime':runtime}))
     names=('input_ids','labels','loss_mask','position_ids','pixel_values','image_grid_thw')
-    sources=[{'physical':n,'segments':[n,96-n],'tensors':{key:'f'*64 for key in names}}
+    sources=[{'physical':n,'segments':[n//2,n-n//2,96-n],'tensors':{key:'f'*64 for key in names}}
              for n in (88,80,72,64)]
     for rank in (0,1):
         for step in (1,2):
@@ -42,6 +42,13 @@ def fake_phase(root,mode):
                  'max_allocated':1024,'max_reserved':2048,'global_counts':{'ce':5,'mtp':4,'qsa':[3]*13},
                  'gradient_coverage_reference':{'indexers':13,'groups':{k:True for k in audit_phase.GROUPS}},
                  'gradient_coverage_packed':{'indexers':13,'groups':{k:True for k in audit_phase.GROUPS}},
+                 'physical_geometry':{'baseline_slots':384,'packed_slots':384,'real_tokens':304,
+                        'baseline_max_segments':[44,40,36,32],'packed_max_segment':44,
+                        'packed_padding_segments':[44,36]},
+                 'qsa_backend_reference':[{'selection_type':'_DenseQSASelection',
+                                            'main_attention_backend':'DENSE_CORE_OBSERVED'}]*52,
+                 'qsa_backend_candidate':[{'selection_type':'_DenseQSASelection',
+                                            'main_attention_backend':'DENSE_CORE_OBSERVED'}]*(13 if mode=='ab' else 52),
                  'source_identity':sources,'initial_weights_sha256':'1'*64,'frozen_table_sha256':'2'*64,
                  'initial_rng_sha256':{'cpu':'3'*64,'cuda':'4'*64,'tracker':{'model':'5'*64}}}
             (root/f'rank-{rank:05d}-step-{step}.json').write_text(json.dumps(row))

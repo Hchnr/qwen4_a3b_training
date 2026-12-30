@@ -29,6 +29,16 @@ class PackSource:
     patch_end: int
 
 
+def _padding_segments(batches, tail):
+    # A single giant padding segment can increase max_seqlen and switch the
+    # native QSA path, even though it contributes no supervised tokens.
+    if tail<=0:return ()
+    bound=max(max(tuple(b.segment_lengths) or tuple(n for n in
+                 (b.lengths.physical,b.input_ids.shape[1]-b.lengths.physical) if n)) for b in batches)
+    count,remainder=divmod(tail,bound)
+    return (bound,)*count+((remainder,) if remainder else ())
+
+
 def assert_packed_identity(batches, packed, sources):
     """Fail closed if any source boundary or tensor slice was changed."""
     if len(batches)!=len(sources):raise RuntimeError('source count changed')
@@ -50,7 +60,7 @@ def assert_packed_identity(batches, packed, sources):
         cursor=source.target_end;image_cursor=source.image_end;patch_cursor=source.patch_end
         segments.extend(real)
     tail=packed.input_ids.shape[1]-cursor
-    if tail:segments.append(tail)
+    segments.extend(_padding_segments(batches,tail))
     if (tail<0 or packed.lengths.physical!=cursor or tuple(segments)!=tuple(packed.segment_lengths)
             or image_cursor!=packed.image_grid_thw.shape[0] or patch_cursor!=packed.pixel_values.shape[0]
             or bool(packed.loss_mask[:,cursor:].any())):
@@ -122,7 +132,7 @@ def pack_group(batches,*,target_length,pad_token_id):
     packed_positions=torch.cat(positions,dim=2)
     if tail:
         packed_positions=torch.cat((packed_positions,packed_positions.new_zeros((3,1,tail))),dim=2)
-        segments.append(tail)
+        segments.extend(_padding_segments(batches,tail))
     result=SimpleNamespace(input_ids=pad2(ids,pad_token_id),labels=pad2(labels,0),loss_mask=pad2(loss,0),
           lengths=SimpleNamespace(physical=cursor),segment_lengths=tuple(segments),position_ids=packed_positions,
           pixel_values=torch.cat(pixels,dim=0),image_grid_thw=torch.cat(grids,dim=0))

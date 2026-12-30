@@ -69,10 +69,24 @@ def audit(output,*,mode,manifest,recompute,prefetch):
             identity=row.get('source_identity')
             if not isinstance(identity,list) or len(identity)!=4:raise ValueError('missing source identities')
             for sample,physical in zip(identity,(88,80,72,64),strict=True):
-                if (sample.get('physical')!=physical or sample.get('segments')!=[physical,96-physical]
+                if (sample.get('physical')!=physical or sample.get('segments')!=[physical//2,physical-physical//2,96-physical]
                         or set(sample.get('tensors',{}))!=TENSORS
                         or not all(_sha(v) for v in sample['tensors'].values())):
                     raise ValueError('invalid source identity')
+            geometry=row.get('physical_geometry',{})
+            if (geometry.get('baseline_slots')!=384 or geometry.get('packed_slots')!=384
+                    or geometry.get('real_tokens')!=304
+                    or geometry.get('baseline_max_segments')!=[44,40,36,32]
+                    or geometry.get('packed_max_segment')!=44
+                    or geometry.get('packed_padding_segments')!=[44,36]):
+                raise ValueError('unexpected physical packing geometry')
+            for key,number in (('qsa_backend_reference',52),('qsa_backend_candidate',13 if mode=='ab' else 52)):
+                observed=row.get(key)
+                if (not isinstance(observed,list) or len(observed)!=number
+                        or any(not isinstance(x.get('selection_type'),str) or
+                               x.get('main_attention_backend') not in ('DENSE_CORE_OBSERVED','SPARSE_OR_UNKNOWN','UNOBSERVED')
+                               for x in observed)):
+                    raise ValueError('QSA backend observations are missing')
             rng=row.get('initial_rng_sha256',{})
             if (not _sha(row.get('initial_weights_sha256')) or not _sha(row.get('frozen_table_sha256'))
                     or not _sha(rng.get('cpu')) or not _sha(rng.get('cuda'))

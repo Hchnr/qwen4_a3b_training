@@ -23,6 +23,9 @@ gate_spec.loader.exec_module(gate)
 from qwen_sft.megatron.flash_next.loss_step import mtp_supervision_mask
 from qwen_sft.megatron.flash_next.mtp import shift_mtp_inputs
 from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
+from qwen_sft.megatron.flash_next.qsa_native import selected_blocks_from_native
+from qwen_sft.sft.collate import TokenBatch, collate_microbatch
+from qwen_sft.sft.conversation import SequenceLengths
 
 
 def make_sample(index,real_segments,padded,grids):
@@ -90,7 +93,53 @@ class PackingGroupContract(unittest.TestCase):
             self.assertTrue(torch.equal(self.packed.pixel_values[source.patch_start:source.patch_end],batch.pixel_values))
         self.assertEqual(self.packed.input_ids[0,23:].tolist(),[7]*9)
         self.assertFalse(bool(self.packed.loss_mask[0,23:].any()))
-        self.assertEqual(self.packed.segment_lengths,(3,3,2,5,5,1,4,9))
+        self.assertEqual(self.packed.segment_lengths,(3,3,2,5,5,1,4,5,4))
+
+    def test_production_tokenbatch_multiple_docs_and_bounded_tail(self):
+        def document(n,index):
+            fake=make_sample(index,(n,),n,[(1,2,2)])
+            return TokenBatch(fake.input_ids,fake.labels,fake.loss_mask,fake.pixel_values,
+                              fake.image_grid_thw,SequenceLengths(1,1,1,n))
+        # Actual collation creates multiple padding segments bounded by the
+        # maximum document length; position IDs are explicit for this probe.
+        packed_input=collate_microbatch([document(4,0),document(4,1)],padding_length=16,max_segment_length=4)
+        self.assertEqual(packed_input.segment_lengths,(4,4,4,4))
+        from dataclasses import replace
+        packed_input=replace(packed_input,position_ids=torch.arange(16).reshape(1,1,16).expand(3,1,16).clone())
+        combined,sources=pack_module.pack_group([packed_input,packed_input],target_length=64,pad_token_id=7)
+        self.assertEqual(combined.lengths.physical,16)
+        self.assertEqual(sum(combined.segment_lengths),64)
+        self.assertLessEqual(max(combined.segment_lengths),4)
+        self.assertEqual(combined.segment_lengths[:4],(4,4,4,4))
+        self.assertEqual(len(sources),2)
+        self.assertEqual(batch_loss_counts(combined).qsa,
+                         tuple(2*x for x in batch_loss_counts(packed_input).qsa))
+
+    def test_real_qsa_document_local_dense_selection(self):
+        class _DenseQSASelection:pass
+        def selected(batch):
+            return selected_blocks_from_native(_DenseQSASelection(),batch.segment_lengths,valid_lengths(batch),
+                                               block_size=2,budget=8,device=torch.device('cpu'))
+        whole=selected(self.packed);cursor=0
+        for batch in self.samples:
+            real=[x for x,v in zip(selected(batch),valid_lengths(batch),strict=True) if v]
+            for item in real:
+                self.assertTrue(torch.equal(item,whole[cursor]));cursor+=1
+        self.assertTrue(all(x.shape[0]==0 for x in whole[cursor:]))
+
+    def test_real_qsa_sparse_selection_rejects_cross_document_ids(self):
+        selection=SimpleNamespace(doc_ids=torch.tensor([[0,0,0,0,0,0,0,0]]),
+            positions=torch.tensor([[0,1,2,3,0,1,2,3]]),
+            selected_bits=torch.tensor([0,1,1,3,0,1,1,3],dtype=torch.uint8),
+            bits_per_row=1,compress_ratio=2,key_doc_ids=None,key_positions=None,cp_layout=None)
+        with self.assertRaisesRegex(ValueError,'document IDs'):
+            selected_blocks_from_native(selection,(4,4),(4,4),block_size=2,budget=2,device=torch.device('cpu'))
+        selection.doc_ids[0,4:]=1
+        result=selected_blocks_from_native(selection,(4,4),(4,4),block_size=2,budget=2,device=torch.device('cpu'))
+        self.assertEqual(len(result),2)
+        selection.selected_bits[4]=1
+        with self.assertRaisesRegex(ValueError,'noncausal'):
+            selected_blocks_from_native(selection,(4,4),(4,4),block_size=2,budget=2,device=torch.device('cpu'))
 
     def test_identity_guard_rejects_changed_boundaries_and_slices(self):
         for name in ('input_ids','labels','loss_mask','position_ids','image_grid_thw','pixel_values'):
