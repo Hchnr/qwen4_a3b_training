@@ -92,6 +92,18 @@ class PackingGroupContract(unittest.TestCase):
         self.assertFalse(bool(self.packed.loss_mask[0,23:].any()))
         self.assertEqual(self.packed.segment_lengths,(3,3,2,5,5,1,4,9))
 
+    def test_identity_guard_rejects_changed_boundaries_and_slices(self):
+        for name in ('input_ids','labels','loss_mask','position_ids','image_grid_thw','pixel_values'):
+            tensor=getattr(self.packed,name);original=tensor.clone()
+            tensor.reshape(-1)[0]+=1
+            with self.assertRaises(RuntimeError,msg=name):
+                pack_module.assert_packed_identity(self.samples,self.packed,self.sources)
+            tensor.copy_(original)
+        old=self.packed.segment_lengths
+        self.packed.segment_lengths=(6,)+old[2:]
+        with self.assertRaisesRegex(RuntimeError,'boundaries'):
+            pack_module.assert_packed_identity(self.samples,self.packed,self.sources)
+
     def test_causal_attention_never_crosses_original_documents(self):
         whole=causal_mask(self.packed)
         for source,batch in zip(self.sources,self.samples,strict=True):

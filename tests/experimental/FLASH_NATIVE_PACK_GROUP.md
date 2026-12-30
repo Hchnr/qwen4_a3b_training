@@ -39,9 +39,30 @@ padding from the loss does not demonstrate that it is free.
 prototype only**. It has passed `py_compile` and the separate CPU packing/gate
 tests; it has not been imported in the target training venv, launched under a
 GPU guard, or exercised on GPU. Do not treat it as a runnable or validated
-experiment until those steps pass. It requires explicit diagnostic opt-in,
-an existing node-local `/tmp` output directory and an externally enforced
-exclusive resource/process guard; it does not provide its own guard.
+experiment until those steps pass. The prepared two-GPU wrapper in
+`tools/flash_native_pack_guard/` snapshots and pins sources, runs an independent
+A/A audit before A/B, observes GPU and node memory, and links rank failures to
+owned-rank cleanup. Its CPU failure tests pass, but GPU PID namespace ownership
+is explicitly **unproven**: inventory anomalies abort instead of asserting
+ownership. Only start it on verified idle devices after the current job ends.
+
+To prepare a snapshot without starting the GPU experiment, from a clean clone:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python tools/flash_native_pack_guard/prepare_bundle.py \
+  --repo "$PWD" --output /tmp/flash-pack-snapshot-UNIQUE
+```
+
+The output includes the required manifest hash. After verifying the node's
+GPUs 0 and 1 are idle, its pinned model, Megatron source and training venv are
+available, and no concurrent training is using them, run the snapshot's
+`guard/pair.py` with `--out /tmp/flash-pack-result-UNIQUE`,
+`--manifest-sha256 HASH`, `--base-port PORT`, `--node 0` (or `1`),
+`--recompute 0` and `--prefetch default`. The controller requires a fresh
+output directory; it launches A/B only after both A/A ranks finish cleanly and
+the independent A/A audit passes. No throughput or MFU can be measured here.
+The helper hard-codes the currently pinned training venv and node-local
+`/tmp/qwen4-kickoff-megatron`; missing or changed dependencies fail closed.
 
 The intended two-phase experiment uses the actual 48-layer random proxy VL
 builder, Megatron MFSDP v2, BF16 model weights, FP32 main gradient and gradient
@@ -71,8 +92,13 @@ L2 0.5% plus max absolute 1e-5. These gates are deliberately stringent;
 failure is preserved rather than made to pass by retuning thresholds.
 
 The script accesses real model/FSDP internals and performs a standalone pair
-of optimizer updates; it still lacks a verified launcher, failure-injection
+of optimizer updates; it still lacks a GPU-verified launcher, GPU failure-injection
 run, production data iterator, checkpoint/recovery and true 180B workload.
+Its packing guard checks every source tensor slice, image grid/patch order,
+document boundaries and padding. CPU tests exercise production MTP shifting
+and 13 KL denominator counts, not the actual GPU QSA kernels. The model's
+mutable PLE n-gram Python metadata and the real CUDA/TE RNG and vision/QSA
+behavior remain unverified; a GPU A/A and A/B cannot be inferred from CPU tests.
 Its route and tensor captures synchronize/copy to CPU and invalidate any
 timing comparison. Runtime failure of one rank may require the external
 supervisor to stop its peers. It cannot produce MFU or validate the broader

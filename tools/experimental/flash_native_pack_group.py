@@ -29,6 +29,34 @@ class PackSource:
     patch_end: int
 
 
+def assert_packed_identity(batches, packed, sources):
+    """Fail closed if any source boundary or tensor slice was changed."""
+    if len(batches)!=len(sources):raise RuntimeError('source count changed')
+    cursor=image_cursor=patch_cursor=0;segments=[]
+    for index,(batch,source) in enumerate(zip(batches,sources,strict=True)):
+        real,_=_real_segments(batch);physical=batch.lengths.physical
+        expected=PackSource(index,physical,cursor,cursor+physical,real,image_cursor,
+                            image_cursor+batch.image_grid_thw.shape[0],patch_cursor,
+                            patch_cursor+batch.pixel_values.shape[0])
+        if source!=expected:raise RuntimeError('source boundaries changed')
+        for name in ('input_ids','labels','loss_mask'):
+            if not torch.equal(getattr(packed,name)[:,cursor:cursor+physical],getattr(batch,name)[:,:physical]):
+                raise RuntimeError('packed '+name+' changed')
+        for name,actual,original in (
+            ('mRoPE',packed.position_ids[:,:,cursor:cursor+physical],batch.position_ids[:,:,:physical]),
+            ('image grids',packed.image_grid_thw[source.image_start:source.image_end],batch.image_grid_thw),
+            ('image patches',packed.pixel_values[source.patch_start:source.patch_end],batch.pixel_values)):
+            if not torch.equal(actual,original):raise RuntimeError('packed '+name+' changed')
+        cursor=source.target_end;image_cursor=source.image_end;patch_cursor=source.patch_end
+        segments.extend(real)
+    tail=packed.input_ids.shape[1]-cursor
+    if tail:segments.append(tail)
+    if (tail<0 or packed.lengths.physical!=cursor or tuple(segments)!=tuple(packed.segment_lengths)
+            or image_cursor!=packed.image_grid_thw.shape[0] or patch_cursor!=packed.pixel_values.shape[0]
+            or bool(packed.loss_mask[:,cursor:].any())):
+        raise RuntimeError('packed document or padding boundaries changed')
+
+
 def _real_segments(batch):
     # Uses production validation for binary loss mask and prefix/segments.
     counts=batch_loss_counts(batch)
@@ -103,4 +131,5 @@ def pack_group(batches,*,target_length,pad_token_id):
               tuple(sum(c.qsa[i] for c in source_counts) for i in range(len(packed.qsa))))
     if (packed.ce,packed.mtp,packed.qsa)!=expected:
         raise RuntimeError('packing changed the CE/MTP/QSA count contract')
+    assert_packed_identity(batches,result,sources)
     return result,tuple(sources)

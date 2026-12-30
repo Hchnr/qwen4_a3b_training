@@ -33,6 +33,7 @@ from megatron.core.transformer.moe.router import TopKRouter
 from qwen_sft.megatron.flash_next.host_init import world_engram_cpu_initialization
 from qwen_sft.megatron.flash_next.trainability import enable_flash_next_full_sft
 from qwen_sft.megatron.flash_next.pre_wrap import prepare_flash_next_fsdp_model
+from qwen_sft.megatron.flash_next.recompute import enable_flash_next_recompute
 from qwen_sft.megatron.flash_next.forward_step import flash_next_forward_step
 from qwen_sft.megatron.flash_next.loss_step import FlashNextLossOutput
 from qwen_sft.megatron.flash_next.update_batch import LossCounts, batch_loss_counts
@@ -61,6 +62,32 @@ def local(value):
     return value.to_local() if isinstance(value,DTensor) else value
 
 
+def _digest_tensor(value):
+    tensor=local(value).detach().contiguous().cpu()
+    return hashlib.sha256(tensor.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def _sample_fingerprint(batches):
+    return [{'physical':b.lengths.physical,'segments':tuple(b.segment_lengths),
+             'tensors':{name:_digest_tensor(getattr(b,name)) for name in
+                        ('input_ids','labels','loss_mask','position_ids','pixel_values','image_grid_thw')}}
+            for b in batches]
+
+
+def _weights_fingerprint(snapshot,names):
+    digest=hashlib.sha256()
+    for parameter,tensor in sorted(snapshot.items(),key=lambda x:names[id(x[0])]):
+        name=names[id(parameter)]
+        digest.update(json.dumps((name,str(tensor.dtype),tuple(tensor.shape),_digest_tensor(tensor)),
+                                 separators=(',',':')).encode())
+    return digest.hexdigest()
+
+
+def _rng_fingerprint(state):
+    return {'cpu':_digest_tensor(state[0]),'cuda':_digest_tensor(state[1]),
+            'tracker':{key:_digest_tensor(value) for key,value in sorted(state[2].items())}}
+
+
 def _make_batch(rank,micro,model_config):
     generator=torch.Generator(device='cpu').manual_seed(312+rank*29+micro)
     physical=(88,80,72,64)[micro]
@@ -68,6 +95,11 @@ def _make_batch(rank,micro,model_config):
     ids[0,1]=model_config.vision_start_token_id
     ids[0,2]=model_config.image_token_id
     ids[0,3]=model_config.vision_end_token_id
+    for position,token in ((1,model_config.vision_start_token_id),(2,model_config.image_token_id),
+                           (3,model_config.vision_end_token_id)):
+        found=(ids[0]==token).nonzero().flatten().tolist()
+        if found!=[position] or position>=physical:
+            raise RuntimeError('synthetic image markers are ambiguous or outside the real prefix')
     labels=torch.randint(20,120,(1,SEQ),generator=generator)
     mask=torch.zeros((1,SEQ),dtype=torch.float32)
     mask[0,4:physical]=1
@@ -206,6 +238,10 @@ def main():
     mode=os.environ.get('FLASH_NATIVE_PACK_TINY_MODE')
     if mode not in ('baseline_aa','ab'):
         raise ValueError('explicit baseline_aa or ab diagnostic mode required')
+    recompute=os.environ.get('FLASH_NATIVE_PACK_TINY_RECOMPUTE')
+    prefetch=os.environ.get('FLASH_NATIVE_PACK_TINY_PREFETCH')
+    if recompute not in ('0','1') or prefetch not in ('0','default'):
+        raise ValueError('explicit recompute {0,1} and prefetch {0,default} required')
     if ep not in (1,2,8) or world!=2*ep or local_rank<0:
         raise ValueError('requires EP in {1,2,8} with EDP2 and WORLD=2*EP')
     out=Path(os.environ['FLASH_NATIVE_PACK_TINY_OUT']).resolve()
@@ -251,6 +287,7 @@ def main():
                 generator=torch.Generator(device=p.device).manual_seed((2026+ident+100003*owner_rank)%(2**63-1))
                 p.normal_(mean=0.0,std=0.02,generator=generator)
         enable_flash_next_full_sft([model],expected_indexers=13,freeze_engram=True)
+        if recompute=='1':enable_flash_next_recompute([model])
         prepare_flash_next_fsdp_model([model],init=None,expected_world_size=world,
                                      expected_frozen_engram=True,require_verified_import=False,
                                      dedicated_frozen_lookup_group=True)
@@ -261,7 +298,8 @@ def main():
         ddp=DistributedDataParallelConfig(use_megatron_fsdp=True,megatron_fsdp_version=2,
             data_parallel_sharding_strategy='optim_grads_params',expert_data_parallel_sharding_strategy='optim_grads_params',
             megatron_fsdp_main_params_dtype=torch.bfloat16,megatron_fsdp_main_grads_dtype=torch.float32,
-            grad_reduce_in_fp32=True,overlap_grad_reduce=False,average_in_collective=False)
+            grad_reduce_in_fp32=True,overlap_grad_reduce=False,average_in_collective=False,
+            suggested_communication_unit_size=0 if prefetch=='0' else None)
         wrapped=FullyShardedDataParallelV2(t,ddp,float16,device=device,pg_collection=pg)
         params=[p for p in wrapped.parameters() if p.requires_grad]
         opt_cfg=OptimizerConfig(optimizer='adam',lr=.001,weight_decay=0.,adam_beta1=.9,adam_beta2=.95,
@@ -297,14 +335,18 @@ def main():
             handles.append(router.register_forward_hook(hook))
         batches=[_make_batch(rank,i,model.model_config) for i in range(GA)]
         packed,sources=pack_group(batches,target_length=SEQ*GA,pad_token_id=0)
+        sample_identity=_sample_fingerprint(batches)
         counts=_global_counts(batches,pg.dp_cp,device)
         table_before=hashlib.sha256(emb.weight.detach().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
         weights_a=_snapshot_weights(ref_opt.state)
         weights_b={p:value.clone() for p,value in weights_a.items()}
+        initial_weight_fingerprint=_weights_fingerprint(weights_a,names)
+        initial_rng_fingerprint=None
         reports=[]
         for step in range(1,3):
             _restore_weights(weights_a,wrapped,device)
             rng=_capture_rng(device)
+            if step==1:initial_rng_fingerprint=_rng_fingerprint(rng)
             buffers_before=_buffer_digest(wrapped)
             reference.zero_grad(set_to_none=True);captures.clear()
             a_losses=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures)
@@ -384,9 +426,12 @@ def main():
             if table_before!=table_after or emb.weight.grad is not None:failures.append({'name':'frozen_table'})
             status=[None]*world
             dist.all_gather_object(status,{'rank':rank,'failures':failures})
-            report={'rank':rank,'world':world,'ep':ep,'edp':2,'mode':mode,'step':step,'failure_count':len(failures),
+            report={'rank':rank,'world':world,'ep':ep,'edp':2,'mode':mode,'step':step,'recompute':recompute,'prefetch':prefetch,'failure_count':len(failures),
                     'failures':failures,'router_count':len(routers),'qsa_count':13,'source_count':GA,
                     'gradient_coverage_reference':coverage_a,'gradient_coverage_packed':coverage_b,
+                    'source_identity':sample_identity,'initial_weights_sha256':initial_weight_fingerprint,
+                    'initial_rng_sha256':initial_rng_fingerprint,'frozen_table_sha256':table_before,
+                    'checked_parameters':len(ref_opt.state),'checked_gradient_shards':len(grad_a),
                     'global_counts':{'ce':counts.ce,'mtp':counts.mtp,'qsa':counts.qsa},
                     'max_allocated':torch.cuda.max_memory_allocated(),'max_reserved':torch.cuda.max_memory_reserved(),
                     'limits':{'grad_rel':GRAD_REL,'weight_rel':WEIGHT_REL,'weight_max':WEIGHT_MAX,
