@@ -23,6 +23,8 @@ class PeerSampler:
         finally:os.close(fd)
         parent,child=socket.socketpair();parent.setblocking(False)
         worker_script=Path(worker_script) if worker_script else Path(__file__).with_name('ssh_peer_worker.py')
+        # Preserve TERM across exec so the worker can start sigwait before unmasking.
+        previous_mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM})
         try:
             self.child=subprocess.Popen([sys.executable,str(worker_script),str(child.fileno()),str(event_fd),
                                          str(os.getpid()),str(self.private_path),str(node)] + ([str(trace_path)] if trace_path else []),
@@ -34,6 +36,7 @@ class PeerSampler:
             raise
         finally:
             child.close()
+            signal.pthread_sigmask(signal.SIG_SETMASK,previous_mask)
         self.sock=parent;self.pid=self.child.pid;self.pidfd=None
         try:self.pidfd=os.pidfd_open(self.pid)
         except OSError:pass  # direct, unreaped child PID is still pinned by parenthood

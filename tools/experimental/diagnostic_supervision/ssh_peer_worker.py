@@ -7,6 +7,7 @@ import signal
 import select
 import socket
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -31,6 +32,21 @@ def write_all(fd, data):
         done+=count
 
 
+def wait_for_term():
+    # Only this worker is observed. A blocked /proc read cannot delay this
+    # thread, although scheduling/GIL or blocked local log writes still can.
+    try:
+        info=signal.sigwaitinfo({signal.SIGTERM})
+        phase('worker_signal',signal=int(info.si_signo),si_code=int(info.si_code),
+              sender_pid=int(info.si_pid),sender_uid=int(info.si_uid))
+    except BaseException as exc:
+        phase('signal_wait_error',error_class=type(exc).__name__)
+    # The main thread installed SIG_DFL before this thread started. Unmask only
+    # here, then self-signal so waitpid still reports termination by SIGTERM.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})
+    os.kill(os.getpid(),signal.SIGTERM)
+
+
 def main():
     global EVENT_FD
     if len(sys.argv) not in (6,7):raise SystemExit(2)
@@ -41,8 +57,13 @@ def main():
     event_path=private_path.with_name(f'peer-worker-events-node{node}.jsonl')
     EVENT_FD=os.open(event_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
     phase('worker_start')
+    # TERM was blocked before exec and remains blocked in every thread except
+    # the sigwait thread immediately before self-termination.
+    signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM})
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,signal.SIG_DFL)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
+    signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGINT,signal.SIGHUP})
+    threading.Thread(target=wait_for_term,name='peer-term-observer',daemon=True).start()
+    phase('signal_wait_ready')
     sock=socket.socket(fileno=sock_fd);sock.setblocking(False);raw=b''; trace_buf=b''
     trace_fd=os.open(sys.argv[6],os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW) if len(sys.argv)==7 else None
     request=None
@@ -67,6 +88,18 @@ def main():
                 if event.get('type')=='signal' and event.get('signal')==signal.SIGTERM and event.get('sender_pid')!=parent_pid:
                     request={'source_layer':'shell','event':event};break
         if request is None and closed:
+            # EOF can precede parent reparenting/PDEATHSIG by a scheduler tick.
+            time.sleep(.05)
+            if os.getppid()!=parent_pid:
+                # PDEATHSIG and socket EOF can race. Give the sigwait thread a
+                # bounded chance to record the pending parent-death signal.
+                phase('parent_gone_waiting_for_signal')
+                time.sleep(.15)
+                phase('parent_gone_signal_unobserved')
+                # Preserve termination semantics even if PDEATHSIG was missed;
+                # the fallback is marked, so self-signal is not attributed.
+                signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})
+                os.kill(os.getpid(),signal.SIGTERM)
             phase('idle_shutdown');return 0
     layer=request.get('source_layer')
     phase('request_received',source_layer=layer)

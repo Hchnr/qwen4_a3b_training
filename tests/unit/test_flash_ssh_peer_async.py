@@ -95,6 +95,109 @@ class PeerAsyncTest(unittest.TestCase):
         private=json.loads((self.base/'peer-snapshot-private-node0.json').read_text())
         self.assertEqual(private['peer'],{'ip':host,'port':port})
 
+    def test_worker_sigwait_records_sender_and_keeps_signal_exit(self):
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
+        events=self.base/'peer-worker-events-node0.jsonl';end=time.monotonic()+2
+        while time.monotonic()<end:
+            if events.exists() and 'signal_wait_ready' in events.read_text():break
+            time.sleep(.005)
+        self.assertTrue(events.exists());os.kill(self.sampler.pid,signal.SIGTERM)
+        result=self.drive();self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
+        rows=[json.loads(line) for line in events.read_text().splitlines()]
+        sig=[x for x in rows if x['phase']=='worker_signal']
+        self.assertEqual(len(sig),1);self.assertEqual(sig[0]['sender_pid'],os.getpid())
+        self.assertEqual(sig[0]['sender_uid'],os.getuid());self.assertEqual(sig[0]['signal'],signal.SIGTERM)
+        self.assertFalse(result['identity_proven']);self.assertEqual(result['manager_signals'],[])
+
+    def test_term_immediately_after_spawn_is_captured(self):
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
+        os.kill(self.sampler.pid,signal.SIGTERM);result=self.drive()
+        self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
+        events=self.base/'peer-worker-events-node0.jsonl'
+        rows=[json.loads(line) for line in events.read_text().splitlines()]
+        sig=[x for x in rows if x['phase']=='worker_signal']
+        self.assertEqual(len(sig),1);self.assertEqual(sig[0]['sender_pid'],os.getpid())
+
+    def test_manager_timeout_term_observed_and_attributed_to_manager(self):
+        target,start,_,_=self.sshd_like();marker=self.base/'timeout-snapshot.blocked'
+        script=self.fake_worker('import sys,time,pathlib\n'
+                                f'sys.path.insert(0,{str(ROOT/"tools/experimental/diagnostic_supervision")!r})\n'
+                                'import ssh_peer_worker as worker\n'
+                                'def blocked(*a,**k):\n'
+                                f' pathlib.Path({str(marker)!r}).write_text("ready")\n'
+                                ' time.sleep(5)\n'
+                                'worker.snapshot=blocked\nworker.main()\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=script,timeout_seconds=.4,kill_grace=.2)
+        event={'sender_proc_status':'ok','sender_parent':{'pid':target.pid,'starttime_ticks':start,'comm':'sshd','proc_status':'ok'}}
+        self.assertTrue(self.sampler.submit('shell',event));end=time.monotonic()+2
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());result=self.drive()
+        self.assertEqual(result['status'],'unknown');self.assertTrue(result['worker_timed_out'])
+        self.assertEqual(result['manager_signals'][0]['signal'],signal.SIGTERM)
+        self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
+        rows=[json.loads(line) for line in (self.base/'peer-worker-events-node0.jsonl').read_text().splitlines()]
+        sig=[x for x in rows if x['phase']=='worker_signal']
+        self.assertEqual(len(sig),1);self.assertEqual(sig[0]['sender_pid'],os.getpid())
+
+    def test_parent_death_term_is_observed_when_worker_alive(self):
+        marker=self.base/'parent-worker.pid';events=self.base/'peer-worker-events-node0.jsonl'
+        code=('import os,sys,time\nfrom pathlib import Path\n'
+              'sys.path.insert(0,sys.argv[1])\nfrom ssh_peer_async import PeerSampler\n'
+              'base=Path(sys.argv[2]);fd=os.open(base/"parent-events",os.O_CREAT|os.O_WRONLY,0o600)\n'
+              'worker=PeerSampler(base,0,fd,timeout_seconds=1)\n'
+              '(base/"parent-worker.pid").write_text(str(worker.pid))\nwhile True:time.sleep(.1)\n')
+        parent=subprocess.Popen([sys.executable,'-c',code,str(ROOT/'tools/experimental/diagnostic_supervision'),str(self.base)])
+        end=time.monotonic()+3
+        try:
+            while time.monotonic()<end:
+                if marker.exists() and events.exists() and 'signal_wait_ready' in events.read_text():break
+                time.sleep(.005)
+            self.assertTrue(marker.exists());self.assertIn('signal_wait_ready',events.read_text())
+            worker_pid=int(marker.read_text());pidfd=os.pidfd_open(worker_pid)
+            try:
+                parent.kill();parent.wait(timeout=5);end=time.monotonic()+2
+                while time.monotonic()<end:
+                    rows=[json.loads(line) for line in events.read_text().splitlines()]
+                    sig=[x for x in rows if x['phase']=='worker_signal']
+                    if sig:break
+                    time.sleep(.01)
+                self.assertEqual(len(sig),1);self.assertEqual(sig[0]['signal'],signal.SIGTERM)
+            finally:
+                try:signal.pidfd_send_signal(pidfd,signal.SIGKILL)
+                except ProcessLookupError:pass
+                os.close(pidfd)
+        finally:
+            if parent.poll() is None:parent.kill();parent.wait(timeout=5)
+
+    def test_worker_sigkill_is_not_claimed_captured(self):
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
+        events=self.base/'peer-worker-events-node0.jsonl';end=time.monotonic()+2
+        while time.monotonic()<end:
+            if events.exists() and 'signal_wait_ready' in events.read_text():break
+            time.sleep(.005)
+        os.kill(self.sampler.pid,signal.SIGKILL);result=self.drive()
+        self.assertEqual(result['worker_exit_signal'],signal.SIGKILL)
+        self.assertNotIn('worker_signal',events.read_text());self.assertFalse(result['identity_proven'])
+
+    def test_term_interrupts_worker_blocked_in_socket_snapshot(self):
+        target,start,_,_=self.sshd_like();marker=self.base/'snapshot.blocked'
+        script=self.fake_worker('import sys,time,pathlib\n'
+                                f'sys.path.insert(0,{str(ROOT/"tools/experimental/diagnostic_supervision")!r})\n'
+                                'import ssh_peer_worker as worker\n'
+                                'def blocked(*a,**k):\n'
+                                f' pathlib.Path({str(marker)!r}).write_text("ready")\n'
+                                ' time.sleep(5)\n'
+                                'worker.snapshot=blocked\nworker.main()\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=script,timeout_seconds=1)
+        event={'sender_proc_status':'ok','sender_parent':{'pid':target.pid,'starttime_ticks':start,'comm':'sshd','proc_status':'ok'}}
+        self.assertTrue(self.sampler.submit('shell',event));end=time.monotonic()+2
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());start_time=time.monotonic();os.kill(self.sampler.pid,signal.SIGTERM)
+        result=self.drive();self.assertLess(time.monotonic()-start_time,.5);self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
+        rows=[json.loads(line) for line in (self.base/'peer-worker-events-node0.jsonl').read_text().splitlines()]
+        sig=[x for x in rows if x['phase']=='worker_signal']
+        self.assertEqual(len(sig),1);self.assertEqual(sig[0]['sender_pid'],os.getpid())
+
     def test_non_sshd_ancestor_is_unknown(self):
         self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
         event={'sender_proc_status':'ok','sender_parent':{'pid':os.getpid(),'starttime_ticks':1,'comm':'not-sshd','proc_status':'ok'}}
@@ -130,7 +233,8 @@ class PeerAsyncTest(unittest.TestCase):
         self.sampler._send_signal=original;original(signal.SIGKILL);self.drive()
     def test_worker_external_signal_records_exit_without_identity_claim(self):
         marker=self.base/'worker.ready'
-        fake=self.fake_worker('import pathlib,time\n'
+        fake=self.fake_worker('import pathlib,time,signal\n'
+                              'signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})\n'
                               f'pathlib.Path({str(marker)!r}).write_text("ready")\nwhile True:time.sleep(.1)\n')
         self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=1)
         end=time.monotonic()+1
@@ -158,7 +262,8 @@ class PeerAsyncTest(unittest.TestCase):
 
     def test_failed_request_does_not_immediately_term_worker(self):
         marker=self.base/'worker.ready'
-        fake=self.fake_worker('import pathlib,socket,sys,time\n'
+        fake=self.fake_worker('import pathlib,socket,sys,time,signal\n'
+                              'signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})\n'
                               'socket.socket(fileno=int(sys.argv[1])).close()\n'
                               f'pathlib.Path({str(marker)!r}).write_text("ready")\nwhile True:time.sleep(.1)\n')
         self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=.3,kill_grace=.05)
