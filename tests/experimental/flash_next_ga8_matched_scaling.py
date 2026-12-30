@@ -348,16 +348,31 @@ for p in opt.state:
     g['shards']+=1;g['master_changed']+=int(bool(c['master_param'].ne(initial_master[p]).any()))
     g['bf16_different_elements']+=int(local(p).detach().cpu().ne(reference_weights[p]).sum())
 
+threshold_failures=[]
 for group,g in groups.items():
     g['relative_l2']=(g['diff_sq']/max(g['ref_sq'],1e-60))**0.5
     g['repeat_relative_l2']=(g['repeat_diff_sq']/max(g['ref_sq'],1e-60))**0.5
     if g['relative_l2']>0.05 or g['max_abs']>max(1e-7,0.05*g['ref_max']):
-        raise RuntimeError(f'gradient tolerance failed: {group} {g}')
+        threshold_failures.append({'kind':'gradient','group':group})
 for group,g in update_groups.items():
     for key in ('master','m','v'):
         g[key+'_relative_l2']=(g[key+'_diff_sq']/max(g[key+'_ref_sq'],1e-60))**0.5
     if g['master_max_abs']>0.0021:
-        raise RuntimeError(f'optimizer master update tolerance failed: {group} {g}')
+        threshold_failures.append({'kind':'master_update','group':group})
+
+# Preserve all group measurements even on threshold failure. Both ranks first
+# write their diagnostics, then all-reduce the failure flag so a single failing
+# rank cannot leave its peer waiting in the later coverage collectives.
+(out/f'ga{ga}-rank{rank}-threshold-diagnostics.json').write_text(json.dumps({
+    'rank':rank,'ga':ga,'gradients':groups,'updates':update_groups,
+    'failures':threshold_failures,'global_counts':global_list,
+    'limits':{'gradient_relative_l2':0.05,
+              'gradient_max_absolute':'max(1e-7, 0.05*ref_max)',
+              'master_max_absolute':0.0021}},indent=2,allow_nan=False)+'\n')
+any_threshold_failure=torch.tensor(int(bool(threshold_failures)),dtype=torch.int32,device=device)
+dist.all_reduce(any_threshold_failure,op=dist.ReduceOp.MAX)
+if int(any_threshold_failure.item()):
+    raise RuntimeError(f'gradient or optimizer tolerance failed: {threshold_failures}; peer status collective={int(any_threshold_failure.item())}')
 
 required=('vision','mtp_indexer','mtp','ple_non_table','trunk_indexer','experts','output_head','input_embedding')
 coverage=torch.tensor([[groups.get(k,{}).get('nonzero',0),update_groups.get(k,{}).get('master_changed',0)]

@@ -60,6 +60,54 @@ accuracy against FP64 and not equivalence to the original reference. It has
 not yet run on GPUs, must use the original snapshot, fresh resource admission,
 separate output and identical seed, and is not an authorization to launch.
 
+The independently prepared worker-local snapshot is
+`/tmp/flash-ga8-matched-snapshot-v4-1230`, with 266 manifest entries and
+manifest SHA256 `1833b683504430cdea4c2a3081c8484ca2ab78c801b1ec711b8b1c4a9f4a7625`.
+It is based on the 260-file archived source manifest; only `probe.py` differs,
+and six pinned guard files are added. This version preserves all per-group
+threshold statistics even when one rank fails, then uses a failure collective
+before either rank can enter later coverage collectives. It never changes the
+original tolerance. The archive's old `node.sh` is retained as source evidence
+and must not be used as the launcher.
+
+After the existing 16-GPU work and its descendants have exited, and after
+checking no unrelated process owns either worker GPU or its cooperative locks,
+the prepared launcher can be invoked on the worker with a new output directory,
+unused local port, and the manifest SHA, for example:
+
+```
+bash /tmp/flash-ga8-matched-snapshot-v4-1230/guard/start.sh \
+  /tmp/flash-ga8-matched-run-UNIQUE 39793 \
+  1833b683504430cdea4c2a3081c8484ca2ab78c801b1ec711b8b1c4a9f4a7625
+```
+
+The launcher takes the old combined lock and the two per-GPU cooperative
+locks, checks pinned source and runtime identities, starts an independent
+cgroup monitor, and checks device idleness twice before the two ranks start.
+Rank stdout/stderr, source pre/postflight, sampled GPU/cgroup status, threshold
+diagnostics, exit codes and cleanup are written under the new output. The
+guard returns zero only for both rank exits zero, no guard incident, an empty
+reaped tree and a live observer through cleanup. A complete test pass also
+requires inspecting both `ga8-rank*.json` reports, their counts, coverage and
+threshold results. The separate read-only auditor prepared on the worker is
+`/tmp/flash-ga8-matched-audit-v4-1230.py` (SHA256
+`cb77037a5ad80c1a92e16483433310daab6eb4d9196536127e89903b0c61f5a6`):
+
+```
+/usr/bin/python3 /tmp/flash-ga8-matched-audit-v4-1230.py /tmp/flash-ga8-matched-run-UNIQUE
+```
+
+The auditor refuses missing rank reports, a nonzero guard result, changed
+manifest/runtime identity, bad counts/coverage, threshold failures, incomplete
+cleanup or a drain timeout. Failed/absent reports and aborted cleanup are not
+success. The
+polling-timeout test uses a killable sleeping process, not a real D-state; an
+unreaped kernel task leaves cleanup incomplete and retains locks/monitoring.
+GPU locks are cooperative and GPU polling does not reserve devices against
+uncooperative tasks. The historical run used `torchrun` while this guard starts
+direct ranks, and the prior run did not record every package/build identity;
+these are additional limitations when interpreting the comparison.
+
 Potential precision work requires new measurements rather than a changed
 threshold: (1) capture actual per-layer BF16 inputs, upstream gradients and
 expert routing under both paths; (2) compare selected backward kernels and
