@@ -93,9 +93,39 @@ class OuterLocksTest(unittest.TestCase):
         with mock.patch.object(sys,'argv',args), mock.patch.object(module,'verify_bundle'), \
              mock.patch.object(module,'verify_locks'), \
              mock.patch.object(module.subprocess,'check_output',side_effect=[rows,'']), \
+             mock.patch.object(module,'launcher_rendezvous_port',return_value=39961), \
              mock.patch.object(module.socket,'socket',return_value=busy), mock.patch.object(module.os,'execv') as execute:
             with self.assertRaisesRegex(OSError,'port busy'):module.main()
         execute.assert_not_called()
+
+    def test_port_derived_from_integrity_checked_launcher_and_rank_barrier_conflict(self):
+        with mock.patch.object(sys, 'path', [str(EXPERIMENT)]+sys.path):
+            spec=importlib.util.spec_from_file_location('world16_port_test', EXPERIMENT/'world16_locked_exec.py')
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        text='exec bash "$run/train_node.sh" "$run" "$node" diagnostic 39961 "$checkpoint"\n'
+        launcher=self.base/'start-node.sh';launcher.write_text(text)
+        (self.base/'outer-files.sha256').write_text(hashlib.sha256(text.encode()).hexdigest()+'  start-node.sh\n')
+        self.assertEqual(module.launcher_rendezvous_port(self.base),39961)
+        launcher.write_text(text.replace('39961','39962'))
+        with self.assertRaisesRegex(ValueError,'digest differs'):module.launcher_rendezvous_port(self.base)
+        rows='\n'.join(f'{i}, 0, 0' for i in range(8))
+        args=['locked_exec','/tmp/bundle','0'*64,'/tmp/flash-ga4-omp16-c90104','0',
+              '/tmp/flash-ga4-omp16-c90104-extra-node0']
+        seen=[]
+        class Socket:
+            def __init__(self,*args):pass
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def bind(self, address):
+                seen.append(address[1])
+                if address[1]==39966:raise OSError('rank barrier port busy')
+        with mock.patch.object(sys,'argv',args), mock.patch.object(module,'verify_bundle'), \
+             mock.patch.object(module,'verify_locks'), \
+             mock.patch.object(module.subprocess,'check_output',side_effect=[rows,'']), \
+             mock.patch.object(module,'launcher_rendezvous_port',return_value=39961), \
+             mock.patch.object(module.socket,'socket',side_effect=Socket), mock.patch.object(module.os,'execv') as execute:
+            with self.assertRaisesRegex(OSError,'rank barrier port busy'):module.main()
+        self.assertEqual(seen,list(range(39961,39967)));execute.assert_not_called()
 
     def test_nested_inner_kill_reaps_detached_descendant_before_outer_unlock(self):
         orphan=self.base/'orphan.py';orphan.write_text("import os,signal,time\nfrom pathlib import Path\nos.setsid()\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nPath(os.environ['ORPHAN_PID']).write_text(str(os.getpid()))\nwhile True:time.sleep(.1)\n")

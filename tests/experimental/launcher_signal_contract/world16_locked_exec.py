@@ -1,11 +1,35 @@
 """Check all eight GPUs while owning outer locks, then exec c90104 supervisor."""
 import os
+import hashlib
 from pathlib import Path
+import re
 import subprocess
 import socket
 import sys
 from precast_bundle_integrity import verify as verify_bundle
 from world16_extra_locks import verify as verify_locks
+
+
+def launcher_rendezvous_port(attempt):
+    """Read the exact data port in the integrity-pinned shell entrypoint."""
+    manifest = (attempt / 'outer-files.sha256').read_text()
+    entries = re.findall(r'^([0-9a-f]{64})  start-node\.sh$', manifest, re.MULTILINE)
+    if len(entries) != 1:
+        raise ValueError('missing or ambiguous launcher digest')
+    path = attempt / 'start-node.sh'
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('invalid launcher file')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != entries[0]:
+        raise ValueError('launcher digest differs')
+    pattern = r'^exec bash "\$run/train_node\.sh" "\$run" "\$node" diagnostic ([0-9]+) '
+    ports = re.findall(pattern, raw.decode('utf-8'), re.MULTILINE)
+    if len(ports) != 1:
+        raise ValueError('missing or ambiguous launcher data port')
+    port = int(ports[0])
+    if not 1024 <= port <= 65530:
+        raise ValueError('launcher port range invalid')
+    return port
 
 
 def main():
@@ -24,8 +48,9 @@ def main():
     if len(rows) != 8 or {x[0] for x in rows} != set(range(8)) or any(mem > 3 or util for _, mem, util in rows):
         raise RuntimeError('GPU resources busy while outer locks held')
     if query('--query-compute-apps=pid'): raise RuntimeError('GPU compute processes present')
-    # Rendezvous plus its +2/+3/+4 barriers and outer admission port.
-    for port in (39961, 39962, 39963, 39964, 39965):
+    # Data rendezvous, peer, admission, finish, readiness and rank barrier.
+    data_port = launcher_rendezvous_port(attempt)
+    for port in range(data_port, data_port + 6):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(('0.0.0.0', port))
     if out != Path(f'/tmp/flash-ga4-omp16-c90104-extra-node{node}'):
