@@ -1,5 +1,6 @@
 """CPU-only contracts for the optional torchrun signal tracer and rank guard."""
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -35,7 +36,8 @@ FAKE_MIDDLE = r'''import os,subprocess,sys
 p=subprocess.Popen([sys.executable,os.path.join(os.path.dirname(__file__),'fake_rank.py')],env=dict(os.environ,LOCAL_RANK='0'))
 sys.exit(p.wait())
 '''
-FAKE_RANK = r'''import json,os,socket,time
+FAKE_RANK = r'''import json,os,signal,socket,time
+if os.environ.get('FAKE_IGNORE_TERM')=='1':signal.signal(signal.SIGTERM,signal.SIG_IGN)
 s=socket.socket(socket.AF_UNIX);s.connect(os.environ['GUARD_SOCKET'])
 s.sendall((json.dumps({'rank':int(os.environ['LOCAL_RANK']),'token':os.environ['GUARD_TOKEN'],'qsa_mode':os.environ['GUARD_EXPECTED_QSA_MODE']})+'\n').encode())
 if s.makefile('rb').readline()!=b'GO\n':raise SystemExit(2)
@@ -70,6 +72,8 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.runner = self.root / 'runner'
         self.runner.mkdir()
         shutil.copyfile(GUARD_SOURCE, self.runner / 'runtime_guard.py')
+        for name in ('exec_guard.py', 'signal_outer_guard.py'):
+            shutil.copyfile(SUPERVISION / name, self.runner / name)
         (self.runner / 'exec_agent.py').write_text(FAKE_AGENT)
         (self.runner / 'fake_middle.py').write_text(FAKE_MIDDLE)
         (self.runner / 'fake_rank.py').write_text(FAKE_RANK)
@@ -92,6 +96,8 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def launch(self, trace=True, **extra):
+        if not trace:
+            self.cfg.pop('signal_tracer_sha256', None)
         self.config.write_text(json.dumps(self.cfg))
         env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
                    QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1' if trace else '0', **extra)
@@ -179,6 +185,39 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.assertEqual(result['status'], 'INCOMPLETE')
         self.assertTrue(result['tree_empty_echild'])
 
+    def test_sigkill_guard_outer_reaps_its_tree(self):
+        self.config.write_text(json.dumps(self.cfg))
+        env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
+                   QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1', FAKE_HOLD='1', FAKE_IGNORE_TERM='1')
+        lockfd = os.open(self.root / 'gpu.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_outer_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(lockfd,))
+        os.close(lockfd)
+        wait_file(self.out / 'ready.json', self.proc)
+        ready = json.loads((self.out / 'ready.json').read_text())
+        guard = int(Path(f'/proc/{ready["tracer"]}/stat').read_text().split(') ')[1].split()[1])
+        fd = os.pidfd_open(guard)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            os.close(fd)
+        time.sleep(.25)
+        lockfd = os.open(self.root / 'gpu.lock', os.O_RDWR)
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stdout, stderr = self.proc.communicate(timeout=20)
+        fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(lockfd)
+        self.assertNotEqual(self.proc.returncode, 0, (stdout, stderr))
+        outer = json.loads((self.out / 'outer-signal-result.json').read_text())
+        self.assertTrue(outer['tree_empty_echild'])
+        self.assertEqual(outer['guard_exit'], -signal.SIGKILL)
+        self.assertFalse(outer['errors'])
+        for pid in (guard, ready['tracer'], ready['agent']):
+            self.assertFalse(Path(f'/proc/{pid}').exists(), pid)
+
     def test_nonleader_thread_signal_can_bypass_provenance(self):
         # This documents a real coverage limit, not successful sender capture.
         libc = ctypes.CDLL(None, use_errno=True)
@@ -200,8 +239,9 @@ class SignalTraceGuardTest(unittest.TestCase):
         log_fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         parent, child = socket.socketpair()
         parent.settimeout(10)
+        env = dict(os.environ, QWEN_FLASH_SIGNAL_GUARD_PID=str(os.getpid()))
         proc = subprocess.Popen([str(self.proxy), str(child.fileno()), str(log_fd), '--',
-                                 sys.executable, str(target_script), str(tid_file)],
+                                 sys.executable, str(target_script), str(tid_file)], env=env,
                                 pass_fds=(child.fileno(), log_fd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         child.close(); os.close(log_fd)
         try:
@@ -248,6 +288,17 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.assertEqual(result['status'], 'INCOMPLETE')
         self.assertTrue(result['tree_empty_echild'])
         self.assertIn('rank registration rejected', result['failure'])
+        self.assertFalse((self.out / 'ready.json').exists())
+
+    def test_configured_tracer_cannot_be_silently_disabled(self):
+        self.config.write_text(json.dumps(self.cfg))
+        env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='0')
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'runtime_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.proc.communicate(timeout=10)
+        self.assertNotEqual(self.proc.returncode, 0)
+        self.assertFalse((self.out / 'train.log').exists())
         self.assertFalse((self.out / 'ready.json').exists())
 
     def test_unpinned_tracer_never_starts_agent(self):

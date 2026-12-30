@@ -9,6 +9,7 @@ if mode not in ('0','1') or os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT')!=mod
 trace_mode=os.environ.get('QWEN_FLASH_TRACE_TORCHRUN_SIGNALS','0')
 if trace_mode not in ('0','1'):raise ValueError('invalid signal tracer mode')
 trace_enabled=trace_mode=='1'
+if not trace_enabled and 'signal_tracer_sha256' in cfg:raise ValueError('tracer config requires enabled trace mode')
 tracer_binary=None
 if trace_enabled:
  expected=cfg.get('signal_tracer_sha256')
@@ -61,6 +62,7 @@ try:
  env['GUARD_MODULE']=cfg['module'];env['GUARD_MODULE_ARGS']=json.dumps(cfg['module_args']);env['GUARD_EXPECTED_QSA_MODE']=mode
  launch=[sys.executable,str(Path(__file__).with_name('exec_agent.py')),*cfg['torchrun_args'],str(Path(__file__).with_name('rank_gate.py'))]
  if trace_enabled:
+  env['QWEN_FLASH_SIGNAL_GUARD_PID']=str(os.getpid())
   trace_socket,child_socket=socket.socketpair()
   event_fd=os.open(D/'signal-events.jsonl',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
   try:

@@ -252,7 +252,11 @@ fi
 printf '%s\n' "$(date -u +%FT%TZ)" > "$node_dir/started-utc"
 if [ "$stage" != diagnostic ]; then echo 'guard candidate supports diagnostic only' >&2; exit 2; fi
 "$control_python" "$run/make_guard_config.py" "$activity_dir/guard-config.json" "$node" "$master" "$port" "$run" "$run/$config_relative" "$train_output" "$diagnostic_steps" "$checkpoint" "$proof" || exit 2
-"$python" "$run/runtime_guard.py" "$activity_dir" "$activity_dir/guard-config.json" > "$activity_dir/guard.log" 2>&1 &
+if [ "${QWEN_FLASH_TRACE_TORCHRUN_SIGNALS:-0}" = 1 ]; then
+    "$python" "$run/signal_outer_guard.py" "$activity_dir" "$activity_dir/guard-config.json" > "$activity_dir/guard.log" 2>&1 &
+else
+    "$python" "$run/runtime_guard.py" "$activity_dir" "$activity_dir/guard-config.json" > "$activity_dir/guard.log" 2>&1 &
+fi
 job_pid=$!
 guard_launched=1
 "$control_python" "$progress_script" --pid "$job_pid" --train-log "$training_log" \

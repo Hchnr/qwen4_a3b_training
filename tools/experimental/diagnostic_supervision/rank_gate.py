@@ -5,6 +5,9 @@ EXPECTED_PREFIX=str(__import__('pathlib').Path(EXPECTED_PYTHON).parent.parent)
 if sys.executable!=EXPECTED_PYTHON or sys.prefix!=EXPECTED_PREFIX:raise SystemExit('rank interpreter mismatch')
 mode=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT')
 if mode not in ('0','1') or mode!=os.environ.get('GUARD_EXPECTED_QSA_MODE'):raise SystemExit('rank QSA mode mismatch')
+if os.environ.get('QWEN_FLASH_TRACE_TORCHRUN_SIGNALS')=='1':
+ from rank_parent_death import bind
+ bind(os.environ.get('GUARD_TORCHRUN_PID'),os.environ.get('GUARD_TORCHRUN_START'))
 sock=socket.socket(socket.AF_UNIX);sock.connect(os.environ['GUARD_SOCKET'])
 sock.sendall((json.dumps({'rank':int(os.environ['LOCAL_RANK']),'token':os.environ['GUARD_TOKEN'],'qsa_mode':mode})+'\n').encode())
 if sock.makefile('rb').readline()!=b'GO\n':raise SystemExit('guard refused rank')

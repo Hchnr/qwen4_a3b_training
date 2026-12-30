@@ -44,6 +44,23 @@ class SignalGuardConfigTest(unittest.TestCase):
                           'QWEN_FLASH_SIGNAL_TRACER_SHA256': self.digest})
         self.assertEqual(out['signal_tracer_sha256'], self.digest)
 
+    def test_snapshot_marker_requires_trace_and_exact_hash(self):
+        marker = self.run / 'signal-trace-required.json'
+        marker.write_text('{"schema":1,"trace_required":true}\n')
+        with self.assertRaises(ValueError):
+            self.build({})
+        self.assertFalse((self.root / 'guard.json').exists())
+        out = self.build({'QWEN_FLASH_TRACE_TORCHRUN_SIGNALS': '1',
+                          'QWEN_FLASH_SIGNAL_TRACER_SHA256': self.digest})
+        self.assertEqual(out['signal_tracer_sha256'], self.digest)
+
+    def test_invalid_required_marker_is_rejected(self):
+        (self.run / 'signal-trace-required.json').write_text('{"schema":1,"trace_required":false}\n')
+        with self.assertRaises(ValueError):
+            self.build({'QWEN_FLASH_TRACE_TORCHRUN_SIGNALS': '1',
+                        'QWEN_FLASH_SIGNAL_TRACER_SHA256': self.digest})
+        self.assertFalse((self.root / 'guard.json').exists())
+
     def test_missing_wrong_or_unrequested_hash_is_rejected(self):
         for env in ({'QWEN_FLASH_TRACE_TORCHRUN_SIGNALS': '1'},
                     {'QWEN_FLASH_TRACE_TORCHRUN_SIGNALS': '1', 'QWEN_FLASH_SIGNAL_TRACER_SHA256': '0' * 64},

@@ -70,7 +70,7 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
     cfg = {'local_world_size': 2, 'qsa_mode': '1', 'absolute_timeout_seconds': 120,
            'module': 'rank_workload', 'module_args': [],
            'torchrun_args': ['--standalone', '--nnodes=1', '--nproc-per-node=2'],
-           'signal_tracer_sha256': binary_sha}
+           **({'signal_tracer_sha256': binary_sha} if traced else {})}
     config = out / 'config.json'
     config.write_text(json.dumps(cfg))
     env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
@@ -88,7 +88,7 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
         if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent_pid:
             os._exit(125)
     with (out / 'guard-stdout.log').open('x') as stdout, (out / 'guard-stderr.log').open('x') as stderr:
-        proc = subprocess.Popen([sys.executable, str(runner / 'runtime_guard.py'), str(out), str(config)],
+        proc = subprocess.Popen([sys.executable, str(runner / 'signal_outer_guard.py'), str(out), str(config)],
                                 env=env, stdout=stdout, stderr=stderr, pass_fds=tuple(locks),
                                 preexec_fn=parent_death_guard)
         try:
@@ -125,6 +125,9 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=10)
+    outer = json.loads((out / 'outer-signal-result.json').read_text())
+    if not outer.get('tree_empty_echild') or outer.get('rescued') or outer.get('errors'):
+        raise RuntimeError(f'outer guard did not cleanly reap: {outer}')
     result = json.loads((out / 'result.json').read_text())
     if not result.get('tree_empty_echild'):
         raise RuntimeError('guard did not reap all child processes')
@@ -177,7 +180,7 @@ def main():
         out.mkdir(mode=0o700)
         runner = out / 'runner'
         runner.mkdir(mode=0o700)
-        for name in ('runtime_guard.py', 'rank_gate.py', 'exec_agent.py'):
+        for name in ('runtime_guard.py', 'rank_gate.py', 'exec_agent.py', 'rank_parent_death.py', 'exec_guard.py', 'signal_outer_guard.py'):
             shutil.copyfile(SUPERVISION / name, runner / name)
         binary = runner / 'signal_trace_proxy'
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',

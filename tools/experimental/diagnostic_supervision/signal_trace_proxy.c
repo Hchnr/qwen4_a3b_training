@@ -1,6 +1,7 @@
 /* Optional Linux torchrun-only diagnostic tracer. No syscall/rank tracing. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -66,6 +67,13 @@ int main(int argc, char **argv) {
     int control_fd = parse_fd(argv[1]);
     event_fd = parse_fd(argv[2]);
     if (control_fd < 0 || event_fd < 0 || control_fd == event_fd) return 125;
+    const char *guard_text = getenv("QWEN_FLASH_SIGNAL_GUARD_PID");
+    if (!guard_text || !*guard_text) return 125;
+    char *guard_end = NULL;
+    errno = 0;
+    long guard_pid = strtol(guard_text, &guard_end, 10);
+    if (errno || !guard_end || *guard_end || guard_pid <= 1 || guard_pid > INT_MAX || getppid() != guard_pid) return 125;
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != guard_pid) return 125;
     /* The guard blocks TERM/INT during Popen. The proxy must not inherit that mask. */
     sigset_t unblocked;
     sigemptyset(&unblocked);
