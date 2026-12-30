@@ -161,6 +161,41 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.assertEqual(events[-1]['exit_code'], 128 + signal.SIGTERM)
         self.assertTrue(events[-1]['signaled'])
 
+    def test_sender_ancestry_and_cmdline_hash_without_plaintext(self):
+        self.launch(FAKE_HOLD='1')
+        wait_file(self.out / 'ready.json', self.proc)
+        target = json.loads((self.out / 'ready.json').read_text())['agent']
+        sentinel = 'dummy_secret_DO_NOT_LOG_9135'
+        program = ('import os,signal,sys,time; print("READY",flush=True); '
+                   'sys.stdin.read(1); os.kill(int(sys.argv[1]),signal.SIGTERM); time.sleep(30)')
+        sender = subprocess.Popen([sys.executable, '-c', program, str(target), sentinel],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertEqual(sender.stdout.readline(), b'READY\n')
+            expected = hashlib.sha256(Path(f'/proc/{sender.pid}/cmdline').read_bytes()).hexdigest()
+            sender.stdin.write(b'G'); sender.stdin.flush()
+            self.finish(expected=1)
+            raw = (self.out / 'signal-events.jsonl').read_text()
+            self.assertNotIn(sentinel, raw)
+            events = [e for e in map(json.loads, raw.splitlines())
+                      if e.get('type') == 'signal' and e.get('signal') == signal.SIGTERM]
+            self.assertEqual(len(events), 1)
+            event = events[0]
+            self.assertEqual(event['sender_pid'], sender.pid)
+            self.assertEqual(event['sender_cmdline_sha256_status'], 'ok')
+            self.assertEqual(event['sender_cmdline_sha256'], expected)
+            self.assertEqual(event['sender_parent']['pid'], os.getpid())
+            self.assertEqual(event['sender_parent']['proc_status'], 'ok')
+            self.assertGreater(event['sender_parent']['starttime_ticks'], 0)
+            self.assertEqual(event['sender_grandparent']['pid'], os.getppid())
+            self.assertIn(event['sender_grandparent']['proc_status'], ('ok', 'gone', 'permission', 'unknown'))
+            self.assertFalse(event['sender_proc_identity_proven'])
+        finally:
+            if sender.poll() is None:
+                sender.terminate(); sender.wait(timeout=10)
+            for stream in (sender.stdin, sender.stdout, sender.stderr):
+                if stream is not None: stream.close()
+
     def test_fast_sender_is_not_promoted_to_verified_identity(self):
         self.launch(FAKE_HOLD='1')
         wait_file(self.out / 'ready.json', self.proc)
@@ -185,6 +220,12 @@ class SignalTraceGuardTest(unittest.TestCase):
         (root / 'self' / 'ns' / 'pid').symlink_to('pid:[111]')
         stat = '42 (shortsender) S 7 8 ' + ('0 ' * 16) + '12345 0\n'
         (sender / 'stat').write_text(stat)
+        (sender / 'cmdline').write_bytes(b'dummy_secret_fixture\x00arg\x00')
+        for pid, ppid, start in ((7, 8, 707), (8, 1, 808)):
+            parent = root / str(pid); (parent / 'ns').mkdir(parents=True)
+            (parent / 'comm').write_text(f'parent{pid}\n')
+            (parent / 'ns' / 'pid').symlink_to('pid:[222]')
+            (parent / 'stat').write_text(f'{pid} (parent{pid}) S {ppid} 8 ' + ('0 ' * 16) + f'{start} 0\n')
         harness = self.root / 'proc_fixture.c'
         harness.write_text(r"""#define SIGNAL_TRACE_TESTING
 #define main proxy_original_main
@@ -194,7 +235,7 @@ static const char *fixture_root, *action;
 void signal_trace_test_after_first_stat(pid_t pid) {
  char path[4096]; snprintf(path,sizeof(path),"%s/%ld/stat",fixture_root,(long)pid);
  if (!strcmp(action,"gone")) { unlink(path); return; }
- if (!strcmp(action,"reuse")) {
+ if (!strcmp(action,"reuse") || (!strcmp(action,"parentreuse") && pid==7)) {
   FILE *f=fopen(path,"w"); if (!f) _exit(120);
   fprintf(f,"42 (newprocess) S 7 8 ");
   for (int i=0;i<16;i++) fprintf(f,"0 ");
@@ -205,7 +246,15 @@ int main(int argc,char **argv) {
  if (argc!=3) return 2;
  fixture_root=argv[1]; action=argv[2];
  if (!strcmp(action,"permission")) { puts(proc_error(EACCES)); return 0; }
+ if (!strcmp(action,"hash")) {
+  char digest[65]={0}; const char *status=cmdline_sha256(fixture_root,42,digest);
+  printf("%s %s\n",status,digest); return 0;
+ }
  struct sender_snapshot s=sender_snapshot(fixture_root,42);
+ if (!strcmp(action,"parentreuse")) {
+  struct term_context c=capture_term_context(fixture_root,42,&s);
+  printf("%s %s %s\n",s.status,c.parent.status,c.grandparent.status); return 0;
+ }
  printf("%s %s %d %llu\n",s.status,s.ns_status,(int)s.ns_match,s.stat.starttime); return 0;
 }
 """)
@@ -214,6 +263,10 @@ int main(int argc,char **argv) {
         def run(mode):
             return subprocess.check_output([str(binary), str(root), mode], text=True, timeout=5).strip()
         self.assertEqual(run('normal'), 'ok ok 0 12345')  # distinct PID namespaces
+        expected = hashlib.sha256((sender / 'cmdline').read_bytes()).hexdigest()
+        self.assertEqual(run('hash'), 'ok ' + expected)
+        self.assertNotIn('dummy_secret_fixture', run('hash'))
+        self.assertEqual(run('parentreuse'), 'ok changed unverified')
         self.assertEqual(run('reuse').split()[0], 'changed')
         (sender / 'stat').write_text(stat)
         self.assertEqual(run('gone').split()[0], 'gone')

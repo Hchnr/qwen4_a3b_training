@@ -1,6 +1,7 @@
 /* Optional Linux torchrun-only diagnostic tracer. No syscall/rank tracing. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
@@ -20,7 +21,7 @@ static int event_fd = -1;
 static pid_t target = -1;
 
 static bool emit(const char *fmt, ...) {
-    char line[1024];
+    char line[4096];
     va_list ap;
     va_start(ap, fmt);
     int len = vsnprintf(line, sizeof(line), fmt, ap);
@@ -122,6 +123,87 @@ static struct sender_snapshot sender_snapshot(const char *procroot, pid_t sender
     if (!parse_sender_stat(buf, &second)) return out;
     if (!same_sender_stat(&first, &second)) { out.status="changed"; return out; }
     out.stat=second; out.status="ok";
+    return out;
+}
+/* Read only the indicated process' raw cmdline and never emit its contents. */
+static const char *cmdline_sha256(const char *procroot, pid_t pid, char digest[65]) {
+    const size_t limit = 8U * 1024U * 1024U;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%ld/cmdline", procroot, (long)pid) >= (int)sizeof(path)) return "unknown";
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return proc_error(errno);
+    unsigned char *data = malloc(limit + 1U);
+    if (!data) { close(fd); return "unknown"; }
+    size_t used=0; const char *status="unknown";
+    for (;;) {
+        ssize_t n=read(fd,data+used,limit+1U-used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { status=proc_error(errno); break; }
+        if (n == 0) {
+            if (!used) { status="empty"; break; }
+            void *lib=dlopen("libcrypto.so.3",RTLD_NOW|RTLD_LOCAL);
+            if (!lib) { status="unavailable"; break; }
+            unsigned char *(*sha256_fn)(const unsigned char *,size_t,unsigned char *) = NULL;
+            *(void **)(&sha256_fn)=dlsym(lib,"SHA256");
+            unsigned char hash[32];
+            if (!sha256_fn || !sha256_fn(data,used,hash)) status="unavailable";
+            else {
+                for (size_t i=0;i<sizeof(hash);i++) snprintf(digest+2*i,3,"%02x",hash[i]);
+                status="ok";
+            }
+            explicit_bzero(hash,sizeof(hash)); dlclose(lib);
+            break;
+        }
+        used+=(size_t)n;
+        if (used>limit) { status="too_large"; break; }
+    }
+    close(fd); explicit_bzero(data,limit+1U); free(data);
+    return status;
+}
+struct term_context {
+    struct sender_snapshot parent, grandparent;
+    long parent_pid, grandparent_pid;
+    const char *cmdline_status;
+    char cmdline_digest[65];
+};
+static void clear_unavailable_snapshot(struct sender_snapshot *s) {
+    if (strcmp(s->status,"ok")) {
+        s->comm[0]=0; s->pid_ns[0]=0; s->tracer_pid_ns[0]=0;
+        s->ns_status="not_available"; s->ns_match=false;
+        s->stat=(struct sender_stat){0};
+    }
+}
+static struct term_context capture_term_context(const char *procroot, pid_t sender,
+                                                 struct sender_snapshot *snapshot) {
+    struct term_context out = {.parent={.status="not_visible",.ns_status="not_available"},
+        .grandparent={.status="not_visible",.ns_status="not_available"},.cmdline_status="not_visible"};
+    if (strcmp(snapshot->status,"ok")) return out;
+    out.cmdline_status=cmdline_sha256(procroot,sender,out.cmdline_digest);
+    out.parent_pid=snapshot->stat.ppid;
+    if (out.parent_pid>0) {
+        out.parent=sender_snapshot(procroot,(pid_t)out.parent_pid);
+        if (!strcmp(out.parent.status,"ok")) {
+            out.grandparent_pid=out.parent.stat.ppid;
+            if (out.grandparent_pid>0) out.grandparent=sender_snapshot(procroot,(pid_t)out.grandparent_pid);
+            struct sender_snapshot again=sender_snapshot(procroot,(pid_t)out.parent_pid);
+            if (strcmp(again.status,"ok") || !same_sender_stat(&out.parent.stat,&again.stat)) {
+                out.parent.status=strcmp(again.status,"ok") ? again.status : "changed";
+                out.grandparent=(struct sender_snapshot){.status="unverified",.ns_status="not_available"};
+                out.grandparent_pid=0;
+            }
+        } else {
+            out.grandparent=(struct sender_snapshot){.status="unverified",.ns_status="not_available"};
+        }
+    }
+    struct sender_snapshot again=sender_snapshot(procroot,sender);
+    if (strcmp(again.status,"ok") || !same_sender_stat(&snapshot->stat,&again.stat)) {
+        snapshot->status=strcmp(again.status,"ok") ? again.status : "changed";
+        out.cmdline_status="unverified"; out.cmdline_digest[0]=0;
+        out.parent=(struct sender_snapshot){.status="unverified",.ns_status="not_available"};
+        out.grandparent=(struct sender_snapshot){.status="unverified",.ns_status="not_available"};
+        out.parent_pid=0; out.grandparent_pid=0;
+    }
+    clear_unavailable_snapshot(&out.parent); clear_unavailable_snapshot(&out.grandparent);
     return out;
 }
 static bool json_string(const char *in, char *out, size_t size) {
@@ -252,23 +334,33 @@ int main(int argc, char **argv) {
         bool sender_known = (info.si_code == SI_USER || info.si_code == SI_QUEUE || info.si_code == SI_TKILL) && info.si_pid > 0;
         mono = clock_ns(CLOCK_MONOTONIC); wall = clock_ns(CLOCK_REALTIME);
         struct sender_snapshot snapshot = {.status="not_requested", .ns_status="not_requested"};
-        if (signo == SIGTERM) snapshot = sender_snapshot("/proc", sender_known ? info.si_pid : 0);
-        if (strcmp(snapshot.status, "ok")) {
-            snapshot.comm[0]=0; snapshot.pid_ns[0]=0; snapshot.tracer_pid_ns[0]=0;
-            snapshot.ns_status="not_available"; snapshot.ns_match=false;
-            snapshot.stat=(struct sender_stat){0};
+        struct term_context context = {.parent={.status="not_requested",.ns_status="not_available"},
+            .grandparent={.status="not_requested",.ns_status="not_available"},.cmdline_status="not_requested"};
+        if (signo == SIGTERM) {
+            snapshot = sender_snapshot("/proc", sender_known ? info.si_pid : 0);
+            context = capture_term_context("/proc", sender_known ? info.si_pid : 0, &snapshot);
         }
+        clear_unavailable_snapshot(&snapshot);
         char comm[384], sender_ns[384], tracer_ns[384], sender_state[8];
+        char parent_comm[384], parent_ns[384], grandparent_comm[384], grandparent_ns[384];
         char sender_state_raw[2] = {snapshot.stat.state, 0};
         bool escaped = json_string(sender_state_raw, sender_state, sizeof(sender_state)) &&
                        json_string(snapshot.comm, comm, sizeof(comm)) &&
                        json_string(snapshot.pid_ns, sender_ns, sizeof(sender_ns)) &&
-                       json_string(snapshot.tracer_pid_ns, tracer_ns, sizeof(tracer_ns));
-        if (mono < 0 || wall < 0 || !escaped || !emit("{\"type\":\"signal\",\"target_pid\":%ld,\"signal\":%d,\"si_code\":%d,\"sender_known\":%s,\"sender_pid\":%ld,\"sender_uid\":%lu,\"mono_ns\":%lld,\"wall_ns\":%lld,\"sender_proc_status\":\"%s\",\"sender_proc_identity_proven\":false,\"sender_comm\":\"%s\",\"sender_state\":\"%s\",\"sender_ppid\":%ld,\"sender_pgid\":%ld,\"sender_starttime_ticks\":%llu,\"sender_pid_ns_status\":\"%s\",\"sender_pid_ns\":\"%s\",\"tracer_pid_ns\":\"%s\",\"sender_ns_matches_tracer\":%s}\n",
+                       json_string(snapshot.tracer_pid_ns, tracer_ns, sizeof(tracer_ns)) &&
+                       json_string(context.parent.comm, parent_comm, sizeof(parent_comm)) &&
+                       json_string(context.parent.pid_ns, parent_ns, sizeof(parent_ns)) &&
+                       json_string(context.grandparent.comm, grandparent_comm, sizeof(grandparent_comm)) &&
+                       json_string(context.grandparent.pid_ns, grandparent_ns, sizeof(grandparent_ns));
+        if (mono < 0 || wall < 0 || !escaped || !emit("{\"type\":\"signal\",\"target_pid\":%ld,\"signal\":%d,\"si_code\":%d,\"sender_known\":%s,\"sender_pid\":%ld,\"sender_uid\":%lu,\"mono_ns\":%lld,\"wall_ns\":%lld,\"sender_proc_status\":\"%s\",\"sender_proc_identity_proven\":false,\"sender_comm\":\"%s\",\"sender_state\":\"%s\",\"sender_ppid\":%ld,\"sender_pgid\":%ld,\"sender_starttime_ticks\":%llu,\"sender_pid_ns_status\":\"%s\",\"sender_pid_ns\":\"%s\",\"tracer_pid_ns\":\"%s\",\"sender_ns_matches_tracer\":%s,\"sender_cmdline_sha256_status\":\"%s\",\"sender_cmdline_sha256\":\"%s\",\"sender_parent\":{\"pid\":%ld,\"proc_status\":\"%s\",\"comm\":\"%s\",\"starttime_ticks\":%llu,\"pid_ns_status\":\"%s\",\"pid_ns\":\"%s\"},\"sender_grandparent\":{\"pid\":%ld,\"proc_status\":\"%s\",\"comm\":\"%s\",\"starttime_ticks\":%llu,\"pid_ns_status\":\"%s\",\"pid_ns\":\"%s\"}}\n",
                   (long)target, signo, info.si_code, sender_known ? "true" : "false",
                   sender_known ? (long)info.si_pid : 0L, sender_known ? (unsigned long)info.si_uid : 0UL, mono, wall,
                   snapshot.status, comm, sender_state, snapshot.stat.ppid, snapshot.stat.pgrp,
-                  snapshot.stat.starttime, snapshot.ns_status, sender_ns, tracer_ns, snapshot.ns_match ? "true" : "false")) {
+                  snapshot.stat.starttime, snapshot.ns_status, sender_ns, tracer_ns, snapshot.ns_match ? "true" : "false",
+                  context.cmdline_status, context.cmdline_digest,
+                  context.parent_pid, context.parent.status, parent_comm, context.parent.stat.starttime,
+                  context.parent.ns_status, parent_ns, context.grandparent_pid, context.grandparent.status,
+                  grandparent_comm, context.grandparent.stat.starttime, context.grandparent.ns_status, grandparent_ns)) {
             fprintf(stderr, "signal event log failed\n"); kill_reap(); return 125;
         }
         if (ptrace(PTRACE_CONT, target, NULL, (void *)(long)signo) == -1) {
