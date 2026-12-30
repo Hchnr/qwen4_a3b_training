@@ -130,7 +130,9 @@ def run_case(bundle, root, name, script):
         proc.append(guard)
         if name=='stall':
             before=[len(rows(trace/f'dp_rank_{r:05d}.jsonl')) for r in range(2)]
-            deadline=time.monotonic()+34
+            # Two 10-second GPU query timeouts with the production 15-second
+            # sampling period must occur while real rank steps continue.
+            deadline=time.monotonic()+43
             while time.monotonic()<deadline:
                 if any(p.poll() is not None for p in (job,dummy,watcher,guard,*heartbeat_procs)):
                     raise RuntimeError('training or observer exited during live progress')
@@ -139,8 +141,9 @@ def run_case(bundle, root, name, script):
             ev=rows(events)
             if not all(a>b for a,b in zip(after,before)):
                 raise RuntimeError('both real NCCL ranks must advance')
-            if not any(any('gpu:' in e for e in x.get('errors',[])) for x in ev):
-                raise RuntimeError('GPU query unknown was not observed')
+            gpu_timeouts=sum(any(e=='gpu: TimeoutExpired' for e in x.get('errors',[])) for x in ev)
+            if gpu_timeouts<2:
+                raise RuntimeError('two GPU query timeouts were not observed')
             if not any(any(e.get('kind')=='committed_rank_step' for e in x.get('evidence',[])) for x in ev):
                 raise RuntimeError('real rank progress was not observed')
             (case/'stall').touch()
@@ -153,7 +156,7 @@ def run_case(bundle, root, name, script):
                 raise RuntimeError('two-confirmation rank stall missing')
             job.wait(timeout=20);dummy.wait(timeout=20)
             return {'case':'stall','real_rank_steps_before':before,'real_rank_steps_after':after,
-                    'gpu_query_unknown':True,'supervisor_reason':reason,'stall_detected':True}
+                    'gpu_query_timeouts':gpu_timeouts,'supervisor_reason':reason,'stall_detected':True}
         (case/'fatal').touch()
         rc=job.wait(timeout=45)
         if rc==0:raise RuntimeError('rank failure was not propagated')
@@ -182,6 +185,9 @@ def main():
     text=source.read_text()
     if "parser.add_argument('--rank-progress-timeout-seconds', type=float, default=1200.)" not in text:
         raise RuntimeError('production rank timeout changed')
+    supervisor=(args.bundle/'tools/experimental/diagnostic_supervision/local_supervisor.py').read_text()
+    if "p.add_argument('--stale-seconds',type=float,default=30)" not in supervisor:
+        raise RuntimeError('production supervisor stale timeout changed')
     args.output.mkdir(mode=0o700)
     cases=[run_case(args.bundle,args.output,'stall',Path(__file__).resolve()),
            run_case(args.bundle,args.output,'dead_rank',Path(__file__).resolve())]
