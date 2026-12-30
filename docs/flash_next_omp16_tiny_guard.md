@@ -87,3 +87,31 @@ After exit, audit with the separate worker script
 The auditor reports the namespace-mapping status separately; an unknown
 mapping is not proof of GPU ownership. It does not convert the tiny optimizer
 contract into GA4, full-model, WORLD16, or MFU evidence.
+
+## 2026-12-30: first guarded v2 GPU result
+
+Worker GPU2/3 diagnostic `flash-omp16-mfsdp2-tiny-run-a01-1230` completed
+three optimizer updates. Guard exit was 0; both rank exits were 0; the
+observer remained alive through cleanup; the reaped tree was empty; there were
+no guard incidents, rescued processes or timeout. The independent result audit
+returned PASS. All files were copied to
+`/tmp/flash-omp16-mfsdp2-tiny-run-a01-final` and checked by SHA256 against the
+worker originals.
+
+| Rank | Gradient shards checked per update | Actual events per update | Result |
+| ---: | ---: | --- | --- |
+| 0 | 682 | `(requested, actual)` = `(8,8)`, `(16,16)` | 3/3 matched |
+| 1 | 1849 | `(requested, actual)` = `(8,8)`, `(16,16)` | 3/3 matched |
+
+The clipped gradients, BF16 parameters and FP32 master/m/v/step were bitwise
+equal between the two optimizer calls on all three updates. Fused AdamW was
+recorded. Sampled total GPU memory peaks were 10,601 MiB on each target card;
+PyTorch's max allocated value was 724,201,472 bytes per rank. The sampler saw
+other applications on GPU4/5 during the run, but no extra target-GPU compute
+application or PID change; NVML-to-container PID mapping remains unproven.
+Both target GPUs and device locks were free after exit.
+
+This is the same-gradient, EP1/DP2 tiny optimizer contract only. Its one
+forward/backward per update is reused for both optimizers; it does not
+establish independent OMP8/16 forward or backward equivalence, GA4 loss
+normalization, WORLD16/EP8 behavior, full-size correctness or any MFU gain.
