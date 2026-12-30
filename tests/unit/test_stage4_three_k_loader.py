@@ -50,6 +50,7 @@ class LoaderTest(unittest.TestCase):
                     cost=loader.staging_metrics();metrics.append(cost)
                     self.assertEqual(cost['cache_unknown_before_fetch'],cost['fetch_calls'])
                     self.assertGreaterEqual(cost['process_read_bytes_delta'],0)
+                    self.assertGreaterEqual(cost['staging_total_ns'],cost['fetch_verify_ns']+cost['tensor_hash_ns']+cost['collate_verify_ns'])
                     self.assertTrue(all(next(session).input_ids.shape==(1,physical) for _ in range(ga)))
                     session.commit(optimizer_succeeded=True)
                 self.assertEqual(loader.iteration,60)

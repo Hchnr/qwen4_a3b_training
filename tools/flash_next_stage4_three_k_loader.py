@@ -121,9 +121,11 @@ class ThreeKNoSaveLoader:
         if len(self._pending)>=self.grad_accumulation:raise RuntimeError('private replay awaits commit')
         try:
             if not self._pending:
+                staging_started=time.monotonic_ns()
                 self._staging={'iteration':self._iteration+1,'fetch_calls':0,'cache_present_before_fetch':0,
                     'cache_absent_before_fetch':0,'cache_unknown_before_fetch':0,'fetch_verify_ns':0,
-                    'tensor_hash_ns':0,'collate_verify_ns':0,'read_start':_read_process_bytes()}
+                    'tensor_hash_ns':0,'collate_verify_ns':0,'read_start':_read_process_bytes(),
+                    'staging_started_ns':staging_started}
                 self._staging_done=None
             packs=(self._binding.aprime if self.variant=='A_prime' else self._binding.b)[self.dp_rank%8]
             ids=packs[len(self._pending)]
@@ -156,6 +158,7 @@ class ThreeKNoSaveLoader:
                 if end<start or self._staging['fetch_calls']!=self._expected_fetches:
                     raise ValueError('staging telemetry differs')
                 self._staging['process_read_bytes_delta']=end-start
+                self._staging['staging_total_ns']=time.monotonic_ns()-self._staging.pop('staging_started_ns')
                 self._staging['physical_sequence_length']=self.physical
                 self._staging['microbatches']=self.grad_accumulation
                 self._staging_done=dict(self._staging)
