@@ -64,6 +64,19 @@ class RunnerAdmissionTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('explicit NCCL opt-in required', result.stderr)
 
+    def test_controlled_distributed_environment(self):
+        source = {'PATH': '/bin', 'NCCL_SOCKET_IFNAME': 'untrusted',
+                  'TORCH_NCCL_BLOCKING_WAIT': '1', 'CUDA_LAUNCH_BLOCKING': '1',
+                  'OWNER_TEST_ENABLE_NCCL': '0', 'RANK': '9'}
+        env = runner.worker_environment(Path('/tmp/fake'), 'nccl', [0, 1, 2, 3], source)
+        self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '0,1,2,3')
+        self.assertEqual(env['OWNER_TEST_ENABLE_NCCL'], '1')
+        self.assertEqual(env['TORCH_NCCL_BLOCKING_WAIT'], '0')
+        self.assertEqual(env['TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC'], '2000')
+        self.assertNotIn('NCCL_SOCKET_IFNAME', env)
+        self.assertNotIn('CUDA_LAUNCH_BLOCKING', env)
+        self.assertNotIn('RANK', env)
+
 
 if __name__ == '__main__':
     unittest.main()

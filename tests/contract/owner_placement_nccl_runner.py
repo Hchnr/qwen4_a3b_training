@@ -60,6 +60,23 @@ def ensure_gpu_idle(devices):
         raise RuntimeError('target GPU has active compute app')
 
 
+def worker_environment(root, backend, devices, source):
+    # Do not inherit an unknown timeout/dump/blocking policy or a different
+    # communication topology from the caller's training shell.
+    rejected = ('RANK', 'WORLD', 'LOCAL', 'GROUP', 'MASTER', 'TORCHELASTIC_', 'OWNER_TEST_',
+                'CUDA_VISIBLE_DEVICES', 'CUDA_LAUNCH_BLOCKING', 'NCCL_', 'TORCH_NCCL_')
+    env = {key: value for key, value in source.items() if not key.startswith(rejected)}
+    env.update({'CUDA_VISIBLE_DEVICES': ','.join(map(str, devices)), 'OMP_NUM_THREADS': '1',
+                'OPENBLAS_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
+                'CUBLAS_WORKSPACE_CONFIG': ':4096:8', 'OWNER_TEST_BACKEND': backend,
+                'PYTHONPATH': str(root / 'src') + ':' + str(root), 'PYTHONDONTWRITEBYTECODE': '1',
+                'NCCL_DEBUG': 'WARN', 'TORCH_NCCL_BLOCKING_WAIT': '0',
+                'TORCH_NCCL_DUMP_ON_TIMEOUT': '0', 'TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC': '2000'})
+    if devices:
+        env['OWNER_TEST_ENABLE_NCCL'] = '1'
+    return env
+
+
 def wait_for_echild():
     """If drain times out, retain acquired locks until the kernel reports ECHILD."""
     watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -94,15 +111,7 @@ def main():
         if devices:
             ensure_gpu_idle(devices)
         output = Path(tempfile.mkdtemp(prefix=f'flash-owner-{args.backend}-', dir='/tmp'))
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(('RANK', 'WORLD', 'LOCAL', 'GROUP', 'MASTER', 'TORCHELASTIC_',
-                                      'OWNER_TEST_', 'CUDA_VISIBLE_DEVICES'))}
-        env.update({'CUDA_VISIBLE_DEVICES': ','.join(map(str, devices)), 'OMP_NUM_THREADS': '1',
-                    'OPENBLAS_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
-                    'CUBLAS_WORKSPACE_CONFIG': ':4096:8', 'OWNER_TEST_BACKEND': args.backend,
-                    'PYTHONPATH': str(root / 'src') + ':' + str(root), 'PYTHONDONTWRITEBYTECODE': '1'})
-        if devices:
-            env['OWNER_TEST_ENABLE_NCCL'] = '1'
+        env = worker_environment(root, args.backend, devices, os.environ)
         results = {}
         for mode in ('normal', 'fault'):
             folder = output / mode

@@ -79,6 +79,11 @@ locks until ECHILD; as with any process, SIGKILL of the runner itself and a
 permanently uninterruptible child cannot be made safe by Python alone. GPU
 ownership in other lock namespaces and simultaneous non-cooperating jobs must
 also be checked by the operator. Do not run while a 16-card job is active.
+The runner discards inherited `NCCL_*` and `TORCH_NCCL_*` settings and pins
+`NCCL_DEBUG=WARN`, `TORCH_NCCL_BLOCKING_WAIT=0`,
+`TORCH_NCCL_DUMP_ON_TIMEOUT=0`, and `TORCH_NCCL_WAIT_TIMEOUT_DUMP_MILSEC=2000`
+for this test only; the process-group timeout remains 15 seconds. These values
+are not a proposed production configuration and do not ensure a dump is saved.
 
 Control-container validation only:
 
