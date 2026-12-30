@@ -25,12 +25,14 @@ import time
 
 from owner_placement_nccl_runner import lock_devices, ensure_gpu_idle
 from owner_subreaper_guard import _children, _run_subreaped, _signal_adopted
+from owner_mfsdp_tiny_runtime import build_runtime_manifest, validate_runtime_manifest, validate_runtime_origins
 
 HEX = re.compile(r'^[0-9a-f]{64}$')
 MAX_FRAME = 65536
 SOURCE_FILES = ('tests/contract/owner_mfsdp_tiny_worker.py',
                 'tests/contract/owner_tiny_tensor_archive.py',
                 'tests/contract/owner_mfsdp_tiny_node_guard.py',
+                'tests/contract/owner_mfsdp_tiny_runtime.py',
                 'tests/contract/owner_subreaper_guard.py',
                 'tests/contract/owner_placement_nccl_runner.py')
 SOURCE_TREES = ('src/qwen_sft', 'tools/experimental')
@@ -326,8 +328,7 @@ def mapping_hash(arm):
 
 
 def source_preflight(identity, root, config, python, megatron_root, runtime_root):
-    root, megatron_root, runtime_root = map(lambda p: Path(p).resolve(strict=True),
-                                           (root, megatron_root, runtime_root))
+    root, megatron_root = map(lambda p: Path(p).resolve(strict=True), (root, megatron_root))
     config, python = Path(config).resolve(strict=True), Path(python).resolve(strict=True)
     if (not root.is_relative_to(Path('/tmp')) or not megatron_root.is_relative_to(Path('/tmp'))
             or not config.is_relative_to(Path('/tmp')) or not config.is_file() or not python.is_file()):
@@ -335,7 +336,6 @@ def source_preflight(identity, root, config, python, megatron_root, runtime_root
     actual = {'source_sha256': tree_hash(root, SOURCE_FILES, SOURCE_TREES),
               'config_sha256': file_hash(config), 'python_sha256': file_hash(python),
               'megatron_sha256': tree_hash(megatron_root, (), ('megatron',)),
-              'runtime_sha256': tree_hash(runtime_root, (), ('.',), all_files=True),
               'mapping_sha256': mapping_hash(identity['arm'])}
     if any(actual[key] != identity[key] for key in actual):
         raise ValueError('source, runtime, config or mapping SHA mismatch')
@@ -357,25 +357,6 @@ def make_worker_env(source, *, identity, node, devices, root, config, megatron_r
                 'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONHASHSEED': '0', 'PYTHONNOUSERSITE': '1',
                 'TORCH_NCCL_BLOCKING_WAIT': '0', 'TORCH_NCCL_DUMP_ON_TIMEOUT': '0', 'NCCL_DEBUG': 'WARN'})
     return env
-
-
-def validate_runtime_origins(python, runtime_root, env):
-    # Detect accidental use of system packages outside the hashed runtime.
-    # Loaded platform/driver libraries still require separate provenance audit.
-    program = ("import importlib.util,json; names="
-               "['torch','transformer_engine','transformer_engine_torch','transformers','numpy','triton']; "
-               "print(json.dumps({n: (importlib.util.find_spec(n).origin if importlib.util.find_spec(n) "
-               "else None) for n in names}))")
-    output = subprocess.check_output([str(Path(python).resolve()), '-c', program], env=env, text=True, timeout=45)
-    origins = json.loads(output)
-    expected = {'torch', 'transformer_engine', 'transformer_engine_torch', 'transformers', 'numpy', 'triton'}
-    if set(origins) != expected:
-        raise ValueError('runtime origin coverage mismatch')
-    root = Path(runtime_root).resolve(strict=True)
-    for name, origin in origins.items():
-        if not isinstance(origin, str) or not Path(origin).resolve(strict=True).is_relative_to(root):
-            raise ValueError(f'runtime module outside hashed snapshot: {name}')
-    return {name: str(Path(origin).resolve().relative_to(root)) for name, origin in origins.items()}
 
 
 def drain_owned_children(grace_seconds=5):
@@ -445,12 +426,18 @@ def guard_run(*, node, identity, token, devices, root, config, python, megatron_
         hashes = source_preflight(identity, root, config, python, megatron_root, runtime_root)
         env = make_worker_env(os.environ, identity=identity, node=node, devices=devices,
                               root=root, config=config, megatron_root=megatron_root)
-        origins = validate_runtime_origins(python, runtime_root, env)
+        cache = out / 'pycache'
+        cache.mkdir(mode=0o700)
+        env['PYTHONPYCACHEPREFIX'] = str(cache.resolve())
+        runtime = validate_runtime_origins(python, runtime_root, env)
+        if runtime['runtime_sha256'] != identity['runtime_sha256']:
+            raise ValueError('runtime SHA mismatch')
+        hashes['runtime_sha256'] = runtime['runtime_sha256']
         checks = []
         for _ in range(2):
             checks.append(host_preflight()); ensure_gpu_idle(devices); time.sleep(.2)
         preflight = {'status': 'PASS', 'node': node, 'hashes': hashes, 'host': checks,
-                     'physical_devices': devices, 'runtime_module_origins': origins,
+                     'physical_devices': devices, 'runtime_module_origins': runtime['origins'],
                      'no_checkpoint': True, 'synthetic_only': True}
         sock = connect_peer(node, identity['master_addr'], identity['control_port'])
         # Last local checks precede READY; GO requires authenticated READY on both nodes.
@@ -458,7 +445,7 @@ def guard_run(*, node, identity, token, devices, root, config, python, megatron_
         admission = authenticated_exchange(sock, token, node, identity, preflight)
         monitor = PeerMonitor(sock, token, node, identity)
         env['OWNER_TINY_OUT'] = str(out.resolve())
-        command = [str(Path(python).resolve()), '-m', 'torch.distributed.run', '--nnodes=2',
+        command = [str(Path(python).absolute()), '-m', 'torch.distributed.run', '--nnodes=2',
                    '--nproc-per-node=2', '--node-rank=' + str(node), '--max-restarts=0',
                    '--master-addr=' + identity['master_addr'], '--master-port=' + str(identity['master_port']),
                    str(Path(root).resolve() / 'tests/contract/owner_mfsdp_tiny_worker.py')]
@@ -530,7 +517,7 @@ def main():
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--python', type=Path, required=True)
     parser.add_argument('--megatron-root', type=Path, required=True)
-    parser.add_argument('--runtime-root', type=Path, required=True)
+    parser.add_argument('--runtime-root', type=Path, help='deprecated; origins are independently bound')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     if not args.enable_synthetic_no_save:

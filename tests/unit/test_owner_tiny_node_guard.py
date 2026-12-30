@@ -356,7 +356,8 @@ GUARD_PROCESS = textwrap.dedent('''
     guard.host_preflight = lambda: {'headroom': 1}
     guard.ensure_gpu_idle = lambda _devices: None
     guard.ensure_running_gpu_exclusive = lambda _devices: None
-    guard.validate_runtime_origins = lambda *_args: {'mock': 'isolated-test'}
+    guard.validate_runtime_origins = lambda *_args: {
+        'runtime_sha256': ident['runtime_sha256'], 'origins': {'mock': 'isolated-test'}}
     guard.connect_peer = lambda *_args, **_kwargs: Sock()
     guard.PeerMonitor = Monitor
     guard.source_preflight = lambda *_args: {'source_sha256': ident['source_sha256']}
