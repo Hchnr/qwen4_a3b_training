@@ -14,7 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_stage4_bounded_search import WITNESS, make_source
 from test_stage4_milp_plan import FakeProcess, source_singletons
-from tools.flash_next_stage4_aggregated_milp_plan import _patterns, solve_aggregated_node_milp
+from tools.flash_next_stage4_aggregated_milp_plan import AggregatedMilpUnknown, _patterns, solve_aggregated_node_milp
 from tools.flash_next_stage4_fresh_plan import FreshPlanIssue, audit_fresh_node
 from tools.flash_next_stage4_milp_plan import MilpPlanUnknown
 from tools import flash_next_stage4_aggregated_geometry_probe as geometry_probe
@@ -89,6 +89,46 @@ class AggregatedMilpTest(unittest.TestCase):
         self.assertEqual(json.loads(capture.getvalue())['code'], 'probe_rejected')
         self.assertNotIn('PRIVATE', capture.getvalue())
         self.assertNotIn('/secret', capture.getvalue())
+
+    def test_solver_status_diagnostics_are_fixed_and_never_prove_feasibility(self):
+        rows = repeated_witness()
+        for status, incumbent in ((1, 1), (2, 0), (3, 0), (4, 0)):
+            with self.subTest(status=status):
+                reply = b'D' + bytes((status, incumbent, 1))
+                with patch('tools.flash_next_stage4_aggregated_milp_plan.subprocess.Popen', return_value=FakeProcess(reply)):
+                    with self.assertRaises(AggregatedMilpUnknown) as caught:
+                        solve_aggregated_node_milp(rows, node=0, iteration=1)
+                self.assertEqual(caught.exception.code, 'solver_timeout_or_unproven')
+                self.assertEqual(caught.exception.solver_status, status)
+                self.assertEqual(caught.exception.integer_incumbent, bool(incumbent))
+                self.assertEqual(caught.exception.solver_phase, 'solve_result')
+        phases = {1: 'solve_result', 2: 'solve_exception', 3: 'candidate_enumeration',
+                  4: 'integer_validation', 5: 'matrix_construction', 6: 'input_validation', 7: 'solver_import'}
+        for phase, label in phases.items():
+            with patch('tools.flash_next_stage4_aggregated_milp_plan.subprocess.Popen',
+                       return_value=FakeProcess(b'D' + bytes((255, 2, phase)))):
+                with self.assertRaises(AggregatedMilpUnknown) as caught:
+                    solve_aggregated_node_milp(rows, node=0, iteration=1)
+                self.assertIsNone(caught.exception.solver_status)
+                self.assertIsNone(caught.exception.integer_incumbent)
+                self.assertEqual(caught.exception.solver_phase, label)
+        with patch('tools.flash_next_stage4_aggregated_milp_plan.subprocess.Popen',
+                   return_value=FakeProcess(b'D' + bytes((2, 0, 99)))):
+            with self.assertRaises(MilpPlanUnknown) as caught:
+                solve_aggregated_node_milp(rows, node=0, iteration=1)
+            self.assertEqual(caught.exception.code, 'invalid_solution')
+
+    def test_probe_emits_only_whitelisted_solver_diagnostics(self):
+        capture = io.StringIO()
+        error = AggregatedMilpUnknown('solver_timeout_or_unproven', solver_status=2,
+                                      integer_incumbent=False, solver_phase='solve_result')
+        with patch('sys.stdout', capture), patch.object(geometry_probe, '_run', side_effect=error):
+            self.assertEqual(geometry_probe.main(), 1)
+        result = json.loads(capture.getvalue())
+        self.assertEqual((result['solver_status'], result['integer_incumbent'], result['solver_phase']),
+                         (2, False, 'solve_result'))
+        self.assertEqual(result['matches_current_capture'], 'NOT_VERIFIED')
+        self.assertNotIn('synthetic', capture.getvalue())
 
     def test_hard_wall_clock_kills_only_owned_solver_process(self):
         real_popen = subprocess.Popen

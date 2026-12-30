@@ -69,6 +69,13 @@ def main():
                   'code': code if type(code) is str and code in allowed else 'probe_rejected',
                   'matches_current_capture': 'NOT_VERIFIED', 'gpu_used': False,
                   'model_weights_loaded': False, 'mfu': None}
+        status = getattr(exc, 'solver_status', None)
+        incumbent = getattr(exc, 'integer_incumbent', None)
+        phase = getattr(exc, 'solver_phase', 'not_available')
+        result['solver_status'] = status if type(status) is int and status in range(5) else None
+        result['integer_incumbent'] = incumbent if type(incumbent) is bool else None
+        result['solver_phase'] = phase if phase in {'solve_result', 'solve_exception', 'candidate_enumeration', 'matrix_construction',
+            'input_validation', 'solver_import', 'integer_validation', 'wall_timeout', 'not_available'} else 'not_available'
     print(json.dumps(result, sort_keys=True, allow_nan=False), flush=True)
     return 0 if result['status'] == 'PASS' else 1
 

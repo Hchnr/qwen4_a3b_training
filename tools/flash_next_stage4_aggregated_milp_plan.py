@@ -19,6 +19,15 @@ from tools.flash_next_stage4_fresh_plan import FreshNodePlan, FreshPlanIssue, _d
 from tools.flash_next_stage4_milp_plan import MilpPlanUnknown
 
 
+class AggregatedMilpUnknown(MilpPlanUnknown):
+    """Optional safe solver status; still never a feasibility conclusion."""
+    def __init__(self, code, *, solver_status=None, integer_incumbent=None, solver_phase='not_available'):
+        super().__init__(code)
+        self.solver_status = solver_status
+        self.integer_incumbent = integer_incumbent
+        self.solver_phase = solver_phase
+
+
 def _patterns(types, *, deadline, max_patterns):
     result = []
     for size in (3, 2, 1):
@@ -75,7 +84,7 @@ def solve_aggregated_node_milp(source_packs, *, node, iteration, max_seconds=20,
                 proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 raise MilpPlanUnknown('solver_child_uninterruptible') from None
-            raise MilpPlanUnknown('solver_timeout_or_unproven') from None
+            raise AggregatedMilpUnknown('solver_timeout_or_unproven', solver_phase='wall_timeout') from None
     except MilpPlanUnknown:
         raise
     except Exception:
@@ -84,6 +93,15 @@ def solve_aggregated_node_milp(source_packs, *, node, iteration, max_seconds=20,
         raise MilpPlanUnknown('solver_unavailable')
     if output == b'V':
         raise MilpPlanUnknown('solver_version_mismatch')
+    if len(output) == 4 and output[:1] == b'D':
+        status, incumbent, phase = output[1:]
+        phases = {1: 'solve_result', 2: 'solve_exception', 3: 'candidate_enumeration', 4: 'integer_validation',
+                  5: 'matrix_construction', 6: 'input_validation', 7: 'solver_import'}
+        if status not in (0, 1, 2, 3, 4, 255) or incumbent not in (0, 1, 2) or phase not in phases:
+            raise MilpPlanUnknown('invalid_solution')
+        raise AggregatedMilpUnknown('solver_timeout_or_unproven',
+            solver_status=None if status == 255 else status,
+            integer_incumbent=None if incumbent == 2 else bool(incumbent), solver_phase=phases[phase])
     if time.monotonic() > deadline or proc.returncode != 0 or output == b'U':
         raise MilpPlanUnknown('solver_timeout_or_unproven')
     if len(output) < 5 or output[:1] != b'O':
