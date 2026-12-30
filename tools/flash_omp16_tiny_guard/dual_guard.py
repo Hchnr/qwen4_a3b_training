@@ -38,27 +38,97 @@ def bounded_query(command, *, timeout=5):
    try:proc.kill()
    except ProcessLookupError:pass
 
-def gpu_snapshot(indices, *, require_idle):
+def process_context(pid):
+ """Local /proc evidence; numeric equality with an NVML PID is not proof."""
+ path=Path('/proc')/str(pid)
+ try:
+  record=outer_reaper.stat(pid)
+  if not record:return {'pid':pid,'visible':False}
+  status=(path/'status').read_text().splitlines()
+  nspid=next((line.split()[1:] for line in status if line.startswith('NSpid:')),[])
+  namespace=os.readlink(path/'ns/pid');after=outer_reaper.stat(pid)
+  if not after or after['start']!=record['start']:return {'pid':pid,'visible':False}
+  return {'pid':pid,'visible':True,'state':record['state'],'ppid':record['ppid'],
+          'starttime':record['start'],'nspid':nspid,'pid_namespace':namespace}
+ except (OSError,ValueError):return {'pid':pid,'visible':False}
+
+
+def append_gpu_snapshot(path,event):
+ """Persist evidence, including an anomalous snapshot, before any abort."""
+ if path is None:return
+ with Path(path).open('a',buffering=1) as stream:
+  stream.write(json.dumps(event,sort_keys=True)+'\n');stream.flush();os.fsync(stream.fileno())
+
+
+def ownership_capability():
+ """No checked host-proc/namespace bridge is available in this candidate."""
+ return {'verified':False,'status':'UNPROVEN',
+         'reason':'NVML PID namespace mapping to local rank identities has no verified provider',
+         'guard':process_context(os.getpid())}
+
+
+class DeviceOwnerTracker:
+ """Detect later unseen PIDs without claiming initial PID ownership."""
+ def __init__(self):self.first={}
+ def observe(self,owners):
+  for uuid,pids in owners.items():
+   if len(pids)>1:return 'target GPU concurrent compute applications'
+   if pids:
+    pid=next(iter(pids));previous=self.first.get(uuid)
+    if previous is None:self.first[uuid]=pid
+    elif previous!=pid:return 'target GPU compute PID changed with unknown ownership'
+  return None
+
+
+def gpu_snapshot(indices, *, require_idle, record_path=None, phase='unspecified', rank_pids=(), tracker=None):
  def query(*args):return bounded_query(['nvidia-smi',*args])
- cards={}
- for line in query('--query-gpu=index,uuid,memory.used,utilization.gpu','--format=csv,noheader,nounits').splitlines():
-  fields=[x.strip() for x in line.split(',')]
-  if len(fields)!=4:raise RuntimeError('malformed GPU inventory')
-  cards[int(fields[0])]=fields
- for i in indices:
-  if i not in cards:raise RuntimeError('target GPU missing')
-  if require_idle and (int(cards[i][2])>16 or int(cards[i][3])!=0):raise RuntimeError('target GPU not idle')
- owners={cards[i][1]:set() for i in indices}
- for line in query('--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits').splitlines():
-  fields=[x.strip() for x in line.split(',')]
-  if len(fields)!=2:raise RuntimeError('malformed compute app inventory')
-  if fields[1] in owners:owners[fields[1]].add(fields[0])
- counts=[len(owners[cards[i][1]]) for i in indices]
- if require_idle and any(counts):raise RuntimeError('target GPU has compute app')
- if not require_idle and any(x>1 for x in counts):raise RuntimeError('target GPU concurrent compute applications')
- return [{'index':i,'uuid':cards[i][1],'memory_used_mib':int(cards[i][2]),
-          'utilization_percent':int(cards[i][3]),'compute_app_count':counts[j]}
-         for j,i in enumerate(indices)]
+ event={'time_ns':time.time_ns(),'phase':phase,'target_indices':list(indices),
+        'guard':process_context(os.getpid()),'local_ranks':[process_context(x) for x in rank_pids],
+        'pid_mapping':'UNPROVEN','gpu_inventory':[],'compute_apps':[],
+        'raw_gpu_rows':[],'raw_compute_app_rows':[],'error':None}
+ try:
+  cards={}
+  event['raw_gpu_rows']=query('--query-gpu=index,uuid,memory.used,utilization.gpu','--format=csv,noheader,nounits').splitlines()
+  for line in event['raw_gpu_rows']:
+   fields=[x.strip() for x in line.split(',')]
+   if len(fields)!=4:raise RuntimeError('malformed GPU inventory')
+   index=int(fields[0])
+   if index in cards:raise RuntimeError('duplicate GPU index')
+   row={'index':index,'uuid':fields[1],'memory_used_mib':int(fields[2]),'utilization_percent':int(fields[3])}
+   if (not row['uuid'] or row['uuid'] in {x['uuid'] for x in cards.values()}
+       or row['memory_used_mib']<0 or not 0<=row['utilization_percent']<=100):
+    raise RuntimeError('invalid GPU inventory values')
+   cards[index]=row;event['gpu_inventory'].append(row)
+  event['raw_compute_app_rows']=query('--query-compute-apps=pid,gpu_uuid,used_gpu_memory','--format=csv,noheader,nounits').splitlines()
+  for line in event['raw_compute_app_rows']:
+   fields=[x.strip() for x in line.split(',')]
+   if len(fields)!=3:raise RuntimeError('malformed compute app inventory')
+   pid=int(fields[0])
+   if pid<=0:raise RuntimeError('invalid NVML PID')
+   if fields[1] not in {x['uuid'] for x in cards.values()}:raise RuntimeError('unknown compute-app GPU UUID')
+   # This is visibility of a numeric PID only; it is not an ownership match.
+   event['compute_apps'].append({'nvml_pid':pid,'gpu_uuid':fields[1],
+                                  'memory_used_mib_raw':fields[2],
+                                  'same_numeric_pid_unverified':process_context(pid)})
+  if any(i not in cards for i in indices):raise RuntimeError('target GPU missing')
+  selected={cards[i]['uuid'] for i in indices}
+  owners={uuid:set() for uuid in selected}
+  for app in event['compute_apps']:
+   if app['gpu_uuid'] in owners:owners[app['gpu_uuid']].add(app['nvml_pid'])
+  if require_idle and any(cards[i]['memory_used_mib']>16 or cards[i]['utilization_percent']!=0 for i in indices):
+   raise RuntimeError('target GPU not idle')
+  if require_idle and any(owners.values()):raise RuntimeError('target GPU has compute app')
+  if not require_idle:
+   error=tracker.observe(owners) if tracker is not None else (
+       'target GPU concurrent compute applications' if any(len(x)>1 for x in owners.values()) else None)
+   if tracker is not None:event['first_observed_pid_by_uuid']=dict(tracker.first)
+   if error:raise RuntimeError(error)
+ except Exception as exc:
+  event['error']=f'{type(exc).__name__}: {exc}'
+  append_gpu_snapshot(record_path,event)
+  raise
+ append_gpu_snapshot(record_path,event)
+ return event
 
 def main():
  ap=argparse.ArgumentParser()
@@ -112,9 +182,11 @@ def main():
   if not x or x['state']=='Z' or not (a.out/'memory.jsonl').exists(): raise RuntimeError('memory observer identity unavailable')
   identity=a.out/'monitor-identity.json';identity.write_text(json.dumps({'pid':monitor.pid,'start':x['start']}))
   if not a.cpu_test:
-   first=gpu_snapshot(indices,require_idle=True);time.sleep(1);second=gpu_snapshot(indices,require_idle=True)
-   with (a.out/'gpu.jsonl').open('x') as stream:
-    for sample in (first,second):stream.write(json.dumps({'time_ns':time.time_ns(),'gpus':sample})+'\n')
+   capability=ownership_capability()
+   (a.out/'namespace-status.json').write_text(json.dumps(capability,indent=2)+'\n')
+   gpu_snapshot(indices,require_idle=True,record_path=a.out/'gpu.jsonl',phase='preflight-1')
+   time.sleep(1)
+   gpu_snapshot(indices,require_idle=True,record_path=a.out/'gpu.jsonl',phase='preflight-2')
   scrub=('PET_','TORCHELASTIC_','MASTER_','RANK','WORLD','LOCAL','GROUP','ROLE','QWEN_FLASH_','FLASH_','MKL_NUM_THREADS')
   base={k:v for k,v in os.environ.items() if not k.startswith(scrub)}
   here=Path(__file__).resolve().parent
@@ -133,7 +205,7 @@ def main():
      if fd is None: raise RuntimeError('cannot pin launched rank')
      fds.append(fd)
    finally: signal.pthread_sigmask(signal.SIG_SETMASK,mask)
-  start=time.monotonic();last_size=0;last_change=start;last_gpu=0
+  start=time.monotonic();last_size=0;last_change=start;last_gpu=0;tracker=DeviceOwnerTracker()
   while len(ranks)==2 and not incidents:
    error=mon_ok()
    if error: incidents.append(error);break
@@ -144,8 +216,8 @@ def main():
    except OSError as e: incidents.append(f'memory observer unreadable: {e}');break
    if not a.cpu_test and time.monotonic()-last_gpu>=2:
     try:
-     sample=gpu_snapshot(indices,require_idle=False)
-     with (a.out/'gpu.jsonl').open('a') as stream:stream.write(json.dumps({'time_ns':time.time_ns(),'gpus':sample})+'\n')
+     gpu_snapshot(indices,require_idle=False,record_path=a.out/'gpu.jsonl',phase='runtime',
+                  rank_pids=[p.pid for p in ranks],tracker=tracker)
     except Exception as e:incidents.append(f'GPU observer {type(e).__name__}: {e}');break
     last_gpu=time.monotonic()
    codes=[p.poll() for p in ranks]

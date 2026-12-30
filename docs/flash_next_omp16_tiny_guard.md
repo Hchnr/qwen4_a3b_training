@@ -54,3 +54,36 @@ real training numerical equivalence or performance. Locks and sampled GPU
 ownership cannot exclude uncooperative workloads. The historical 2/8 tiny
 run used `torchrun`; this guard starts the two ranks directly, an additional
 source of potential differences to consider.
+
+## Forensic v2 candidate
+
+The v2 worker-local bundle `/tmp/flash-omp16-mfsdp2-tiny-snapshot-v2-1230`
+has 285 manifest entries and SHA256
+`6a80d2d38112c6e2a49e340c5872e1ada8f2c3d0192a98c444f59fadf692fd4a`.
+The probe and 278-entry training source remain unchanged. It adds fsynced raw
+NVML PID/UUID/memory records, local rank PID/starttime/NSpid/namespace and the
+error before an observer-triggered abort. The existing rule aborting on more
+than one target-GPU app remains; an observed PID change on the same GPU also
+aborts. First-seen PID identity is explicitly unverified, not a proof of
+ownership or an NVML-to-container namespace mapping. The guard still requires
+two idle preflight snapshots and cooperative GPU2/3 locks.
+
+CPU-only fault tests passed all five guard scenarios; 24 unit tests and 9
+subtests covered the source gate, CPU thread configuration, bounded queries,
+PID evidence and result auditor. These tests do not prove behavior for an actual
+D-state child or a full GPU/NCCL run. Worker source and runtime identity passed
+read-only verification. Run only with allocated resources, a fresh output and
+port, after the active full-node experiments and the GA8 test are finished:
+
+```
+bash /tmp/flash-omp16-mfsdp2-tiny-snapshot-v2-1230/guard/start.sh \
+  /tmp/flash-omp16-mfsdp2-tiny-run-UNIQUE 39794 \
+  6a80d2d38112c6e2a49e340c5872e1ada8f2c3d0192a98c444f59fadf692fd4a
+```
+
+After exit, audit with the separate worker script
+`/tmp/flash-omp16-mfsdp2-tiny-audit-v2-1230.py` (SHA256
+`f7499a612512056384359a4d6558a5e66c8754f9a312c269a542a9df266b9906`).
+The auditor reports the namespace-mapping status separately; an unknown
+mapping is not proof of GPU ownership. It does not convert the tiny optimizer
+contract into GA4, full-model, WORLD16, or MFU evidence.

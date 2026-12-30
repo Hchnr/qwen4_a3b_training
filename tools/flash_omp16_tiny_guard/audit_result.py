@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 
-EXPECTED_MANIFEST='c43aa5dff3f556b5f72b1ebfc5a62d800f3b745a272e9b168fa95084eda93021'
+EXPECTED_MANIFEST='6a80d2d38112c6e2a49e340c5872e1ada8f2c3d0192a98c444f59fadf692fd4a'
 
 
 def read_json(path):
@@ -73,7 +73,11 @@ def audit(path):
                 table_hash=digest
         except (OSError,ValueError,TypeError,KeyError,json.JSONDecodeError) as exc:
             errors.append(f'rank {rank} report: {type(exc).__name__}: {exc}')
+    namespace_status='NOT_RECORDED'
+    try:namespace_status=read_json(root/'namespace-status.json').get('status','MALFORMED')
+    except (OSError,ValueError,json.JSONDecodeError):pass
     return {'status':'PASS' if not errors else 'INCOMPLETE_OR_FAILED','errors':errors,
+            'nvml_pid_namespace_mapping':namespace_status,
             'scope':'same-gradient WORLD2 tiny MFSDP optimizer contract; not independent forward/backward, GA4, 16-GPU training, or MFU',
             'rank_reports':len(reports)}
 

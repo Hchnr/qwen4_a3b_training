@@ -13,7 +13,7 @@ import shutil
 BASE_SHA='7f9ca118209fdfd7e43f74d627e764e0f62c9ffad36e29c50d59d49cb3d93dbe'
 PROBE_SHA='470a5fc25c3760e7c28b4ada9f736a002c961a5f380a2f83bd892a22e25450eb'
 HELPERS={
- 'dual_guard.py':'38852d43fe76cbc32988b4133284d85ddeed04c4c4fa8e0461ba75498fa7dd0a',
+ 'dual_guard.py':'918e6f92a3f307d03cbf3c102a0db949f5f1c389d3d1eab21c0ba8be8f7db414',
  'outer_reaper.py':'4d941a84129f4e3f2021bd9e9c7d683db125deb677fa83a251224c9ea027285e',
  'node_monitor.py':'a4aab9bca8da1d41a0954423f177b9f0418b2ee9c315d53ae0becead510d14cb',
  'exec_shell.py':'5ee056141352af61fe2ed28bc77d182af388b2a761bfe507a8c7514bca466018',
