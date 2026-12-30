@@ -447,7 +447,8 @@ def _scope_impl(callback, session, *, diagnostic, config, callbacks, training, d
             or not callback.expect_frozen_engram or not callback.expect_cpu_shard_optimizer
             or session.loader.variant not in ('A', 'A_prime', 'B') or session.loader.physical != 2048
             or session.loader.grad_accumulation != {'A': 4, 'A_prime': 4, 'B': 3}.get(session.loader.variant)
-            or diagnostic.stop_step > 6 * session.loader._repetitions):
+            or diagnostic.stop_step > 6 * session.loader._repetitions
+            or diagnostic.stop_step > getattr(session.loader, '_max_updates', 6 * session.loader._repetitions)):
         raise ValueError('invalid no-save 2K replay research callback scope')
     settings = config.data.dataset.settings
     p, train = settings.parallel, settings.train

@@ -420,6 +420,8 @@ class CallbackBridgeContract(TestCase):
             loader3.dp_size = 16
             reader4, loader4, session4, _, _, _ = make(temp)
             loader4.dp_size = 16
+            reader5, loader5, session5, _, _, _ = make(temp)
+            loader5.dp_size, loader5._max_updates = 16, 0
             with patch('torch.distributed.is_initialized', return_value=True), \
                  patch('torch.distributed.get_world_size', return_value=16), \
                  patch('torch.distributed.get_rank', return_value=0):
@@ -462,6 +464,14 @@ class CallbackBridgeContract(TestCase):
                                                        callbacks_module=callback_module):
                         self.fail('FP8 must not be accepted')
                 self.assertTrue(reader4.closed and session4._closed)
+                settings.train.fp8 = None
+                callback.runtime = SimpleNamespace(loader=loader5, update_buffer=session5.buffer)
+                with self.assertRaisesRegex(ValueError, 'invalid no-save'):
+                    with no_save_replay_callback_scope(callback, session5, diagnostic=diagnostic, config=config,
+                                                       callbacks=[callback], training=training, dcp=dcp,
+                                                       callbacks_module=callback_module):
+                        self.fail('diagnostic must not exceed the fresh replay limit')
+                self.assertTrue(reader5.closed and session5._closed)
 
 
 if __name__ == '__main__':
