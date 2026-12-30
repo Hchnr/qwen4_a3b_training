@@ -71,3 +71,17 @@ exited and reaped. Recheck GPUs and record actual launcher status. A CPU/Gloo
 contract alone does not establish CUDA/NCCL behavior. This synthetic consumer
 is not the actual PLE projection, and neither test establishes 16-rank PP,
 training correctness, checkpoint recovery, throughput or MFU.
+
+The first GPU attempt at `e655471` was INCOMPLETE: its launcher inherited
+`WORLD_SIZE=2`, and torchrun resolved the unspecified `--nnodes` to 2, waiting
+for a second node; no rank result was produced. After 100 s the guard stopped
+its own launcher, reported ECHILD and all eight local GPUs empty. A CPU-only
+reproduction and parser inspection confirmed this configuration cause.
+
+The revised guard fixes node count and node rank explicitly to 1 and 0 and
+removes only inherited distributed-rank/rendezvous variables; other environment
+entries survive. CPU tests exercise local WORLD4 with a polluted distributed
+environment, lock conflict before launch, keeping locks until adopted children
+are reaped, and a guard signal terminating only its own process group. The
+fixed four-GPU contract remains separately subject to all pre-registered
+checks and has not been passed merely by these CPU tests.
