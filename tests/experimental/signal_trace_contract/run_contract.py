@@ -24,10 +24,13 @@ def require_idle_devices(devices):
         raise ValueError('exactly two different device indices 0..7 required')
     held = []
     try:
-        for i in sorted(devices):
-            fd = os.open(f'/tmp/qwen-selective-gpu{i}.lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-            held.append(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Cooperate with both known families of GPU jobs. Each lock is passed
+        # to the outer subreaper, so it remains held until its child tree exits.
+        for prefix in ('qwen-selective-gpu', 'qwen-expert-retain-gpu'):
+            for i in sorted(devices):
+                fd = os.open(f'/tmp/{prefix}{i}.lock', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+                held.append(fd)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         cmd = ['nvidia-smi', '--format=csv,noheader,nounits']
         rows = subprocess.check_output(cmd + ['--query-gpu=index,uuid,memory.used,utilization.gpu'], text=True, timeout=10)
         inventory = {}
