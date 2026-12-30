@@ -11,6 +11,7 @@ from tools.flash_next_stage4_certificate_match import capture_node_for_match
 from tools.flash_next_stage4_fresh_plan import validate_project_action58_binding
 from tools.flash_next_stage4_three_k_fresh_solver import make_fresh_binding
 from tools.flash_next_stage4_three_k_node_transport import _distribute,_host_topology,_world_vote
+from tools.flash_next_stage4_safe_diagnostics import emit
 
 
 def _prepare(base_loader,runtime,source_settings,*,node_group,world_size,local_width,on_progress):
@@ -34,9 +35,10 @@ def _prepare(base_loader,runtime,source_settings,*,node_group,world_size,local_w
             try:
                 captures,_=capture_node_for_match(base_loader,runtime=runtime,settings=source_settings,
                     on_progress=on_progress,max_prepare_seconds=1200,max_capture_seconds=180,
-                    max_rss_bytes=8<<30,rank_offset=node*8)
+                    max_rss_bytes=8<<30,rank_offset=node*8,rss_mode='incremental')
                 binding=make_fresh_binding(captures,node=node,timeout=30)
-            except Exception:
+            except Exception as exc:
+                emit('entry_binding',exc)
                 binding=None
         return _distribute(binding,node_group=node_group,node=node,local_width=local_width,world_size=world_size)
     except Exception:

@@ -36,7 +36,8 @@ def run(fd):
                 if peak_rss is not None:payload['peak_process_rss_bytes']=peak_rss
                 _send(fd,payload)
             captures,_=capture_node_for_match(base,runtime=runtime,settings=settings,on_progress=progress,
-                max_prepare_seconds=1200,max_capture_seconds=180,max_rss_bytes=8<<30,rank_offset=8)
+                max_prepare_seconds=1200,max_capture_seconds=180,max_rss_bytes=8<<30,rank_offset=8,
+                rss_mode='incremental')
             _send(fd,{'event':'match_started'})
             make_fresh_binding(captures,node=1,timeout=30)
             _send(fd,{'event':'match_done'})

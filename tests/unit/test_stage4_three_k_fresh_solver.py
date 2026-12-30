@@ -70,4 +70,32 @@ class FreshSolverTest(unittest.TestCase):
         self.assertEqual(tuple(c.rank for c in result),tuple(range(8,16)))
         base.abort()
 
+    def test_incremental_capture_ignores_old_high_water_but_checks_growth(self):
+        captures=node1_data()
+        schedule=SourceSchedule([1],seed=0,mode='fixed',fixed_sources=[0])
+        fingerprints={key:'synthetic' for key in ('run','manifest','source_specs','episode_metadata','megatron','hf')}
+        base=TransactionalLoader(schedule,{0:[(i,1) for i in range(32)]},lambda _:None,
+            dp_rank=0,dp_size=16,grad_accumulation=4,fingerprints=fingerprints,
+            logical_workers=[1],pack_token_budget=2048,collate=lambda _:None)
+        from types import SimpleNamespace
+        settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False))
+        module='tools.flash_next_stage4_certificate_match.'
+        with patch(module+'validate_project_action58_binding'), \
+             patch(module+'capture_fresh_action58_update',side_effect=lambda peer,**_:captures[peer.dp_rank-8]), \
+             patch(module+'_process_peak_rss_bytes',return_value=12<<30), \
+             patch(module+'_IncrementalRssGuard') as guard:
+            guard.return_value.value.return_value=2<<30
+            result,metrics=capture_node_for_match(base,runtime=None,settings=settings,on_progress=lambda *x:None,
+                rank_offset=8,rss_mode='incremental')
+            self.assertEqual(len(result),8)
+            self.assertTrue(all(n==2<<30 for n in metrics.peak_process_rss_bytes))
+            guard.return_value.close.assert_called_once()
+            with self.assertRaises(RuntimeError):
+                capture_node_for_match(base,runtime=None,settings=settings,on_progress=lambda *x:None,rank_offset=8)
+            guard.return_value.value.return_value=9<<30
+            with self.assertRaises(RuntimeError):
+                capture_node_for_match(base,runtime=None,settings=settings,on_progress=lambda *x:None,
+                    rank_offset=8,rss_mode='incremental')
+        base.abort()
+
 if __name__=='__main__':unittest.main()

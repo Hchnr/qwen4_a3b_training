@@ -13,6 +13,7 @@ FILES=frozenset(('flash_next_stage4_three_k_rank.py','flash_next_stage4_three_k_
                  'flash_next_stage4_three_k_node_transport.py','flash_next_stage4_three_k_loader.py',
                  'flash_next_stage4_three_k_callback.py','flash_next_stage4_three_k_evidence.py',
                  'flash_next_stage4_three_k_launch_binding.py','flash_next_stage4_fresh_plan.py',
+                 'flash_next_stage4_certificate_match.py','flash_next_stage4_three_k_fresh_solver.py',
                  'flash_next_stage4_no_save_replay.py','three_k_qsa_model_observer.py',
                  'three_k_qsa_admission.py','provider.py','action58.py','memory_diagnostic.py',
                  'train.py','fsdp.py','pre_wrap.py','setup.py'))

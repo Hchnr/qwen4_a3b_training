@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import stat
+import threading
 import time
 
 from tools.flash_next_stage4_fresh_plan import (FreshSourceCapture, NodePreparationMetrics, _dims,
@@ -111,9 +112,46 @@ def compare_captures(captures, certificate):
     return 'matched' if actual == expected else 'not_matched'
 
 
+def _current_process_rss_bytes():
+    for line in Path('/proc/self/status').read_text().splitlines():
+        if line.startswith('VmRSS:'):
+            parts=line.split()
+            if len(parts)==3 and parts[2]=='kB':return int(parts[1])*1024
+    raise RuntimeError('current process RSS unavailable')
+
+
+class _IncrementalRssGuard:
+    """Sample resident growth over capture start; node monitor remains required."""
+    def __init__(self):
+        self.baseline=_current_process_rss_bytes();self.peak=0;self.error=False
+        self._lock=threading.Lock();self._stop=threading.Event()
+        self._thread=threading.Thread(target=self._run,name='private-capture-rss',daemon=True)
+        self._thread.start()
+
+    def _sample(self):
+        try:value=max(0,_current_process_rss_bytes()-self.baseline)
+        except Exception:
+            with self._lock:self.error=True
+            return
+        with self._lock:self.peak=max(self.peak,value)
+
+    def _run(self):
+        while not self._stop.wait(.1):self._sample()
+
+    def value(self):
+        self._sample()
+        with self._lock:
+            if self.error:raise RuntimeError('capture RSS sampling unavailable')
+            return self.peak
+
+    def close(self):
+        self._stop.set();self._thread.join(timeout=2)
+        if self._thread.is_alive():raise RuntimeError('capture RSS sampler did not stop')
+
+
 def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
                            max_prepare_seconds=1200, max_capture_seconds=180, max_rss_bytes=8 << 30,
-                           rank_offset=0):
+                           rank_offset=0, rss_mode='absolute'):
     """Capture eight actual source ranks sequentially, without planning or saving."""
     from qwen_sft.data.loader import TransactionalLoader
     if (type(base_loader) is not TransactionalLoader or base_loader.dp_rank not in (0,rank_offset) or base_loader.dp_size != 16
@@ -122,17 +160,18 @@ def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
             or base_loader.pending or base_loader._started or base_loader._closed
             or base_loader.pack_token_budget != 2048 or not callable(on_progress)
             or type(rank_offset) is not int or rank_offset not in (0,8)
-            or type(max_rss_bytes) is not int or max_rss_bytes <= 0
+            or type(max_rss_bytes) is not int or max_rss_bytes <= 0 or rss_mode not in ('absolute','incremental')
             or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0
                    for x in (max_prepare_seconds, max_capture_seconds))
             or max_capture_seconds > max_prepare_seconds):
         raise ValueError('source capture rejected')
     validate_project_action58_binding(base_loader, runtime, settings)
     captures, elapsed, rss = [], [], []
+    rss_guard=_IncrementalRssGuard() if rss_mode=='incremental' else None
     started = time.monotonic_ns()
     deadline = started + int(max_prepare_seconds * 1e9)
     def check_budget():
-        now, peak = time.monotonic_ns(), _process_peak_rss_bytes()
+        now, peak = time.monotonic_ns(), rss_guard.value() if rss_guard else _process_peak_rss_bytes()
         if now >= deadline or peak > max_rss_bytes:
             raise RuntimeError('source capture budget exceeded')
         return now, peak
@@ -157,3 +196,5 @@ def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
         return tuple(captures), NodePreparationMetrics(tuple(elapsed), tuple(rss), finished - started)
     except Exception:
         raise RuntimeError('source capture rejected') from None
+    finally:
+        if rss_guard is not None:rss_guard.close()
