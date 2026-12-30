@@ -145,3 +145,42 @@ stops work and the candidate remains disabled. CPU/Gloo contracts cover mode
 agreement and sparse requests to the loss reject the fast path; separately
 validate actual non-dense fallback before any full-size use. No optimizer,
 full model, EP8, throughput or MFU inference can be drawn from these arms.
+
+## Integrated entrypoint gate result
+
+The actual `qsa_native`/`qsa_loss` candidate at commit `23bf55e` completed
+A1/A2/B1/B2 on 2026-12-30 09:09–09:13 UTC. Its independent processes used
+2K BF16 random tiny multi-document input, EP1/DP2 Megatron MFSDP v2, native
+implicit-dense sentinel and MTP; the observing wrapper did not replace QSA
+loss. A/A and B/B repeated bitwise and A/B passed the unchanged strict loss
+and full local-gradient bitwise test on both ranks. Each rank reported 2514
+gradient tensors, of which rank 0 had 1832 empty shards and rank 1 had 665;
+all nonempty values were finite and identical. Per-rank mode flags and all
+compared source/data/geometry/QSA invariants agreed. Each arm's two ranks
+exited 0; guard incidents were empty and all process trees ECHILD. The run
+performed no optimizer step, did not use EP8 or real training data, and did
+not validate full-size memory or runtime. No full-training performance or MFU
+can be inferred, and the shared-K candidate's earlier strict failure remains.
+
+The immutable bundle manifest SHA256 is
+`88f0abe07b3f90a91bbdd86e3bab3184df13a51fa1dc7ba28055a2c8c0a48248`;
+its probe SHA256 is
+`39d70891888d28e6cb1707177924388ea98c76b8ecb24343bf8e6698afcfbe4c`.
+Logs, guard outcomes, raw loss/captures, mode/comparison JSON, source bundle,
+and hashes of full node-local gradient tensors are archived at
+`outputs/flash-next.bbCEKuZ4/runs/qsa-precast-integrated-a01-20261230.tar.gz`;
+archive SHA256 `53285e8bc4ecae89f9857537a2757a7a816c62172e9f510526ec5d29f60d3dbb`.
+Full gradient tensors remain in `/tmp/qsa-precast-integrated-a01-1230` on
+the master node; the archive intentionally excludes those large tensors.
+
+Before any 16-GPU comparison: verify native sparse selection really falls back
+unchanged with the switch on, verify mode-agreement failure collectively on
+real NCCL/WORLD16, assemble and pin an identical-source A/A/B/B real-data EP8
+recipe with QSA/MTP/vision and optimizer enabled, and preflight host and GPU
+memory with the extra full-length FP32 Q/K storage. Require both-node exclusive
+resource/lock admission, finite loss and all-rank gradients and optimizer
+states, repeatability and unchanged strict correctness gates before timing.
+Then measure a clean, warmed steady-state window with the original effective
+MFU accounting. The guarded launcher currently permits this opt-in only for
+node-local no-save diagnostics. This preparation is not authorization to
+change an active run; the default remains off.
