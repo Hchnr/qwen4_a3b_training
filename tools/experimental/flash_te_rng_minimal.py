@@ -32,6 +32,7 @@ def main():
 
     import torch
     import torch.distributed as dist
+    from transformer_engine.pytorch.attention.dot_product_attention.dot_product_attention import FP8GlobalStateManager
     from megatron.core import parallel_state,tensor_parallel
     from megatron.core.extensions.transformer_engine import TEDotProductAttention
     from megatron.core.packed_seq_params import PackedSeqParams
@@ -64,6 +65,7 @@ def main():
         attention=TEDotProductAttention(config,layer_number=1,attn_mask_type=mask,attention_type='self',
                                         pg_collection=ProcessGroupCollection.use_mpu_process_groups())
         attention.train()
+        if FP8GlobalStateManager.is_fp8_enabled():raise RuntimeError("FP8 forbidden")
         if attention.attention_dropout!=0.0:raise RuntimeError('zero-dropout module contract changed')
         tensors=[torch.zeros(item['shape'],dtype=torch.bfloat16,device=device,requires_grad=True)
                  for item in (qmeta,kmeta,vmeta)]
@@ -88,9 +90,10 @@ def main():
                 ('.flash_attention','.fused_attention','.unfused_attention'))]
             if len(child)!=1 or not child[0]['name'].endswith('.'+source['backend']):
                 raise RuntimeError('isolated fixture selected a different TE backend')
+            if FP8GlobalStateManager.is_fp8_enabled() or getattr(attention,'fp8',None) is not False:raise RuntimeError('FP8 state not disabled')
             if not bool(torch.isfinite(output).all()):raise RuntimeError('nonfinite TE output')
             rows.append({'call':call,'cuda_before':before,'cuda_after':after,
-                         'rng_changed':before!=after,'events':observer.events,'output_shape':list(output.shape)})
+                         'rng_changed':before!=after,'fp8':False,'events':observer.events,'output_shape':list(output.shape)})
         result={'scope':'isolated synthetic zero-dropout TE; not model equivalence or MFU',
                 'source_geometry':source,'calls':rows,'gradient_and_real_data':'NOT_TESTED'}
         with args.output.open('x') as out:json.dump(result,out,indent=2,allow_nan=False);out.write('\n')
