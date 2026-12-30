@@ -86,16 +86,18 @@ def load_node(audit, phase, node, expected_sha):
     return root
 
 
-def read_rank(root, phase, rank, candidate_variant="original"):
-    expected_fingerprint = FINGERPRINTS[phase] if phase == "reference" else CANDIDATE_FINGERPRINTS[candidate_variant]
-    seq, ga = GEOMETRY[phase]
+def read_rank(root, phase, rank, candidate_variant="original", *, geometry=None,
+              fingerprint=None, exact_steps=None):
+    expected_fingerprint = fingerprint or (FINGERPRINTS[phase] if phase == "reference" else CANDIDATE_FINGERPRINTS[candidate_variant])
+    seq, ga = geometry or GEOMETRY[phase]
     rows = [json.loads(line) for line in (root / 'results' / f'rank{rank:02d}.jsonl').read_text().splitlines()]
     if not rows or rows[0].get('event') != 'start':
         raise ValueError(f'{phase} rank{rank}: missing start')
     start = rows[0]
     if (start.get('rank') != rank or start.get('world_size') != 16 or start.get('ga') != ga
         or start.get('sequence_length') != seq or start.get('settings_fingerprint') != expected_fingerprint
-        or type(start.get('steps')) is not int or not 4 <= start['steps'] <= 32):
+        or type(start.get('steps')) is not int
+        or (start['steps'] != exact_steps if exact_steps is not None else not 4 <= start['steps'] <= 32)):
         raise ValueError(f'{phase} rank{rank}: audit identity or geometry mismatch')
     if rows[-1] != {'event': 'complete', 'rank': rank, 'steps': start['steps']}:
         raise ValueError(f'{phase} rank{rank}: incomplete or failed audit')

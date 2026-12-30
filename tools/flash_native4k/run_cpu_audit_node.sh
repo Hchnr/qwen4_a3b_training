@@ -10,7 +10,7 @@ node=$1 master=$2 port=$3 config=$4 out=$5 steps=$6
 case "$node" in 0|1) ;; *) exit 2 ;; esac
 [[ $port =~ ^[0-9]+$ && $port -ge 1024 && $port -le 65535 ]] || exit 2
 case "$out" in /tmp/*) ;; *) echo 'output must be node-local /tmp' >&2; exit 2 ;; esac
-[[ $steps =~ ^[0-9]+$ && $steps -ge 1 && $steps -le 32 ]] || exit 2
+[[ $steps =~ ^[0-9]+$ && $steps -ge 1 && $steps -le 60 ]] || exit 2
 [ ! -e "$out" ] || { echo 'output already exists' >&2; exit 2; }
 mkdir -m 700 "$out"
 root=$(cd "$(dirname "$0")/../.." && pwd)

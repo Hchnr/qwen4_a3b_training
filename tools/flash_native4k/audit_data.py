@@ -78,8 +78,8 @@ def main():
     p.add_argument('--output', type=Path, required=True, help='new node-local directory')
     p.add_argument('--steps', type=int, default=4)
     args = p.parse_args()
-    if not 1 <= args.steps <= 32:
-        p.error('steps must be 1..32')
+    if not 1 <= args.steps <= 60:
+        p.error('steps must be 1..60')
     torch.set_num_threads(1)
     dist.init_process_group('gloo', timeout=timedelta(minutes=30))
     rank = dist.get_rank()

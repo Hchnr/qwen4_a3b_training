@@ -1,0 +1,22 @@
+# 4K GA2 data-only gate
+
+This is a CPU/Gloo-only preparation; it does not launch training and has not
+been run against real data. It requires a new node-local bundle from
+`prepare_bundle.py`, with `ga2_audit_node.sh` and `ga2_admission.py` explicitly
+copied from this same immutable checkout into `run/`. Run the node script on
+both nodes concurrently for phase `ga1`, then for phase `ga2`, with unique
+ports and fresh output directories, after the active training has finished.
+The script requires the same `QWEN_FLASH_NATIVE4K_SOURCE_SHA256` verified by
+the existing GA1 audit. Each phase is exactly 60 updates, 16 ranks. Collect
+and verify the resulting four node manifests, then run `ga2_admission.py` with
+all four manifest SHA256s and the source snapshot SHA256. Never substitute
+this result for import proof, gradient equivalence, GPU capacity or launch
+admission: the existing training launcher intentionally rejects 4K GA2.
+
+The gate requires each rank's GA1 60-pack stream to equal the first 60 packs
+of GA2's 120-pack stream, and audits all GA2 packs and 15 global per-update
+denominators. The production loader's pack check uses sample token/label/mask
+hashes, image patches and grids, sequence boundaries and padding; overlong
+samples are errors. This compares the common data stream, not the optimizer
+trajectory: GA1 and GA2 use different global batches. Inspect host memory and
+I/O before running the audit because it stages twice as many 4K microbatches.
