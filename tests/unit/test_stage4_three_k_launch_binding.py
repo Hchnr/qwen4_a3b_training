@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from test_stage4_three_k_binding import fixture
 from tools.flash_next_stage4_three_k_binding import bind_occurrences,bind_fresh_occurrences
-from tools.flash_next_stage4_three_k_launch_binding import _CLOCK,_SCHEME,_local,_coordinate,plan_identity,SameDataLedger,ThreeKResearchBinding
+from tools.flash_next_stage4_three_k_launch_binding import _CLOCK,_SCHEME,_local,_coordinate,_coordinate_plan_ids,plan_identity,SameDataLedger,ThreeKResearchBinding
 
 
 def bindings():
@@ -38,6 +38,11 @@ def gloo_worker(rank,path):
     dist.init_process_group('gloo',init_method='file://'+path,rank=rank,world_size=2,timeout=timedelta(seconds=20))
     try:
         bs=bindings();ids=[plan_identity(bs[i],i) for i in range(2)]
+        assert _coordinate_plan_ids(bs[rank],world_size=2,local_world_size=1)==tuple(ids)
+        malformed=replace(bs[rank],b=(tuple(reversed(bs[rank].b[0])),*bs[rank].b[1:])) if rank==1 else bs[rank]
+        try:_coordinate_plan_ids(malformed,world_size=2,local_world_size=1)
+        except RuntimeError:pass
+        else:raise AssertionError('invalid node plan must reject all ranks')
         results=[]
         for variant in ('A_prime','B'):
             m=manifest(variant,ids)
@@ -68,6 +73,25 @@ class LaunchTest(unittest.TestCase):
         ledger._complete(b)
         self.assertFalse(ledger.accepts(b))
         with self.assertRaises(RuntimeError):pickle.dumps(ledger)
+    def test_pipe_receipt_stays_private_and_requires_completed_reference(self):
+        a=ThreeKResearchBinding(0,'a'*64,'b'*64,'A_prime',2048,60,'c'*64)
+        b=ThreeKResearchBinding(0,'d'*64,'b'*64,'B',3072,60,'c'*64)
+        read_fd,write_fd=os.pipe()
+        try:
+            ledger=SameDataLedger()
+            with self.assertRaises(ValueError):ledger.write_reference(write_fd)
+            ledger._complete(a);ledger.write_reference(write_fd)
+            resumed=SameDataLedger.read_reference(read_fd,timeout=1)
+            self.assertTrue(resumed.accepts(b))
+            self.assertFalse(resumed.accepts(replace(b,rank=1)))
+        finally:os.close(read_fd);os.close(write_fd)
+        with tempfile.TemporaryFile() as f:
+            with self.assertRaises(ValueError):ledger.write_reference(f.fileno())
+        read_fd,write_fd=os.pipe()
+        try:
+            os.close(write_fd)
+            with self.assertRaises(ValueError):SameDataLedger.read_reference(read_fd,timeout=1)
+        finally:os.close(read_fd)
     def test_local_recipe_and_plan_identity(self):
         bs=bindings();ids=[plan_identity(bs[i],i) for i in range(2)]
         a=manifest('A_prime',ids);b=manifest('B',ids)

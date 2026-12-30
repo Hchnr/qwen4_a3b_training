@@ -6,7 +6,12 @@ boundary, a launcher, or permission to train. All fingerprints remain in RAM.
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
+import select
+import stat
+import struct
+import time
 import torch
 import torch.distributed as dist
 from tools.flash_next_stage4_three_k_loader import audit_binding
@@ -40,8 +45,8 @@ class ThreeKResearchBinding:
 class SameDataLedger:
     """Process-local, nonserializable A-prime then B comparison anchor.
 
-    A separate orchestrator is needed to move the private anchor safely if
-    arms run in different processes. This object is not an admission proof.
+    A separate orchestrator must hold and deliver pipe receipts if arms run in
+    different processes. This object is not an admission proof.
     """
     def __init__(self):self._reference=None;self._complete_b=False;self._poisoned=False
     def accepts(self,binding):
@@ -53,6 +58,31 @@ class SameDataLedger:
         if binding.variant=='A_prime':self._reference=(binding.rank,binding.comparison_fingerprint,binding.steps)
         else:self._complete_b=True
     def _poison(self):self._reference=None;self._poisoned=True
+    def write_reference(self,fd):
+        """One fixed private receipt to an inherited anonymous pipe, never a file."""
+        if (self._reference is None or self._complete_b or self._poisoned or type(fd) is not int
+                or not stat.S_ISFIFO(os.fstat(fd).st_mode)):
+            raise ValueError('comparison receipt rejected')
+        rank,digest,steps=self._reference
+        payload=struct.pack('!4sHI32s',b'3KR1',rank,steps,bytes.fromhex(digest))
+        if os.write(fd,payload)!=len(payload):raise RuntimeError('comparison receipt incomplete')
+    @classmethod
+    def read_reference(cls,fd,*,timeout=10):
+        """Read a bounded inherited pipe receipt; caller must authenticate producer lifecycle."""
+        if (type(fd) is not int or not stat.S_ISFIFO(os.fstat(fd).st_mode)
+                or type(timeout) not in (int,float) or not 0<timeout<=60):
+            raise ValueError('comparison receipt rejected')
+        length=struct.calcsize('!4sHI32s');data=bytearray();deadline=time.monotonic()+timeout
+        while len(data)<length:
+            remaining=deadline-time.monotonic()
+            if remaining<=0 or not select.select([fd],[],[],remaining)[0]:raise RuntimeError('comparison receipt timeout')
+            chunk=os.read(fd,length-len(data))
+            if not chunk:raise ValueError('comparison receipt incomplete')
+            data.extend(chunk)
+        magic,rank,steps,digest=struct.unpack('!4sHI32s',data)
+        if magic!=b'3KR1' or rank>=16 or not 1<=steps<=60:raise ValueError('comparison receipt rejected')
+        result=cls();result._reference=(rank,digest.hex(),steps)
+        return result
     def __repr__(self):return '<private comparison ledger>'
     def __reduce__(self):raise RuntimeError('comparison ledger cannot be serialized')
     __getstate__=__reduce__
@@ -127,3 +157,34 @@ def _coordinate(manifest,observed,verify_private_evidence,binding,*,local_rank,n
 def validate_three_k_launcher_binding(manifest,observed,verify_private_evidence,binding,*,local_rank,node_identity):
     return _coordinate(manifest,observed,verify_private_evidence,binding,local_rank=local_rank,
                        node_identity=node_identity,world_size=16,local_world_size=8)
+
+
+def _coordinate_plan_ids(binding,*,world_size,local_world_size):
+    """Derive both node plan identities from local audited bindings in WORLD."""
+    if not dist.is_initialized() or dist.get_world_size()!=world_size:
+        raise RuntimeError('research WORLD unavailable')
+    rank=dist.get_rank();failed=False
+    try:
+        if world_size!=2*local_world_size or not 0<=rank<world_size:raise ValueError('invalid topology')
+        digest=bytes.fromhex(plan_identity(binding,rank//local_world_size))
+    except Exception:
+        failed=True;digest=bytes(32)
+    backend=dist.get_backend()
+    if backend=='gloo':device=torch.device('cpu')
+    elif backend=='nccl':device=torch.device('cuda',torch.cuda.current_device())
+    else:raise RuntimeError('research backend rejected')
+    send=torch.tensor([int(failed),rank,*digest],dtype=torch.int64,device=device)
+    received=[torch.empty_like(send) for _ in range(world_size)]
+    try:
+        dist.all_gather(received,send);rows=[row.cpu().tolist() for row in received]
+        if any(row[0] or row[1]!=i for i,row in enumerate(rows)):raise ValueError('rank rejected')
+        plans=[tuple(rows[i][2:]) for i in range(0,world_size,local_world_size)]
+        if any(tuple(row[2:])!=plans[i//local_world_size] for i,row in enumerate(rows)):
+            raise ValueError('node plans differ')
+        return tuple(bytes(plan).hex() for plan in plans)
+    except Exception:
+        raise RuntimeError('research plan identities rejected on WORLD') from None
+
+
+def coordinate_three_k_plan_ids(binding):
+    return _coordinate_plan_ids(binding,world_size=16,local_world_size=8)

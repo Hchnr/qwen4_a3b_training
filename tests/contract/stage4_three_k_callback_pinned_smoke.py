@@ -44,6 +44,9 @@ def run(variant):
             rows=[json.loads(line) for line in trace.read_text().splitlines()]
             assert len(rows)==2*loader.grad_accumulation
             assert all(row['physical_sequence_length']==loader.physical and row['flash_mfu']['status']=='INCOMPLETE' for row in rows)
+            costs=[json.loads(line) for line in (Path(temp)/'research_staging_cost/rank_00000.jsonl').read_text().splitlines()]
+            assert len(costs)==2 and all(cost['fetch_calls']>0 and cost['microbatches']==loader.grad_accumulation
+                                         and cost['process_read_bytes_delta']>=0 for cost in costs)
             timing=json.loads((Path(temp)/'research_step_wallclock/rank_00000.json').read_text())
             assert timing['status']=='INCOMPLETE' and timing['completed_updates']==2
             assert not any('synthetic' in f.read_text() for f in Path(temp).rglob('*.json*'))

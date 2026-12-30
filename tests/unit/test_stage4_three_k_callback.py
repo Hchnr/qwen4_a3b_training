@@ -1,5 +1,6 @@
 """Synthetic callback scope/geometry checks; no trainer or real samples."""
 from dataclasses import replace
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -44,6 +45,11 @@ class ThreeKCallbackTest(unittest.TestCase):
             bridge.begin_step(callback,context);consume(session,callback);bridge.end_step(callback,context)
             self.assertEqual(loader.iteration,1)
             self.assertEqual(len(callback.trace.read_text().splitlines()),2)
+            cost=json.loads((Path(temp)/'research_staging_cost/rank_00000.jsonl').read_text())
+            self.assertEqual(cost['fetch_calls'],8)
+            self.assertEqual(cost['microbatches'],2)
+            self.assertEqual(cost['cache_unknown_before_fetch'],8)
+            self.assertGreaterEqual(cost['fetch_verify_ns']+cost['tensor_hash_ns']+cost['collate_verify_ns'],0)
             session.close();old_session.close()
 
     def test_scope_votes_and_rejects_peer_or_identity(self):

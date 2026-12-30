@@ -290,7 +290,9 @@ class _ResearchBridge:
                                'mtp_loss_sum': parts[0], 'mtp_loss_tokens': mtp_tokens,
                                'qsa_loss_sums': parts[1:], 'qsa_loss_queries': list(queries)})
         records = capture_pending_geometry(self.session)
-        return iteration, loss, grad_norm, observations, local_loss, records
+        from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader
+        staging = loader.staging_metrics() if isinstance(loader, ThreeKNoSaveLoader) else None
+        return iteration, loss, grad_norm, observations, local_loss, records, staging
 
     def end_step(self, callback, context):
         # Every rank votes before a router or commit collective, including if
@@ -305,7 +307,7 @@ class _ResearchBridge:
             if callback._flash_mfu_audit.elapsed is None:
                 raise RuntimeError('runtime synchronization did not complete')
         self._vote(end_sample)
-        iteration, loss, grad_norm, observations, local_loss, records = self._vote(
+        iteration, loss, grad_norm, observations, local_loss, records, staging = self._vote(
             lambda: self._validate_local_end(callback, context))
         def validate_router():
             if not callback._observe_routers:
@@ -357,6 +359,14 @@ class _ResearchBridge:
                     stream.write(json.dumps(metadata, allow_nan=False) + '\n')
             with callback.router_trace.open('a', encoding='utf-8') as stream:
                 stream.write(json.dumps(router, allow_nan=False) + '\n')
+            if staging is not None:
+                directory = callback.out / 'research_staging_cost'
+                directory.mkdir(parents=True, exist_ok=True)
+                staging.update(rank=self.session.loader.dp_rank,
+                    cache_semantics='membership immediately before fetch; not a provider hit counter',
+                    io_semantics='process-wide /proc/self/io read_bytes delta during staging')
+                with (directory / f'rank_{self.session.loader.dp_rank:05d}.jsonl').open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(staging, allow_nan=False) + '\n')
         self._vote(publish_local_geometry)
         if self._clock_iteration != iteration or self._clock_committed:
             self._abort()
