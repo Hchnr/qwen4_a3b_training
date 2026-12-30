@@ -424,6 +424,33 @@ int main(int argc,char **argv) {
             for stream in (sender.stdin, sender.stdout, sender.stderr):
                 if stream is not None: stream.close()
 
+    def test_outer_sigwait_forwards_before_slow_metadata_capture(self):
+        self.config.write_text(json.dumps(self.cfg))
+        marker = self.root / 'capture-started'
+        (self.runner / 'outer_signal_observer.py').write_text(
+            'import pathlib,time\n'
+            'def capture(info):\n'
+            f' pathlib.Path({str(marker)!r}).write_text("started")\n'
+            ' time.sleep(4)\n'
+            ' return {"type":"signal","signal":info.si_signo}\n')
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()),
+                   QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1', FAKE_HOLD='1')
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_wait_outer_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_file(self.out / 'ready.json', self.proc)
+        self.proc.send_signal(signal.SIGTERM)
+        wait_file(marker, self.proc)
+        # The guard must finish while the outer remains in the slow capture.
+        wait_file(self.out / 'result.json', self.proc, seconds=3)
+        inner = json.loads((self.out / 'result.json').read_text())
+        self.assertEqual(inner['status'], 'INCOMPLETE')
+        self.assertTrue(inner['tree_empty_echild'])
+        self.proc.communicate(timeout=15)
+        self.assertNotEqual(self.proc.returncode, 0)
+        event = json.loads((self.out / 'outer-signal-events.jsonl').read_text())
+        self.assertTrue(event['forwarded'])
+
     def test_outer_sigwait_signal_during_guard_spawn(self):
         self.config.write_text(json.dumps(self.cfg))
         marker = self.root / 'exec-guard-started'

@@ -118,7 +118,7 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
                 try:
                     if agent_parent_and_start(proc.pid) != (outer_parent, outer_start):
                         raise RuntimeError('outer identity changed before signal')
-                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    signal.pidfd_send_signal(fd, inject_signal)
                 finally:
                     os.close(fd)
             else:
@@ -153,11 +153,16 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
             raise RuntimeError('signal trace target mismatch')
         if inject_signal:
             outer_events = [json.loads(x) for x in (out / 'outer-signal-events.jsonl').read_text().splitlines()]
-            term = [e for e in outer_events if e.get('type') == 'signal' and e.get('signal') == signal.SIGTERM]
-            if (len(term) != 1 or not term[0].get('sender_known') or term[0].get('sender_pid') != os.getpid()
-                    or not term[0].get('forwarded') or term[0].get('cmdline_sha256_status') != 'ok'
-                    or term[0].get('cmdline_sha256') != hashlib.sha256(Path('/proc/self/cmdline').read_bytes()).hexdigest()):
-                raise RuntimeError('outer signal capture, digest, or forwarding mismatch')
+            received = [e for e in outer_events if e.get('type') == 'signal' and e.get('signal') == inject_signal]
+            if (len(received) != 1 or not received[0].get('sender_known')
+                    or received[0].get('sender_pid') != os.getpid() or not received[0].get('forwarded')):
+                raise RuntimeError('outer signal capture or forwarding mismatch')
+            if inject_signal == signal.SIGTERM:
+                if (received[0].get('cmdline_sha256_status') != 'ok'
+                        or received[0].get('cmdline_sha256') != hashlib.sha256(Path('/proc/self/cmdline').read_bytes()).hexdigest()):
+                    raise RuntimeError('outer signal digest mismatch')
+            elif received[0].get('capture_status') != 'not_requested':
+                raise RuntimeError('unexpected non-TERM metadata capture')
         elif events[-1].get('type') != 'exit' or events[-1].get('exit_code') != 0:
             raise RuntimeError('normal trace exit missing')
     return {'status': result['status'], 'rank_output': workloads}
@@ -200,10 +205,12 @@ def main():
         traced = run_case(out, runner, binary_sha, args.backend, devices, locks, 'traced', True, False)
         if baseline['rank_output'] != traced['rank_output']:
             raise RuntimeError('baseline/traced workload output differs')
-        injected = run_case(out, runner, binary_sha, args.backend, devices, locks, 'injected_term', True, True)
+        injected = run_case(out, runner, binary_sha, args.backend, devices, locks, 'injected_term', True, signal.SIGTERM)
+        hup = (run_case(out, runner, binary_sha, args.backend, devices, locks, 'injected_hup', True, signal.SIGHUP)
+               if args.backend == 'gloo' else None)
         summary = {'status': 'PASS', 'backend': args.backend, 'binary_sha256': binary_sha,
                    'baseline': baseline['status'], 'traced': traced['status'],
-                   'injected_term': injected['status'], 'scope': 'two-rank tiny collective, not FSDP or MFU',
+                   'injected_term': injected['status'], 'injected_hup': hup['status'] if hup else 'not_run', 'scope': 'two-rank tiny collective, not FSDP or MFU',
                    'signal_trace_scope': 'torchrun leader thread only; other threads can miss delivery',
                    'outer_signal_scope': 'single-thread outer; direct sender only, noncatchable signals not observed'}
         with (out / 'summary.json').open('x') as stream:

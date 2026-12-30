@@ -28,28 +28,31 @@ event_fd = os.open(out / 'outer-signal-events.jsonl', os.O_WRONLY | os.O_CREAT |
 
 def handle(info):
     seen.append(info.si_signo)
-    try:
-        event = capture(info)
-    except Exception as exc:
-        event = {'type': 'signal', 'signal': info.si_signo, 'si_code': info.si_code,
-                 'sender_pid': info.si_pid, 'sender_uid': info.si_uid,
-                 'capture_status': type(exc).__name__, 'coverage_complete': False}
-    # Forward before writing the local log: a slow fsync cannot delay stop.
-    event['forwarded'] = False
+    received_wall = time.time_ns(); received_mono = time.monotonic_ns()
+    forwarded = False
+    # Stop the verified child before touching /proc or the event log. A slow
+    # metadata read or fsync must not delay delivery of a user stop signal.
     if child is not None and child.poll() is None:
         try:
             if child_fd is None:
                 child.send_signal(info.si_signo)  # unreaped direct child still owns its PID
             else:
                 signal.pidfd_send_signal(child_fd, info.si_signo)
-            event['forwarded'] = True
+            forwarded = True
         except ProcessLookupError:
             pass
         except OSError as exc:
             errors.append('forward:' + type(exc).__name__)
-            try: child.send_signal(info.si_signo)  # direct child remains unreaped
+            try: child.send_signal(info.si_signo)
             except ProcessLookupError: pass
             except OSError as fallback: errors.append('forward_fallback:' + type(fallback).__name__)
+    try:
+        event = capture(info)
+    except Exception as exc:
+        event = {'type': 'signal', 'signal': info.si_signo, 'si_code': info.si_code,
+                 'sender_pid': info.si_pid, 'sender_uid': info.si_uid,
+                 'capture_status': type(exc).__name__, 'coverage_complete': False}
+    event.update(forwarded=forwarded, wall_ns=received_wall, mono_ns=received_mono)
     try:
         data = (json.dumps(event, sort_keys=True, separators=(',', ':')) + '\n').encode()
         written = 0
