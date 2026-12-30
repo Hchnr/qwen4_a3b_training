@@ -28,6 +28,16 @@ def audit_denominators(source, aprime, b):
     source_counts=[_vector(rank) for rank in source]
     a_counts=[_vector(rank) for rank in aprime]
     b_counts=[_vector(rank) for rank in b]
+    return audit_count_vectors(source_counts,a_counts,b_counts)
+
+
+def audit_count_vectors(source_counts,a_counts,b_counts):
+    """Compare already computed per-rank totals without retaining tensors."""
+    if any(type(group) not in (tuple,list) or len(group)!=8 for group in (source_counts,a_counts,b_counts)):
+        raise ValueError('invalid rank count')
+    if any(type(row) is not tuple or len(row)!=15 or any(type(v) is not int or v<0 for v in row)
+           for group in (source_counts,a_counts,b_counts) for row in group):
+        raise ValueError('invalid denominator vector')
     if a_counts!=b_counts:
         raise ValueError('rank denominator mismatch')
     source_sum=tuple(map(sum,zip(*source_counts,strict=True)))

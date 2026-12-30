@@ -13,6 +13,7 @@ import time
 import psutil
 
 _ACTIVE_CHILD = None
+PROBE_NAME = 'flash_next_stage4_certificate_match_probe.py'
 
 if __package__:
     from .flash_next_stage4_fresh_node_supervisor import (SafeProgress, _enable_subreaper, _drain_owned_children,
@@ -123,7 +124,7 @@ def _run_held():
     def limits():
         resource.setrlimit(resource.RLIMIT_AS,(48 << 30,48 << 30));os.umask(0o077)
     started=time.monotonic();_enable_subreaper()
-    child=subprocess.Popen([python,str(root/'tools/flash_next_stage4_certificate_match_probe.py')],
+    child=subprocess.Popen([python,str(root/'tools'/PROBE_NAME)],
         cwd=root,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
         start_new_session=True,pass_fds=(write_fd,),preexec_fn=limits)
     _ACTIVE_CHILD = child
