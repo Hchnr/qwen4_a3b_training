@@ -6,17 +6,17 @@ import sys
 import time
 
 
-def patterns_for(types, cap):
-    return [p for n in (3, 2, 1) for p in combinations_with_replacement(range(len(types)), n)
+def patterns_for(types, cap, max_docs=3):
+    return [p for n in range(max_docs, 0, -1) for p in combinations_with_replacement(range(len(types)), n)
             if sum(types[i][0] for i in p) <= 2048 and sum(types[i][1] for i in p) <= cap
             and all(qty <= types[i][2] for i, qty in Counter(p).items())]
 
 
-def verify_solution(types, cap, patterns, counts):
+def verify_solution(types, cap, patterns, counts, max_docs=3):
     if (len(patterns) != len(counts) or any(type(x) is not int or x < 0 or x > 24 for x in counts)):
         raise ValueError('solution rejected')
     packs = [p for p, count in zip(patterns, counts) for _ in range(count)]
-    if (len(packs) != 24 or any(not 1 <= len(p) <= 3 or any(type(i) is not int or i < 0 or i >= len(types) for i in p)
+    if (len(packs) != 24 or any(not 1 <= len(p) <= max_docs or any(type(i) is not int or i < 0 or i >= len(types) for i in p)
             or sum(types[i][0] for i in p) > 2048 or sum(types[i][1] for i in p) > cap for p in packs)
             or Counter(i for p in packs for i in p) != Counter({i: t[2] for i, t in enumerate(types)})
             or sum(len(p) >= 2 for p in packs) < 8):
@@ -40,14 +40,15 @@ def verify_solution(types, cap, patterns, counts):
     return max(sum(types[i][1] for i in p) for p in packs)
 
 
-def solve(types, cap, seconds=25):
+def solve(types, cap, seconds=25, max_docs=3):
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import lil_matrix
-    if (not isinstance(types, tuple) or cap not in (750, 768, 800, 1024) or not 0 < seconds <= 25
+    if (not isinstance(types, tuple) or cap not in (750, 768, 800, 960, 980, 1008, 1024)
+            or type(max_docs) is not int or max_docs not in (3,4) or not 0 < seconds <= 25
             or any(len(t) != 3 or any(type(v) is not int or v < 0 for v in t) or t[2] < 1 for t in types)):
         raise ValueError('input rejected')
-    patterns = patterns_for(types, cap)
+    patterns = patterns_for(types, cap, max_docs)
     matrix = lil_matrix((len(types) + 2, len(patterns)), dtype=float)
     for j, p in enumerate(patterns):
         for i in p: matrix[i, j] += 1
@@ -63,7 +64,7 @@ def solve(types, cap, seconds=25):
     if res.x is None or not np.all(np.isfinite(res.x)) or np.max(np.abs(res.x - np.rint(res.x))) > 1e-7:
         return None
     counts = [int(x) for x in np.rint(res.x)]
-    return verify_solution(types, cap, patterns, counts)
+    return verify_solution(types, cap, patterns, counts, max_docs)
 
 
 def main():
@@ -72,9 +73,10 @@ def main():
     started = time.monotonic()
     try:
         cap = int(sys.argv[1])
+        max_docs = int(sys.argv[2]) if len(sys.argv) > 2 else 3
         certificate = load_private_certificate()
-        max_vision = solve(certificate.types, cap)
-        result = {'cap':cap, 'status':'found' if max_vision is not None else 'unknown',
+        max_vision = solve(certificate.types, cap, max_docs=max_docs)
+        result = {'cap':cap, 'max_documents':max_docs, 'status':'found' if max_vision is not None else 'unknown',
                   'elapsed_seconds':round(time.monotonic()-started,2)}
         if max_vision is not None:
             result['maximum_used_vision'] = max_vision
