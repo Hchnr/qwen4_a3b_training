@@ -71,7 +71,7 @@ def command(args, *, cwd=None, env=None, timeout=300):
 
 def run(args):
     # All nodes must agree on this single-arm experiment identity.
-    if (args.precast_mode != 0 or not isinstance(args.nonce,str) or len(args.nonce)!=64
+    if (args.precast_mode != 0 or args.omp_threads not in (2,8) or not isinstance(args.nonce,str) or len(args.nonce)!=64
             or any(c not in '0123456789abcdef' for c in args.nonce)):
         raise ValueError('3K experiment identity rejected')
     if type(args.precast_mode) is not int or args.precast_mode not in (0, 1):
@@ -205,7 +205,7 @@ def run(args):
         'source_sha256': args.source_sha256, 'baseline_sha256': args.baseline_sha256,
         'proof_sha256': args.proof_sha256, 'checkpoint': str(args.init),
         'hf_source': args.hf_source, 'ga': 2, 'qsa_mode': args.qsa_mode,
-        'qsa_precast_mode': 0, 'nonce':args.nonce,
+        'qsa_precast_mode': 0, 'nonce':args.nonce, 'omp_threads': args.omp_threads,
         'fla_tilelang': os.environ.get('FLA_TILELANG'), 'environment': details.get('environment'),
         'steps': 60, 'session': args.session}
     return {'status': 'FAIL' if failures else 'PASS', 'training_authorization': False,
@@ -223,6 +223,7 @@ def main():
     p.add_argument('--node', type=int, choices=(0,1), required=True)
     p.add_argument('--qsa-mode', type=int, choices=(0,1), required=True)
     p.add_argument('--precast-mode', type=int, choices=(0,), required=True)
+    p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     args = p.parse_args()
     report = run(args)
     fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

@@ -37,6 +37,9 @@ Run contract: `QWEN_THREE_K_VARIANT=B`,
 fresh 64-hex `QWEN_THREE_K_NONCE`, explicit
 `QWEN_FLASH_QSA_DENSE_IMPLICIT=0` or `1`,
 `QWEN_FLASH_QSA_PRECAST_TEACHER=0`, and `QWEN_FLASH_MFU_INTERVAL=1`.
+The launcher requires `--omp-threads 2` or `8`; the node script sets
+`OMP_NUM_THREADS`, and every rank checks its actual PyTorch thread count. The
+2K-only `QWEN_FLASH_DIAGNOSTIC_OMP_THREADS` variable must be absent.
 Do not set the legacy MFU window/session or a paired receipt descriptor. The
 same verified logical first update is repeated for this diagnostic, not 60
 different batches. Measure actual effective tokens and full step wall time,

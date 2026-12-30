@@ -55,8 +55,10 @@ def build(dest, node, master, port, run, config, out, steps, checkpoint, proof):
             or os.environ.get('QWEN_THREE_K_COMPARISON') != 'single_arm'
             or os.environ.get('QWEN_THREE_K_STEPS') != str(steps)
             or not re.fullmatch(r'[0-9a-f]{64}', os.environ.get('QWEN_THREE_K_NONCE', ''))
+            or os.environ.get('QWEN_THREE_K_OMP_THREADS') not in ('2', '8')
+            or os.environ.get('OMP_NUM_THREADS') != os.environ.get('QWEN_THREE_K_OMP_THREADS')
             or os.environ.get('QWEN_FLASH_QSA_PRECAST_TEACHER') != '0'
-            or any(k in os.environ for k in ('QWEN_THREE_K_RECEIPT_FD', 'QWEN_FLASH_MFU_WINDOW',
+            or any(k in os.environ for k in ('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS', 'QWEN_THREE_K_RECEIPT_FD', 'QWEN_FLASH_MFU_WINDOW',
                                               'QWEN_FLASH_MFU_SESSION'))
             or not 1 <= int(steps) <= 60):
         raise ValueError('3K single-arm environment rejected')

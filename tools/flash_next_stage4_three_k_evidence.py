@@ -45,6 +45,10 @@ def _code_digest(root):
 
 
 def _runtime_facts(source_settings):
+    expected_threads=os.environ.get('QWEN_THREE_K_OMP_THREADS')
+    if (expected_threads not in ('2','8') or os.environ.get('OMP_NUM_THREADS') != expected_threads
+            or torch.get_num_threads() != int(expected_threads)):
+        raise ValueError('research thread identity rejected')
     packages={}
     for name in _PACKAGES:
         try:packages[name]=metadata.version(name)
@@ -59,7 +63,8 @@ def _runtime_facts(source_settings):
          if key.startswith('QWEN_') and not key.startswith('QWEN_THREE_K_')}
     return {'source_settings':asdict(source_settings),'packages':packages,'python':sys.version,
             'platform':platform.machine(),'cuda':torch.version.cuda,'gpu':gpu,'backend':dist.get_backend(),
-            'megatron_revision':MEGATRON_REVISION,'qwen_env':env}
+            'megatron_revision':MEGATRON_REVISION,'qwen_env':env,
+            'omp_threads':int(expected_threads),'torch_threads':torch.get_num_threads()}
 
 
 def _digest(value):

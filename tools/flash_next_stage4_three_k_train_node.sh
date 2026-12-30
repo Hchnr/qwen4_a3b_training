@@ -18,7 +18,7 @@ if [ "$stage" != diagnostic ] || [ "$config_relative" != configs/run/flash_next_
    || [ "${QWEN_THREE_K_VARIANT:-}" != B ] || [ "${QWEN_THREE_K_COMPARISON:-}" != single_arm ] \
    || [ "${QWEN_THREE_K_STEPS:-}" != "$diagnostic_steps" ] || [[ ! "${QWEN_THREE_K_NONCE:-}" =~ ^[0-9a-f]{64}$ ]] \
    || [ "${QWEN_FLASH_QSA_PRECAST_TEACHER:-}" != 0 ] \
-   || [ -n "${QWEN_THREE_K_RECEIPT_FD+x}" ] || [ -n "${QWEN_FLASH_MFU_WINDOW+x}" ] || [ -n "${QWEN_FLASH_MFU_SESSION+x}" ]; then
+   || [ -n "${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS+x}" ] || [ -n "${QWEN_THREE_K_RECEIPT_FD+x}" ] || [ -n "${QWEN_FLASH_MFU_WINDOW+x}" ] || [ -n "${QWEN_FLASH_MFU_SESSION+x}" ]; then
     echo 'this launcher requires the standalone 3K no-save research contract' >&2; exit 2
 fi
 case "$config_relative" in
@@ -186,11 +186,8 @@ if [ "$stage" = diagnostic ]; then
     printf '%s\n' "$activity_dir" > "$node_dir/local-control-path"
     printf '%s\n' "$local_output_parent" > "$node_dir/local-training-path"
 fi
-diagnostic_omp_threads=${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS:-2}
-case "$diagnostic_omp_threads" in 2|8|16) ;; *) echo 'diagnostic OMP threads must be 2, 8 or 16' >&2; exit 2 ;; esac
-if [ -n "${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS:-}" ] && { [ "$stage" != diagnostic ] || [ "$diagnostic_ga" != 2 ] || [ "$diagnostic_steps" != 60 ]; }; then
-    echo 'diagnostic OMP threads require local 60-step 3K diagnostic' >&2; exit 2
-fi
+diagnostic_omp_threads=${QWEN_THREE_K_OMP_THREADS:-}
+case "$diagnostic_omp_threads" in 2|8) ;; *) echo '3K OMP threads must be explicit 2 or 8' >&2; exit 2 ;; esac
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS="$diagnostic_omp_threads" OPENBLAS_NUM_THREADS=1
 export PYTHONPATH="$run/src:$run:/tmp/qwen4-kickoff-megatron" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export PYTHONDONTWRITEBYTECODE=1

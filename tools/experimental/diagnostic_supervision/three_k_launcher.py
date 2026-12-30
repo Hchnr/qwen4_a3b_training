@@ -49,8 +49,9 @@ def _launch(args):
         QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
         QWEN_FLASH_QSA_PRECAST_TEACHER='0', QWEN_FLASH_MFU_INTERVAL='1',
         QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
-        QWEN_THREE_K_STEPS='60', QWEN_THREE_K_NONCE=args.nonce)
-    for forbidden in ('QWEN_FLASH_MFU_WINDOW','QWEN_FLASH_MFU_SESSION','QWEN_THREE_K_RECEIPT_FD'):
+        QWEN_THREE_K_STEPS='60', QWEN_THREE_K_NONCE=args.nonce,
+        QWEN_THREE_K_OMP_THREADS=str(args.omp_threads))
+    for forbidden in ('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS','QWEN_FLASH_MFU_WINDOW','QWEN_FLASH_MFU_SESSION','QWEN_THREE_K_RECEIPT_FD'):
         if forbidden in env:raise ValueError('incompatible inherited research environment')
     config = 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml'
     token = key.hex()
@@ -96,6 +97,7 @@ def main():
     p.add_argument('--node', type=int, choices=(0,1), required=True)
     p.add_argument('--qsa-mode', type=int, choices=(0,1), required=True)
     p.add_argument('--precast-mode', type=int, choices=(0,), required=True)
+    p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--rendezvous-port', type=int, required=True)
     return launch(p.parse_args())
 

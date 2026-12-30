@@ -30,7 +30,8 @@ class ThreeKGuardConfigTest(unittest.TestCase):
         self.proof.write_text('{}')
         self.env = {'QWEN_THREE_K_VARIANT': 'B', 'QWEN_THREE_K_COMPARISON': 'single_arm',
                     'QWEN_THREE_K_STEPS': '60', 'QWEN_THREE_K_NONCE': 'a' * 64,
-                    'QWEN_FLASH_QSA_DENSE_IMPLICIT': '0', 'QWEN_FLASH_QSA_PRECAST_TEACHER': '0'}
+                    'QWEN_FLASH_QSA_DENSE_IMPLICIT': '0', 'QWEN_FLASH_QSA_PRECAST_TEACHER': '0',
+                    'QWEN_THREE_K_OMP_THREADS': '8', 'OMP_NUM_THREADS': '8'}
 
     def generate(self):
         return build(self.root / 'guard.json', '0', 'master', '24000', self.run,
@@ -60,6 +61,7 @@ class ThreeKGuardConfigTest(unittest.TestCase):
         changes = ({'QWEN_THREE_K_VARIANT': 'A_prime'}, {'QWEN_THREE_K_COMPARISON': 'paired'},
                    {'QWEN_THREE_K_STEPS': '59'}, {'QWEN_THREE_K_NONCE': 'bad'},
                    {'QWEN_FLASH_QSA_PRECAST_TEACHER': '1'}, {'QWEN_THREE_K_RECEIPT_FD': '5'},
+                   {'QWEN_FLASH_DIAGNOSTIC_OMP_THREADS': '8'}, {'OMP_NUM_THREADS': '2'},
                    {'QWEN_FLASH_MFU_WINDOW': '10:59'}, {'QWEN_FLASH_MFU_SESSION': 'test'})
         for change in changes:
             with self.subTest(change=change), patch.dict(os.environ, self.env | change, clear=True):

@@ -14,7 +14,7 @@ class ThreeKLauncherTest(unittest.TestCase):
             with self.subTest(nonce=nonce, precast=precast):
                 with patch.object(three_k_preflight, 'command') as command:
                     with self.assertRaisesRegex(ValueError, 'identity rejected'):
-                        three_k_preflight.run(SimpleNamespace(nonce=nonce, precast_mode=precast))
+                        three_k_preflight.run(SimpleNamespace(nonce=nonce, precast_mode=precast, omp_threads=8))
                     command.assert_not_called()
 
     def test_two_preflights_feed_guarded_3k_command(self):
@@ -39,7 +39,7 @@ class ThreeKLauncherTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='three-k-launch-test-', dir='/tmp') as run:
             args = SimpleNamespace(run=run, node=0, precast_mode=0, qsa_mode=0,
                 rendezvous_port=24000, token_file='token', master_host='master',
-                init='/checkpoint', proof='/proof', nonce='b' * 64)
+                init='/checkpoint', proof='/proof', nonce='b' * 64, omp_threads=8)
             with patch.dict('os.environ', {}, clear=True):
                 self.assertEqual(module.launch(args), 0)
             self.assertEqual(preflight.run.call_count, 2)
@@ -50,6 +50,8 @@ class ThreeKLauncherTest(unittest.TestCase):
             self.assertEqual(env['QWEN_THREE_K_COMPARISON'], 'single_arm')
             self.assertEqual(env['QWEN_THREE_K_VARIANT'], 'B')
             self.assertEqual(env['QWEN_THREE_K_NONCE'], args.nonce)
+            self.assertEqual(env['QWEN_THREE_K_OMP_THREADS'], '8')
+            self.assertNotIn('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS', env)
             self.assertNotIn('QWEN_FLASH_MFU_WINDOW', env)
             self.assertNotIn('QWEN_THREE_K_RECEIPT_FD', env)
             self.assertEqual(command[-1], '60')
