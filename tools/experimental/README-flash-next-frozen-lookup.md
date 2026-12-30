@@ -1,7 +1,7 @@
 # Stage-local frozen-row lookup research contract
 
 This experiment is deliberately **not** imported by the training recipe. It only
-implements CPU/Gloo lookup across an explicitly passed four-member owner group;
+implements CPU/Gloo or CUDA/NCCL lookup across an explicitly passed owner group;
 it does not create PP stages, preserve the production GPU/NCCL path, load model
 weights, save checkpoints, or implement distributed failure recovery. Existing
 PP=1 guards remain in place. The group must contain precisely the PLE-owning
@@ -85,3 +85,12 @@ environment, lock conflict before launch, keeping locks until adopted children
 are reaped, and a guard signal terminating only its own process group. The
 fixed four-GPU contract remains separately subject to all pre-registered
 checks and has not been passed merely by these CPU tests.
+
+
+On the authorized rerun with `999a03e`, the fixed four-GPU NCCL contract
+passed on all four ranks with exit 0 and ECHILD; all local GPUs returned to
+0 MiB/0%. The source bundle, raw rank log and recorded status are archived at
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-pp4-nccl-evidence-999a03e/`.
+The first timeout remains separately archived as INCOMPLETE. This is still only
+a synthetic host-row lookup and consumer test; it is not a full PLE or PP4
+training test and provides no MFU measurement.
