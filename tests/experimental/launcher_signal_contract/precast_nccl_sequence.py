@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 from precast_bundle_integrity import verify
+from world16_extra_locks import verify as verify_outer_locks
 
 
 def main():
@@ -11,6 +12,8 @@ def main():
         raise ValueError('expected immutable bundle, private output and manifest SHA')
     bundle, out = map(Path, sys.argv[1:3]); expected=sys.argv[3]
     verify(bundle, expected)
+    raw = os.environ.get('QWEN_FLASH_SUPERVISOR_LOCK_FDS', '')
+    verify_outer_locks(Path('/tmp'), (2, 3), [int(x) for x in raw.split(',') if x])
     nvidia = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.used,utilization.gpu',
                              '--format=csv,noheader,nounits'], check=True, text=True,
                             stdout=subprocess.PIPE, timeout=10).stdout.splitlines()

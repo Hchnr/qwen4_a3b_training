@@ -28,9 +28,10 @@ def main():
     outer=out/'outer';outer.mkdir(mode=0o700)
     sup=bundle/'tools/experimental/diagnostic_supervision'
     src=bundle/'tests/experimental/launcher_signal_contract'
-    for name in ('launcher_signal_supervisor.py', 'outer_signal_observer.py'):
-        shutil.copyfile(sup/name,outer/name)
-    shutil.copyfile(src/'precast_extra_locks.py',outer/'preheld_gpu_locks.py')
+    shutil.copyfile(sup/'outer_signal_observer.py',outer/'outer_signal_observer.py')
+    shutil.copyfile(src/'world16_outer_supervisor.py',outer/'launcher_signal_supervisor.py')
+    shutil.copyfile(src/'world16_inner_release_gate.py',outer/'world16_inner_release_gate.py')
+    shutil.copyfile(src/'world16_extra_locks.py',outer/'preheld_gpu_locks.py')
     binary=outer/'signal_trace_proxy'
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-O2',
                     str(sup/'signal_trace_proxy.c'),'-o',str(binary)],check=True,timeout=30)
