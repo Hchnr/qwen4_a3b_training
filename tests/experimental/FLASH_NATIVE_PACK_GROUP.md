@@ -142,6 +142,41 @@ after the optimizer, gradients, clipped gradients and Adam moments for layers
 0, 17 and 42. It does not record any unregistered TE internal RNG that is not
 owned by the Megatron tracker. The checks and fixed numeric thresholds are
 unchanged; a fresh GPU attempt is required to collect these details.
+
+## Actual WORLD2 diagnostic, 2026-12-30
+
+The no-recompute `23293ac` snapshot passed two BF16 A/A optimizer updates on
+both ranks and independently audited clean exits. The 4×96-vs-384 A/B failed
+on update 1 at the unchanged thresholds; update 2 did not run. CPU RNG and
+the three named Megatron tracker states matched after the compared backward;
+the default CUDA RNG did not. It advanced after each real forward, with the
+same state after the first baseline 96-slot forward and the packed 384-slot
+forward; baseline invoked four forwards, packed invoked one. No change was
+observed at the recorded backward or gradient-finalization boundaries. These
+snapshots do not identify the actual random operator or any TE RNG outside
+the captured tracker.
+
+Rank 1 also failed the 1% relative L2 limit for three GDN A_log weights and
+FP32 masters. Each weight difference was dominated by one gradient element:
+after clipping, reference versus packed was approximately -7.74e-8 vs 0,
+-3.87e-7 vs 0, and -5.80e-8 vs +1.55e-7. With the diagnostic Adam learning
+rate 0.001 and epsilon 1e-8, the corresponding master differences were
+0.000886, 0.000975 and 0.001792. The complete reference shard norms were
+0.04489, 0.05470 and 0.04345, so this is a tiny per-element gradient effect,
+not a vanishing whole-shard denominator. The results do not establish why the
+BF16 computation produced those differences.
+
+All 13 QSA indexer and vision/MTP/PLE/head gradient groups were observed;
+for this tiny shape the native QSA selections invoked the dense child. Per
+rank, both paths used 304 real and 80 padded physical tokens. GPU polling
+observed a peak of 10,949 MiB per device during A/B, not an MFU measurement.
+The full source snapshots and logs are preserved in
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-native-pack-evidence-23293ac-1230.tar.gz`
+(SHA256 `13e7371d91a7efb3714470e46fff755660ca02b5ac7d4ed02b69be3be54f0675`).
+Earlier failed A/A and first A/B are in
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-native-pack-evidence-99e0b49-1230.tar.gz`
+(SHA256 `6fdee4bdcaee83ce5dce3a8328ab896b2ab1480516e1589900b10bf44df3b2c5`).
+No real Action58 or 180B correctness follows from this synthetic experiment.
 Its route and tensor captures synchronize/copy to CPU and invalidate any
 timing comparison. Runtime failure of one rank may require the external
 supervisor to stop its peers. It cannot produce MFU or validate the broader
