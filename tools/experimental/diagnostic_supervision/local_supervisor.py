@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+import re
 import signal
+import socket
 import sys
 import time
 from dataclasses import dataclass
@@ -109,6 +111,20 @@ def emit_heartbeat(guard,stream):
         raise
 
 
+def check_finished_evidence(peer, output, run_id, stop_step, hostname):
+    """Check terminal evidence captured while rank identities were live."""
+    from final_grace import read_marker, validate_marker
+    marker, digest = read_marker(output/'exit_phase_world16.json')
+    if not peer.verified(digest[0]):
+        raise ValueError('final peer was not authenticated')
+    validate_marker(marker, run_id=run_id, stop_step=stop_step,
+                    hostname=hostname, rank_identity_verified=peer.rank_verified)
+    release, _ = read_marker(output/'exit_phase_peer.json')
+    if release != {'status':'AUTHENTICATED_FINAL_PEER', 'run_id':run_id,
+                   'marker_sha256':digest[0]}:
+        raise ValueError('final peer release mismatch')
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--watch',action='append',required=True,help='name:pid:starttime:/tmp/.../samples.jsonl')
@@ -118,6 +134,14 @@ def main():
     p.add_argument('--log',type=Path,required=True)
     p.add_argument('--stale-seconds',type=float,default=30)
     p.add_argument('--interval-seconds',type=float,default=1)
+    p.add_argument('--final-run-id')
+    p.add_argument('--final-output',type=Path)
+    p.add_argument('--final-stop-step',type=int)
+    p.add_argument('--final-node',type=int,choices=(0,1))
+    p.add_argument('--final-peer-host')
+    p.add_argument('--final-peer-port',type=int)
+    p.add_argument('--final-token-file',type=Path)
+    p.add_argument('--final-grace-seconds',type=float,default=90)
     args=p.parse_args()
     if args.stale_seconds<=0 or args.interval_seconds<=0: p.error('durations must be positive')
     try:
@@ -139,17 +163,47 @@ def main():
         p.error('all paths must share a resolved directory under /tmp')
     if args.stop_file.exists() or args.abort_file.exists(): p.error('stop/abort file already exists')
     guard=Supervisor(watches,targets,args.abort_file,args.stale_seconds,time.monotonic_ns())
+    options=(args.final_run_id,args.final_output,args.final_stop_step,args.final_node,
+             args.final_peer_host,args.final_peer_port,args.final_token_file)
+    enabled=any(value is not None for value in options)
+    peer=None
+    active_guard=guard
+    if enabled:
+        if (any(value is None for value in options) or not re.fullmatch(r'[0-9a-f]{32}',args.final_run_id)
+                or args.final_stop_step<1 or not 1024<=args.final_peer_port<=65535
+                or not args.final_output.is_absolute() or not args.final_output.is_relative_to('/tmp')
+                or not args.final_token_file.is_absolute() or not args.final_token_file.is_relative_to('/tmp')):
+            p.error('complete and valid opt-in final-gate arguments are required')
+        from final_peer import FinalPeer
+        from final_grace import ExitGraceSupervisor
+        torchrun=next(t for t in targets if t.name=='torchrun')
+        peer=FinalPeer(output=args.final_output,registry=parent/'rank-identities.json',guard=torchrun,
+            node=args.final_node,run_id=args.final_run_id,stop_step=args.final_stop_step,
+            token_file=args.final_token_file,
+            address=('0.0.0.0' if args.final_node==0 else args.final_peer_host,args.final_peer_port),
+            peer_directory=parent/'final-peer')
+        active_guard=ExitGraceSupervisor(guard,marker=args.final_output/'exit_phase_world16.json',
+            run_id=args.final_run_id,stop_step=args.final_stop_step,hostname=socket.gethostname(),
+            grace_seconds=args.final_grace_seconds,rank_identity_verified=peer.rank_verified,
+            peer_verified=peer.verified,peer_digest=lambda:peer.accepted_sha)
+        peer.start()
     with args.log.open('x',buffering=1) as out:
         while not args.stop_file.exists():
             now=time.monotonic_ns()
             try:
-                # A normal job exit commonly makes its observers exit as well.
-                # Let the launcher reap the actual status without signalling it.
-                if guard.training_done():
+                # Check all monitors before accepting even a simultaneous job exit.
+                # An observer that exits concurrently is ambiguous and fails closed.
+                reason=(peer.error if peer is not None and peer.error else active_guard.check(now))
+                if not reason and guard.training_done():
+                    if peer is not None:
+                        # A fast exit can occur before the periodic check admits the
+                        # peer result. Validate it once now against the captured,
+                        # already verified rank identities and unchanged marker.
+                        check_finished_evidence(peer, args.final_output, args.final_run_id,
+                                                args.final_stop_step, socket.gethostname())
                     out.write(json.dumps({'monotonic_ns':now,'wall_time_ns':time.time_ns(),
                                           'status':'torchrun-exited'})+'\n')
                     return 0
-                reason=guard.check(now)
             except Exception as exc:
                 reason=f'supervisor check failed: {type(exc).__name__}: {exc}'
             if reason:

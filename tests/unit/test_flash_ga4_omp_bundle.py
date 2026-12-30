@@ -49,4 +49,26 @@ class BundleTest(unittest.TestCase):
         (self.base/'source.sha256').write_bytes(bad)
         with patch.object(bundle, 'BASE_MANIFEST_SHA', sha(bad)), self.assertRaises(ValueError): bundle.main()
 
+    def test_new_final_gate_file_is_pinned(self):
+        (self.repo/'new').write_bytes(b'final-gate')
+        replacements = {'original': ('changed', sha(b'candidate')),
+                        'monitor/final_gate.py': ('new', sha(b'final-gate'))}
+        with patch.object(bundle, 'REPLACEMENTS', replacements), \
+             patch.object(bundle, 'NEW_SOURCES', {'monitor/final_gate.py'}):
+            bundle.main()
+        self.assertEqual((self.p/'out/monitor/final_gate.py').read_bytes(), b'final-gate')
+
+    def test_final_gate_name_cannot_collide_with_baseline(self):
+        (self.base/'new').write_bytes(b'existing')
+        manifest = self.manifest + (sha(b'existing') + '  new\n').encode()
+        (self.base/'source.sha256').write_bytes(manifest)
+        (self.repo/'new').write_bytes(b'final-gate')
+        replacements = {'original': ('changed', sha(b'candidate')),
+                        'new': ('new', sha(b'final-gate'))}
+        with patch.object(bundle, 'BASE_MANIFEST_SHA', sha(manifest)), \
+             patch.object(bundle, 'REPLACEMENTS', replacements), \
+             patch.object(bundle, 'NEW_SOURCES', {'new'}), self.assertRaises(ValueError):
+            bundle.main()
+        self.assertFalse((self.p/'out').exists())
+
 if __name__ == '__main__': unittest.main()

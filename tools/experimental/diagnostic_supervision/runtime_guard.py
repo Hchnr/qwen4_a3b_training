@@ -42,7 +42,7 @@ def request_stop(signum,frame):raise StopRequested(f'signal {signum}')
 signal.signal(signal.SIGTERM,request_stop);signal.signal(signal.SIGINT,request_stop)
 # Prevent a signal from interrupting Popen before its identity is recorded.
 signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT})
-known={};con=[];ranks=[];failure=None;reason='simulated_memory_abort';agent=None
+known={};con=[];ranks=[];rank_identities={};failure=None;reason='simulated_memory_abort';agent=None
 try:
  env['GUARD_MODULE']=cfg['module'];env['GUARD_MODULE_ARGS']=json.dumps(cfg['module_args']);env['GUARD_EXPECTED_QSA_MODE']=mode
  agent=subprocess.Popen([sys.executable,str(Path(__file__).with_name('exec_agent.py')),*cfg['torchrun_args'],str(Path(__file__).with_name('rank_gate.py'))],env=env,stdout=(D/'train.log').open('wb'),stderr=subprocess.STDOUT)
@@ -62,7 +62,13 @@ try:
   if uid!=os.getuid() or msg.get('token')!=token or not x or x['ppid']!=agent.pid or type(msg.get('rank')) is not int or msg['rank'] not in range(world) or msg['rank'] in ranks or msg.get('qsa_mode') != mode:raise RuntimeError('rank registration rejected')
   c=capture(pid)
   if not c or not info(pid) or info(pid)['ppid']!=agent.pid:raise RuntimeError('rank identity unverifiable')
-  known[pid]=c;ranks.append(msg['rank'])
+  known[pid]=c;ranks.append(msg['rank']);rank_identities[msg['rank']]={'pid':pid,'starttime':c[1]}
+ if os.environ.get('QWEN_FLASH_FINAL_GATE_RUN_ID'):
+  # Published only by the SO_PEERCRED/parent-validated rank owner, not by
+  # training code or by the eventual end marker.
+  write('rank-identities.json',{'guard_pid':os.getpid(),'guard_starttime':info(os.getpid())['start'],
+       'agent_pid':agent.pid,'agent_starttime':known[agent.pid][1],
+       'hostname':socket.gethostname(),'ranks':rank_identities})
  write('ranks-ready.json',{'registered':sorted(ranks),'qsa_mode':mode,'guard_pid':os.getpid()})
  # Ranks cannot execute the training module until the external supervisor
  # explicitly confirms the local observers are ready.

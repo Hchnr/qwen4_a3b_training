@@ -169,6 +169,12 @@ def main() -> None:
         raise ValueError('diagnostic OMP threads require the 60-step local 2K GA4 diagnostic')
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
+    final_gate_run_id = os.environ.get('QWEN_FLASH_FINAL_GATE_RUN_ID')
+    if final_gate_run_id is not None:
+        import re
+        if (re.fullmatch(r'[0-9a-f]{32}', final_gate_run_id) is None
+                or diagnostic is None or not diagnostic.local_output or diagnostic_mfu is None):
+            raise ValueError('final gate requires a unique 32-hex run ID and local no-save MFU diagnostic')
     if settings.model.is_flash_next:
         from qwen_sft.megatron.flash_next.qsa_native import dense_implicit_enabled
         if dense_implicit_enabled() and (diagnostic is None or not diagnostic.local_output):
@@ -198,6 +204,8 @@ def main() -> None:
         snapshot['diagnostic_output_mode'] = 'node-local'
     if diagnostic_mfu is not None:
         snapshot['diagnostic_mfu'] = diagnostic_mfu
+    if final_gate_run_id is not None:
+        snapshot['diagnostic_final_gate_run_id'] = final_gate_run_id
     if diagnostic_threads is not None:
         import torch
         from qwen_sft.megatron.flash_next.diagnostic_threads import verify_actual_threads
@@ -341,6 +349,7 @@ def main() -> None:
                 expected_cpu_optimizer_pageable_master=settings.train.cpu_optimizer_pageable_master,
                 native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
+                enable_final_gate=final_gate_run_id is not None,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
                                     if settings.model.is_flash_next else 0),
             )
@@ -356,6 +365,11 @@ def main() -> None:
                                                  diagnostic_stop_step=(diagnostic.stop_step
                                                                        if diagnostic_mfu is not None else None))
                 callbacks = install_window_callbacks(callback, window, CallbackManager)
+                if final_gate_run_id is not None:
+                    from qwen_sft.megatron.flash_next.exit_gate import FinalCallback
+                    final_gate = FinalCallback(callback=callback, run_id=final_gate_run_id,
+                                               stop_step=diagnostic.stop_step, output=out)
+                    callbacks.register('on_train_end', final_gate.after_train)
             replay = nullcontext()
             if settings.train.replay_moe_tail:
                 from qwen_sft.megatron.moe_tail import replay_moe_tail
