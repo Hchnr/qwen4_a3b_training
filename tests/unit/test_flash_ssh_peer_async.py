@@ -76,6 +76,11 @@ class PeerAsyncTest(unittest.TestCase):
             self.assertNotIn(host,public);self.assertNotIn(str(port),public)
             self.assertNotIn('dummy_secret_do_not_record',public+private.read_text())
             self.assertFalse(result['identity_proven']);self.assertFalse(result['endpoint_proven'])
+            self.assertEqual(result['worker_exit_code'],0);self.assertIsNone(result['worker_exit_signal'])
+            stages=(self.base/'peer-worker-events-node0.jsonl').read_text()
+            self.assertIn('socket_snapshot_started',stages);self.assertIn('socket_snapshot_finished',stages)
+            self.assertNotIn(host,stages);self.assertNotIn(str(port),stages)
+            self.assertEqual(stat.S_IMODE((self.base/'peer-worker-events-node0.jsonl').stat().st_mode),0o600)
         finally:os.close(lockfd)
     def test_trace_log_triggers_private_socket_observation(self):
         target,start,host,port=self.sshd_like()
@@ -106,7 +111,8 @@ class PeerAsyncTest(unittest.TestCase):
         self.assertTrue(marker.exists());self.assertTrue(self.sampler.submit('shell',{}))
         start=time.monotonic();result=self.drive();self.assertLess(time.monotonic()-start,1)
         self.assertEqual(result['status'],'unknown');self.assertEqual(result['reason'],'worker_timeout')
-        self.assertTrue(result['worker_reaped'])
+        self.assertTrue(result['worker_reaped']);self.assertTrue(result['worker_timed_out'])
+        self.assertEqual(result['worker_exit_signal'],signal.SIGKILL)
     def test_unreaped_worker_is_unknown_and_status_remains_pending(self):
         marker=self.base/'worker.ready'
         fake=self.fake_worker('import pathlib,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
@@ -122,6 +128,18 @@ class PeerAsyncTest(unittest.TestCase):
         self.assertEqual(json.loads(self.sampler.status_path.read_text())['status'],'unknown_pending')
         with self.assertRaises(RuntimeError):self.sampler.finalize_after_echild()
         self.sampler._send_signal=original;original(signal.SIGKILL);self.drive()
+    def test_worker_external_signal_records_exit_without_identity_claim(self):
+        marker=self.base/'worker.ready'
+        fake=self.fake_worker('import pathlib,time\n'
+                              f'pathlib.Path({str(marker)!r}).write_text("ready")\nwhile True:time.sleep(.1)\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=1)
+        end=time.monotonic()+1
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());os.kill(self.sampler.pid,signal.SIGTERM)
+        result=self.drive()
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
+        self.assertIsNone(result['worker_exit_code']);self.assertFalse(result['identity_proven'])
+
     def test_truncated_response_is_unknown(self):
         fake=self.fake_worker('import socket,sys\ns=socket.socket(fileno=int(sys.argv[1]));s.recv(8192);s.sendall(b"{bad\\n")\n')
         self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=1)

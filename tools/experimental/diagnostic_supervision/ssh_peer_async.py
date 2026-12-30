@@ -40,6 +40,7 @@ class PeerSampler:
         self.submitted=False;self.closing=False;self.reaped=False;self.timed_out=False
         self.deadline=None;self.kill_deadline=None;self.term_sent=False;self.kill_sent=False
         self.buffer=b'';self.response=None;self.exit_status=None;self.reason='not_requested'
+        self.started_ns=time.monotonic_ns();self.submitted_ns=None;self.reaped_ns=None
 
     def _send_signal(self, sig):
         if self.reaped:return
@@ -53,7 +54,7 @@ class PeerSampler:
         if self.submitted or self.closing or self.reaped:return False
         if source_layer not in ('supervisor','shell'):raise ValueError('invalid source layer')
         payload=(json.dumps({'source_layer':source_layer,'event':event},sort_keys=True,separators=(',',':'))+'\n').encode()
-        self.submitted=True;self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending'
+        self.submitted=True;self.submitted_ns=time.monotonic_ns();self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending'
         if len(payload)>8192:
             self.reason='request_too_large';self._send_signal(signal.SIGTERM);self.term_sent=True;self.kill_deadline=time.monotonic()+self.kill_grace;return False
         try:
@@ -84,7 +85,7 @@ class PeerSampler:
                     value=json.loads(line); kind=value.pop('kind',None)
                     if kind=='started':
                         if not self.submitted:
-                            self.submitted=True;self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending'
+                            self.submitted=True;self.submitted_ns=time.monotonic_ns();self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending'
                         continue
                     allowed={'status','reason','source_layer','identity_proven','endpoint_proven','target_role','target_pid','target_starttime'}
                     if kind not in (None,'result') or not isinstance(value,dict) or set(value)-allowed or value.get('status') not in ('unknown','observed'):
@@ -97,7 +98,7 @@ class PeerSampler:
         if pid!=self.pid or self.reaped:return False
         if self.deadline is not None and time.monotonic() >= self.deadline:
             self.timed_out=True
-        self._read();self.reaped=True;self.exit_status=wait_status
+        self._read();self.reaped=True;self.exit_status=wait_status;self.reaped_ns=time.monotonic_ns()
         self.child.returncode=os.waitstatus_to_exitcode(wait_status)
         try:self.sock.close()
         except OSError:pass
@@ -149,7 +150,13 @@ class PeerSampler:
 
     def finalize_after_echild(self):
         if not self.reaped:raise RuntimeError('peer worker still unreaped')
-        result=self.final_status();temp=self.status_path.with_name(self.status_path.name+'.tmp')
+        result=self.final_status()
+        result.update(worker_pid=self.pid, worker_started_mono_ns=self.started_ns,
+                      request_submitted_mono_ns=self.submitted_ns, worker_reaped_mono_ns=self.reaped_ns,
+                      worker_exit_code=(os.WEXITSTATUS(self.exit_status) if self.exit_status is not None and os.WIFEXITED(self.exit_status) else None),
+                      worker_exit_signal=(os.WTERMSIG(self.exit_status) if self.exit_status is not None and os.WIFSIGNALED(self.exit_status) else None),
+                      worker_timed_out=self.timed_out)
+        temp=self.status_path.with_name(self.status_path.name+'.tmp')
         fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
         try:os.write(fd,(json.dumps(result,sort_keys=True)+'\n').encode());os.fsync(fd)
         finally:os.close(fd)

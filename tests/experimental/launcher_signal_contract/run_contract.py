@@ -112,7 +112,14 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices):
         peer = json.loads((case/'peer-snapshot-status-node0.json').read_text())
         if not peer['worker_reaped'] or peer['identity_proven'] or peer['endpoint_proven']:
             raise RuntimeError('peer worker cleanup or proof boundary violated')
-        if name == 'normal' and peer['status'] != 'not_requested': raise RuntimeError('idle peer worker sampled')
+        if peer.get('worker_exit_code') != 0 or peer.get('worker_exit_signal') is not None:
+            raise RuntimeError('peer worker exit not recorded cleanly')
+        phases=[json.loads(line)['phase'] for line in (case/'peer-worker-events-node0.jsonl').read_text().splitlines()]
+        if not phases or phases[0] != 'worker_start':raise RuntimeError('peer worker start missing')
+        if name == 'normal' and ('idle_shutdown' not in phases or peer['status'] != 'not_requested'):
+            raise RuntimeError('idle peer worker sampled')
+        if name != 'normal' and ('request_received' not in phases or 'response_sent' not in phases):
+            raise RuntimeError('peer worker signal stages missing')
         if name != 'normal' and (peer['status'] not in ('unknown','observed') or peer.get('source_layer') != 'shell'):
             raise RuntimeError(f'peer signal result missing: {peer}')
         if peer['status'] == 'observed':
