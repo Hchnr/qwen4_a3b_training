@@ -67,6 +67,17 @@ class PeerAsyncTest(unittest.TestCase):
                 try:links.append(os.readlink(fd))
                 except FileNotFoundError:pass
             self.assertNotIn(str(lockpath),links)
+            ready=self.base/'peer-worker-events-node0.jsonl';deadline=time.monotonic()+2
+            while time.monotonic()<deadline:
+                if ready.exists() and 'signal_wait_ready' in ready.read_text():break
+                time.sleep(.005)
+            children=(Path(f'/proc/{self.sampler.pid}/task/{self.sampler.pid}/children').read_text().split())
+            self.assertEqual(len(children),1)
+            helper_links=[]
+            for descriptor in Path(f'/proc/{children[0]}/fd').iterdir():
+                try:helper_links.append(os.readlink(descriptor))
+                except FileNotFoundError:pass
+            self.assertNotIn(str(lockpath),helper_links)
             event={'sender_proc_status':'ok','sender_parent':{'pid':target.pid,'starttime_ticks':start,'comm':'sshd','proc_status':'ok'}}
             self.assertTrue(self.sampler.submit('shell',event))
             result=self.drive();self.assertEqual(result['status'],'observed',result)
@@ -107,6 +118,16 @@ class PeerAsyncTest(unittest.TestCase):
         sig=[x for x in rows if x['phase']=='worker_signal']
         self.assertEqual(len(sig),1);self.assertEqual(sig[0]['sender_pid'],os.getpid())
         self.assertEqual(sig[0]['sender_uid'],os.getuid());self.assertEqual(sig[0]['signal'],signal.SIGTERM)
+        snapshots=[x for x in rows if x['phase']=='sender_snapshot']
+        self.assertEqual(len(snapshots),1)
+        if 'snapshot' in snapshots[0]:
+            observed=snapshots[0]['snapshot']
+            self.assertEqual(observed['status'],'observed');self.assertEqual(observed['sender']['pid'],os.getpid())
+            self.assertFalse(observed['identity_proven']);self.assertFalse(observed['coverage_complete'])
+        else:
+            self.assertEqual(snapshots[0]['status'],'unknown')
+            self.assertIn(snapshots[0]['reason'],('probe_timeout','probe_unavailable_or_invalid','probe_unavailable'))
+            self.assertFalse(snapshots[0]['identity_proven'])
         self.assertFalse(result['identity_proven']);self.assertEqual(result['manager_signals'],[])
 
     def test_term_immediately_after_spawn_is_captured(self):
@@ -168,6 +189,22 @@ class PeerAsyncTest(unittest.TestCase):
                 os.close(pidfd)
         finally:
             if parent.poll() is None:parent.kill();parent.wait(timeout=5)
+
+    def test_short_lived_sender_never_becomes_proven_identity(self):
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
+        events=self.base/'peer-worker-events-node0.jsonl';deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            if events.exists() and 'signal_wait_ready' in events.read_text():break
+            time.sleep(.005)
+        sender=subprocess.Popen([sys.executable,'-c','import os,signal,sys;os.kill(int(sys.argv[1]),signal.SIGTERM)',str(self.sampler.pid)])
+        sender.wait(timeout=2);self.assertEqual(sender.returncode,0)
+        result=self.drive();self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
+        rows=[json.loads(line) for line in events.read_text().splitlines()]
+        sig=[row for row in rows if row['phase']=='worker_signal']
+        self.assertEqual(len(sig),1);self.assertEqual(sig[0]['sender_pid'],sender.pid)
+        snapshots=[row for row in rows if row['phase']=='sender_snapshot'];self.assertEqual(len(snapshots),1)
+        snapshot=snapshots[0].get('snapshot',snapshots[0]);self.assertFalse(snapshot['identity_proven'])
+        self.assertFalse(snapshot['coverage_complete'])
 
     def test_worker_sigkill_is_not_claimed_captured(self):
         self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)

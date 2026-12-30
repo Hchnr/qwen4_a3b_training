@@ -2,10 +2,12 @@
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import select
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -15,12 +17,17 @@ from outer_signal_observer import capture
 from ssh_peer_snapshot import snapshot
 
 EVENT_FD = None
+PROBE_SOCKET = None
+PROBE_CHILD = None
+TERM_ACTIVE = threading.Event()
+PROBE_TIMEOUT_SECONDS = .08
 
 def phase(name, **details):
     if EVENT_FD is None:return
     try:
         record={'phase':name,'mono_ns':time.monotonic_ns(),'wall_ns':time.time_ns(),'worker_pid':os.getpid(),**details}
-        write_all(EVENT_FD,(json.dumps(record,sort_keys=True,separators=(',',':'))+'\n').encode())
+        data=(json.dumps(record,sort_keys=True,separators=(',',':'))+'\n').encode()
+        if len(data)<=8192:os.write(EVENT_FD,data)  # single O_APPEND write; short writes are incomplete
     except OSError:pass
 
 
@@ -32,13 +39,97 @@ def write_all(fd, data):
         done+=count
 
 
+def start_probe():
+    global PROBE_SOCKET,PROBE_CHILD
+    parent,child=socket.socketpair();parent.setblocking(False)
+    try:
+        PROBE_CHILD=subprocess.Popen([sys.executable,str(Path(__file__).with_name('signal_sender_snapshot.py')),
+                                      str(child.fileno()),str(os.getpid())],
+                                     pass_fds=(child.fileno(),),start_new_session=True,
+                                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={})
+        PROBE_SOCKET=parent
+    except Exception as exc:
+        parent.close();phase('sender_probe_start_failed',error_class=type(exc).__name__)
+    finally:child.close()
+
+
+def sanitize_sender_snapshot(value):
+    """Reject any unexpected helper fields rather than logging their content."""
+    top={'status','reason','identity_proven','coverage_complete','sender','parent','grandparent'}
+    if (not isinstance(value,dict) or set(value)-top or value.get('status') not in ('unknown','observed')
+            or value.get('identity_proven') is not False or value.get('coverage_complete') is not False):
+        raise ValueError('invalid snapshot')
+    reasons={'sender_not_visible_or_not_user_signal','sender_gone','sender_permission','sender_unknown',
+             'sender_changed_or_gone','unverified_process_snapshot'}
+    if value.get('reason') not in reasons:raise ValueError('invalid reason')
+    fields={'pid','proc_status','identity_proven','state','ppid','pgid','starttime_ticks',
+            'comm','comm_status','pid_ns_status','pid_ns'}
+    comms={'sshd','sshd-session','python','python3','bash','sh','zsh','systemd','sudo','timeout','tini','other'}
+    statuses={'ok','unknown','gone','permission','not_visible','changed','changed_or_gone','unverified'}
+    for key in ('sender','parent','grandparent'):
+        item=value.get(key)
+        if not isinstance(item,dict) or set(item)-fields or item.get('proc_status') not in statuses:
+            raise ValueError('invalid process snapshot')
+        if 'identity_proven' in item and item['identity_proven'] is not False:raise ValueError('invalid proof claim')
+        for field in ('pid','ppid','pgid','starttime_ticks'):
+            if field in item and (type(item[field]) is not int or not 0<=item[field]<2**63):raise ValueError('invalid numeric field')
+        if 'comm' in item and item['comm'] not in comms:raise ValueError('invalid comm')
+        if 'comm_status' in item and item['comm_status'] not in ('allowlisted','redacted'):raise ValueError('invalid comm status')
+        if 'state' in item and (not isinstance(item['state'],str) or not re.fullmatch(r'[A-Za-z]',item['state'])):raise ValueError('invalid state')
+        if 'pid_ns_status' in item and item['pid_ns_status'] not in ('ok','gone','permission','unknown'):raise ValueError('invalid namespace status')
+        if 'pid_ns' in item and (not isinstance(item['pid_ns'],str) or not re.fullmatch(r'(?:pid:\[[0-9]+\])?',item['pid_ns'])):raise ValueError('invalid namespace')
+    return value
+
+
+def snapshot_signal_sender(info):
+    """Wait briefly for a prestarted, isolated child; never scan processes."""
+    if PROBE_SOCKET is None:
+        phase('sender_snapshot',status='unknown',reason='probe_unavailable',identity_proven=False,coverage_complete=False);return
+    request={'kind':'signal','sender_pid':int(info.si_pid),'si_code':int(info.si_code)}
+    data=(json.dumps(request,separators=(',',':'))+'\n').encode();deadline=time.monotonic()+PROBE_TIMEOUT_SECONDS
+    try:
+        if PROBE_SOCKET.send(data)!=len(data):raise OSError('partial request')
+        response=b''
+        while b'\n' not in response and len(response)<4096:
+            left=deadline-time.monotonic()
+            if left<=0:raise TimeoutError('probe timeout')
+            readable,_,_=select.select([PROBE_SOCKET],[],[],left)
+            if not readable:raise TimeoutError('probe timeout')
+            part=PROBE_SOCKET.recv(4096-len(response))
+            if not part:raise EOFError('probe closed')
+            response+=part
+        if b'\n' not in response:raise ValueError('truncated result')
+        value=json.loads(response.split(b'\n',1)[0])
+        phase('sender_snapshot',snapshot=sanitize_sender_snapshot(value))
+    except TimeoutError:phase('sender_snapshot',status='unknown',reason='probe_timeout',identity_proven=False,coverage_complete=False)
+    except (OSError,EOFError,ValueError,TypeError):
+        phase('sender_snapshot',status='unknown',reason='probe_unavailable_or_invalid',identity_proven=False,coverage_complete=False)
+
+
+def stop_probe():
+    if PROBE_SOCKET is not None:
+        try:PROBE_SOCKET.send(b'{"kind":"stop"}\n')
+        except OSError:pass
+        try:PROBE_SOCKET.close()
+        except OSError:pass
+    if PROBE_CHILD is not None:
+        try:PROBE_CHILD.wait(timeout=.12)
+        except subprocess.TimeoutExpired:
+            try:PROBE_CHILD.kill()
+            except ProcessLookupError:pass
+            try:PROBE_CHILD.wait(timeout=.05)
+            except subprocess.TimeoutExpired:phase('sender_probe_unreaped',status='unknown')
+
+
 def wait_for_term():
     # Only this worker is observed. A blocked /proc read cannot delay this
     # thread, although scheduling/GIL or blocked local log writes still can.
     try:
         info=signal.sigwaitinfo({signal.SIGTERM})
+        TERM_ACTIVE.set()
         phase('worker_signal',signal=int(info.si_signo),si_code=int(info.si_code),
               sender_pid=int(info.si_pid),sender_uid=int(info.si_uid))
+        snapshot_signal_sender(info)
     except BaseException as exc:
         phase('signal_wait_error',error_class=type(exc).__name__)
     # The main thread installed SIG_DFL before this thread started. Unmask only
@@ -55,13 +146,14 @@ def main():
     libc=ctypes.CDLL(None,use_errno=True)
     if libc.prctl(1,signal.SIGTERM,0,0,0)!=0 or os.getppid()!=parent_pid:raise SystemExit(2)
     event_path=private_path.with_name(f'peer-worker-events-node{node}.jsonl')
-    EVENT_FD=os.open(event_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    EVENT_FD=os.open(event_path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_APPEND,0o600)
     phase('worker_start')
     # TERM was blocked before exec and remains blocked in every thread except
     # the sigwait thread immediately before self-termination.
     signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM})
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,signal.SIG_DFL)
     signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGINT,signal.SIGHUP})
+    start_probe()
     threading.Thread(target=wait_for_term,name='peer-term-observer',daemon=True).start()
     phase('signal_wait_ready')
     sock=socket.socket(fileno=sock_fd);sock.setblocking(False);raw=b''; trace_buf=b''
@@ -100,7 +192,9 @@ def main():
                 # the fallback is marked, so self-signal is not attributed.
                 signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})
                 os.kill(os.getpid(),signal.SIGTERM)
-            phase('idle_shutdown');return 0
+            phase('idle_shutdown');stop_probe()
+            if TERM_ACTIVE.is_set() or signal.SIGTERM in signal.sigpending():time.sleep(.15)
+            return 0
     layer=request.get('source_layer')
     phase('request_received',source_layer=layer)
     sock.settimeout(.1)
@@ -150,7 +244,9 @@ def main():
             break
     phase('response_ready',status=response['status'],reason=response['reason'])
     response['kind']='result'
-    sock.settimeout(.1);sock.sendall((json.dumps(response,sort_keys=True,separators=(',',':'))+'\n').encode());phase('response_sent');return 0
+    sock.settimeout(.1);sock.sendall((json.dumps(response,sort_keys=True,separators=(',',':'))+'\n').encode());phase('response_sent');stop_probe()
+    if TERM_ACTIVE.is_set() or signal.SIGTERM in signal.sigpending():time.sleep(.15)
+    return 0
 
 
 if __name__=='__main__':
@@ -158,4 +254,5 @@ if __name__=='__main__':
     except Exception as exc:
         # Only exception class, never details: paths and process data can be sensitive.
         phase('worker_error',error_class=type(exc).__name__)
+        stop_probe()
         raise SystemExit(125)

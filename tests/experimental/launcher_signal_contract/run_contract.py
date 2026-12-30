@@ -141,7 +141,7 @@ def main():
     a.out.mkdir(mode=0o700); runner=a.out/'runner'; runner.mkdir(mode=0o700)
     for name in ('launcher_signal_supervisor.py','preheld_gpu_locks.py','outer_signal_observer.py','signal_wait_outer_guard.py',
                  'runtime_guard.py','rank_gate.py','rank_parent_death.py','exec_guard.py','exec_agent.py',
-                 'ssh_peer_async.py','ssh_peer_worker.py','ssh_peer_snapshot.py'):
+                 'ssh_peer_async.py','ssh_peer_worker.py','ssh_peer_snapshot.py','signal_sender_snapshot.py'):
         shutil.copyfile(SUPERVISION/name,runner/name)
     shutil.copyfile(WORKLOAD,runner/'rank_workload.py')
     binary=runner/'signal_trace_proxy'

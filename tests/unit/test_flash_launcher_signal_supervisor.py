@@ -222,6 +222,35 @@ while True:time.sleep(.1)
         self.assertGreaterEqual(status['manager_signals'][0]['mono_ns']-status['request_submitted_mono_ns'],500_000_000)
         self.assertEqual(status['worker_exit_signal'],signal.SIGTERM)
 
+    def test_hung_sender_probe_keeps_supervisor_locks_until_echild(self):
+        marker=self.base/'probe-helper.pid';worker_marker=self.base/'probe-worker.pid'
+        helper=self.base/'hung_probe.py'
+        helper.write_text("import os,signal,time\nfrom pathlib import Path\n"
+                          "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                          "signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})\n"
+                          "Path('"+str(marker)+"').write_text(str(os.getpid()))\nwhile True:time.sleep(.1)\n")
+        wrapper=self.base/'worker_wrapper.py'
+        wrapper.write_text("import os,sys,socket,subprocess\nfrom pathlib import Path\n"
+                           "sys.path.insert(0,'"+str(SUPERVISION)+"')\nimport ssh_peer_worker as worker\n"
+                           "def hung_probe():\n"
+                           " a,b=socket.socketpair();a.setblocking(False)\n"
+                           " worker.PROBE_SOCKET=a\n"
+                           " worker.PROBE_CHILD=subprocess.Popen([sys.executable,'"+str(helper)+"'],pass_fds=(b.fileno(),),"
+                           "start_new_session=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env={})\n"
+                           " b.close()\n"
+                           "worker.start_probe=hung_probe\n"
+                           "Path('"+str(worker_marker)+"').write_text(str(os.getpid()))\nworker.main()\n")
+        self.start(peer=True,stall_worker=wrapper,suppress_peer_signals=False,peer_timeout=1)
+        self.ready();wait_path(marker,self.proc);wait_path(worker_marker,self.proc)
+        self.send(int(worker_marker.read_text()),signal.SIGTERM);time.sleep(.15)
+        self.send(self.proc.pid,signal.SIGTERM)
+        time.sleep(.4);self.assertIsNone(self.proc.poll());self.assert_locks_held()
+        result=self.finish();self.assertTrue(result['rescued']);self.assertTrue(result['tree_empty_echild'])
+        status=json.loads((self.base/'peer-snapshot-status-node0.json').read_text())
+        self.assertTrue(status['worker_reaped']);self.assertEqual(status['worker_exit_signal'],signal.SIGTERM)
+        rows=[json.loads(x) for x in (self.base/'peer-worker-events-node0.jsonl').read_text().splitlines()]
+        self.assertTrue(any(x.get('reason')=='probe_timeout' for x in rows))
+
     def test_optional_peer_observer_shell_term(self):
         self.start(peer=True); info=self.ready(); self.send(info['shell_pid'], signal.SIGTERM); self.finish()
         status = json.loads((self.base / 'peer-snapshot-status-node0.json').read_text())
