@@ -22,11 +22,20 @@ import pair
 MANIFEST='a'*64
 
 
+def fake_scope(micros):
+    names=['@fsdp_root','module.module.vision_model','module.module.language_model','module.module.mtp']
+    names += [f'module.module.language_model.decoder.layers.{i}' for i in range(48)]
+    names += [f'fake.{i}.dense_core_attention' for i in range(13)]
+    return [{'micro':micro,'id':i,'parent':None if i==0 else 0,'name':name,
+             'before':'b'*64,'after':'b'*64,'changed':False}
+            for micro in range(micros) for i,name in enumerate(names)]
+
+
 def fake_phase(root,mode):
     root.mkdir()
     rescue={'tree_empty_echild':True,'observer_alive_before_stop':True,'errors':[],'rescued':[]}
     (root/'guard-result.json').write_text(json.dumps({'rank_exit_codes':[0,0],'incidents':[],
-        'runtime_gpu_monitor':True,'rescue':rescue,'mode':mode,'recompute':'0','prefetch':'default'}))
+        'runtime_gpu_monitor':True,'rescue':rescue,'mode':mode,'recompute':'0','prefetch':'default','rng_scope':'0'}))
     source={'manifest_sha256':MANIFEST,'probe_sha256':'b'*64,'entries':100}
     runtime={'model_config_sha256':'c'*64,'megatron_revision':'d'*40,'critical_sources':{'x':'e'*64}}
     (root/'source-preflight.json').write_text(json.dumps({'source':source,'runtime':{**runtime,'python_packages':{'torch':'fake'}}}))
@@ -37,7 +46,9 @@ def fake_phase(root,mode):
     for rank in (0,1):
         for step in (1,2):
             row={'rank':rank,'world':2,'ep':1,'edp':2,'mode':mode,'step':step,'recompute':'0',
-                 'prefetch':'default','failure_count':0,'failures':[],'router_count':49,'qsa_count':13,
+                 'prefetch':'default','rng_scope_mode':'0','rng_scope_reference':[],'rng_scope_candidate':[],
+                 'rng_scope_module_types':{},'randomness_config':audit_phase.RANDOMNESS_CONFIG,
+                 'failure_count':0,'failures':[],'router_count':49,'qsa_count':13,
                  'source_count':4,'limits':audit_phase.LIMITS,'checked_parameters':20,'checked_gradient_shards':10,
                  'max_allocated':1024,'max_reserved':2048,'global_counts':{'ce':5,'mtp':4,'qsa':[3]*13},
                  'gradient_coverage_reference':{'indexers':13,'groups':{k:True for k in audit_phase.GROUPS}},
@@ -97,6 +108,27 @@ class PhaseAudit(unittest.TestCase):
         b['rank_identities'][1]['frozen_table_sha256']='9'*64
         with self.assertRaisesRegex(ValueError,'identity'):audit_phase.compare(a,b)
 
+    def test_observer_control_requires_instrumented_candidate_and_complete_scopes(self):
+        guard=self.aa/'guard-result.json';row=json.loads(guard.read_text());row['rng_scope']='1'
+        guard.write_text(json.dumps(row))
+        for rank in (0,1):
+            for step in (1,2):
+                path=self.aa/f'rank-{rank:05d}-step-{step}.json';record=json.loads(path.read_text())
+                record['rng_scope_mode']='1';record['rng_scope_candidate']=fake_scope(4)
+                record['rng_scope_module_types']={x['name']:'fake.Module' for x in record['rng_scope_candidate']}
+                path.write_text(json.dumps(record))
+        result=audit_phase.audit(self.aa,mode='baseline_aa',manifest=MANIFEST,recompute='0',prefetch='default',rng_scope='1')
+        self.assertEqual(result['status'],'PASS')
+        path=self.aa/'rank-00000-step-1.json';record=json.loads(path.read_text())
+        record['rng_scope_reference']=fake_scope(4);path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError,'reference must be uninstrumented'):
+            audit_phase.audit(self.aa,mode='baseline_aa',manifest=MANIFEST,recompute='0',prefetch='default',rng_scope='1')
+        record['rng_scope_reference']=[]
+        record['rng_scope_candidate']=[x for x in record['rng_scope_candidate'] if x['name']!='module.module.mtp']
+        path.write_text(json.dumps(record))
+        with self.assertRaises(ValueError):
+            audit_phase.audit(self.aa,mode='baseline_aa',manifest=MANIFEST,recompute='0',prefetch='default',rng_scope='1')
+
 
 class FakeProc:
     def __init__(self,code):self.returncode=code
@@ -104,6 +136,18 @@ class FakeProc:
 
 
 class PairOrder(unittest.TestCase):
+    def test_aa_only_forwards_observer_flag_into_guard_and_audit(self):
+        with tempfile.TemporaryDirectory(prefix='flash-pack-pair-',dir='/tmp') as tmp:
+            output=Path(tmp)/'pair'
+            args=['pair.py','--out',str(output),'--manifest-sha256',MANIFEST,'--base-port','44529',
+                  '--recompute','0','--prefetch','default','--node','1','--aa-only','--rng-scope','1']
+            with mock.patch.object(sys,'argv',args),mock.patch.object(pair.verify_sources,'verify_bundle',return_value={}),\
+                 mock.patch.object(pair.subprocess,'Popen',return_value=FakeProc(0)) as spawn,\
+                 mock.patch.object(pair.audit_phase,'audit',return_value={'status':'PASS'}) as audit:
+                self.assertEqual(pair.main(),0)
+            command=spawn.call_args.args[0];index=command.index('--rng-scope')
+            self.assertEqual(command[index+1],'1');self.assertEqual(audit.call_args.kwargs['rng_scope'],'1')
+
     def test_aa_only_never_spawns_ab_after_passing(self):
         with tempfile.TemporaryDirectory(prefix='flash-pack-pair-',dir='/tmp') as tmp:
             output=Path(tmp)/'pair'

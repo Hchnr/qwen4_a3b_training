@@ -35,6 +35,7 @@ def main():
     parser.add_argument('--recompute',choices=('0','1'),required=True)
     parser.add_argument('--prefetch',choices=('0','default'),required=True)
     parser.add_argument('--node',type=int,choices=(0,1),required=True)
+    parser.add_argument('--rng-scope',choices=('0','1'),default='0')
     parser.add_argument('--aa-only',action='store_true',help='diagnose A/A only; never launch A/B')
     args=parser.parse_args()
     if (not args.out.is_absolute() or not args.out.is_relative_to('/tmp') or args.out.exists()
@@ -44,7 +45,7 @@ def main():
         raise ValueError('fresh /tmp output, pinned manifest and two valid ports required')
     root=args.out;root.mkdir(mode=0o700)
     result={'status':'INCOMPLETE','phase':'initializing','manifest_sha256':args.manifest_sha256,
-            'recompute':args.recompute,'prefetch':args.prefetch,'events':[]}
+            'recompute':args.recompute,'prefetch':args.prefetch,'rng_scope':args.rng_scope,'events':[]}
     child=None;received=[]
     old={sig:signal.signal(sig,lambda signum,frame:received.append(signum))
          for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP)}
@@ -60,6 +61,7 @@ def main():
             cmd=[sys.executable,str(bundle/'guard/dual_guard.py'),'--script',str(bundle/'probe.py'),
                  '--out',str(phase),'--port',str(args.base_port+index),'--manifest-sha256',args.manifest_sha256,
                  '--mode',mode,'--recompute',args.recompute,'--prefetch',args.prefetch,'--node',str(args.node),
+                 '--rng-scope',args.rng_scope,
                  '--timeout','1200','--controller-pid',str(os.getpid()),'--controller-start',str(own['start'])]
             if mode=='ab':cmd.extend(('--aa-output',str(root/'aa')))
             result['phase']=mode
@@ -75,7 +77,7 @@ def main():
             if received:raise RuntimeError('controller interrupted')
             if code!=0:raise RuntimeError(f'{mode} guard failed')
             validated.append(audit_phase.audit(phase,mode=mode,manifest=args.manifest_sha256,
-                                               recompute=args.recompute,prefetch=args.prefetch))
+                                               recompute=args.recompute,prefetch=args.prefetch,rng_scope=args.rng_scope))
         if args.aa_only:
             result.update(status='AA_PASS',phase='complete',scope='WORLD2 synthetic tiny A/A only, no MFU')
         else:

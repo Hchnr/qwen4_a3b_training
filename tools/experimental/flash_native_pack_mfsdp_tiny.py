@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from types import SimpleNamespace
 from functools import partial
 
@@ -45,6 +46,7 @@ from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
 from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from flash_native_pack_group import pack_group
+from flash_rng_scope_observer import RNGScopeObserver
 from flash_native_pack_gate import (buffer_changes, compare_tensor, compare_valid_routes,
                                     rng_fingerprint_changes, small_tensor_difference, small_tensor_record,
                                     warm_vision_rotary)
@@ -184,16 +186,44 @@ class _BackendObserver:
     def observe(self,*args):pass
 
 
-def _run_forward_backward(wrapped,batches,counts,pg,*,route_events):
+def _rng_scope_modules(wrapped):
+    modules={'@fsdp_root':wrapped};layers=set();routers=dense=0
+    for name,module in wrapped.named_modules():
+        if not name:continue
+        match=re.search(r'\.language_model\.decoder\.layers\.(\d+)$',name)
+        if match:layers.add(int(match.group(1)))
+        selected=(name.endswith(('.vision_model','.language_model','.mtp'))
+                  or bool(re.search(r'\.decoder\.layers\.\d+(?:\.self_attention(?:\.core_attention(?:\.dense_core_attention)?|\.indexer)?|\.mlp(?:\.router)?)?$',name))
+                  or isinstance(module,TopKRouter) or name.endswith('.dense_core_attention'))
+        if isinstance(module,TopKRouter):routers+=1
+        if name.endswith('.dense_core_attention'):dense+=1
+        if selected:modules[name]=module
+    if (layers!=set(range(48)) or routers!=49 or dense!=13
+            or not all(any(name.endswith(suffix) for name in modules)
+                       for suffix in ('.vision_model','.language_model','.mtp'))):
+        raise RuntimeError(f'incomplete RNG scope coverage: layers={len(layers)},routers={routers},dense={dense}')
+    return modules
+
+
+def _run_forward_backward(wrapped,batches,counts,pg,*,route_events,scope_modules=None):
     active=SimpleNamespace(global_counts=counts)
     observer=_BackendObserver();runtime=SimpleNamespace(update_buffer=active,flash_mfu_audit=observer)
-    losses=[];local_tokens=None;rng_trace=[]
+    losses=[];local_tokens=None;rng_trace=[];scope_events=[]
     for i,batch in enumerate(batches):
         rng_trace.append({'stage':f'micro{i}:before_forward','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
         no_sync=wrapped.no_sync() if i<len(batches)-1 else nullcontext()
         with no_sync:
             before=len(observer.rows)
-            output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,runtime=runtime)
+            scope=(RNGScopeObserver(lambda:torch.cuda.get_rng_state(torch.cuda.current_device())).attach(scope_modules)
+                   if scope_modules is not None else None)
+            try:
+                output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,runtime=runtime)
+            finally:
+                if scope is not None:scope.close()
+            if scope is not None:
+                if not scope.events or scope.events[0]['name']!='@fsdp_root':
+                    raise RuntimeError('missing FSDP root RNG observation')
+                scope_events.extend({'micro':i,**event} for event in scope.events)
             if len(observer.rows)-before!=13:raise RuntimeError('expected 13 observed native QSA calls')
             rng_trace.append({'stage':f'micro{i}:after_forward','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
             if not isinstance(output,FlashNextLossOutput):raise RuntimeError('invalid output contract')
@@ -211,7 +241,7 @@ def _run_forward_backward(wrapped,batches,counts,pg,*,route_events):
     torch.cuda.synchronize()
     rng_trace.append({'stage':'after_finalize_model_grads','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
     if local_tokens is None:raise RuntimeError('missing token count')
-    return losses,observer.rows,rng_trace
+    return losses,observer.rows,rng_trace,scope_events
 
 
 def _snap_grads(optimizer):
@@ -280,7 +310,8 @@ def main():
         raise ValueError('explicit baseline_aa or ab diagnostic mode required')
     recompute=os.environ.get('FLASH_NATIVE_PACK_TINY_RECOMPUTE')
     prefetch=os.environ.get('FLASH_NATIVE_PACK_TINY_PREFETCH')
-    if recompute not in ('0','1') or prefetch not in ('0','default'):
+    scope_mode=os.environ.get('FLASH_NATIVE_PACK_TINY_RNG_SCOPE')
+    if recompute not in ('0','1') or prefetch not in ('0','default') or scope_mode not in ('0','1'):
         raise ValueError('explicit recompute {0,1} and prefetch {0,default} required')
     if ep not in (1,2,8) or world!=2*ep or local_rank<0:
         raise ValueError('requires EP in {1,2,8} with EDP2 and WORLD=2*EP')
@@ -322,6 +353,16 @@ def main():
             raise RuntimeError('actual DP/EP/EDP/TP/PP/CP groups differ from the requested layout')
         with world_engram_cpu_initialization():model=build_flash_next_vl_model(model_cfg,pg)
         model.train()
+        vision_cfg=model.vision_model.config
+        randomness_config={'language_hidden_dropout':t.hidden_dropout,'language_attention_dropout':t.attention_dropout,
+            'vision_hidden_dropout':vision_cfg.hidden_dropout,'vision_attention_dropout':vision_cfg.attention_dropout,
+            'moe_input_jitter_eps':t.moe_input_jitter_eps,
+            'moe_router_force_load_balancing':t.moe_router_force_load_balancing,
+            'moe_router_force_biased':t.moe_router_force_biased}
+        if randomness_config!={'language_hidden_dropout':0.0,'language_attention_dropout':0.0,
+                'vision_hidden_dropout':0.0,'vision_attention_dropout':0.0,
+                'moe_input_jitter_eps':None,'moe_router_force_load_balancing':False,'moe_router_force_biased':None}:
+            raise RuntimeError(f'unexpected dropout or random router configuration: {randomness_config}')
         emb,=tuple(m for m in model.modules() if isinstance(m,FrozenEPNgramEmbedding))
         with torch.no_grad():
             for name,p in model.named_parameters():
@@ -365,6 +406,9 @@ def main():
         if any(id(p) not in names for p in ref_opt.state):raise RuntimeError('missing semantic parameter name')
         routers={name:m for name,m in wrapped.named_modules() if isinstance(m,TopKRouter)}
         if len(routers)!=49:raise RuntimeError(f'expected 49 real top10 routers, got {len(routers)}')
+        scope_modules=_rng_scope_modules(wrapped) if scope_mode=='1' else None
+        scope_types=({name:type(module).__module__+'.'+type(module).__qualname__
+                      for name,module in scope_modules.items()} if scope_modules is not None else {})
         captures={};handles=[]
         for name,router in routers.items():
             def hook(_module,_args,result,name=name):
@@ -413,7 +457,10 @@ def main():
             if step==1:initial_rng_fingerprint=_rng_fingerprint(rng)
             buffers_before=_buffer_digest(wrapped)
             reference.zero_grad(set_to_none=True);captures.clear()
-            a_losses,a_backend,a_rng_trace=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures)
+            # Observer control: A/A reference is uninstrumented and its candidate
+            # is instrumented; A/B instruments both paths only after A/A passes.
+            a_losses,a_backend,a_rng_trace,a_scope=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures,
+                scope_modules=scope_modules if mode=='ab' else None)
             a_routes={k:list(v) for k,v in captures.items()}
             grad_a=_snap_grads(ref_opt)
             rng_a=_capture_rng(device)
@@ -421,7 +468,7 @@ def main():
             candidate.zero_grad(set_to_none=True);captures.clear()
             _restore_weights(weights_b,wrapped,device);_restore_rng(rng,device)
             buffers_before_b=_buffer_digest(wrapped)
-            b_losses,b_backend,b_rng_trace=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures)
+            b_losses,b_backend,b_rng_trace,b_scope=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures,scope_modules=scope_modules)
             b_routes={k:list(v) for k,v in captures.items()}
             grad_b=_snap_grads(candidate_opt)
             rng_b=_capture_rng(device)
@@ -517,6 +564,8 @@ def main():
             status=[None]*world
             dist.all_gather_object(status,{'rank':rank,'failures':failures})
             report={'rank':rank,'world':world,'ep':ep,'edp':2,'mode':mode,'step':step,'recompute':recompute,'prefetch':prefetch,'failure_count':len(failures),
+                    'rng_scope_mode':scope_mode,'rng_scope_reference':a_scope,'rng_scope_candidate':b_scope,
+                    'rng_scope_module_types':scope_types,'randomness_config':randomness_config,
                     'failures':failures,'router_count':len(routers),'qsa_count':13,'source_count':GA,
                     'gradient_coverage_reference':coverage_a,'gradient_coverage_packed':coverage_b,
                     'source_identity':sample_identity,'initial_weights_sha256':initial_weight_fingerprint,

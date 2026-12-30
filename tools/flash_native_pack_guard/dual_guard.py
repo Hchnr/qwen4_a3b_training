@@ -143,6 +143,7 @@ def main():
  ap.add_argument('--mode',choices=('baseline_aa','ab'),default='baseline_aa')
  ap.add_argument('--recompute',choices=('0','1'),default='0')
  ap.add_argument('--prefetch',choices=('0','default'),default='default')
+ ap.add_argument('--rng-scope',choices=('0','1'),default='0')
  ap.add_argument('--aa-output',type=Path)
  ap.add_argument('--controller-pid',type=int)
  ap.add_argument('--controller-start',type=int)
@@ -192,7 +193,7 @@ def main():
    if a.mode=='ab':
     if a.aa_output is None:raise ValueError('A/B requires an independently audited A/A output')
     audit_phase.audit(a.aa_output,mode='baseline_aa',manifest=a.manifest_sha256,
-                      recompute=a.recompute,prefetch=a.prefetch)
+                      recompute=a.recompute,prefetch=a.prefetch,rng_scope=a.rng_scope)
    elif a.aa_output is not None:raise ValueError('A/A must not refer to a prior output')
    version_env={**os.environ,'CUDA_VISIBLE_DEVICES':'','OMP_NUM_THREADS':'1',
                 'PYTHONPATH':str(bundle/'srcroot/src')+':/tmp/qwen4-kickoff-megatron'}
@@ -224,7 +225,8 @@ def main():
   if not a.cpu_test:
    base.update(FLASH_NATIVE_PACK_TINY_EXPLICIT='1',FLASH_NATIVE_PACK_TINY_OUT=str(a.out),
                FLASH_NATIVE_PACK_TINY_EP='1',FLASH_NATIVE_PACK_TINY_MODE=a.mode,
-               FLASH_NATIVE_PACK_TINY_RECOMPUTE=a.recompute,FLASH_NATIVE_PACK_TINY_PREFETCH=a.prefetch)
+               FLASH_NATIVE_PACK_TINY_RECOMPUTE=a.recompute,FLASH_NATIVE_PACK_TINY_PREFETCH=a.prefetch,
+               FLASH_NATIVE_PACK_TINY_RNG_SCOPE=a.rng_scope)
   if not incidents:
    mask=signal.pthread_sigmask(signal.SIG_BLOCK,WATCHED)
    try:
@@ -293,7 +295,7 @@ def main():
     (a.out/'source-postflight.json').write_text(json.dumps(postflight,indent=2)+'\n')
    except Exception as e:incidents.append(f'source postflight {type(e).__name__}: {e}')
   codes=[p.returncode for p in ranks]
-  result={'rank_exit_codes':codes,'incidents':incidents,'rescue':rescue,'runtime_gpu_monitor':not a.cpu_test,'gpu_locks':'cooperative','mode':a.mode,'recompute':a.recompute,'prefetch':a.prefetch,'scope':'WORLD2 tiny diagnostic only; GPU polling is not a reservation'}
+  result={'rank_exit_codes':codes,'incidents':incidents,'rescue':rescue,'runtime_gpu_monitor':not a.cpu_test,'gpu_locks':'cooperative','mode':a.mode,'recompute':a.recompute,'prefetch':a.prefetch,'rng_scope':a.rng_scope,'scope':'WORLD2 tiny diagnostic only; GPU polling is not a reservation'}
   (a.out/'guard-result.json').write_text(json.dumps(result,indent=2)+'\n')
   for fd in fds:os.close(fd)
   for lock in locks:lock.close()

@@ -15,7 +15,8 @@ import verify_sources
 
 ROOT_FILES={'probe.py':'tools/experimental/flash_native_pack_mfsdp_tiny.py',
             'flash_native_pack_group.py':'tools/experimental/flash_native_pack_group.py',
-            'flash_native_pack_gate.py':'tools/experimental/flash_native_pack_gate.py'}
+            'flash_native_pack_gate.py':'tools/experimental/flash_native_pack_gate.py',
+            'flash_rng_scope_observer.py':'tools/experimental/flash_rng_scope_observer.py'}
 HELPERS=('audit_phase.py','dual_guard.py','exec_shell.py','node_monitor.py',
          'outer_reaper.py','pair.py','verify_sources.py')
 
@@ -48,6 +49,8 @@ def prepare(repo,output):
     files={f'srcroot/{name}':regular(repo,name) for name in paths}
     for dest,source in ROOT_FILES.items():files[dest]=regular(repo,source)
     if digest(files['probe.py'])!=verify_sources.PROBE_SHA:raise ValueError('probe differs from pinned guard')
+    if digest(files['flash_rng_scope_observer.py'])!=verify_sources.SCOPE_OBSERVER_SHA:
+        raise ValueError('RNG scope observer differs from pinned guard')
     for name in HELPERS:files['guard/'+name]=regular(repo,'tools/flash_native_pack_guard/'+name)
     hashes={name:digest(path) for name,path in files.items()}
     out.mkdir(mode=0o700)

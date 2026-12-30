@@ -34,8 +34,14 @@ Static candidates, not conclusions:
   That rules out this one buffer's initialization as the observed later
   forward-boundary advance; it does not rule out unrelated lazy initialization.
 
-`flash_rng_scope_observer.py` is a **standalone, opt-in** read-only module-hook
-prototype, not installed in the production recipe or the existing tiny gate.
+`flash_rng_scope_observer.py` is an **opt-in** read-only module-hook
+prototype, not installed in the production recipe. The tiny guarded pair may
+enable it with `--rng-scope 1`. Its A/A reference has no observer and its A/A
+candidate has the observer, both using identical original batches. The gate
+requires the unmodified RNG/route/buffer/numeric tests plus complete observer
+scope coverage; only a clean independent audit permits A/B, where both paths
+have observers. Thus A/A directly measures observer disturbance within the
+same FSDP job. The source manifest pins the probe and observer hashes.
 Its injected state reader makes CPU regression possible. CPU tests exercise
 nested deterministic and random modules, outputs, gradients, RNG preservation,
 exceptions, and hook cleanup. They do not test CUDA, TE or MFSDP. No global

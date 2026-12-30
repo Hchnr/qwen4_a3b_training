@@ -7,7 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 
-PROBE_SHA = '9fcd18799d6eaa25193a16c2f08d29cbb5d1c711aaf1b7537b29c89061bed6bc'
+PROBE_SHA = '9168f3710768b012cbd794d501599f599b9e4581a6efd9adc084e13c9bf34361'
+SCOPE_OBSERVER_SHA = '7d5f57cddf2cc2f60972bdfbf795dbc5a5275f20b58f8c3e7a12dc06ba13778f'
 CONFIG_PATH = Path('/share-mixed/project/eai_pwm/models/Qwen3.8-Flash-Next--de4b8e4/config.json')
 CONFIG_SHA = '889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b'
 MCORE = Path('/tmp/qwen4-kickoff-megatron')
@@ -53,6 +54,8 @@ def verify_bundle(root, expected):
         entries[relative] = wanted
     if entries.get('probe.py') != PROBE_SHA:
         raise ValueError('unexpected native packing probe')
+    if entries.get('flash_rng_scope_observer.py') != SCOPE_OBSERVER_SHA:
+        raise ValueError('unexpected RNG scope observer')
     # Refuse unmanifested sources everywhere, including top-level helpers.
     actual_src=set()
     for path in root.rglob('*'):
