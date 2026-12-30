@@ -144,3 +144,55 @@ def test_partial_checkpoint_load_poisons_instance():
     assert opt.poisoned
     with pytest.raises(RuntimeError, match='cannot be checkpointed'):
         opt.local_checkpoint_state(names, loading=False)
+
+
+def test_overlap_default_off_and_requires_pinned_cuda_before_allocation():
+    params, opt = make(BucketedCPUShardAdamW)
+    assert opt.overlap_transfers is False and opt._staging2 is None
+    with pytest.raises(ValueError, match='pinned master'):
+        BucketedCPUShardAdamW(params, lr=.01, weight_decay=.1, betas=(.9,.95), eps=1e-8,
+                             bucket_bytes=64, pageable_master=True, overlap_transfers=True)
+    candidate = BucketedCPUShardAdamW(params, lr=.01, weight_decay=.1, betas=(.9,.95), eps=1e-8,
+                                      bucket_bytes=64, overlap_transfers=True)
+    assign_clipped(params, 1)
+    with pytest.raises(ValueError, match='requires CUDA parameter shards'):
+        candidate.step()
+    assert not candidate.state and candidate._cpu_optimizer is None
+
+
+def test_world_overlap_mismatch_fails_before_allocation(monkeypatch):
+    params, opt = make(BucketedCPUShardAdamW)
+    opt.synchronize_preflight = True
+    assign_clipped(params, 1)
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda: 2)
+    def gather(out, local):
+        out[:] = [local, (None, True)]
+    monkeypatch.setattr(torch.distributed, 'all_gather_object', gather)
+    with pytest.raises(RuntimeError, match='overlap mode differs across WORLD'):
+        opt.step()
+    assert not opt.state and opt._cpu_optimizer is None
+
+
+def test_default_off_retains_world_omp_preflight_and_events(monkeypatch):
+    params, opt = make(BucketedCPUShardAdamW)
+    opt.synchronize_preflight = True
+    events = []
+    opt.progress = events.append
+    assign_clipped(params, 1)
+    monkeypatch.setenv('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS', '8')
+    monkeypatch.setenv('OMP_NUM_THREADS', '8')
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda: 1)
+    monkeypatch.setattr(torch.distributed, 'all_gather_object', lambda out, value: out.__setitem__(0, value))
+    monkeypatch.setattr(torch, 'get_num_threads', lambda: 2)
+    with pytest.raises(RuntimeError, match='preflight failed across WORLD'):
+        opt.step()
+    assert not opt.state and opt._cpu_optimizer is None
+    monkeypatch.setattr(torch, 'get_num_threads', lambda: 8)
+    opt.step()
+    starts = [x for x in events if x['phase'] == 'bucket_updates_start']
+    assert len(starts) == 1
+    assert starts[0]['diagnostic_omp_requested'] == starts[0]['diagnostic_omp_actual'] == 8
+    assert opt.pending_global_commit and not opt.poisoned
+    opt.confirm_global_commit()

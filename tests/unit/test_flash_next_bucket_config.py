@@ -23,6 +23,35 @@ def test_bucket_is_opt_in_frozen_only_and_fingerprinted():
         replace(bucketed, model=replace(bucketed.model, freeze_ngram_embeddings=False)).validate()
 
 
+def test_overlap_is_default_off_pinned_and_fingerprinted():
+    settings = load_run_settings(ROOT / 'configs/run/flash_next_16gpu_2k_frozen_engram_bucketed.toml')
+    assert settings.train.cpu_optimizer_overlap_transfers is False
+    same = replace(settings, train=replace(settings.train, cpu_optimizer_overlap_transfers=False))
+    assert same.fingerprint == settings.fingerprint
+    enabled = replace(settings, train=replace(settings.train, cpu_optimizer_overlap_transfers=True))
+    enabled.validate()
+    assert enabled.fingerprint != settings.fingerprint
+    with pytest.raises(ValueError, match='bounded staging and pinned master'):
+        replace(enabled, train=replace(enabled.train, cpu_optimizer_pageable_master=True)).validate()
+    with pytest.raises(ValueError, match='bounded staging and pinned master'):
+        replace(enabled, train=replace(enabled.train, cpu_optimizer_bucket_bytes=None)).validate()
+    for value in (1, None, 'true'):
+        with pytest.raises(ValueError, match='must be boolean'):
+            replace(settings, train=replace(settings.train, cpu_optimizer_overlap_transfers=value)).validate()
+
+
+def test_overlap_rejected_outside_local_diagnostic(monkeypatch, tmp_path):
+    import sys
+    from qwen_sft import train
+
+    settings = load_run_settings(ROOT / 'configs/run/flash_next_16gpu_2k_frozen_engram_bucketed.toml')
+    enabled = replace(settings, train=replace(settings.train, cpu_optimizer_overlap_transfers=True))
+    monkeypatch.setattr(train, 'load_run_settings', lambda _: enabled)
+    monkeypatch.setattr(sys, 'argv', ['train','--config','unused','--out',str(tmp_path/'out'),'--validate-config'])
+    with pytest.raises(ValueError, match='restricted to local no-save diagnostics'):
+        train.main()
+
+
 @pytest.mark.parametrize('value', [0, -4, 3, True, 1.5])
 def test_bucket_bytes_rejects_invalid_values(value):
     settings = load_run_settings(ROOT / 'configs/run/flash_next_16gpu_2k_frozen_engram.toml')

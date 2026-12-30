@@ -77,6 +77,8 @@ def test_bucketed_live_instance_checks_sync_mode_and_largest_local_shard():
     wrapper = type('CPUFullyShardedOptimizer', (), {})()
     wrapper.optimizer = owner
     audit = CPUOptimizerAudit(wrapper, expected_bucket_bytes=16)
+    with pytest.raises(RuntimeError, match='differs from configured settings'):
+        CPUOptimizerAudit(wrapper, expected_bucket_bytes=16, expected_overlap_transfers=True)
     assert audit.geometry[0]['max_local_fp32_gradient_bytes'] == 16
     owner.bucket_bytes = 8
     with pytest.raises(RuntimeError, match='exceeds configured bucket'):

@@ -159,6 +159,7 @@ class TrainingSettings:
     optimizer_offload_fraction: float = 1.0
     cpu_optimizer_bucket_bytes: int | None = None
     cpu_optimizer_pageable_master: bool = False
+    cpu_optimizer_overlap_transfers: bool = False
     flash_streaming_dcp: bool = False
     optimizer_release_cache: bool = True
     ddp_bf16_grad_buffer: bool = False
@@ -342,6 +343,8 @@ class RunSettings:
             del settings["train"]["cpu_optimizer_bucket_bytes"]
         if not self.train.cpu_optimizer_pageable_master:
             del settings["train"]["cpu_optimizer_pageable_master"]
+        if not self.train.cpu_optimizer_overlap_transfers:
+            del settings["train"]["cpu_optimizer_overlap_transfers"]
         if not self.train.flash_streaming_dcp:
             del settings["train"]["flash_streaming_dcp"]
         if not self.model.is_flash_next:
@@ -566,11 +569,15 @@ class RunSettings:
             raise ValueError('flash_streaming_dcp requires Flash-Next BF16 Megatron FSDP v2 and synchronous saves')
         if type(train.cpu_optimizer_pageable_master) is not bool:
             raise ValueError('cpu_optimizer_pageable_master must be boolean')
+        if type(train.cpu_optimizer_overlap_transfers) is not bool:
+            raise ValueError('cpu_optimizer_overlap_transfers must be boolean')
         bucket = train.cpu_optimizer_bucket_bytes
         if bucket is not None and (type(bucket) is not int or bucket < 4 or bucket % 4):
             raise ValueError('cpu_optimizer_bucket_bytes must be a positive FP32-aligned integer')
         if train.cpu_optimizer_pageable_master and bucket is None:
             raise ValueError('pageable CPU master requires bounded optimizer staging')
+        if train.cpu_optimizer_overlap_transfers and (bucket is None or train.cpu_optimizer_pageable_master):
+            raise ValueError('CPU optimizer overlap requires bounded staging and pinned master')
         if bucket is not None and not (model.is_flash_next and model.freeze_ngram_embeddings
                                        and train.optimizer_cpu_offload and parallel.megatron_fsdp
                                        and parallel.megatron_fsdp_version == 2):
