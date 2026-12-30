@@ -49,3 +49,10 @@ real WORLD16 3K training run or established a throughput result.
 Node-local trace records include per-document lengths and image-grid geometry
 needed by the MFU tool; they contain no source IDs, text, labels or pixel data.
 Keep the node output private and report only aggregated results.
+
+The separate `--steps 1 --phase-trace` diagnostic logs host-side phase events
+under the private output parent `research_phase/` (a sibling of `training/`),
+and requests NCCL flight-recorder dumps under the private attempt directory.
+Collect both explicitly; the legacy training-tree manifest does not cover the
+phase sibling. Host collective exits can be asynchronous and do not establish
+device completion. This instrumented diagnostic is not an MFU measurement.

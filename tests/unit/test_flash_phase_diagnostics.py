@@ -19,7 +19,7 @@ def _gloo_worker(rank,path,init):
     dist.init_process_group('gloo',init_method='file://'+init,rank=rank,world_size=2)
     try:
         schedule=SimpleNamespace(forward_step=lambda x:x,backward_step=lambda x:x)
-        with trace_session(path,rank,schedule,dist):
+        with trace_session(Path(path)/'training',rank,schedule,dist):
             value=torch.tensor([rank+1]);dist.all_reduce(value)
             if value.item()!=3:raise RuntimeError('all_reduce changed')
     finally:dist.destroy_process_group()
@@ -40,7 +40,7 @@ class PhaseDiagnosticsTest(unittest.TestCase):
         def backward(value):events.append('backward');return value+1
         schedule=SimpleNamespace(forward_step=forward,backward_step=backward)
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
-            with trace_session(temp,0,schedule,dist):
+            with trace_session(Path(temp)/'training',0,schedule,dist):
                 self.assertEqual(schedule.forward_step('SECRET_TENSOR'), 'SECRET_TENSOR')
                 self.assertEqual(schedule.backward_step(3),4)
                 mark('qsa.kl.enter',layer=12);mark('qsa.kl.exit',layer=12)
@@ -61,7 +61,7 @@ class PhaseDiagnosticsTest(unittest.TestCase):
         model=SimpleNamespace(language_model=SimpleNamespace(decoder=SimpleNamespace(layers=layers[:48])),
                               mtp=SimpleNamespace(decoder=SimpleNamespace(layers=layers[48:])))
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
-            with trace_session(temp,3,schedule,dist):
+            with trace_session(Path(temp)/'training',3,schedule,dist):
                 remove=register_layers(model)
                 x=torch.tensor([2.],requires_grad=True);y=layers[2](x);(y*3).sum().backward()
                 self.assertEqual(x.grad.item(),3.)

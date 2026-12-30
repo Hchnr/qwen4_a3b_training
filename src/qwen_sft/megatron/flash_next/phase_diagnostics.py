@@ -27,11 +27,15 @@ def enabled():return _sink is not None
 
 class PhaseSink:
     def __init__(self,out,rank,*,max_events=250000):
-        out=Path(out).resolve(strict=True)
-        if (not out.is_relative_to('/tmp') or type(rank) is not int or not 0<=rank<16
+        # train.main creates the training directory asynchronously on local
+        # rank zero. Its parent is exclusively created before torchrun starts,
+        # so phase tracing must never depend on the training directory existing.
+        out=Path(out)
+        root=out.parent.resolve(strict=True)
+        if (out.name!='training' or not root.is_relative_to('/tmp') or type(rank) is not int or not 0<=rank<16
                 or type(max_events) is not int or not 1<=max_events<=250000):
             raise ValueError('phase trace output rejected')
-        directory=out/'research_phase';directory.mkdir(mode=0o700,exist_ok=True)
+        directory=root/'research_phase';directory.mkdir(mode=0o700,exist_ok=True)
         self.fd=os.open(directory/f'rank_{rank:05d}.jsonl',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         self.rank=rank;self.max_events=max_events;self.count=0;self.lock=threading.Lock()
 
