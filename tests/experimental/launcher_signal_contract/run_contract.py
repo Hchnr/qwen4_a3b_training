@@ -39,7 +39,7 @@ def wait_locks_free(lockroot, devices):
         for fd in held: os.close(fd)
 
 
-def run_case(out, runner, binary_sha, backend, lockroot, name, devices):
+def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_peer_term=False):
     case = out / name; case.mkdir(mode=0o700)
     (case/'supervisor.ready').touch(mode=0o600)
     cfg = {'local_world_size': 2, 'qsa_mode': '1', 'absolute_timeout_seconds': 120,
@@ -72,6 +72,30 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices):
                 status = Path(f"/proc/{inner['agent']}/status").read_text()
                 if int(next(x.split()[1] for x in status.splitlines() if x.startswith('TracerPid:'))) != inner['tracer']:
                     raise RuntimeError('torchrun tracer identity mismatch')
+            if name == 'proof_term' and inject_peer_term:
+                events_path=case/'peer-worker-events-node0.jsonl'
+                wait_path(events_path,proc)
+                deadline=time.monotonic()+10;worker_pid=None
+                while time.monotonic()<deadline:
+                    rows=[json.loads(line) for line in events_path.read_text().splitlines()]
+                    started=[row for row in rows if row.get('phase')=='signal_wait_ready']
+                    if started:worker_pid=started[0]['worker_pid'];break
+                    time.sleep(.01)
+                if worker_pid is None:raise RuntimeError('peer worker did not become ready')
+                stat_path=Path(f'/proc/{worker_pid}/stat');x=stat_path.read_text();f=x[x.rfind(')')+2:].split()
+                if int(f[1])!=ready['supervisor_pid']:raise RuntimeError('peer worker parent mismatch')
+                start=int(f[19]);fd=os.pidfd_open(worker_pid)
+                try:
+                    x=stat_path.read_text();f=x[x.rfind(')')+2:].split()
+                    if int(f[1])!=ready['supervisor_pid'] or int(f[19])!=start:raise RuntimeError('peer worker identity changed')
+                    signal.pidfd_send_signal(fd,signal.SIGTERM)
+                finally:os.close(fd)
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline:
+                    rows=[json.loads(line) for line in events_path.read_text().splitlines()]
+                    if any(row.get('phase')=='worker_signal' for row in rows):break
+                    time.sleep(.01)
+                else:raise RuntimeError('peer worker did not record TERM')
             if name == 'normal':
                 (case/'workload-release').touch(mode=0o600)
             else:
@@ -112,16 +136,28 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices):
         peer = json.loads((case/'peer-snapshot-status-node0.json').read_text())
         if not peer['worker_reaped'] or peer['identity_proven'] or peer['endpoint_proven']:
             raise RuntimeError('peer worker cleanup or proof boundary violated')
-        if peer.get('worker_exit_code') != 0 or peer.get('worker_exit_signal') is not None:
-            raise RuntimeError('peer worker exit not recorded cleanly')
-        phases=[json.loads(line)['phase'] for line in (case/'peer-worker-events-node0.jsonl').read_text().splitlines()]
+        phases_rows=[json.loads(line) for line in (case/'peer-worker-events-node0.jsonl').read_text().splitlines()]
+        phases=[row['phase'] for row in phases_rows]
         if not phases or phases[0] != 'worker_start':raise RuntimeError('peer worker start missing')
-        if name == 'normal' and ('idle_shutdown' not in phases or peer['status'] != 'not_requested'):
-            raise RuntimeError('idle peer worker sampled')
-        if name != 'normal' and ('request_received' not in phases or 'response_sent' not in phases):
-            raise RuntimeError('peer worker signal stages missing')
-        if name != 'normal' and (peer['status'] not in ('unknown','observed') or peer.get('source_layer') != 'shell'):
-            raise RuntimeError(f'peer signal result missing: {peer}')
+        if name=='proof_term' and inject_peer_term:
+            sig=[row for row in phases_rows if row.get('phase')=='worker_signal']
+            if (peer.get('worker_exit_signal')!=signal.SIGTERM or peer.get('manager_signals')
+                    or len(sig)!=1 or sig[0].get('sender_pid')!=os.getpid()):
+                raise RuntimeError('peer worker TERM observation or attribution mismatch')
+            snapshots=[row for row in phases_rows if row.get('phase')=='sender_snapshot']
+            if len(snapshots)!=1:raise RuntimeError('peer worker snapshot result missing')
+            snap=snapshots[0].get('snapshot',snapshots[0])
+            if snap.get('identity_proven') is not False or snap.get('coverage_complete') is not False:
+                raise RuntimeError('peer worker snapshot makes unsupported proof claim')
+        else:
+            if peer.get('worker_exit_code') != 0 or peer.get('worker_exit_signal') is not None:
+                raise RuntimeError('peer worker exit not recorded cleanly')
+            if name == 'normal' and ('idle_shutdown' not in phases or peer['status'] != 'not_requested'):
+                raise RuntimeError('idle peer worker sampled')
+            if name != 'normal' and ('request_received' not in phases or 'response_sent' not in phases):
+                raise RuntimeError('peer worker signal stages missing')
+            if name != 'normal' and (peer['status'] not in ('unknown','observed') or peer.get('source_layer') != 'shell'):
+                raise RuntimeError(f'peer signal result missing: {peer}')
         if peer['status'] == 'observed':
             private=case/'peer-snapshot-private-node0.json'
             st=private.lstat()
@@ -132,7 +168,7 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices):
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');ap.add_argument('--inject-peer-worker-term',action='store_true');a=ap.parse_args()
     devices=tuple(int(x) for x in a.devices.split(','))
     if len(devices)!=2 or len(set(devices))!=2 or any(x<0 or x>7 for x in devices): raise ValueError('expected two distinct device indexes')
     if sys.executable != EXPECTED_PYTHON: raise ValueError('use exact pinned venv python')
@@ -153,7 +189,7 @@ def main():
     (runner/'runtime.sh').write_text('''#!/usr/bin/env bash\nset -u\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/runtime.pid"\njob=\nfinish() { rc=$?; trap - EXIT TERM INT HUP; if [ -n "$job" ]; then kill -TERM "$job" 2>/dev/null || :; wait "$job" 2>/dev/null || :; fi; exit "$rc"; }\ntrap finish EXIT\ntrap 'exit 143' TERM INT HUP\nQWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$CONTRACT_PYTHON" "$CONTRACT_RUNNER/signal_wait_outer_guard.py" "$CONTRACT_CASE" "$CONTRACT_CASE/config.json" > "$CONTRACT_CASE/outer.log" 2>&1 &\njob=$!\nwait "$job"; rc=$?; job=\nexit "$rc"\n''')
     if a.backend=='gloo': lockroot=a.out/'locks';lockroot.mkdir(mode=0o700)
     else: lockroot=Path('/tmp')
-    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices) for name in ('proof_term','normal','train_term')}
+    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices,a.inject_peer_worker_term) for name in ('proof_term','normal','train_term')}
     summary={'status':'PASS','backend':a.backend,'binary_sha256':digest,'cases':results,
              'scope':'two ranks tiny collective; no model or MFU', 'shell_scope':'leader only; no descendant tracing',
              'supervisor_sigkill':'unknown; independently verify descendants and locks'}
