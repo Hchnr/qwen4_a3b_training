@@ -116,9 +116,17 @@ def distributed_forward(x, gate, fc1, fc2, placement):
 
 def reference_forward(x, gate, fc1, fc2):
     probs, mask = logical_top10(x, gate)
-    hidden = torch.einsum('td,edh->teh', x.to(EXPERT_DTYPE), fc1.to(EXPERT_DTYPE)).tanh()
-    values = torch.einsum('teh,ehd->ted', hidden, fc2.to(EXPERT_DTYPE)).to(x.dtype)
-    return (values * probs.unsqueeze(-1)).sum(dim=1), mask
+    # Inputs are concatenated by source rank, matching NCCL all-to-all receive
+    # order. Each expert sees just its selected rows in source/token order,
+    # so BF16 matmul row geometry is no longer different merely because the
+    # reference included unselected rows and accumulated sources separately.
+    result = x * 0 + (fc1.sum() + fc2.sum() + probs.sum()) * 0
+    for expert in range(EXPERTS):
+        selected = torch.nonzero(mask[:, expert]).flatten()
+        values = (torch.tanh(x.index_select(0, selected).to(EXPERT_DTYPE)
+                             @ fc1[expert].to(EXPERT_DTYPE)) @ fc2[expert].to(EXPERT_DTYPE)).to(x.dtype)
+        result = result.index_add(0, selected, values * probs[selected, expert].unsqueeze(-1))
+    return result, mask
 
 
 def gather_logical(parameter, placement):
@@ -163,13 +171,14 @@ def run_arm(placement, scenario):
         local_loss.backward()
         # Gate is replicated across expert ranks: sum local gate gradients.
         dist.all_reduce(gate.grad, op=dist.ReduceOp.SUM)
-        inputs, ref_outputs, ref_routes, loss = [], [], [], 0
+        inputs, targets, sizes = [], [], []
         for src in range(WORLD):
             input_, expected_target = sample(src, step, scenario)
             input_ = input_.requires_grad_()
-            expected_out, expected_route = reference_forward(input_, *ref_params)
-            loss = loss + (expected_out - expected_target).square().sum()
-            inputs.append(input_); ref_outputs.append(expected_out); ref_routes.append(expected_route)
+            inputs.append(input_); targets.append(expected_target); sizes.append(input_.shape[0])
+        whole_output, whole_route = reference_forward(torch.cat(inputs), *ref_params)
+        loss = (whole_output - torch.cat(targets)).square().sum()
+        ref_outputs, ref_routes = whole_output.split(sizes), whole_route.split(sizes)
         loss.backward()
         assert_close(output.detach(), ref_outputs[rank].detach())
         assert_close(local_loss.detach(), (ref_outputs[rank].detach() - target).square().sum())
@@ -231,13 +240,24 @@ def main():
     else:
         raise RuntimeError('explicit gloo or nccl backend required')
     torch.set_num_threads(1)
-    dist.init_process_group(backend, timeout=timedelta(seconds=15))
+    group_args = {'backend': backend, 'timeout': timedelta(seconds=15)}
+    if backend == 'nccl':
+        # Make rank-to-device binding explicit instead of having barrier guess.
+        group_args['device_id'] = DEVICE
+    print(json.dumps({'rank': int(os.environ['RANK']), 'local_rank': int(os.environ['LOCAL_RANK']),
+                      'phase': 'before_init', 'backend': backend,
+                      'visible_devices': os.environ['CUDA_VISIBLE_DEVICES'],
+                      'current_cuda_device': torch.cuda.current_device() if backend == 'nccl' else None}), flush=True)
+    dist.init_process_group(**group_args)
     rank = dist.get_rank()
+    print(json.dumps({'rank': rank, 'phase': 'after_init', 'backend': backend}), flush=True)
     try:
         if dist.get_world_size() != WORLD:
             raise RuntimeError('WORLD4 required')
         if os.environ['OWNER_TEST_MODE'] == 'fault':
+            print(json.dumps({'rank': rank, 'phase': 'before_fault_barrier'}), flush=True)
             dist.barrier()
+            print(json.dumps({'rank': rank, 'phase': 'after_fault_barrier'}), flush=True)
             if rank == 2:
                 raise RuntimeError('INJECTED_RANK_2_FAILURE')
             dist.all_reduce(torch.tensor([rank], dtype=torch.int64, device=DEVICE))

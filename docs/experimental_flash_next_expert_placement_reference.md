@@ -94,5 +94,37 @@ python -m unittest discover -s tests/unit -p test_owner_placement_nccl_runner.py
 ```
 
 The Gloo mode executes the same protocol using CPU float64, with GPUs hidden,
-and has been run for normal and injected-failure modes. NCCL/BF16 was not run;
-the selected numeric thresholds and the CUDA zero-split cases are unvalidated.
+and has been run for normal and injected-failure modes. The first NCCL/BF16
+attempt failed as described below; the selected numeric thresholds and CUDA
+zero-split cases have not passed a complete GPU contract.
+
+### NCCL a03 result and independent revised reference
+
+The first WORLD4 NCCL/BF16 attempt on 2026-12-30 **failed** its predeclared
+contract. The original contiguous A layout failed before a B comparison: one
+of 560 FC2-gradient elements differed from the complete logical reference by
+0.009765625 (relative 0.0520833), exceeding the original rtol 0.02/atol 0.003
+test. Its normal arm returned 1 and ECHILD. In the separate failure-injection
+arm, the initial NCCL barrier did not finish, no injection marker appeared,
+and the outer 180-second guard timed out (exit 124) and achieved ECHILD. That
+arm is a failure, not evidence of correct fault propagation. The four GPUs and
+all 28 device/pair locks were checked released. The source and raw logs are
+archived at shared tmp `flash-owner-nccl-a03-evidence-1230.tar.gz`, SHA256
+`cab80784c15e7bcf58923b1e1b7b9a26810471506c329523558d5d139b5550f1`.
+
+Audit identified an important difference in reference computation: a03's
+independent reference performed a full BF16 einsum separately for each source,
+including unselected experts, and then accumulated source gradients. The owner
+path first combines selected rows across sources and performs one per-expert
+GEMM. These shapes and BF16 accumulation orders differ, so the A failure alone
+cannot establish an owner-placement error or its precise cause. The revised
+reference concatenates inputs in source/token order and uses selected rows for
+each logical expert; it still independently computes logical routing and
+parameters. It does not establish equality by construction, and A/A must still
+be checked before A/B. A new GPU attempt is an independent experiment; a03's
+failure and original gate remain unchanged. For diagnosis the revised worker
+also binds NCCL's device explicitly and logs each rank's visible device/current
+device and init/barrier stages. a03's source requested local-rank device binding
+but its logs did not record actual per-rank binding, so it cannot prove that
+binding was or was not responsible for the barrier hang. The revised protocol
+has been checked only on CPU/Gloo; no revised NCCL outcome is claimed here.
