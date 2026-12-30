@@ -51,7 +51,9 @@ def _model_inventory(root: Path, directory: Path) -> list[dict]:
         if path.is_symlink():
             raise ValueError(f"native checkpoints require regular artifacts: {path}")
         if not path.is_dir():
-            inventory.append(_inventory_entry(root, path))
+            # DCP metadata contains the tensor/storage mapping. It can exceed
+            # the normal small-file hash threshold even for valid models.
+            inventory.append(_inventory_entry(root, path, require_hash=path.name == ".metadata"))
     if not inventory:
         raise ValueError(f"native checkpoint directory is empty: {directory}")
     return inventory
@@ -59,6 +61,7 @@ def _model_inventory(root: Path, directory: Path) -> list[dict]:
 
 def _atomic_publish(path: Path, data: bytes) -> None:
     temporary = None
+    linked_here = False
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".partial-", delete=False) as file:
             temporary = Path(file.name)
@@ -67,6 +70,7 @@ def _atomic_publish(path: Path, data: bytes) -> None:
             os.fsync(file.fileno())
         try:
             os.link(temporary, path)
+            linked_here = True
         except FileExistsError:
             if path.is_symlink() or path.read_bytes() != data:
                 raise ValueError(f"checkpoint metadata already exists with different contents: {path}") from None
@@ -75,6 +79,27 @@ def _atomic_publish(path: Path, data: bytes) -> None:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+    except BaseException:
+        # A failed directory fsync must not leave a new marker that appears
+        # committed. Never remove an identical marker created by an earlier
+        # successful save or a concurrently replaced inode.
+        if linked_here and temporary is not None:
+            try:
+                source = temporary.stat()
+                try:
+                    destination = path.lstat()
+                except FileNotFoundError:
+                    destination = None
+                if destination is not None and (destination.st_dev, destination.st_ino) == (source.st_dev, source.st_ino):
+                    path.unlink()
+                    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+            except OSError as cleanup_error:
+                raise RuntimeError(f"checkpoint marker cleanup failed after publication error: {path}") from cleanup_error
+        raise
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -119,11 +144,15 @@ def publish_completion(
     marker_directory = root / "completed"
     marker_directory.mkdir(exist_ok=True)
     _relative(root, marker_directory)
+    # Construct the returned object before publishing, so an ordinary local
+    # failure cannot occur after a new completion marker becomes visible.
+    completion = Completion(iteration, root / model_path,
+                            {int(rank): root / entry["path"] for rank, entry in rank_files.items()})
     _atomic_publish(
         marker_directory / f"iteration-{iteration:07d}.json",
         (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode(),
     )
-    return Completion(iteration, root / model_path, {int(rank): root / entry["path"] for rank, entry in rank_files.items()})
+    return completion
 
 
 def load_completion(run: Path, iteration: int | None = None, *, expected_dp_size: int | None = None) -> Completion:
@@ -156,7 +185,16 @@ def load_completion(run: Path, iteration: int | None = None, *, expected_dp_size
     directory = root / saved_model_dir
     if _relative(root, directory) != saved_model_dir or directory.name != f"iter_{iteration:07d}":
         raise ValueError("invalid native model directory in completion marker")
-    if _model_inventory(root, directory) != data.get("model_files"):
+    saved_model_files = data.get("model_files")
+    if isinstance(saved_model_files, list):
+        for entry in saved_model_files:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+                continue
+            if Path(entry["path"]).name == ".metadata":
+                digest = entry.get("sha256")
+                if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                    raise ValueError("unverified checkpoint: DCP .metadata SHA-256 is missing or invalid in completion marker")
+    if _model_inventory(root, directory) != saved_model_files:
         raise ValueError(f"native model artifacts differ from completion marker for iteration {iteration}")
     rank_states = {}
     for rank, entry in saved_ranks.items():

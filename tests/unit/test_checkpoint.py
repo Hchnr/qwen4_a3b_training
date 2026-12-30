@@ -203,3 +203,130 @@ def test_compare_runs_reports_local_ce_and_one_sample_hash_per_update(tmp_path):
     result = subprocess.run(command, capture_output=True)
     assert result.returncode == 1
     assert "inconsistent parameter sample hashes" in json.loads((output / "resume_check.json").read_text())["error"]
+
+
+def test_failed_new_marker_directory_fsync_removes_only_own_link(tmp_path, monkeypatch):
+    from qwen_sft import checkpoint
+
+    marker = tmp_path / 'marker.json'
+    native_fsync = checkpoint.os.fsync
+    calls = 0
+
+    def fail_first_directory_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError('injected directory fsync failure')
+        return native_fsync(fd)
+
+    monkeypatch.setattr(checkpoint.os, 'fsync', fail_first_directory_fsync)
+    with pytest.raises(OSError, match='injected'):
+        checkpoint._atomic_publish(marker, b'committed\n')
+    assert not marker.exists()
+
+
+def test_failed_idempotent_marker_fsync_preserves_existing_marker(tmp_path, monkeypatch):
+    from qwen_sft import checkpoint
+
+    marker = tmp_path / 'marker.json'
+    marker.write_bytes(b'committed\n')
+    original = marker.stat()
+    native_fsync = checkpoint.os.fsync
+    calls = 0
+
+    def fail_directory_fsync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError('injected directory fsync failure')
+        return native_fsync(fd)
+
+    monkeypatch.setattr(checkpoint.os, 'fsync', fail_directory_fsync)
+    with pytest.raises(OSError, match='injected'):
+        checkpoint._atomic_publish(marker, b'committed\n')
+    assert marker.read_bytes() == b'committed\n'
+    assert marker.stat().st_ino == original.st_ino
+
+
+def test_failed_marker_fsync_keeps_an_already_replaced_inode(tmp_path, monkeypatch):
+    from qwen_sft import checkpoint
+
+    marker = tmp_path / 'marker.json'
+    native_fsync = checkpoint.os.fsync
+    calls = 0
+
+    def replace_then_fail(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            marker.unlink()
+            marker.write_bytes(b'concurrent replacement\n')
+            raise OSError('injected directory fsync failure')
+        return native_fsync(fd)
+
+    monkeypatch.setattr(checkpoint.os, 'fsync', replace_then_fail)
+    with pytest.raises(OSError, match='injected'):
+        checkpoint._atomic_publish(marker, b'new marker\n')
+    assert marker.read_bytes() == b'concurrent replacement\n'
+
+
+def test_large_dcp_metadata_hash_detects_same_length_corruption(tmp_path):
+    import hashlib
+    import torch
+    import torch.distributed.checkpoint as dcp
+
+    model, files = artifacts(tmp_path, 20)
+    # A long logical key makes actual PyTorch DCP metadata exceed 8 MiB while
+    # leaving its tensor shard tiny. Verify the checkpoint really can load.
+    key = 'k' * (8 * 1024 * 1024 + 257)
+    dcp.save({key: torch.tensor([1., 2.])}, checkpoint_id=model)
+    restored = {key: torch.zeros(2)}
+    dcp.load(restored, checkpoint_id=model)
+    assert torch.equal(restored[key], torch.tensor([1., 2.]))
+    metadata = model / '.metadata'
+    raw = metadata.read_bytes()
+    assert len(raw) > 8 * 1024 * 1024
+    expected = publish_completion(tmp_path, 20, model_directory=model, rank_states=files, dp_size=2)
+    marker = json.loads((tmp_path / 'completed' / 'iteration-0000020.json').read_text())
+    entries = [item for item in marker['model_files'] if Path(item['path']).name == '.metadata']
+    assert len(entries) == 1 and entries[0]['size'] == len(raw)
+    assert entries[0]['sha256'] == hashlib.sha256(raw).hexdigest()
+    assert load_completion(tmp_path) == expected
+    with metadata.open('r+b') as stream:
+        stream.seek(len(raw) // 2)
+        stream.write(bytes((raw[len(raw) // 2] ^ 1,)))
+    assert metadata.stat().st_size == len(raw)
+    with pytest.raises(ValueError, match='native model artifacts differ'):
+        load_completion(tmp_path)
+
+
+def test_legacy_large_metadata_without_hash_is_unverified(tmp_path):
+    import torch
+    import torch.distributed.checkpoint as dcp
+
+    model, files = artifacts(tmp_path, 20)
+    key = 'k' * (8 * 1024 * 1024 + 257)
+    dcp.save({key: torch.tensor([1., 2.])}, checkpoint_id=model)
+    assert (model / '.metadata').stat().st_size > 8 * 1024 * 1024
+    publish_completion(tmp_path, 20, model_directory=model, rank_states=files, dp_size=2)
+    marker_path = tmp_path / 'completed' / 'iteration-0000020.json'
+    marker = json.loads(marker_path.read_text())
+    entry, = [item for item in marker['model_files'] if Path(item['path']).name == '.metadata']
+    del entry['sha256']  # Simulate a legacy completion marker, without changing its checkpoint.
+    marker_path.write_text(json.dumps(marker))
+    with pytest.raises(ValueError, match=r'unverified checkpoint: DCP \.metadata SHA-256'):
+        load_completion(tmp_path)
+
+
+def test_legacy_small_metadata_with_hash_remains_compatible(tmp_path):
+    import torch
+    import torch.distributed.checkpoint as dcp
+
+    model, files = artifacts(tmp_path, 20)
+    dcp.save({'weight': torch.tensor([1., 2.])}, checkpoint_id=model)
+    assert (model / '.metadata').stat().st_size < 8 * 1024 * 1024
+    expected = publish_completion(tmp_path, 20, model_directory=model, rank_states=files, dp_size=2)
+    marker = json.loads((tmp_path / 'completed' / 'iteration-0000020.json').read_text())
+    entry, = [item for item in marker['model_files'] if Path(item['path']).name == '.metadata']
+    assert len(entry['sha256']) == 64
+    assert load_completion(tmp_path) == expected
