@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic
@@ -46,7 +47,19 @@ class RankRunner:
                 steps=self.steps,manifest_factory=evidence.manifest_factory,
                 verify_private_evidence=evidence.verify_private_evidence,diagnostic=diagnostic,
                 training=training,dcp=dcp,callbacks_module=callbacks_module,on_progress=lambda *_:None)
-            with adapter:
+            phase=os.environ.get('QWEN_THREE_K_PHASE_TRACE','0')
+            if phase not in ('0','1'):raise RuntimeError('research phase mode rejected')
+            with ExitStack() as stack:
+                if phase=='1':
+                    import megatron.core.pipeline_parallel.schedules as schedules
+                    import torch.distributed as dist
+                    from qwen_sft.megatron.flash_next.phase_diagnostics import trace_session
+                    if os.environ.get('QWEN_THREE_K_NCCL_TIMEOUT_SECONDS')!='900':
+                        raise RuntimeError('research phase timeout rejected')
+                    config.dist.distributed_timeout_minutes=15
+                    config.dist.distributed_timeout_seconds_after_init=900
+                    stack.enter_context(trace_session(diagnostic.output,int(os.environ['RANK']),schedules,dist))
+                stack.enter_context(adapter)
                 result=original(config,forward_step,callbacks=callbacks)
             self.completed=True
             return result

@@ -49,14 +49,22 @@ def _launch(args):
         QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
         QWEN_FLASH_QSA_PRECAST_TEACHER='0', QWEN_FLASH_MFU_INTERVAL='1',
         QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
-        QWEN_THREE_K_STEPS='60', QWEN_THREE_K_NONCE=args.nonce,
+        QWEN_THREE_K_STEPS=str(args.steps), QWEN_THREE_K_NONCE=args.nonce,
         QWEN_THREE_K_OMP_THREADS=str(args.omp_threads))
+    if args.phase_trace:
+        env.update(QWEN_THREE_K_PHASE_TRACE='1',QWEN_THREE_K_NCCL_TIMEOUT_SECONDS='900',
+            TORCH_NCCL_TRACE_BUFFER_SIZE='4096',TORCH_NCCL_DUMP_ON_TIMEOUT='1',
+            TORCH_NCCL_ENABLE_MONITORING='1',TORCH_NCCL_DESYNC_DEBUG='1',
+            TORCH_NCCL_ASYNC_ERROR_HANDLING='1',TORCH_NCCL_ENABLE_TIMING='0',
+            TORCH_NCCL_DEBUG_INFO_TEMP_FILE=str(run.parent/'nccl-flight-rank-'))
+    elif any(key in env for key in ('QWEN_THREE_K_PHASE_TRACE','QWEN_THREE_K_NCCL_TIMEOUT_SECONDS')):
+        raise ValueError('incompatible inherited phase environment')
     for forbidden in ('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS','QWEN_FLASH_MFU_WINDOW','QWEN_FLASH_MFU_SESSION','QWEN_THREE_K_RECEIPT_FD'):
         if forbidden in env:raise ValueError('incompatible inherited research environment')
     config = 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml'
     token = key.hex()
     command = ['bash', str(run/'train_node.sh'), str(run), str(args.node), 'diagnostic',
-               str(args.rendezvous_port), args.init, args.proof, config, token, '60']
+               str(args.rendezvous_port), args.init, args.proof, config, token, str(args.steps)]
     rc, rescue = outer_reaper.run_guarded(
         command, env, run/f'diagnostic-node{args.node}'/'memory-identity.json',
         run/'exec_shell.py')
@@ -98,6 +106,8 @@ def main():
     p.add_argument('--qsa-mode', type=int, choices=(0,1), required=True)
     p.add_argument('--precast-mode', type=int, choices=(0,), required=True)
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
+    p.add_argument('--phase-trace',action='store_true')
+    p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     p.add_argument('--rendezvous-port', type=int, required=True)
     return launch(p.parse_args())
 

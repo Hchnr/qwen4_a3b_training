@@ -61,10 +61,20 @@ def _runtime_facts(source_settings):
     else:raise ValueError('unsupported runtime')
     env={key:value for key,value in os.environ.items()
          if key.startswith('QWEN_') and not key.startswith('QWEN_THREE_K_')}
+    phase=os.environ.get('QWEN_THREE_K_PHASE_TRACE','0')
+    timeout=os.environ.get('QWEN_THREE_K_NCCL_TIMEOUT_SECONDS')
+    if phase not in ('0','1') or (phase=='1' and timeout!='900') or (phase=='0' and timeout is not None):
+        raise ValueError('research phase identity rejected')
+    if phase=='1':
+        nccl={'TORCH_NCCL_TRACE_BUFFER_SIZE':'4096','TORCH_NCCL_DUMP_ON_TIMEOUT':'1',
+              'TORCH_NCCL_ENABLE_MONITORING':'1','TORCH_NCCL_DESYNC_DEBUG':'1',
+              'TORCH_NCCL_ASYNC_ERROR_HANDLING':'1','TORCH_NCCL_ENABLE_TIMING':'0'}
+        if any(os.environ.get(k)!=v for k,v in nccl.items()):raise ValueError('NCCL flight recorder identity rejected')
     return {'source_settings':asdict(source_settings),'packages':packages,'python':sys.version,
             'platform':platform.machine(),'cuda':torch.version.cuda,'gpu':gpu,'backend':dist.get_backend(),
             'megatron_revision':MEGATRON_REVISION,'qwen_env':env,
-            'omp_threads':int(expected_threads),'torch_threads':torch.get_num_threads()}
+            'omp_threads':int(expected_threads),'torch_threads':torch.get_num_threads(),
+            'phase_trace':phase,'phase_timeout_seconds':timeout}
 
 
 def _digest(value):

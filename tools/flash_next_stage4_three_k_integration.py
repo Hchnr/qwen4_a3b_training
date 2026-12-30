@@ -80,6 +80,15 @@ class ThreeKIntegration:
         if not _world_vote(failed) or failed:
             raise RuntimeError('research pre-wrap hook rejected')
         self._used=True
+        from qwen_sft.megatron.flash_next.phase_diagnostics import enabled,register_layers
+        if enabled():
+            remove=None;failed=False
+            try:remove=register_layers(models[0])
+            except Exception:failed=True
+            if not _world_vote(failed) or failed:
+                if remove is not None:remove()
+                raise RuntimeError('phase layer registration rejected on WORLD')
+            self._stack.callback(remove)
         from qwen_sft.data import windows
         from qwen_sft.data.action58 import build_action58_loader
         self._stack.enter_context(patch.object(windows,'load_episode_metadata',side_effect=_readonly_metadata))

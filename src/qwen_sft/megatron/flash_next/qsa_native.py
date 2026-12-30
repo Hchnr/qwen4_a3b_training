@@ -13,6 +13,7 @@ import torch
 
 from .qsa_indexer import project_indexer_features
 from .qsa_loss import qsa_kl_loss
+from .phase_diagnostics import mark
 
 
 _DENSE_MODE = None
@@ -109,7 +110,7 @@ def selected_blocks_from_native(selection, segment_lengths, valid_lengths, *, bl
 def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rotary_pos_emb,
                       query, key, value, attention_mask, packed_seq_params,
                       segment_lengths, valid_lengths=None, attn_mask_type=None,
-                      attention_bias=None, mtp=False, query_chunk=64):
+                      attention_bias=None, mtp=False, query_chunk=64, phase_layer=None):
     """Call native attention, returning its output and the auxiliary KL explicitly.
 
     Inputs are from the packed Qwen3VLSelfAttention core boundary. Only THD,
@@ -144,18 +145,25 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
     if dense_implicit_enabled():
         from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import _DENSE_QSA_SELECTION
         dense_implicit = selection is _DENSE_QSA_SELECTION
+    mark('qsa.selection.enter',layer=phase_layer)
     ids = selected_blocks_from_native(
         selection, lengths, valid, block_size=indexer.compress_ratio,
         budget=indexer.token_budget // indexer.compress_ratio, device=query.device)
+    mark('qsa.selection.exit',layer=phase_layer)
     from .mfu_runtime import observe_core_backend, record_qsa
     observation = record_qsa(indexer, ids, valid, block_size=indexer.compress_ratio,
                              mtp=mtp, query_chunk=query_chunk, query=query, selection=selection)
     core_attention.set_selection(selection)
+    mark('qsa.attention.enter',layer=phase_layer)
     with observe_core_backend(observation, core_attention):
         output = core_attention(query, key, value, attention_mask, attn_mask_type=attn_mask_type,
                                 attention_bias=attention_bias, packed_seq_params=packed_seq_params)
+    mark('qsa.attention.exit',layer=phase_layer)
+    mark('qsa.features.enter',layer=phase_layer)
     features = project_indexer_features(indexer, hidden_states.squeeze(1), freqs[:, 0, 0],
                                         lengths, valid_lengths=valid)
+    mark('qsa.features.exit',layer=phase_layer)
+    mark('qsa.kl.enter',layer=phase_layer)
     stats = qsa_kl_loss(features.queries, list(features.keys), query, key, lengths,
                         valid_lengths=valid, block_size=indexer.compress_ratio,
                         budget_blocks=indexer.token_budget // indexer.compress_ratio,
@@ -163,4 +171,5 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
                         selected_block_ids=None if dense_implicit else list(ids),
                         dense_implicit=dense_implicit,
                         attention_scale=getattr(core_attention, 'softmax_scale', None))
+    mark('qsa.kl.exit',layer=phase_layer)
     return QSACoreResult(output, stats.loss_sum, stats.valid_queries, stats.pruned_queries)

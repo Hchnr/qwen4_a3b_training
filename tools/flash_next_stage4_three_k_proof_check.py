@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import os
 
 
-def check(*, run, init, proof):
+def check(*, run, init, proof, steps=60):
     if not __debug__:
         raise RuntimeError('optimized Python forbidden')
     from qwen_sft.config import load_run_settings
@@ -19,6 +19,7 @@ def check(*, run, init, proof):
     from tools.flash_next_stage4_three_k_loader import source_settings_for_3k_variant
 
     run, init, proof = map(Path, (run, init, proof))
+    if type(steps) is not int or not 1<=steps<=60:raise ValueError('diagnostic steps rejected')
     cfg = load_run_settings(run / 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml')
     source_settings_for_3k_variant(cfg, 'B')
     if (cfg.train.train_iters != 60 or cfg.gradient_accumulation(16) != 2
@@ -34,13 +35,13 @@ def check(*, run, init, proof):
     with TemporaryDirectory(prefix='flash-three-k-proof-', dir='/tmp') as tmp:
         out = Path(tmp) / 'training'
         args = SimpleNamespace(no_checkpoint=True, init=init, resume=None, validate_config=False,
-            stop_after_save=None, stop_after_step=60, import_proof=proof, out=out,
+            stop_after_save=None, stop_after_step=steps, import_proof=proof, out=out,
             diagnostic_local_output=True)
         policy = MemoryDiagnostic.from_args(args, cfg)
         _verify_megatron()
         imported = validate_proof_local(proof, checkpoint=init, source=cfg.model.hf_path)
         _validate_replay_algorithm_binding(imported)
-        native = build_recipe(cfg, out, init=init, import_proof=proof, stop_iteration=60)
+        native = build_recipe(cfg, out, init=init, import_proof=proof, stop_iteration=steps)
         if (native.dist.distributed_timeout_minutes != 1440
                 or native.dist.distributed_timeout_seconds_after_init != 21600):
             raise ValueError('distributed timeout rejected')
@@ -53,5 +54,5 @@ def check(*, run, init, proof):
 
 if __name__ == '__main__':
     check(run=os.environ['FLASH_FINAL_RUN'], init=os.environ['FLASH_INITIAL_CHECKPOINT'],
-          proof=os.environ['FLASH_IMPORT_PROOF'])
+          proof=os.environ['FLASH_IMPORT_PROOF'],steps=int(os.environ.get('FLASH_DIAGNOSTIC_STEPS','60')))
     print('3K BF16 PROOF AND NO-SAVE RECIPE PREFLIGHT PASS')

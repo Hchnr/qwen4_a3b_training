@@ -13,6 +13,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
 )
 
 from .qsa_native import qsa_core_with_aux
+from .phase_diagnostics import mark
 
 
 @dataclass(frozen=True)
@@ -44,8 +45,15 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
             or hidden_states.ndim != 3 or hidden_states.shape[1] != 1
             or rotary_pos_emb is None):
         raise ValueError('Flash-Next QSA requires a packed THD batch and mRoPE')
-    selection = (_DENSE_QSA_SELECTION if attention._can_skip_indexer(hidden_states, packed_seq_params)
-                 else attention.indexer(hidden_states, rotary_pos_emb, packed_seq_params))
+    number=getattr(attention,'layer_number',None)
+    phase_layer=48 if mtp else number-1 if type(number) is int and 1<=number<=48 else None
+    if attention._can_skip_indexer(hidden_states, packed_seq_params):
+        mark('qsa.indexer.skip',layer=phase_layer)
+        selection=_DENSE_QSA_SELECTION
+    else:
+        mark('qsa.indexer.enter',layer=phase_layer)
+        selection=attention.indexer(hidden_states, rotary_pos_emb, packed_seq_params)
+        mark('qsa.indexer.exit',layer=phase_layer)
     if getattr(config, 'attention_output_gate', False):
         query, key, value, gate = attention.get_query_key_value_tensors(hidden_states, None, output_gate=True)
     else:
@@ -64,6 +72,7 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
         k_offsets = packed_seq_params.cu_seqlens_kv
     query = apply_rotary_pos_emb_absolute(query, q_freqs, config=config, cu_seqlens=q_offsets)
     key = apply_rotary_pos_emb_absolute(key, k_freqs, config=config, cu_seqlens=k_offsets)
+    mark('qsa.core.enter',layer=phase_layer)
     result = qsa_core_with_aux(core_attention=attention.core_attention, indexer=attention.indexer,
                                 selection=selection, hidden_states=hidden_states,
                                 rotary_pos_emb=rotary_pos_emb, query=query, key=key, value=value,
@@ -89,6 +98,7 @@ class FlashNextQSAAttention(QwenSparseSelfAttention):
             raise ValueError('Flash-Next QSA requires explicit document boundaries')
         result = qsa_attention_forward(self, hidden_states, attention_mask, rotary_pos_emb,
                                        packed_seq_params, segment_lengths, valid_lengths=valid_lengths,
-                                       mtp=mtp, query_chunk=query_chunk)
+                                mtp=mtp, query_chunk=query_chunk,phase_layer=phase_layer)
+    mark('qsa.core.exit',layer=phase_layer)
         # Keep the module output visible to FSDP/autograd's tensor traversal.
         return result.output, result.bias, result.kl_sum
