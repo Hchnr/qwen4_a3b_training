@@ -7,7 +7,7 @@ import torch
 
 
 @contextmanager
-def observe_qsa(attention_module, native_module, model):
+def observe_qsa(attention_module, native_module, model, *, required_dense=None):
     """Temporarily observe QSA boundaries; does not retain tensors or synchronize."""
     records = []
     names = {id(module): name for name, module in model.named_modules()
@@ -34,6 +34,14 @@ def observe_qsa(attention_module, native_module, model):
         if args:
             raise RuntimeError('QSA dtype observer requires keyword-only core invocation')
         indexer, module = kwargs['indexer'], kwargs['core_attention']
+        if required_dense is not None:
+            if (kwargs['selection'] is not required_dense
+                    or tuple(kwargs['segment_lengths']) != (701, 545, 802)
+                    or tuple(kwargs['valid_lengths']) != (701, 545, 0)
+                    or kwargs['query'].shape[0] != 2048
+                    or getattr(indexer,'block_topk',None) != 512
+                    or getattr(indexer,'compress_ratio',None) != 4):
+                raise RuntimeError('actual QSA sentinel or 2K pack geometry mismatched')
         child = getattr(module, 'dense_core_attention', None)
         if child is None or not callable(getattr(child, 'register_forward_hook', None)):
             raise RuntimeError('QSA dtype observer requires the dense child hook')
@@ -56,6 +64,11 @@ def observe_qsa(attention_module, native_module, model):
             handle.remove()
         if 'index_q' not in row:
             raise RuntimeError('QSA KL inputs were not observed')
+        if required_dense is not None and (not row['kl_dense_implicit'] or row['dense_child_calls'] != 1):
+            raise RuntimeError('actual dense implicit KL or dense-child path not observed')
+        if required_dense is not None and any(meta['dtype'] != 'torch.bfloat16' for meta in
+                (row['index_q'],*row['index_keys'],row['teacher_q'],row['teacher_k'])):
+            raise RuntimeError('2K tiny BF16 QSA tensor dtype contract failed')
         row['observed_backend'] = 'DENSE_CHILD' if row['dense_child_calls'] == 1 else 'SPARSE_OR_UNKNOWN'
         records.append(row)
         return result

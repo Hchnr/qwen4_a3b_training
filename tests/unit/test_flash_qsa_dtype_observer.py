@@ -11,6 +11,7 @@ from torch import nn
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'experimental'))
 from flash_qsa_dtype_observer import observe_qsa
 from flash_qsa_dtype_compare import compare_rank
+from flash_qsa_teacher_inject import inject_qsa_loss
 
 
 class TestObserver(TestCase):
@@ -63,12 +64,55 @@ class TestObserver(TestCase):
             for directory in (a,b):
                 (directory/'rank-0.json').write_text(json.dumps(report))
                 torch.save({'parameter':torch.tensor([1.0])},directory/'rank-0-gradients.pt')
+                torch.save({'loss':torch.tensor(1.0)},directory/'rank-0-loss-tensors.pt')
             self.assertTrue(compare_rank(a,b,0)['pass'])
             torch.save({'parameter':torch.tensor([2.0])},b/'rank-0-gradients.pt')
             self.assertFalse(compare_rank(a,b,0)['pass'])
             report['tf32_env']={'NVIDIA_TF32_OVERRIDE':'0'}
             (b/'rank-0.json').write_text(json.dumps(report))
             self.assertFalse(compare_rank(a,b,0)['metadata_equal']['tf32_env'])
+
+    def test_testonly_injection_requires_dense_and_restores(self):
+        calls=[]
+        def original(*args,**kwargs): return 'original'
+        def candidate(*args,**kwargs):
+            calls.append(kwargs['teacher_shared_keys'])
+            return 'candidate'
+        native=SimpleNamespace(qsa_kl_loss=original)
+        for mode, expected in (('A',False),('B',True)):
+            with inject_qsa_loss(native,candidate,mode=mode):
+                self.assertEqual(native.qsa_kl_loss(dense_implicit=True,selected_block_ids=None),'candidate')
+                self.assertEqual(calls[-1],expected)
+                with self.assertRaisesRegex(RuntimeError,'implicit-dense'):
+                    native.qsa_kl_loss(dense_implicit=False)
+            self.assertIs(native.qsa_kl_loss,original)
+        with self.assertRaises(ValueError):
+            with inject_qsa_loss(native,candidate,mode='production'): pass
+
+    def test_2k_contract_rejects_wrong_sentinel_or_geometry(self):
+        indexer=nn.Linear(2,2);model=nn.Module();model.self_attention=nn.Module()
+        indexer.block_topk=512;indexer.compress_ratio=4
+        model.self_attention.indexer=indexer
+        sentinel=object();child=nn.Identity(); core=SimpleNamespace(dense_core_attention=child,sparse_backend='flex')
+        tensor=torch.randn(2048,2,dtype=torch.bfloat16)
+        def plain_loss(q,keys,tq,tk,**kwargs): return q
+        native=SimpleNamespace(qsa_kl_loss=plain_loss)
+        def original(**kw):
+            value=native.qsa_kl_loss(tensor,[tensor],tensor,tensor,mtp=False,dense_implicit=True)
+            return kw['core_attention'].dense_core_attention(value)
+        attention=SimpleNamespace(qsa_core_with_aux=original)
+        values=dict(indexer=indexer,core_attention=core,selection=sentinel,mtp=False,query=tensor,
+                    segment_lengths=(701,545,802),valid_lengths=(701,545,0))
+        with observe_qsa(attention,native,model,required_dense=sentinel) as rows:
+            attention.qsa_core_with_aux(**values)
+            self.assertEqual(rows[-1]['observed_backend'],'DENSE_CHILD')
+            for changes in ({'selection':object()},{'query':tensor[:96]},
+                            {'segment_lengths':(701,546,801)},{'valid_lengths':(701,545,1)}):
+                with self.assertRaisesRegex(RuntimeError,'sentinel or 2K'):
+                    attention.qsa_core_with_aux(**(values|changes))
+            tensor=tensor.float()
+            with self.assertRaisesRegex(RuntimeError,'BF16'):
+                attention.qsa_core_with_aux(**(values|{'query':tensor}))
 
 
 if __name__ == '__main__':
