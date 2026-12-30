@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Source-bound 4K GA1/GA2 data gate, 60 updates each. Never launches training."""
 import argparse
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 
 from native4k_admission import load_node, read_rank, verify_source
 
@@ -43,13 +45,32 @@ def validate_pack(pack, rank):
         raise ValueError('pack CE/MTP/13 QSA/image counts differ from source samples')
 
 
-def check(audit, target, source_sha, node_shas):
+def check_freshness(start,session,not_before,*,now=None):
+    if (not isinstance(session,str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{15,127}',session) is None
+            or start.get('audit_session')!=session):
+        raise ValueError('audit session mismatch or invalid session identifier')
+    def utc(value):
+        try:result=datetime.fromisoformat(value.replace('Z','+00:00'))
+        except (AttributeError,ValueError):raise ValueError('invalid audit UTC timestamp') from None
+        if result.tzinfo is None or result.utcoffset()!=timedelta(0):
+            raise ValueError('audit timestamp must include UTC offset')
+        return result
+    first=utc(not_before);started=utc(start.get('audit_started_utc'))
+    current=now if now is not None else datetime.now(timezone.utc)
+    if started<first or first>current or started>current+timedelta(seconds=120):
+        raise ValueError('audit time outside the authorized fresh session window')
+    return started.isoformat()
+
+
+def check(audit, target, source_sha, node_shas, *, session, not_before):
     verify_source(audit, target, source_sha)
-    phases = {}
+    phases = {};started_times=[]
     for phase, ga in (('ga1', 1), ('ga2', 2)):
         roots = [load_node(audit, phase, node, node_shas[phase][node]) for node in (0, 1)]
         ranks = [read_rank(roots[rank // 8], 'candidate', rank, geometry=(4096, ga),
                            fingerprint=FINGERPRINTS[phase], exact_steps=60) for rank in range(16)]
+        for start,_,_ in ranks:
+            started_times.append(check_freshness(start,session,not_before))
         for step in range(60):
             expected = [0] * 15
             for rank,(_, updates, _) in enumerate(ranks):
@@ -72,6 +93,8 @@ def check(audit, target, source_sha, node_shas):
             'ga1_updates': 60, 'ga2_updates': 60, 'ga2_packs': 1920,
             'compared_common_packs_per_rank': 60,
             'scope': 'source-bound real-data packs, common prefix and loss denominators',
+            'audit_session':session,'audit_not_before_utc':not_before,
+            'rank_audit_started_utc_min':min(started_times),'rank_audit_started_utc_max':max(started_times),
             'reference_2k_alignment': 'NOT_TESTED',
             'gradient_equivalence': 'NOT_TESTED', 'gpu_memory': 'NOT_TESTED',
             'training_authorization': False}
@@ -82,13 +105,16 @@ def main():
     parser.add_argument('--audit-root', type=Path, required=True)
     parser.add_argument('--target-root', type=Path, required=True)
     parser.add_argument('--source-sha256', required=True)
+    parser.add_argument('--audit-session', required=True)
+    parser.add_argument('--audit-not-before-utc', required=True)
     for phase in ('ga1', 'ga2'):
         for node in (0, 1):
             parser.add_argument(f'--{phase}-node{node}-sha256', required=True)
     args = parser.parse_args()
     shas = {phase: [getattr(args, f'{phase}_node{node}_sha256') for node in (0, 1)]
             for phase in ('ga1', 'ga2')}
-    print(json.dumps(check(args.audit_root, args.target_root, args.source_sha256, shas), sort_keys=True))
+    print(json.dumps(check(args.audit_root, args.target_root, args.source_sha256, shas,
+                           session=args.audit_session,not_before=args.audit_not_before_utc), sort_keys=True))
 
 
 if __name__ == '__main__':

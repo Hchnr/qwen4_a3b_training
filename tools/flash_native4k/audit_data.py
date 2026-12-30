@@ -9,8 +9,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import traceback
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import torch
@@ -100,9 +101,12 @@ def main():
     p.add_argument('--config', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True, help='new node-local directory')
     p.add_argument('--steps', type=int, default=4)
+    p.add_argument('--audit-session', required=True)
     args = p.parse_args()
     if not 1 <= args.steps <= 60:
         p.error('steps must be 1..60')
+    if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{15,127}',args.audit_session) is None:
+        p.error('audit-session must be a unique 16..128 character identifier')
     torch.set_num_threads(1)
     dist.init_process_group('gloo', timeout=timedelta(minutes=30))
     rank = dist.get_rank()
@@ -125,7 +129,8 @@ def main():
                 ga = settings.gradient_accumulation(16)
                 emit({'event': 'start', 'rank': rank, 'world_size': 16, 'ga': ga,
                       'settings_fingerprint': settings.fingerprint, 'steps': args.steps,
-                      'sequence_length': settings.sft.sequence_length})
+                      'sequence_length': settings.sft.sequence_length,'audit_session':args.audit_session,
+                      'audit_started_utc':datetime.now(timezone.utc).isoformat()})
                 loader = build_action58_loader(settings, runtime, dp_group=dist.group.WORLD)
                 buffer = UpdateBatchBuffer(loader, accumulation=ga, dp_group=dist.group.WORLD,
                                            reduction_device='cpu')
