@@ -22,6 +22,7 @@ from transformers import Qwen4ExpConfig
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.qwen.qwen4_moe.validation.proxy import proxy_config
 from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+from megatron.bridge.models.qwen.qwen3.modeling.utils import Qwen3VLVisionRotaryEmbedding
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
@@ -44,7 +45,7 @@ from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
 from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from flash_native_pack_group import pack_group
-from flash_native_pack_gate import buffer_changes, compare_tensor, compare_valid_routes
+from flash_native_pack_gate import buffer_changes, compare_tensor, compare_valid_routes, warm_vision_rotary
 
 # Fixed prior to any GPU run; no automatic tolerance adjustment.
 GRAD_REL=0.05
@@ -80,6 +81,15 @@ def _weights_fingerprint(snapshot,names):
     digest=hashlib.sha256()
     for parameter,tensor in sorted(snapshot.items(),key=lambda x:names[id(x[0])]):
         name=names[id(parameter)]
+        digest.update(json.dumps((name,str(tensor.dtype),tuple(tensor.shape),_digest_tensor(tensor)),
+                                 separators=(',',':')).encode())
+    return digest.hexdigest()
+
+
+def _parameter_fingerprint(module):
+    digest=hashlib.sha256()
+    for name,p in sorted(module.named_parameters()):
+        tensor=local(p)
         digest.update(json.dumps((name,str(tensor.dtype),tuple(tensor.shape),_digest_tensor(tensor)),
                                  separators=(',',':')).encode())
     return digest.hexdigest()
@@ -359,6 +369,26 @@ def main():
             handles.append(router.register_forward_hook(hook))
         batches=[_make_batch(rank,i,model.model_config) for i in range(GA)]
         packed,sources=pack_group(batches,target_length=SEQ*GA,pad_token_id=0)
+        # Prepare only the observed nonpersistent vision RoPE cache with the
+        # exact method used by forward, using every reference image grid.
+        vision=model.vision_model
+        if type(vision.rotary_pos_emb) is not Qwen3VLVisionRotaryEmbedding:
+            raise RuntimeError('unexpected vision rotary implementation')
+        warm_before=_buffer_digest(wrapped);warm_rng=_capture_rng(device);warm_weights=_parameter_fingerprint(wrapped)
+        warm_grid=torch.cat([x.image_grid_thw for x in batches]).to(device)
+        if not torch.equal(warm_grid.cpu(),packed.image_grid_thw):
+            raise RuntimeError('reference and packed image grids differ')
+        rotary_init=warm_vision_rotary(vision,warm_grid)
+        rotary_init['inv_freq_sha256']=_digest_tensor(rotary_init.pop('inv_freq'))
+        warm_after=_buffer_digest(wrapped);warm_changes=buffer_changes(warm_before,warm_after)
+        expected_name='module.module.vision_model.rotary_pos_emb.inv_freq'
+        if (len(warm_changes)!=1 or warm_changes[0]['name']!=expected_name
+                or warm_changes[0]['stages'][0] is not None
+                or warm_changes[0]['stages'][1]!=('torch.float32',(4,),rotary_init['inv_freq_sha256'])
+                or not _same_rng(warm_rng,_capture_rng(device))
+                or warm_weights!=_parameter_fingerprint(wrapped)):
+            raise RuntimeError('rotary initialization changed other buffers, RNG or weights')
+        rotary_init['buffer_name']=expected_name
         sample_identity=_sample_fingerprint(batches)
         counts=_global_counts(batches,pg.dp_cp,device)
         table_before=hashlib.sha256(emb.weight.detach().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
@@ -457,6 +487,7 @@ def main():
                     'failures':failures,'router_count':len(routers),'qsa_count':13,'source_count':GA,
                     'gradient_coverage_reference':coverage_a,'gradient_coverage_packed':coverage_b,
                     'source_identity':sample_identity,'initial_weights_sha256':initial_weight_fingerprint,
+                    'vision_rotary_init':rotary_init,
                     'initial_rng_sha256':initial_rng_fingerprint,'frozen_table_sha256':table_before,
                     'checked_parameters':len(ref_opt.state),'checked_gradient_shards':len(grad_a),
                     'global_counts':{'ce':counts.ce,'mtp':counts.mtp,'qsa':counts.qsa},

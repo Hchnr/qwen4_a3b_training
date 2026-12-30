@@ -51,6 +51,9 @@ def fake_phase(root,mode):
                                             'main_attention_backend':'DENSE_CORE_OBSERVED'}]*(13 if mode=='ab' else 52),
                  'source_identity':sources,'initial_weights_sha256':'1'*64,'frozen_table_sha256':'2'*64,
                  'initial_rng_sha256':{'cpu':'3'*64,'cuda':'4'*64,'tracker':{'model':'5'*64}}}
+            row['vision_rotary_init']={'max_hw':2,'patches':32,'grid':[[1,2,2]]*8,
+                 'output_shape':[32,8],'inv_freq_sha256':'6'*64,
+                 'buffer_name':'module.module.vision_model.rotary_pos_emb.inv_freq'}
             (root/f'rank-{rank:05d}-step-{step}.json').write_text(json.dumps(row))
 
 

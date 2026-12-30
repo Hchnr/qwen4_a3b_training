@@ -118,6 +118,17 @@ document boundaries and padding. CPU tests exercise production MTP shifting
 and 13 KL denominator counts, not the actual GPU QSA kernels. The model's
 mutable PLE n-gram Python metadata and the real CUDA/TE RNG and vision/QSA
 behavior remain unverified; a GPU A/A and A/B cannot be inferred from CPU tests.
+
+Two initial GPU A/A attempts failed the unchanged-buffer gate because the
+native visual RoPE registered `vision_model.rotary_pos_emb.inv_freq` lazily.
+Both ranks reported the same float32[4] hash after the reference and throughout
+the candidate. The diagnostic now initializes this single nonpersistent cache
+before either trajectory by calling the model's actual `rot_pos_emb` method
+on every source image grid; it checks all positions/values, the added buffer's
+identity, every other registered buffer, all parameter hashes and CPU/CUDA/TE
+RNG states. The original whole-model post-forward buffer gate remains intact.
+This setup is specific to the pinned implementation; it is not a general
+exemption for changed buffers or a claim that unregistered TE state is captured.
 Its route and tensor captures synchronize/copy to CPU and invalidate any
 timing comparison. Runtime failure of one rank may require the external
 supervisor to stop its peers. It cannot produce MFU or validate the broader

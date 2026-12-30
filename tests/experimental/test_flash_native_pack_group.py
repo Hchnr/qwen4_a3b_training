@@ -161,6 +161,35 @@ class PackingGroupContract(unittest.TestCase):
         self.assertEqual(original['cache'][1],(2,))
         self.assertEqual(gate.buffer_changes(original,original),[])
 
+    def test_vision_rotary_preparation_uses_actual_grids_and_exact_values(self):
+        class Rotary(torch.nn.Module):
+            def __init__(self):super().__init__();self.dim=8;self.theta=10000.0
+            def forward(self,n):
+                if not hasattr(self,'inv_freq'):
+                    inv=1.0/(self.theta**(torch.arange(0,self.dim,2,dtype=torch.float32)/self.dim))
+                    self.register_buffer('inv_freq',inv,persistent=False)
+                return torch.outer(torch.arange(n,dtype=torch.float32),self.inv_freq)
+        class Vision(torch.nn.Module):
+            def __init__(self):super().__init__();self.spatial_merge_size=2;self.rotary_pos_emb=Rotary()
+            def rot_pos_emb(self,grid):
+                freq=self.rotary_pos_emb(int(grid[:,1:].max()))
+                pos=[]
+                for t,h,w in grid.tolist():
+                    pos.extend([(a*2+i,b*2+j) for a in range(h//2) for b in range(w//2)
+                                for i in range(2) for j in range(2)]*t)
+                return freq[torch.tensor(pos,dtype=torch.long)].flatten(1)
+        grid=torch.tensor([[1,2,2],[1,2,4]],dtype=torch.long)
+        cpu_rng=torch.get_rng_state().clone()
+        result=gate.warm_vision_rotary(Vision(),grid)
+        self.assertEqual((result['max_hw'],result['patches'],result['output_shape']),(4,12,[12,8]))
+        self.assertTrue(torch.equal(cpu_rng,torch.get_rng_state()))
+        with self.assertRaisesRegex(ValueError,'invalid source vision grid'):
+            gate.warm_vision_rotary(Vision(),torch.tensor([[1,3,2]]))
+        class WrongVision(Vision):
+            def rot_pos_emb(self,grid):return super().rot_pos_emb(grid)+1
+        with self.assertRaisesRegex(ValueError,'output differs'):
+            gate.warm_vision_rotary(WrongVision(),grid)
+
     def test_causal_attention_never_crosses_original_documents(self):
         whole=causal_mask(self.packed)
         for source,batch in zip(self.sources,self.samples,strict=True):

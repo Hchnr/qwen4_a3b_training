@@ -10,6 +10,40 @@ def buffer_changes(*snapshots):
             for name in keys if len({repr(row.get(name)) for row in snapshots})>1]
 
 
+def warm_vision_rotary(vision,grid):
+    """Call the real vision position method once and verify exact cached values."""
+    rotary=vision.rotary_pos_emb;merge=vision.spatial_merge_size
+    if (not isinstance(grid,torch.Tensor) or grid.ndim!=2 or grid.shape[1]!=3 or not grid.numel()
+            or not bool((grid>0).all()) or type(merge) is not int or merge<1
+            or bool((grid[:,1:]%merge!=0).any())):
+        raise ValueError('invalid source vision grid for rotary initialization')
+    if hasattr(rotary,'inv_freq') or 'inv_freq' in rotary._buffers:
+        raise ValueError('vision rotary must start without its lazy cache')
+    before=set(rotary._buffers)
+    with torch.no_grad():result=vision.rot_pos_emb(grid)
+    if (set(rotary._buffers)!=before|{'inv_freq'} or 'inv_freq' not in rotary._non_persistent_buffers_set
+            or not isinstance(rotary.inv_freq,torch.Tensor) or rotary.inv_freq.dtype!=torch.float32
+            or rotary.inv_freq.requires_grad or not isinstance(result,torch.Tensor)):
+        raise ValueError('unexpected native vision rotary cache contract')
+    dim=rotary.dim;device=rotary.inv_freq.device
+    expected=1.0/(rotary.theta**(torch.arange(0,dim,2,dtype=torch.float,device=device)/dim))
+    if not torch.equal(rotary.inv_freq,expected):
+        raise ValueError('native vision rotary cache differs from theta/dim')
+    rows=[]
+    for frames,height,width in grid.detach().cpu().tolist():
+        coords=[(row*merge+i,col*merge+j) for row in range(height//merge) for col in range(width//merge)
+                for i in range(merge) for j in range(merge)]
+        rows.extend(coords*frames)
+    pos=torch.tensor(rows,device=device,dtype=torch.long)
+    maximum=int(grid[:,1:].max().item())
+    freq=torch.outer(torch.arange(maximum,device=device,dtype=torch.float32),expected)
+    expected_output=freq[pos].flatten(1)
+    if result.dtype!=torch.float32 or not torch.equal(result,expected_output):
+        raise ValueError('native vision rotary output differs from actual grid positions')
+    return {'max_hw':maximum,'patches':len(rows),'grid':grid.detach().cpu().tolist(),
+            'output_shape':list(result.shape),'inv_freq':rotary.inv_freq}
+
+
 def compare_tensor(name,reference,candidate,*,rtol,absolute_limit=None,absolute_floor=1e-7):
     a=reference.detach().cpu().double();b=candidate.detach().cpu().double()
     if a.shape!=b.shape or not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):

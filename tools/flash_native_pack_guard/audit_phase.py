@@ -93,7 +93,13 @@ def audit(output,*,mode,manifest,recompute,prefetch):
                     or not isinstance(rng.get('tracker'),dict)
                     or not all(_sha(v) for v in rng['tracker'].values())):
                 raise ValueError('invalid initial weight/RNG identity')
-        keys=('source_identity','initial_weights_sha256','initial_rng_sha256','frozen_table_sha256','global_counts')
+            rotary=row.get('vision_rotary_init',{})
+            if (rotary.get('max_hw')!=2 or rotary.get('patches')!=32 or rotary.get('grid')!=[[1,2,2]]*8
+                    or rotary.get('output_shape')!=[32,8] or not _sha(rotary.get('inv_freq_sha256'))
+                    or rotary.get('buffer_name')!='module.module.vision_model.rotary_pos_emb.inv_freq'):
+                raise ValueError('vision rotary warmup evidence differs')
+        keys=('source_identity','initial_weights_sha256','initial_rng_sha256','frozen_table_sha256','global_counts',
+              'vision_rotary_init')
         if any(records[0][key]!=records[1][key] for key in keys):
             raise ValueError('phase identity changed between updates')
         identities.append({key:records[0][key] for key in keys})
