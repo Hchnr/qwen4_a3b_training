@@ -57,6 +57,8 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
     node_dir = monitor_path.parent
     event_fd = own_fd = None; held = []; child = None; target_fd = None; target = None
     seen = []; errors = []; rescued = []; target_start = None; rc = 1; ready = False
+    peer_enabled = os.environ.get("QWEN_FLASH_SSH_PEER_OBSERVE", "0") == "1"
+    sampler = None; deferred_events = []
     try:
         event_fd = os.open(event_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         own_fd = os.open(own_event_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
@@ -87,6 +89,15 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
             # Before authenticated handshake the shell has not been released.
             try: child.terminate(); forwarded = True
             except ProcessLookupError: pass
+        if peer_enabled and sampler is not None:
+            raw = {'type':'signal', 'signal':info.si_signo, 'si_code':info.si_code,
+                   'sender_pid':info.si_pid, 'sender_uid':info.si_uid,
+                   'wall_ns':wall, 'mono_ns':mono, 'forwarded':forwarded,
+                   'coverage_complete':False, 'capture_status':'async_or_unavailable'}
+            if len(deferred_events) < 64: deferred_events.append(raw)
+            elif 'signal_events_truncated' not in errors: errors.append('signal_events_truncated')
+            if info.si_signo == signal.SIGTERM: sampler.submit('supervisor',raw)
+            return
         try: event = capture(info)
         except Exception as exc:
             event = {'type': 'signal', 'signal': info.si_signo, 'si_code': info.si_code,
@@ -101,6 +112,7 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
                 except ProcessLookupError: pass
 
     def receive(timeout):
+        if sampler is not None: sampler.poll()
         try: info = signal.sigtimedwait(WATCHED, timeout)
         except InterruptedError: return False
         except OSError as exc:
@@ -123,6 +135,9 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
         held = acquire(lock_root, devices)
         for fd in held: os.set_inheritable(fd, True)
         verify(lock_root, devices, held)
+        if peer_enabled:
+            from ssh_peer_async import PeerSampler
+            sampler = PeerSampler(base, node, own_fd, trace_path=event_path)
         receive(0)
         if not seen:
             parent, child_socket = socket.socketpair(); parent.setblocking(False)
@@ -175,13 +190,15 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
     # Preserve a known local memory observer while adopted job descendants drain.
     # If node startup began but observer identity is missing, retain the locks
     # and wait rather than guessing which child is safe to terminate.
+    if sampler is not None: sampler.poll(); sampler.close_idle()
     monitor = None; deadlines = {}; timed_out = False; start = time.monotonic(); empty = False
     while True:
         receive(0)
         try:
             while True:
-                pid, _ = os.waitpid(-1, os.WNOHANG)
+                pid, status = os.waitpid(-1, os.WNOHANG)
                 if not pid: break
+                if sampler is not None: sampler.note_reaped(pid, status)
         except ChildProcessError:
             empty = True; break
         if monitor is None and monitor_path.is_file():
@@ -200,6 +217,7 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
             if monitor is not None and x and pid == monitor[0] and x['start'] == monitor[1]: continue
             others.append(pid)
         for pid in (others if allow_rescue else []):
+            if sampler is not None and sampler.owns(pid): continue
             try:
                 identity = direct_fd(pid)
                 if identity is None: continue
@@ -230,6 +248,18 @@ def supervise(*, base, node, proxy, proxy_sha256, command, lock_root, devices, e
         if time.monotonic() - start > 30: timed_out = True
         receive(.05)
     while receive(0): pass
+    if sampler is not None:
+        # Only now may logging block: the entire process tree has reached ECHILD.
+        # Avoid duplicating the primary event if the worker already wrote it.
+        try:
+            logged = set()
+            for line in own_event_path.read_text().splitlines():
+                item = json.loads(line); logged.add(item.get('mono_ns'))
+            for event in deferred_events:
+                if event['mono_ns'] not in logged: record(event)
+            sampler.finalize_after_echild()
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append('peer_finalize:' + type(exc).__name__)
     result = {'status': 'CLEAN_EXIT_ECHILD' if rc == 0 and ready and empty and not seen and not errors and not rescued and not timed_out else 'INCOMPLETE',
               'proxy_exit': rc, 'tree_empty_echild': empty, 'shell_pid': target, 'shell_start': target_start,
               'signals_seen': seen, 'rescued': rescued, 'timed_out': timed_out, 'errors': errors,

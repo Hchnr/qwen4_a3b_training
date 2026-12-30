@@ -43,6 +43,14 @@ class LauncherSupervisorTest(unittest.TestCase):
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from launcher_signal_supervisor import supervise
+if os.environ.get('TEST_STALL_PEER'):
+ import ssh_peer_async
+ init=ssh_peer_async.PeerSampler.__init__
+ def stalled(self,*args,**kwargs):
+  kwargs['worker_script']=os.environ['TEST_STALL_PEER'];kwargs['timeout_seconds']=.1;kwargs['kill_grace']=.05
+  init(self,*args,**kwargs)
+ ssh_peer_async.PeerSampler.__init__=stalled
+ ssh_peer_async.PeerSampler._send_signal=lambda self,sig:None
 base=Path(sys.argv[2]); digest=sys.argv[3]
 raise SystemExit(supervise(base=base,node=0,proxy=base/'signal_trace_proxy',proxy_sha256=digest,
  command=['bash',str(base/'launch.sh')],lock_root=base/'locks',devices=range(2),expected_parent=os.getppid()))
@@ -92,8 +100,9 @@ while True:time.sleep(.1)
             self.sentinel.terminate(); self.sentinel.wait(timeout=5)
         self.tmp.cleanup()
 
-    def start(self, digest=None):
-        env = dict(os.environ, TEST_BASE=str(self.base), TEST_SUPERVISION=str(SUPERVISION))
+    def start(self, digest=None, peer=False, stall_worker=None):
+        env = dict(os.environ, TEST_BASE=str(self.base), TEST_SUPERVISION=str(SUPERVISION), QWEN_FLASH_SSH_PEER_OBSERVE="1" if peer else "0")
+        if stall_worker: env['TEST_STALL_PEER'] = str(stall_worker)
         self.proc = subprocess.Popen([sys.executable, str(self.runner), str(SUPERVISION), str(self.base),
                                       self.digest if digest is None else digest], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -172,6 +181,33 @@ while True:time.sleep(.1)
         term = [x for x in own if x.get('signal') == signal.SIGTERM]
         self.assertEqual(len(term), 1); self.assertEqual(term[0]['sender_pid'], os.getpid())
         self.assertTrue(term[0]['forwarded'])
+
+    def test_optional_peer_observer_supervisor_term(self):
+        self.start(peer=True); self.ready(runtime=True); self.send(self.proc.pid, signal.SIGTERM)
+        time.sleep(.2); self.assert_locks_held(); self.finish()
+        event = [json.loads(x) for x in (self.base / 'launcher-supervisor-signals-node0.jsonl').read_text().splitlines()]
+        self.assertEqual(len(event), 1); self.assertTrue(event[0]['forwarded'])
+        status = json.loads((self.base / 'peer-snapshot-status-node0.json').read_text())
+        self.assertEqual(status['status'], 'unknown'); self.assertTrue(status['worker_reaped'])
+        self.assertFalse(status['identity_proven'])
+
+    def test_unreaped_peer_worker_keeps_locks_until_echild(self):
+        fake=self.base/'stalled_worker.py'; marker=self.base/'stalled-worker.pid'
+        fake.write_text("import os,time\nfrom pathlib import Path\nPath(os.environ.get('UNUSED','"+str(marker)+"')).write_text(str(os.getpid()))\nwhile True:time.sleep(.1)\n")
+        self.start(peer=True,stall_worker=fake); self.ready(); wait_path(marker,self.proc)
+        self.send(self.proc.pid, signal.SIGTERM); time.sleep(.4)
+        self.assertIsNone(self.proc.poll()); self.assert_locks_held()
+        status=json.loads((self.base/'peer-snapshot-status-node0.json').read_text())
+        self.assertEqual(status['status'],'unknown_pending'); self.assertFalse(status['worker_reaped'])
+        self.send(int(marker.read_text()),signal.SIGKILL); self.finish()
+        status=json.loads((self.base/'peer-snapshot-status-node0.json').read_text())
+        self.assertEqual(status['status'],'unknown'); self.assertTrue(status['worker_reaped'])
+
+    def test_optional_peer_observer_shell_term(self):
+        self.start(peer=True); info=self.ready(); self.send(info['shell_pid'], signal.SIGTERM); self.finish()
+        status = json.loads((self.base / 'peer-snapshot-status-node0.json').read_text())
+        self.assertEqual(status['status'], 'unknown'); self.assertTrue(status['worker_reaped'])
+        self.assertEqual(status.get('source_layer'), 'shell')
 
     def test_prehandshake_proxy_failure_does_not_start_shell(self):
         self.proxy.write_text('#!/bin/sh\nexit 0\n'); self.proxy.chmod(0o700)

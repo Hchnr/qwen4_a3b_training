@@ -1,0 +1,135 @@
+"""CPU-only tests of a private, single-target asynchronous peer worker."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'tools/experimental/diagnostic_supervision'))
+from ssh_peer_async import PeerSampler
+
+
+class PeerAsyncTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='flash-peer-async-');self.base=Path(self.tmp.name).resolve()
+        self.event_fd=os.open(self.base/'events.jsonl',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        self.sampler=None;self.children=[]
+    def tearDown(self):
+        if self.sampler is not None and not self.sampler.reaped:
+            try:os.kill(self.sampler.pid,signal.SIGKILL)
+            except ProcessLookupError:pass
+            try:
+                pid,status=os.waitpid(self.sampler.pid,0);self.sampler.note_reaped(pid,status)
+            except ChildProcessError:pass
+        os.close(self.event_fd)
+        for p in self.children:
+            if p.poll() is None:p.terminate();p.wait(timeout=5)
+            for stream in (p.stdin,p.stdout,p.stderr):
+                if stream is not None:stream.close()
+        self.tmp.cleanup()
+    def drive(self,timeout=3):
+        end=time.monotonic()+timeout
+        while time.monotonic()<end and not self.sampler.reaped:
+            self.sampler.poll();time.sleep(.005)
+        self.assertTrue(self.sampler.reaped,'worker did not reap')
+        return self.sampler.finalize_after_echild()
+    def sshd_like(self):
+        listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);self.addCleanup(listener.close)
+        host,port=listener.getsockname()
+        program=('import ctypes,socket,sys; ctypes.CDLL(None).prctl(15,b"sshd",0,0,0); '
+                 's=socket.socket(); s.connect((sys.argv[1],int(sys.argv[2]))); print("READY",flush=True); sys.stdin.read(1)')
+        p=subprocess.Popen([sys.executable,'-c',program,host,str(port),'dummy_secret_do_not_record'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        self.children.append(p);conn,_=listener.accept();self.addCleanup(conn.close)
+        self.assertEqual(p.stdout.readline(),b'READY\n')
+        raw=Path(f'/proc/{p.pid}/stat').read_text();fields=raw[raw.rfind(')')+2:].split()
+        self.assertEqual(Path(f'/proc/{p.pid}/comm').read_text().strip(),'sshd')
+        return p,int(fields[19]),host,port
+    def fake_worker(self,body):
+        path=self.base/'fake_worker.py';path.write_text(body);return path
+    def test_observed_endpoint_is_private_and_worker_does_not_inherit_lock(self):
+        target,start,host,port=self.sshd_like()
+        lockpath=self.base/'dummy-gpu.lock';lockfd=os.open(lockpath,os.O_RDWR|os.O_CREAT,0o600)
+        try:
+            fcntl.flock(lockfd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            os.set_inheritable(lockfd,True)
+            self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
+            # Inspect only our own worker's FDs; it must not inherit GPU locks.
+            links=[]
+            for fd in Path(f'/proc/{self.sampler.pid}/fd').iterdir():
+                try:links.append(os.readlink(fd))
+                except FileNotFoundError:pass
+            self.assertNotIn(str(lockpath),links)
+            event={'sender_proc_status':'ok','sender_parent':{'pid':target.pid,'starttime_ticks':start,'comm':'sshd','proc_status':'ok'}}
+            self.assertTrue(self.sampler.submit('shell',event))
+            result=self.drive();self.assertEqual(result['status'],'observed',result)
+            private=self.base/'peer-snapshot-private-node0.json';self.assertEqual(stat.S_IMODE(private.stat().st_mode),0o600)
+            data=json.loads(private.read_text());self.assertEqual(data['peer'],{'ip':host,'port':port})
+            public=(self.base/'peer-snapshot-status-node0.json').read_text()
+            self.assertNotIn(host,public);self.assertNotIn(str(port),public)
+            self.assertNotIn('dummy_secret_do_not_record',public+private.read_text())
+            self.assertFalse(result['identity_proven']);self.assertFalse(result['endpoint_proven'])
+        finally:os.close(lockfd)
+    def test_trace_log_triggers_private_socket_observation(self):
+        target,start,host,port=self.sshd_like()
+        trace=self.base/'trace.jsonl';trace.touch(mode=0o600)
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1,trace_path=trace)
+        event={'type':'signal','signal':signal.SIGTERM,'sender_pid':target.pid + 100000,
+               'sender_proc_status':'ok','sender_parent':{'pid':target.pid,'starttime_ticks':start,
+               'comm':'sshd','proc_status':'ok'}}
+        with trace.open('a') as f:f.write(json.dumps(event)+'\n')
+        result=self.drive();self.assertEqual(result['status'],'observed',result)
+        self.assertEqual(result['source_layer'],'shell')
+        private=json.loads((self.base/'peer-snapshot-private-node0.json').read_text())
+        self.assertEqual(private['peer'],{'ip':host,'port':port})
+
+    def test_non_sshd_ancestor_is_unknown(self):
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1)
+        event={'sender_proc_status':'ok','sender_parent':{'pid':os.getpid(),'starttime_ticks':1,'comm':'not-sshd','proc_status':'ok'}}
+        self.assertTrue(self.sampler.submit('shell',event));result=self.drive()
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['reason'],'no_verified_sshd_snapshot')
+        self.assertFalse((self.base/'peer-snapshot-private-node0.json').exists())
+    def test_timeout_escalates_and_reaps_without_blocking_polls(self):
+        marker=self.base/'worker.ready'
+        fake=self.fake_worker('import pathlib,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+                              f'pathlib.Path({str(marker)!r}).write_text("ready")\nwhile True:time.sleep(.1)\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=.15,kill_grace=.05)
+        end=time.monotonic()+1
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());self.assertTrue(self.sampler.submit('shell',{}))
+        start=time.monotonic();result=self.drive();self.assertLess(time.monotonic()-start,1)
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['reason'],'worker_timeout')
+        self.assertTrue(result['worker_reaped'])
+    def test_unreaped_worker_is_unknown_and_status_remains_pending(self):
+        marker=self.base/'worker.ready'
+        fake=self.fake_worker('import pathlib,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+                              f'pathlib.Path({str(marker)!r}).write_text("ready")\nwhile True:time.sleep(.1)\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=.05,kill_grace=.05)
+        end=time.monotonic()+1
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());self.assertTrue(self.sampler.submit('shell',{}))
+        original=self.sampler._send_signal;self.sampler._send_signal=lambda _sig:None
+        end=time.monotonic()+.2
+        while time.monotonic()<end:self.sampler.poll();time.sleep(.005)
+        result=self.sampler.final_status();self.assertEqual(result['status'],'unknown');self.assertFalse(result['worker_reaped'])
+        self.assertEqual(json.loads(self.sampler.status_path.read_text())['status'],'unknown_pending')
+        with self.assertRaises(RuntimeError):self.sampler.finalize_after_echild()
+        self.sampler._send_signal=original;original(signal.SIGKILL);self.drive()
+    def test_truncated_response_is_unknown(self):
+        fake=self.fake_worker('import socket,sys\ns=socket.socket(fileno=int(sys.argv[1]));s.recv(8192);s.sendall(b"{bad\\n")\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=1)
+        self.assertTrue(self.sampler.submit('shell',{}));result=self.drive()
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['reason'],'invalid_response')
+    def test_normal_idle_worker_reaps_without_sampling(self):
+        self.sampler=PeerSampler(self.base,0,self.event_fd,timeout_seconds=1);self.sampler.close_idle();result=self.drive()
+        self.assertEqual(result['status'],'not_requested');self.assertTrue(result['worker_reaped'])
+
+
+if __name__=='__main__':unittest.main()

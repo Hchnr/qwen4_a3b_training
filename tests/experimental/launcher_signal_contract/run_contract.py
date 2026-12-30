@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import stat
 import sys
 import time
 
@@ -38,7 +39,7 @@ def wait_locks_free(lockroot, devices):
         for fd in held: os.close(fd)
 
 
-def run_case(out, runner, binary_sha, backend, lockroot, name):
+def run_case(out, runner, binary_sha, backend, lockroot, name, devices):
     case = out / name; case.mkdir(mode=0o700)
     (case/'supervisor.ready').touch(mode=0o600)
     cfg = {'local_world_size': 2, 'qsa_mode': '1', 'absolute_timeout_seconds': 120,
@@ -47,7 +48,8 @@ def run_case(out, runner, binary_sha, backend, lockroot, name):
     (case/'config.json').write_text(json.dumps(cfg))
     env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1',
                SIGNAL_CONTRACT_BACKEND=backend, SIGNAL_CONTRACT_OUT=str(case), SIGNAL_CONTRACT_HOLD='0',
-               CUDA_VISIBLE_DEVICES='0,1' if backend=='nccl' else '', PYTHONPATH=str(runner),
+               CUDA_VISIBLE_DEVICES=','.join(map(str,devices)) if backend=='nccl' else '', PYTHONPATH=str(runner),
+               CONTRACT_DEVICES=','.join(map(str,devices)),
                OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='1', CONTRACT_CASE=str(case),
                CONTRACT_RUNNER=str(runner), CONTRACT_LOCKROOT=str(lockroot), CONTRACT_PARENT=str(os.getpid()),
                CONTRACT_BACKEND=backend, CONTRACT_PYTHON=EXPECTED_PYTHON)
@@ -106,30 +108,45 @@ def run_case(out, runner, binary_sha, backend, lockroot, name):
         rows = [json.loads((case/f'workload-rank-{r}.json').read_text()) for r in range(2)]
         if any(x != {'rank':r,'world':2,'sum':3,'backend':backend,'tracer_pid':0} for r,x in enumerate(rows)):
             raise RuntimeError('rank collective result or tracer identity mismatch')
-    wait_locks_free(lockroot,[0,1])
+    if os.environ.get('QWEN_FLASH_SSH_PEER_OBSERVE') == '1':
+        peer = json.loads((case/'peer-snapshot-status-node0.json').read_text())
+        if not peer['worker_reaped'] or peer['identity_proven'] or peer['endpoint_proven']:
+            raise RuntimeError('peer worker cleanup or proof boundary violated')
+        if name == 'normal' and peer['status'] != 'not_requested': raise RuntimeError('idle peer worker sampled')
+        if name != 'normal' and (peer['status'] not in ('unknown','observed') or peer.get('source_layer') != 'shell'):
+            raise RuntimeError(f'peer signal result missing: {peer}')
+        if peer['status'] == 'observed':
+            private=case/'peer-snapshot-private-node0.json'
+            st=private.lstat()
+            if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode)!=0o600 or st.st_uid!=os.geteuid():
+                raise RuntimeError('peer private file permissions invalid')
+    wait_locks_free(lockroot,devices)
     return result['status']
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');a=ap.parse_args()
+    devices=tuple(int(x) for x in a.devices.split(','))
+    if len(devices)!=2 or len(set(devices))!=2 or any(x<0 or x>7 for x in devices): raise ValueError('expected two distinct device indexes')
     if sys.executable != EXPECTED_PYTHON: raise ValueError('use exact pinned venv python')
     if not a.out.is_absolute() or not a.out.is_relative_to('/tmp') or a.out.exists() or a.out.parent.resolve(strict=True)!=a.out.parent:
         raise ValueError('out must be a new node-local directory')
     a.out.mkdir(mode=0o700); runner=a.out/'runner'; runner.mkdir(mode=0o700)
     for name in ('launcher_signal_supervisor.py','preheld_gpu_locks.py','outer_signal_observer.py','signal_wait_outer_guard.py',
-                 'runtime_guard.py','rank_gate.py','rank_parent_death.py','exec_guard.py','exec_agent.py'):
+                 'runtime_guard.py','rank_gate.py','rank_parent_death.py','exec_guard.py','exec_agent.py',
+                 'ssh_peer_async.py','ssh_peer_worker.py','ssh_peer_snapshot.py'):
         shutil.copyfile(SUPERVISION/name,runner/name)
     shutil.copyfile(WORKLOAD,runner/'rank_workload.py')
     binary=runner/'signal_trace_proxy'
     subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-O2',str(SUPERVISION/'signal_trace_proxy.c'),'-o',str(binary)],check=True,timeout=30)
     digest=hashlib.sha256(binary.read_bytes()).hexdigest()
-    (runner/'contract_supervisor.py').write_text('''import os,sys\nfrom pathlib import Path\nfrom launcher_signal_supervisor import supervise\ncase,runner,locks=map(Path,sys.argv[1:4]);digest=sys.argv[4]\nraise SystemExit(supervise(base=case,node=0,proxy=runner/"signal_trace_proxy",proxy_sha256=digest,command=["bash",str(runner/"preflight.sh")],lock_root=locks,devices=range(2),expected_parent=int(os.environ["CONTRACT_PARENT"])))\n''')
-    (runner/'gate.py').write_text('''import os,subprocess\nfrom pathlib import Path\nfrom preheld_gpu_locks import verify\nverify(Path(os.environ["CONTRACT_LOCKROOT"]),range(2),[int(x) for x in os.environ["QWEN_FLASH_SUPERVISOR_LOCK_FDS"].split(",")])\nif os.environ["CONTRACT_BACKEND"]=="nccl":\n q=lambda x:subprocess.check_output(["nvidia-smi",x,"--format=csv,noheader,nounits"],text=True,timeout=10).splitlines()\n rows={int(a):(u,int(m),int(v)) for a,u,m,v in ([t.strip() for t in s.split(",")] for s in q("--query-gpu=index,uuid,memory.used,utilization.gpu"))}\n selected={rows[i][0] for i in (0,1)}\n if any(rows[i][1]>3 or rows[i][2]!=0 for i in (0,1)):raise SystemExit("selected GPU busy")\n if any(x.split(",")[0].strip() in selected for x in q("--query-compute-apps=gpu_uuid,pid") if x.strip()):raise SystemExit("selected GPU compute process")\n''')
+    (runner/'contract_supervisor.py').write_text('''import os,sys\nfrom pathlib import Path\nfrom launcher_signal_supervisor import supervise\ncase,runner,locks=map(Path,sys.argv[1:4]);digest=sys.argv[4]\nraise SystemExit(supervise(base=case,node=0,proxy=runner/"signal_trace_proxy",proxy_sha256=digest,command=["bash",str(runner/"preflight.sh")],lock_root=locks,devices=[int(x) for x in os.environ["CONTRACT_DEVICES"].split(",")],expected_parent=int(os.environ["CONTRACT_PARENT"])))\n''')
+    (runner/'gate.py').write_text('''import os,subprocess\nfrom pathlib import Path\nfrom preheld_gpu_locks import verify\ndevices=[int(x) for x in os.environ["CONTRACT_DEVICES"].split(",")]\nverify(Path(os.environ["CONTRACT_LOCKROOT"]),devices,[int(x) for x in os.environ["QWEN_FLASH_SUPERVISOR_LOCK_FDS"].split(",")])\nif os.environ["CONTRACT_BACKEND"]=="nccl":\n q=lambda x:subprocess.check_output(["nvidia-smi",x,"--format=csv,noheader,nounits"],text=True,timeout=10).splitlines()\n rows={int(a):(u,int(m),int(v)) for a,u,m,v in ([t.strip() for t in s.split(",")] for s in q("--query-gpu=index,uuid,memory.used,utilization.gpu"))}\n selected={rows[i][0] for i in devices}\n if any(rows[i][1]>3 or rows[i][2]!=0 for i in devices):raise SystemExit("selected GPU busy")\n if any(x.split(",")[0].strip() in selected for x in q("--query-compute-apps=gpu_uuid,pid") if x.strip()):raise SystemExit("selected GPU compute process")\n''')
     (runner/'preflight.sh').write_text('''#!/usr/bin/env bash\nset -eu\n"$CONTRACT_PYTHON" "$CONTRACT_RUNNER/gate.py"\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/preflight.pid"\ntrap 'exit 143' TERM INT HUP\ntouch "$CONTRACT_CASE/preflight.ready"\nwhile [ ! -f "$CONTRACT_CASE/proceed" ]; do sleep .05; done\nexec bash "$CONTRACT_RUNNER/runtime.sh"\n''')
     (runner/'runtime.sh').write_text('''#!/usr/bin/env bash\nset -u\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/runtime.pid"\njob=\nfinish() { rc=$?; trap - EXIT TERM INT HUP; if [ -n "$job" ]; then kill -TERM "$job" 2>/dev/null || :; wait "$job" 2>/dev/null || :; fi; exit "$rc"; }\ntrap finish EXIT\ntrap 'exit 143' TERM INT HUP\nQWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$CONTRACT_PYTHON" "$CONTRACT_RUNNER/signal_wait_outer_guard.py" "$CONTRACT_CASE" "$CONTRACT_CASE/config.json" > "$CONTRACT_CASE/outer.log" 2>&1 &\njob=$!\nwait "$job"; rc=$?; job=\nexit "$rc"\n''')
     if a.backend=='gloo': lockroot=a.out/'locks';lockroot.mkdir(mode=0o700)
     else: lockroot=Path('/tmp')
-    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name) for name in ('proof_term','normal','train_term')}
+    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices) for name in ('proof_term','normal','train_term')}
     summary={'status':'PASS','backend':a.backend,'binary_sha256':digest,'cases':results,
              'scope':'two ranks tiny collective; no model or MFU', 'shell_scope':'leader only; no descendant tracing',
              'supervisor_sigkill':'unknown; independently verify descendants and locks'}
