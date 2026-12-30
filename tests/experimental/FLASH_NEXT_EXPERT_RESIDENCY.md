@@ -80,6 +80,29 @@ provenance, rank/device locks, host memory and GPU memory/allocator monitors:
    source identity, multiple updates, loss, gradients, BF16 parameter shards,
    FP32 optimizer master/m/v/step, clean bindings and method gather counts;
    compare same-source observe/hold and at least observe/observe A/A.
+   `flash_next_expert_residency_tiny_gpu.py` prepares this distinct test with
+   `FLASH_RESIDENCY_MODE=observe|hold` and `FLASH_RESIDENCY_PREFETCH=zero|recorded`.
+   It records selected-unit stream IDs, event-completion status, binding and
+   storage states, with event queries only after the step-wide synchronize;
+   49 router masks are cloned asynchronously during the step and digested
+   later. Clones and event recording still perturb execution, so this is not
+   a performance test or a complete proof of CUDA concurrency.
+   `compare_flash_next_expert_residency_tiny.py` requires exact digests for all
+   recorded gradients/weights/Adam states, CE/MTP/13 QSA components, 49 router
+   masks, input identity and frozen Engram, plus fewer selected-unit gathers
+   and equal reduction counts for hold. It requires equal gather counts for
+   A/A. No tolerance is adjusted after seeing GPU results. The probe also
+   saves synthetic CPU tensors for `analyze_flash_next_expert_residency_raw.py`,
+   which verifies all stored tensor digests and reports per-tensor magnitude
+   differences; those diagnostics do not convert an exact failure into a pass.
+   Allow at least 1 GiB of fresh node-local disk per two-rank mode for these
+   synthetic files and check actual free space before running; all ranks and
+   watchdogs must have explicit locks and bounded failure cleanup.
+   The tiny probe was adapted from the earlier separate WORLD2 experiment's
+   `expert_probe.py` (pre-adaptation SHA256
+   `154e30b7edbec98c4ba2904ca93692ac76338bd7a44fb23d7cc78df1c9e5c391`).
+   It now calls this branch's `ResidencyController` directly and records
+   lifecycle events and raw synthetic state; no GPU run has tested that change.
 3. Repeat the above on WORLD16 EP8/EDP2 with identical Top-10, all 16 rank
    checks, deliberate rank failure and resource cleanup. The tiny test is not
    evidence of real 180B memory or throughput.
