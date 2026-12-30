@@ -16,9 +16,31 @@ from qwen_sft.megatron.flash_next.loss_step import FlashNextLossOutput,flash_nex
 from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
 from qwen_sft.sft.collate import TokenBatch
 from qwen_sft.sft.conversation import SequenceLengths
+from tools.flash_next_stage4_mfu_geometry import capture_pending_geometry
 
 
 class LoaderTest(unittest.TestCase):
+    def test_private_batch_geometry_is_sufficient_and_tamper_fails(self):
+        captures,cert,proof=fixture();binding=bind_occurrences(captures,cert,proof)
+        base=Base();settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False))
+        with patch('tools.flash_next_stage4_three_k_loader.validate_project_action58_binding'), \
+             patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))), \
+             patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}), \
+             patch('tools.flash_next_stage4_no_save_replay._validated_reduction_device',return_value=torch.device('cpu')):
+            loader=ThreeKNoSaveLoader(binding,variant='B',base_loader=base,runtime=None,
+                source_settings=settings,precompute_mrope=False,max_updates=1)
+            session=NoSaveReplaySession(loader);session.begin_update()
+            next(session);next(session)
+            records=capture_pending_geometry(session)
+            record=records[0].to_record()
+            self.assertEqual(sum(s['sequence_length'] for s in record['samples']),record['sequence_length'])
+            self.assertEqual(sum(s['vision_tokens'] for s in record['samples']),record['vision_tokens'])
+            self.assertEqual(sum(record['segment_lengths']),3072)
+            self.assertFalse(any(k in str(record) for k in ('origin_rank','global_sample_id','labels','pixel_values')))
+            loader._pending[0].trace['samples'][0]['grid'][0][1]=4
+            with self.assertRaises(ValueError):capture_pending_geometry(session)
+            session.abort()
+
     def test_cache_membership_is_observed_not_asserted_as_hit(self):
         cache={(1,2,0):object()};cache_lock=threading.Lock();data=SimpleNamespace(fetch_cache=True,mode='fixed')
         def fetcher(candidate):

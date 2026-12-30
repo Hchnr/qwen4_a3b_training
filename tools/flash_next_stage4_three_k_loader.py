@@ -151,8 +151,16 @@ class ThreeKNoSaveLoader:
             if not isinstance(batch.input_ids,torch.Tensor) or batch.input_ids.shape!=(1,self.physical):
                 raise ValueError('invalid physical shape')
             slot=self._iteration*self.grad_accumulation+len(self._pending)
+            # Geometry only: no occurrence IDs, token values, labels, pixels or
+            # hashes. This node-local private trace is needed by mfu_trace to
+            # reconstruct actual packing, vision and useful QSA work.
+            samples=[{'sequence_length':int(part.lengths.physical),
+                      'vision_tokens':int(part.lengths.image),
+                      'grid':part.image_grid_thw.tolist()} for part in batches]
             self._pending.append(_Pending(self.dp_rank,slot,{'sequence_length':batch.lengths.physical,
-                'physical_sequence_length':self.physical,'supervised_tokens':int(batch.loss_mask.sum().item())}))
+                'physical_sequence_length':self.physical,'supervised_tokens':int(batch.loss_mask.sum().item()),
+                'samples':samples,'segment_lengths':list(batch.segment_lengths),
+                'grid':batch.image_grid_thw.tolist(),'vision_tokens':int(batch.lengths.image)}))
             if len(self._pending)==self.grad_accumulation:
                 end=_read_process_bytes();start=self._staging.pop('read_start')
                 if end<start or self._staging['fetch_calls']!=self._expected_fetches:

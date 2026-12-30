@@ -7,6 +7,7 @@ their hashes.  The caller must commit the session successfully *before*
 passing these records to FlashRuntimeAudit.commit().
 """
 from dataclasses import dataclass
+import copy
 
 import torch
 
@@ -23,12 +24,16 @@ class ReplayGeometryRecord:
     sequence_length: int
     physical_sequence_length: int
     supervised_tokens: int
+    geometry: dict | None = None
 
     def to_record(self):
-        return {'global_id': self.global_id, 'sequence_length': self.sequence_length,
+        result = {'global_id': self.global_id, 'sequence_length': self.sequence_length,
                 'physical_sequence_length': self.physical_sequence_length,
                 'padding_tokens': self.physical_sequence_length - self.sequence_length,
                 'supervised_tokens': self.supervised_tokens}
+        if self.geometry is not None:
+            result.update(copy.deepcopy(self.geometry))
+        return result
 
 
 def capture_pending_geometry(session):
@@ -56,9 +61,21 @@ def capture_pending_geometry(session):
         step_slot = loader.iteration * ga + slot
         expected_trace = {'sequence_length': actual, 'physical_sequence_length': physical,
                           'supervised_tokens': counts.ce}
-        if pending.global_id != step_slot or pending.trace != expected_trace:
+        geometry_keys={'samples','segment_lengths','grid','vision_tokens'}
+        if (pending.global_id != step_slot or not isinstance(pending.trace,dict)
+                or any(pending.trace.get(key)!=value for key,value in expected_trace.items())
+                or set(pending.trace)-set(expected_trace) not in (set(),geometry_keys)):
             raise ValueError('research record differs from actual batch geometry')
-        records.append(ReplayGeometryRecord(step_slot, actual, physical, counts.ce))
+        geometry=None
+        if geometry_keys <= pending.trace.keys():
+            from qwen_sft.megatron.flash_next.mfu_trace import _sample_geometry
+            geometry={key:copy.deepcopy(pending.trace[key]) for key in geometry_keys}
+            if (geometry['segment_lengths']!=list(batch.segment_lengths)
+                    or geometry['grid']!=batch.image_grid_thw.tolist()
+                    or geometry['vision_tokens']!=batch.lengths.image):
+                raise ValueError('research visual geometry differs from actual batch')
+            _sample_geometry({**expected_trace, **geometry, 'padding_tokens':physical-actual},4)
+        records.append(ReplayGeometryRecord(step_slot, actual, physical, counts.ce, geometry))
     return tuple(records)
 
 

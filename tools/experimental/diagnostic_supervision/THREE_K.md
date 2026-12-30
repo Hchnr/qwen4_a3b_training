@@ -46,3 +46,6 @@ different batches. Measure actual effective tokens and full step wall time,
 including data checks and added synchronization; incomplete QSA/backend or
 trace evidence means MFU remains incomplete. This adapter has not passed a
 real WORLD16 3K training run or established a throughput result.
+Node-local trace records include per-document lengths and image-grid geometry
+needed by the MFU tool; they contain no source IDs, text, labels or pixel data.
+Keep the node output private and report only aggregated results.
