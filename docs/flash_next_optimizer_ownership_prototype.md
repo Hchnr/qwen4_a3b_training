@@ -2,6 +2,27 @@
 
 This document describes an experiment, not an implemented GPU optimizer or a measured speedup. The CPU/Gloo mock at `tools/flash_next_optimizer_owner_mock.py` tests the ownership mapping. It is synchronous, allocates full CPU send/receive buffers, uses Python metadata collectives and individual optimizers, and has no FSDP integration, CUDA, checkpointing, or recovery.
 
+`tools/flash_next_optimizer_owner_grouped_proto.py` additionally implements a
+device-generic Gloo/CPU or NCCL/CUDA diagnostic path with grouped PyTorch fused
+AdamW. The paired 100-iteration test includes differing hyperparameters,
+changing `grad=None`, global norm clipping and a synchronized nonfinite skip;
+it compares BF16 weights and FP32 master/m/v/step against CPU fused AdamW.
+It explicitly checks that a fused AdamW invocation contains multiple tensors.
+The Gloo/CPU test has passed. The NCCL/CUDA mode has not been run and the
+prototype is not integrated with Megatron FSDP. Gradient clipping/finite checks
+are in the test harness, not in the experimental optimizer.
+
+Run only when two suitable GPUs are idle, replacing the device list:
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 FLASH_OWNER_TEST_DEVICE=cuda OMP_NUM_THREADS=1 PYTHONPATH=. \
+  python -m unittest discover -s tests/unit -p test_flash_next_optimizer_owner_grouped_proto.py -v
+```
+
+The test uses the two visible logical GPUs and reports numerical errors; it
+does not measure MFU. Failures after updates or collectives have no recovery
+transaction. Do not run the prototype on real training or with a full model.
+
 ## Layout and update
 
 Keep the existing model and native FSDP shard layout unchanged. Form an additional optimizer-ownership group over the eight EP ranks within one node. The input to this scheme is each rank's already-reduced, globally checked and clipped FP32 FSDP gradient shard. Each input rank splits each owned parameter shard by element into up to eight pieces. Every optimizer owner stores its piece of each input rank's FP32 master weight, first moment and second moment. Sharding is over different parameters or parameter fragments owned by other EP ranks; these ranks do not hold duplicate expert weights and cannot simply drop or average them.
