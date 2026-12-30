@@ -18,3 +18,32 @@ The provided offline candidate for 48 trunk layers plus `mtp.0`, 512 experts, EP
 ## CPU contract
 
 Run `PYTHONPATH=src python -m unittest discover -s tests/unit -p test_flash_next_expert_placement_reference.py -v`. Seven tests cover malformed layouts, layer order, balanced owners, inverse mapping, dense Top-10 routing checks, a tie counterexample, and synthetic float64 A/A/B output, gradients and Adam updates. An additional full in-memory Adam-state reorder checks a third update. This does not exercise BF16, distributed collectives, real MFSDP/TE storage, production checkpoints or 180B throughput.
+
+## Local WORLD4 Gloo contract
+
+`CUDA_VISIBLE_DEVICES='' PYTHONPATH=src:. python tests/contract/owner_placement_gloo_runner.py`
+runs four local CPU ranks with 16 synthetic experts and real variable-size,
+autograd-aware Gloo all-to-all dispatch and return. The test computes logical
+Top-10 first, maps both assignments and probabilities to contiguous physical
+owners, and restores logical expert order for comparison. It uses a full,
+independently evaluated logical reference on every rank and a fixed float64
+`rtol=atol=1e-10` threshold; no tolerance is selected after the result.
+
+Three input scenarios cover unequal token counts and an empty source rank,
+tied Top-10 logits with an owner that receives no assignments in either
+placement, and a globally empty input. Each scenario performs two optimizer
+updates for contiguous A, repeated A, and permuted B. A/A route, output,
+input and router gradients, all logical expert gradients and weights, and
+AdamW first/second moments are required to match exactly; A/B and each arm
+against the logical reference must meet the fixed tolerance. Router gradients
+are summed across the four replicated ranks before the optimizer update.
+The globally empty case tests collective and zero-gradient behavior only;
+it is not a valid real training step.
+
+The runner separately injects a rank-2 exception while peers participate in a
+collective, and requires a nonzero launcher exit and `ECHILD` after local
+process-tree cleanup. On 2026-12-30 both a normal run and the injected-failure
+run met these conditions in the control container; the original seven CPU
+reference tests also passed. This is not a real Megatron dispatcher, NCCL,
+BF16, GPU, MFSDP, EDP replication, TE extra-state, distributed checkpoint,
+actual model output, performance, or MFU result.
