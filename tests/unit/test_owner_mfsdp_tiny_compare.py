@@ -13,7 +13,7 @@ comp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(comp)
 
 
-def create_arm(root, arm, *, corrupt=False, partial=False, duplicate=False):
+def create_arm(root, arm, *, corrupt=False, partial=False, duplicate=False, mask_delta=False):
     mapping = tuple(range(16)) if arm in ('A1', 'A2') else comp.PERMUTED
     nodes = [root / arm / 'node0', root / arm / 'node1']
     for node in nodes:
@@ -57,7 +57,8 @@ def create_arm(root, arm, *, corrupt=False, partial=False, duplicate=False):
                     add(f'{category}/{layer}/{step}', torch.tensor([[True, False]], dtype=torch.bool))
         for step in (1, 2):
             for name in [f'{i:02}' for i in range(15)] + ['numerator', 'loss_mask', 'mtp_mask']:
-                add(f'step{step}_output/{name}', torch.tensor([1.0], dtype=torch.float32))
+                value = 1.000001 if mask_delta and name == 'loss_mask' and rank == 0 else 1.0
+                add(f'step{step}_output/{name}', torch.tensor([value], dtype=torch.float32))
         path = nodes[rank // 2]
         (path / f'tensors-rank-{rank}.bin').write_bytes(payload)
         (path / f'tensors-rank-{rank}.json').write_text(json.dumps({'rank': rank, 'bytes': len(payload), 'records': records}))
@@ -89,6 +90,13 @@ class TinyCompareTest(unittest.TestCase):
         b = create_arm(self.root, 'B')
         self.assertEqual(comp.compare_pair(a1, a2, 'A1', 'A2', exact=True)['status'], 'PASS')
         self.assertEqual(comp.compare_pair(a1, b, 'A1', 'B', exact=False)['status'], 'PASS')
+
+    def test_supervision_masks_are_exact_even_with_ab_tolerance(self):
+        a = create_arm(self.root, 'A1')
+        b = create_arm(self.root, 'B', mask_delta=True)
+        result = comp.compare_pair(a, b, 'A1', 'B', exact=False)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertTrue(any('loss_mask' in failure for failure in result['first_failures']))
 
     def test_mismatched_logical_expert_is_detected(self):
         a = create_arm(self.root, 'A1')

@@ -244,6 +244,8 @@ def compare_pair(left_dirs, right_dirs, left_arm, right_arm, *, exact):
                     failures.append(f'{label}: metadata mismatch: {key}')
                     continue
                 category = key[0] if label == 'experts' else key[1].split('/', 1)[0]
+                if label == 'ordinary' and key[1].endswith(('/loss_mask', '/mtp_mask')):
+                    category = 'supervision_mask'
                 result = compare_tensor(left_archive.read(lrecord), right_archive.read(rrecord), exact=exact, category=category)
                 checked += 1
                 if not result['pass']:
