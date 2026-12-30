@@ -27,7 +27,7 @@ class ThreeKQSAObserved:
     force_sparse: bool = False
 
 
-def _encode(observed):
+def _encode(observed, *, allow_aprime=False):
     if type(observed) is not ThreeKQSAObserved:
         raise ValueError('requires observed QSA configuration')
     if (type(observed.packed_shortcut) is not bool
@@ -38,13 +38,16 @@ def _encode(observed):
             observed.physical_tokens, observed.accumulation, observed.tp, observed.cp)
     if any(type(value) is not int for value in ints):
         raise ValueError('QSA geometry must be integral')
-    if ints != (4, 2048, 3072, 2, 1, 1) or observed.force_sparse:
-        raise ValueError('unsupported 3K QSA geometry or forced sparse')
+    allowed = ((4, 2048, 3072, 2, 1, 1),)
+    if allow_aprime:
+        allowed += ((4, 2048, 2048, 4, 1, 1),)
+    if ints not in allowed or observed.force_sparse:
+        raise ValueError('unsupported QSA geometry or forced sparse')
     return (int(observed.packed_shortcut), int(observed.implicit_dense),
             *ints, int(observed.force_sparse))
 
 
-def agree_world16(observed, *, group, device):
+def _agree_world16(observed, *, group, device, allow_aprime):
     """Synchronize observed mode and geometry across all 16 WORLD ranks.
 
     This must be entered on every rank, even for the default-off mode. It
@@ -67,7 +70,7 @@ def agree_world16(observed, *, group, device):
     else:
         raise ValueError('unsupported WORLD backend')
     try:
-        payload = _encode(observed)
+        payload = _encode(observed, allow_aprime=allow_aprime)
         failure = 0
     except (TypeError, ValueError, AttributeError):
         payload, failure = (0,) * 9, 1
@@ -78,6 +81,15 @@ def agree_world16(observed, *, group, device):
     if any(row[0] for row in rows) or any(row != rows[0] for row in rows):
         raise RuntimeError('WORLD16 QSA mode or geometry rejected')
     return observed
+
+
+def agree_world16(observed, *, group, device):
+    return _agree_world16(observed, group=group, device=device, allow_aprime=False)
+
+
+def agree_model_state_world16(observed, *, group, device):
+    """Synchronize live model settings for 2K A-prime or 3K B."""
+    return _agree_world16(observed, group=group, device=device, allow_aprime=True)
 
 
 def check_staged_batches(batches):

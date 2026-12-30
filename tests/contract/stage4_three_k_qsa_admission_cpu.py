@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import timedelta
 import socket
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -13,8 +14,12 @@ import torch.multiprocessing as mp
 
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 
+from qwen_sft.megatron.flash_next.three_k_qsa_model_observer import (
+    create_world16_model_observer, preflight_observed_model, preflight_observed_update,
+)
+
 from qwen_sft.megatron.flash_next.three_k_qsa_admission import (
-    ThreeKQSAObserved, agree_staged_batches, agree_world16, check_staged_batches,
+    ThreeKQSAObserved, agree_model_state_world16, agree_staged_batches, agree_world16, check_staged_batches,
     preflight_no_save_update,
 )
 
@@ -37,6 +42,15 @@ def run_rank(rank, port):
         base = ThreeKQSAObserved()
         for mode in (base, replace(base, packed_shortcut=True, implicit_dense=True)):
             assert agree_world16(mode, group=dist.group.WORLD, device='cpu') == mode
+        a_prime = replace(base, physical_tokens=2048, accumulation=4)
+        assert agree_model_state_world16(a_prime, group=dist.group.WORLD, device='cpu') == a_prime
+        try:
+            agree_model_state_world16(base if rank == 15 else a_prime,
+                                      group=dist.group.WORLD, device='cpu')
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('mixed A-prime/B model geometry must fail on every rank')
         for bad in ('flag', 'implicit', 'budget', 'invalid', 'short', 'padding', 'mask'):
             mode = base
             if rank == 15 and bad == 'flag':
@@ -110,6 +124,47 @@ def run_rank(rank, port):
                 if case != 'ready' or session._closed:
                     raise AssertionError('every rank must reject and abort the failed session')
                 session.abort()
+
+        class ValidObserver:
+            def observe(self):
+                return base
+        with patch('qwen_sft.megatron.flash_next.three_k_qsa_model_observer.ThreeKQSAModelObserver',
+                   side_effect=(ValueError('local model error') if rank == 15 else lambda *args: ValidObserver())):
+            try:
+                create_world16_model_observer(object(), object(), device='cpu')
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError('rank15 constructor failure must reject WORLD')
+        with patch('qwen_sft.megatron.flash_next.three_k_qsa_model_observer.ThreeKQSAModelObserver',
+                   side_effect=lambda *args: ValidObserver()):
+            assert isinstance(create_world16_model_observer(object(), object(), device='cpu'), ValidObserver)
+
+        class Observer:
+            def observe(self):
+                if rank == 15:
+                    raise ValueError('local model drift')
+                return base
+        session = SimpleNamespace(_closed=False)
+        def abort():
+            session._closed = True
+        session.abort = abort
+        try:
+            preflight_observed_model(session, Observer(), device='cpu')
+        except RuntimeError:
+            assert session._closed
+        else:
+            raise AssertionError('local observer drift must reject WORLD')
+        items = [batch(2051, (2051, 1021)), batch(2556, (1101, 843, 612, 516))]
+        loader = Loader(items)
+        session = NoSaveReplaySession(loader, dp_group=dist.group.WORLD)
+        session.begin_update()
+        try:
+            preflight_observed_update(session, Observer(), device='cpu')
+        except RuntimeError:
+            assert session._closed and loader._closed
+        else:
+            raise AssertionError('local observer error must reject WORLD and abort')
         dist.barrier()
     finally:
         dist.destroy_process_group()
