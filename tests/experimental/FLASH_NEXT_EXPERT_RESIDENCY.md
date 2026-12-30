@@ -29,6 +29,14 @@ Top-10, dtype, size, delayed weight gradients and existing method overrides are
 checked before installation. These checks are not a replacement for true
 collective-order and CUDA lifetime validation.
 
+The controller rejects a finish before four selected-unit backward reshards,
+and checks the first three happen in `REDUCE_INNER_ONLY` and the fourth in
+`REDUCE_OUTER`. This checks the pinned selected-unit callbacks, not completion of
+every other layer or CUDA stream. Admission additionally sums actual padded
+full-DBuffer logical byte sizes and caps them at 700 MiB per selected unit;
+this does not include allocator overhead or guarantee memory headroom. Both
+controls are CPU/mock tested only until the tiny and real GPU gates pass.
+
 The experiment fails closed unless the nine loaded MFSDP module/group/context,
 adapter, finalizer and no-pipeline schedule source files match the pinned
 `5c5da125` lifecycle hashes. Static contracts verify that recomputed BF16

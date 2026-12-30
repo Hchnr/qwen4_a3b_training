@@ -273,7 +273,8 @@ for step in range(2):
     sync_model_weights_from_main_weights(wrapped.module.parameters())
     torch.cuda.synchronize()
     record=json.loads((out/'expert_residency'/f'rank_{rank:05d}.jsonl').read_text().splitlines()[-1])
-    if record['step']!=step+1 or record['mode']!=mode or not record['clean_before_optimizer']:
+    if (record['step']!=step+1 or record['mode']!=mode or record.get('backward_reshards')!=ga
+            or not record['clean_before_optimizer']):
         raise RuntimeError('residency step audit mismatch')
     raw_state={name:{key:cpu_copy(opt.state[p][key]) for key in ('master_param','exp_avg','exp_avg_sq','step')}
                for p,name in model_names.items()}

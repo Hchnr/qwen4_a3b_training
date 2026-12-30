@@ -54,6 +54,7 @@ class FakeModule(torch.nn.Module):
 class FakeContext:
     def __init__(self,module):
         self.module=module;self.finishes=0;self.edges=0
+        self.gradient_finalization_mode=SimpleNamespace(name='REDUCE_INNER_ONLY')
         self.allgather_stream=SimpleNamespace(wait_stream=self.record_edge)
     def record_edge(self,_stream):self.edges+=1
     def current_stream(self):return 'compute'
@@ -70,7 +71,8 @@ class FakeOptimizer:
 
 def microbatches(module,context,optimizer):
     outputs=[]
-    for _ in range(4):
+    for mb in range(4):
+        context.gradient_finalization_mode.name='REDUCE_OUTER' if mb==3 else 'REDUCE_INNER_ONLY'
         module.phase.name='FORWARD';outputs.append(float(module(torch.tensor([1.])).item()));module.reshard()
         module.phase.name='BACKWARD';module.unshard();module.reshard()
     module.phase.name='RESTING';context.finish_grad_sync();optimizer.step()
@@ -99,6 +101,7 @@ def test_four_microbatches_and_next_update_refresh(tmp_path,mode,expected_calls,
         assert [r['step'] for r in rows]==[1,2]
         assert [r['group_allgather_calls'] for r in rows]==[expected_calls]*2
         assert [r['suppressed_reshards'] for r in rows]==[expected_suppressed]*2
+        assert [r['backward_reshards'] for r in rows]==[4,4]
         assert o.updates==2 and c.finishes==2
         assert c.edges==(16 if mode=='hold' else 0)
     finally:s.undo()
@@ -120,7 +123,8 @@ def test_prefetched_unit_is_reused_and_duplicate_finish_rejected(tmp_path):
     s=ResidencyController(m,c,o,mode='hold',layer=0,rank=0,out=tmp_path).install()
     try:
         m.unshard()  # emulate an earlier unit prefetching this one
-        for _ in range(4):
+        for mb in range(4):
+            c.gradient_finalization_mode.name='REDUCE_OUTER' if mb==3 else 'REDUCE_INNER_ONLY'
             m.phase.name='FORWARD';m(torch.tensor([1.]));m.reshard()
             m.phase.name='BACKWARD';m.unshard();m.reshard()
         m.phase.name='RESTING';c.finish_grad_sync()
@@ -135,7 +139,8 @@ def test_repeated_prefetch_then_reentry_rebinds_full_until_ga_boundary(tmp_path)
     m=FakeModule();c=FakeContext(m);o=FakeOptimizer(m)
     s=ResidencyController(m,c,o,mode='hold',layer=0,rank=0,out=tmp_path).install()
     try:
-        for _ in range(4):
+        for mb in range(4):
+            c.gradient_finalization_mode.name='REDUCE_OUTER' if mb==3 else 'REDUCE_INNER_ONLY'
             m.phase.name='FORWARD';m.unshard()  # simulated look-ahead prefetch
             assert m(torch.tensor([1.])).item()==1.
             m.reshard()
@@ -157,8 +162,46 @@ def test_failed_finalization_poison_prevents_optimizer(tmp_path):
     m=FakeModule();c=BrokenContext(m);o=FakeOptimizer(m)
     s=ResidencyController(m,c,o,mode='hold',layer=0,rank=0,out=tmp_path).install()
     try:
-        m.phase.name='FORWARD';m(torch.tensor([1.]));m.reshard();m.phase.name='RESTING'
+        for mb in range(4):
+            c.gradient_finalization_mode.name='REDUCE_OUTER' if mb==3 else 'REDUCE_INNER_ONLY'
+            m.phase.name='FORWARD';m(torch.tensor([1.]));m.reshard()
+            m.phase.name='BACKWARD';m.unshard();m.reshard()
+        m.phase.name='RESTING'
         with pytest.raises(RuntimeError,match='injected'):c.finish_grad_sync()
+        with pytest.raises(RuntimeError,match='before expert unit was finalized'):o.step()
+        assert o.updates==0
+    finally:s.undo()
+
+
+def test_early_finish_poison_blocks_optimizer(tmp_path):
+    m=FakeModule();c=FakeContext(m);o=FakeOptimizer(m)
+    s=ResidencyController(m,c,o,mode='hold',layer=0,rank=0,out=tmp_path).install()
+    try:
+        m.phase.name='FORWARD';m(torch.tensor([1.]));m.reshard()
+        m.phase.name='BACKWARD';m.unshard();m.reshard();m.phase.name='RESTING'
+        with pytest.raises(RuntimeError,match='expected 4 backward completions'):
+            c.finish_grad_sync()
+        assert c.finishes==0
+        with pytest.raises(RuntimeError,match='before expert unit was finalized'):o.step()
+        assert o.updates==0
+    finally:s.undo()
+
+
+@pytest.mark.parametrize('mode', ['observe','hold'])
+@pytest.mark.parametrize('wrong_at', [0, 3])
+def test_wrong_microbatch_reduction_mode_poison_blocks_step(tmp_path,mode,wrong_at):
+    m=FakeModule();c=FakeContext(m);o=FakeOptimizer(m)
+    s=ResidencyController(m,c,o,mode=mode,layer=0,rank=0,out=tmp_path).install()
+    try:
+        for mb in range(wrong_at+1):
+            c.gradient_finalization_mode.name=('REDUCE_OUTER' if mb==3 else 'REDUCE_INNER_ONLY')
+            if mb==wrong_at:
+                c.gradient_finalization_mode.name=('REDUCE_INNER_ONLY' if mb==3 else 'REDUCE_OUTER')
+            m.phase.name='FORWARD';m(torch.tensor([1.]));m.reshard()
+            m.phase.name='BACKWARD';m.unshard()
+            if mb==wrong_at:
+                with pytest.raises(RuntimeError,match='gradient finalization mode mismatch'):m.reshard()
+            else:m.reshard()
         with pytest.raises(RuntimeError,match='before expert unit was finalized'):o.step()
         assert o.updates==0
     finally:s.undo()
@@ -243,6 +286,7 @@ def test_pinned_adapter_inspection_rejects_unsafe_unit(monkeypatch):
         def __init__(self):
             self.placements=[SimpleNamespace(is_shard=lambda:True)]
             self.dtype=torch.bfloat16;self.is_allocated=False
+            self.local_buffer=torch.empty(100,dtype=torch.bfloat16)
         def is_alias_of(self,_value):return False
     class Unit(FakeFsdp,FakeModule):pass
     m=Unit();c=FakeContext(m);o=FakeOptimizer(m);m.context=c
@@ -272,6 +316,11 @@ def test_pinned_adapter_inspection_rejects_unsafe_unit(monkeypatch):
     wrapped=Wrapped()
     module,context,metadata=_inspect_adapter(wrapped,o,0,rank=0,world_size=16)
     assert module is m and context is c and metadata['gathered_bf16_bytes']==200
+    assert metadata['gather_buffer_bytes']==200
+    g._unsharded_model_weight.local_buffer=torch.empty(400_000_000,dtype=torch.bfloat16,device='meta')
+    with pytest.raises(RuntimeError,match='exceeds diagnostic byte cap'):
+        _inspect_adapter(wrapped,o,0,rank=0,world_size=16)
+    g._unsharded_model_weight.local_buffer=torch.empty(100,dtype=torch.bfloat16)
     wrapped.config.fp8='enabled'
     with pytest.raises(ValueError,match='BF16'):_inspect_adapter(wrapped,o,0,rank=0,world_size=16)
     wrapped.config.fp8=None;g.mesh.mesh=torch.tensor([0,1])

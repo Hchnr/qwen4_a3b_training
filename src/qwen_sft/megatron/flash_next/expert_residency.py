@@ -21,6 +21,10 @@ import torch.distributed as dist
 
 ENV='QWEN_FLASH_EXPERT_RESIDENCY'
 MAX_ELEMENTS=350_000_000
+# Bounds logical backing-store bytes, including DBuffer padding. CUDA allocator
+# overhead, fragmentation and the rest of the model require separate monitoring.
+MAX_GATHER_BUFFER_BYTES=700*1024*1024
+EXPECTED_GA=4
 PINNED_LIFECYCLE_SHA256={
     'fsdp_module':'7c8f33517dab0cdf60b948ab0dabf034162c444901a71a41d019ed72e9c3fdc5',
     'parameter_group':'89ae689f146392e0baa2fc28d302d4f7166ccc7bbbb4b107c4111dafe555a479',
@@ -114,6 +118,7 @@ class ResidencyController:
         self.mode=mode;self.layer=layer;self.rank=rank;self.out=Path(out)
         self.flushing=False;self.ready=False;self.poisoned=False;self.gathers=0
         self.suppressed=0;self.reshards=0;self.step=0;self._undos=[]
+        self.backward_reshards=0
 
     def _override(self,obj,name,value):
         # Do not overwrite another library's per-instance instrumentation.
@@ -128,6 +133,18 @@ class ResidencyController:
             if state.poisoned:raise RuntimeError('expert residency was poisoned')
             try:
                 state.reshards+=1
+                # In the pinned MFSDP implementation, the selected unit's
+                # post_backward calls reshard while its phase is BACKWARD.
+                # Recompute post_forward uses a separate rowwise-only release.
+                if not state.flushing and getattr(this.phase,'name',None)=='BACKWARD':
+                    if state.backward_reshards >= EXPECTED_GA:
+                        raise RuntimeError('too many expert backward completions')
+                    expected=('REDUCE_INNER_ONLY' if state.backward_reshards < EXPECTED_GA-1
+                              else 'REDUCE_OUTER')
+                    actual=getattr(state.context.gradient_finalization_mode,'name',None)
+                    if actual!=expected:
+                        raise RuntimeError(f'expert gradient finalization mode mismatch: expected {expected}, got {actual}')
+                    state.backward_reshards+=1
                 if state.flushing or state.mode=='observe':return original_reshard()
                 _assert_active(this)
                 # Preserve native shard bindings and the native stream edge while
@@ -144,6 +161,8 @@ class ResidencyController:
             if state.poisoned or state.ready:raise RuntimeError('unexpected expert residency finalization')
             state.flushing=True
             try:
+                if state.backward_reshards!=EXPECTED_GA:
+                    raise RuntimeError(f'expert residency expected {EXPECTED_GA} backward completions before finalization, got {state.backward_reshards}')
                 result=original_finish(*args,**kwargs)
                 _assert_clean(m)
                 state.ready=True
@@ -167,7 +186,8 @@ class ResidencyController:
                 state.step+=1
                 row={'rank':state.rank,'step':state.step,'mode':state.mode,'layer':state.layer,
                      'group_allgather_calls':state.gathers,'reshard_calls':state.reshards,
-                     'suppressed_reshards':state.suppressed,'clean_before_optimizer':True}
+                     'suppressed_reshards':state.suppressed,'backward_reshards':state.backward_reshards,
+                     'clean_before_optimizer':True}
                 directory=state.out/'expert_residency';directory.mkdir(parents=True,exist_ok=True)
                 path=directory/f'rank_{state.rank:05d}.jsonl'
                 with path.open('x' if state.step==1 else 'a',encoding='utf-8') as stream:
@@ -176,7 +196,7 @@ class ResidencyController:
             except BaseException:
                 state.poisoned=True
                 raise
-            state.gathers=state.reshards=state.suppressed=0
+            state.gathers=state.reshards=state.suppressed=state.backward_reshards=0
             state.ready=False
             return result
         self._override(m,'reshard',MethodType(reshard,m))
@@ -263,7 +283,7 @@ def _inspect_adapter(wrapped, optimizer, layer, *, rank, world_size):
         raise RuntimeError('selected expert unit exceeds safe diagnostic size cap')
     if not callable(getattr(optimizer,'step',None)):
         raise RuntimeError('optimizer step unavailable')
-    descriptors=[]
+    descriptors=[];buffer_bytes=0
     for group in module._parameter_groups:
         mesh=group.mesh.mesh.tolist()
         if (not isinstance(group,FsdpParameterGroup) or group.dtype!=torch.bfloat16
@@ -282,11 +302,21 @@ def _inspect_adapter(wrapped, optimizer, layer, *, rank, world_size):
                        'wait_for_unshard','bind_sharded_parameters','bind_unsharded_parameters'):
             if getattr(getattr(group,method,None),'__func__',None) is not getattr(FsdpParameterGroup,method):
                 raise RuntimeError(f'expert weight group method differs from pinned lifecycle: {method}')
+        local_buffer=group._unsharded_model_weight.local_buffer
+        if not isinstance(local_buffer,torch.Tensor) or local_buffer.dtype!=torch.bfloat16:
+            raise RuntimeError('invalid gathered DBuffer tensor')
+        group_bytes=local_buffer.numel()*local_buffer.element_size()
+        if group_bytes<=0:
+            raise RuntimeError('empty gathered DBuffer tensor')
+        buffer_bytes+=group_bytes
+        if buffer_bytes>MAX_GATHER_BUFFER_BYTES:
+            raise RuntimeError('selected expert gathered DBuffer exceeds diagnostic byte cap')
         descriptors.append({'dtype':str(group.dtype),'mesh_size':len(mesh),
-                            'parameters':len(group.fsdp_parameters)})
+                            'parameters':len(group.fsdp_parameters),'gather_buffer_bytes':group_bytes})
     _assert_clean(module)
     return module,context,{'name':name,'elements':module.num_parameter_elements,'lifecycle_sha256':lifecycle,
-                           'groups':descriptors,'gathered_bf16_bytes':2*module.num_parameter_elements}
+                           'groups':descriptors,'gathered_bf16_bytes':2*module.num_parameter_elements,
+                           'gather_buffer_bytes':buffer_bytes}
 
 
 def install_expert_residency(wrapped,optimizer,*,mode,layer,rank,world_size,out,inspect=_inspect_adapter):
