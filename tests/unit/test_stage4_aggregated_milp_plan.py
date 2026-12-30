@@ -1,6 +1,8 @@
 """Geometry-type MILP research contracts; synthetic data only."""
 from collections import Counter
 from pathlib import Path
+import io
+import json
 import os
 import struct
 import subprocess
@@ -15,6 +17,7 @@ from test_stage4_milp_plan import FakeProcess, source_singletons
 from tools.flash_next_stage4_aggregated_milp_plan import _patterns, solve_aggregated_node_milp
 from tools.flash_next_stage4_fresh_plan import FreshPlanIssue, audit_fresh_node
 from tools.flash_next_stage4_milp_plan import MilpPlanUnknown
+from tools import flash_next_stage4_aggregated_geometry_probe as geometry_probe
 
 
 def repeated_witness():
@@ -77,6 +80,15 @@ class AggregatedMilpTest(unittest.TestCase):
                 with self.assertRaises(MilpPlanUnknown) as caught:
                     solve_aggregated_node_milp(rows, node=0, iteration=1)
                 self.assertEqual(caught.exception.code, 'invalid_solution')
+
+    def test_geometry_probe_never_prints_invalid_private_payload(self):
+        capture = io.StringIO()
+        with patch('sys.stdin', type('Input', (), {'buffer': io.BytesIO(b'PRIVATE /secret geometry')})()), \
+             patch('sys.stdout', capture), patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': ''}):
+            self.assertEqual(geometry_probe.main(), 1)
+        self.assertEqual(json.loads(capture.getvalue())['code'], 'probe_rejected')
+        self.assertNotIn('PRIVATE', capture.getvalue())
+        self.assertNotIn('/secret', capture.getvalue())
 
     def test_hard_wall_clock_kills_only_owned_solver_process(self):
         real_popen = subprocess.Popen
