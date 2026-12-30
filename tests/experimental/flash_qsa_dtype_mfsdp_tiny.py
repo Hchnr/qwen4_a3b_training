@@ -1,7 +1,7 @@
 """Two-GPU BF16 Megatron MFSDP-v2 QSA dtype observation, no optimizer.
 
-Diagnostic: random tiny weights/images, no checkpoint, with production clipping, no replay,
-no full-size model, no sixteen-rank topology and no production recipe path.
+Diagnostic: random tiny weights/images with layer, vision and MTP replay;
+no optimizer, clipping, checkpoint, full-size model or sixteen-rank topology.
 """
 import json
 import os
