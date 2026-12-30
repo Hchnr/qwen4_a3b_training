@@ -1,7 +1,7 @@
-"""Two-node sixteen GPU EP8/EDP2 Megatron FSDP-v2 Flash-Next proxy, one CPU AdamW update.
+"""Two-node EP8/EDP2 Megatron FSDP-v2 proxy, one clipped CPU AdamW update.
 
-Diagnostic: random tiny weights/images, no checkpoint, no clipping, no replay,
-no full-size model, no sixteen-rank topology and no production recipe path.
+Diagnostic only: random tiny weights/images; no full-size model, real checkpoint,
+checkpoint/resume, or production recipe path. Exactly 16 ranks are required.
 """
 import json
 import os
@@ -111,6 +111,10 @@ prepare_flash_next_fsdp_model([model],init=None,expected_world_size=16,expected_
 model.cuda(device)
 owner=emb._frozen_host_engram_owner
 if owner.checkpoint_weight.device.type!='cpu' or emb.weight.requires_grad: raise RuntimeError('frozen CPU owner invalid')
+def sha_tensor_cpu(value):
+    data=value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+    return hashlib.sha256(data).hexdigest()
+frozen_before=sha_tensor_cpu(owner.checkpoint_weight)
 # Match native production order exactly: Float16Module is inside MFSDP v2.
 float16=Float16Module(t,model)
 ddp=DistributedDataParallelConfig(use_megatron_fsdp=True,megatron_fsdp_version=2,
@@ -165,16 +169,25 @@ if min(global_list)<=0: raise RuntimeError('positive CE/MTP/all 13 QSA counts re
 def local(x):return x.to_local() if isinstance(x,DTensor) else x
 named={p:name for name,p in wrapped.named_parameters() if p in opt.state}
 if set(named)!=set(opt.state):raise RuntimeError('missing optimizer parameter names')
+initial_master={named[p]:opt.state[p]['master_param'].detach().cpu().clone() for p in opt.state}
 opt.zero_grad(set_to_none=True)
-losses=[]; ce_counts=0
+losses=[]; components=[]; ce_counts=0
 for mb,batch in enumerate(batches):
     with (wrapped.no_sync() if mb+1<ga else nullcontext()):
+        main_reports=[];aux_reports=[]
         output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,
-            update_buffer=SimpleNamespace(global_counts=global_counts))
+            update_buffer=SimpleNamespace(global_counts=global_counts),
+            loss_reports=main_reports,auxiliary_reports=aux_reports)
         if not isinstance(output,FlashNextLossOutput) or len(output.qsa_sums)!=13:
             raise RuntimeError('missing CE/MTP/13 QSA outputs')
         loss,local_tokens,_=loss_fn(output)
         if not bool(torch.isfinite(loss).item()):raise RuntimeError('nonfinite loss')
+        if len(main_reports)!=1 or len(aux_reports)!=1:raise RuntimeError('missing component reports')
+        aux=aux_reports[0]
+        components.append({'ce_sum':float(main_reports[0][0].item()),'ce_tokens':int(local_tokens.item()),
+                           'mtp_sum':float(aux['mtp_sum'].item()),'mtp_tokens':int(aux['mtp_tokens']),
+                           'qsa_sums':[float(v.item()) for v in aux['qsa_sums']],
+                           'qsa_queries':list(aux['qsa_queries'])})
         losses.append(float(loss.item()));ce_counts+=int(local_tokens.item())
         loss.backward()
 num_tokens=torch.tensor(ce_counts,dtype=torch.int64,device=device)
@@ -189,7 +202,7 @@ before={}
 for p in opt.state:
     grad=None if p.grad is None else local(p.grad).detach().cpu().clone()
     if grad is not None and not bool(torch.isfinite(grad).all()):raise RuntimeError('nonfinite gradient')
-    before[named[p]]={'grad':grad}
+    before[named[p]]={'grad':grad,'initial_master':initial_master[named[p]]}
 step=guarded.step();torch.cuda.synchronize()
 if not step[0]:raise RuntimeError('optimizer skipped update')
 if step[1] is None or not float(step[1]) > 0.0001:
@@ -203,12 +216,14 @@ for p in opt.state:
 for name,entry in before.items():
     if any(not bool(torch.isfinite(value).all()) for value in entry.values() if isinstance(value,torch.Tensor)):
         raise RuntimeError(f'nonfinite state: {name}')
-report={'rank':rank,'world':16,'mode':mode,'ga':ga,'losses':losses,'optimizer_step':bool(step[0]),
+report={'rank':rank,'world':16,'mode':mode,'ga':ga,'losses':losses,'components':components,'optimizer_step':bool(step[0]),
         'reported_grad_norm':float(step[1]) if step[1] is not None else None,
         'route_calls':route_calls,'recompute_layers':list(model.language_model.flash_checkpoint_indices),
         'migration_seconds':migration_seconds,'peak_before_migration':peak_before_migration,
         'peak_after_migration':peak_after_migration,'peak_allocated':torch.cuda.max_memory_allocated(device),
         'peak_reserved':torch.cuda.max_memory_reserved(device),'placement_sha256':placement_sha,
+        'frozen_before_sha256':frozen_before,
+        'frozen_after_sha256':sha_tensor_cpu(owner.checkpoint_weight),
         'limitations':['random tiny 48-layer model, synthetic images and data','EP8/EDP2 across two nodes',
                        'test-only fake replay marker, no real HF weights or verification',
                        'no production checkpoint, resume or performance/MFU validation']}

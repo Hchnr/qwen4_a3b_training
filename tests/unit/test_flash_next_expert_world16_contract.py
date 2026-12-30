@@ -20,7 +20,10 @@ class World16ComparatorContractTest(unittest.TestCase):
                        {**{f'trunk.{i}': groups for i in range(48)}, 'mtp.0': groups}}
         self.report = {'rank': 9, 'world': 16, 'mode': 'placed', 'ga': 2,
                        'optimizer_step': True, 'placement_sha256': 'b' * 64,
-                       'reported_grad_norm': 1., 'losses': [1., 2.], 'route_calls': [2] * 48 + [4]}
+                       'reported_grad_norm': 1., 'losses': [1., 2.], 'route_calls': [2] * 48 + [4],
+                       'frozen_before_sha256':'c' * 64,'frozen_after_sha256':'c' * 64,
+                       'components':[{'ce_sum':1.,'ce_tokens':4,'mtp_sum':.5,'mtp_tokens':3,
+                                      'qsa_sums':[.1]*13,'qsa_queries':[3]*13} for _ in range(2)]}
 
     def test_valid_layout_and_report(self):
         validate_layout(self.layout)
@@ -37,7 +40,8 @@ class World16ComparatorContractTest(unittest.TestCase):
 
     def test_bad_hash_nan_and_missing_router_rejected(self):
         for key, value in [('placement_sha256', 'a' * 64), ('reported_grad_norm', float('nan')),
-                           ('losses', [1., float('nan')]), ('route_calls', [2, 4])]:
+                           ('losses', [1., float('nan')]), ('route_calls', [2, 4]),
+                           ('frozen_after_sha256','d'*64)]:
             with self.subTest(key=key):
                 self.setUp()
                 self.report[key] = value

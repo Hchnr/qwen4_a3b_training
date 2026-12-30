@@ -22,6 +22,8 @@ COMPARE='compare_flash_next_placement_world16.py'
 RUNNER='run_flash_next_expert_world16_node.sh'
 COORDINATOR='run_flash_next_expert_world16_pair.sh'
 SELF='flash_next_expert_world16_bundle.py'
+GUARDS=('flash_next_expert_world16_guard.py','flash_next_expert_world16_pair.py',
+        'expert_world16_node_monitor.py','expert_world16_outer_reaper.py')
 
 
 def digest(path):
@@ -45,7 +47,7 @@ def git_revision(root):
 
 def manifest(root):
     paths=[p for p in (root/'src/qwen_sft').rglob('*') if p.is_file()]
-    paths += [root/name for name in (PROBE,COMPARE,RUNNER,COORDINATOR,SELF,'layout.json')]
+    paths += [root/name for name in (PROBE,COMPARE,RUNNER,COORDINATOR,SELF,*GUARDS,'layout.json')]
     if any(p.is_symlink() for p in paths):raise ValueError('bundle cannot contain symlink files')
     return {p.relative_to(root).as_posix():digest(p) for p in sorted(paths)}
 
@@ -62,7 +64,7 @@ def prepare(args):
     try:
         shutil.copytree(ROOT/'src/qwen_sft',out/'src/qwen_sft',
                         ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-        for name in (PROBE,COMPARE,RUNNER,COORDINATOR,SELF):shutil.copyfile(ROOT/'tests/experimental'/name,out/name)
+        for name in (PROBE,COMPARE,RUNNER,COORDINATOR,SELF,*GUARDS):shutil.copyfile(ROOT/'tests/experimental'/name,out/name)
         perm=[15,0,14,1,13,2,12,3,11,4,10,5,9,6,8,7]
         groups=[perm[i:i+2] for i in range(0,16,2)]
         layout={'ep':8,'num_experts':16,'expert_mapping_hypothesis':
