@@ -40,3 +40,34 @@ stage-0 owners are on one node, that node gains 47.68 GiB of table storage and
 the other node loses it. Additional ID/response buffers, communication,
 allocator overhead and unequal other model state are not included. This is a
 capacity calculation, not an observed memory peak or speed measurement.
+
+## Pre-registered CUDA/NCCL synthetic contract
+
+Before any CUDA run, compare against the actual project's frozen CPU owner
+(`FrozenHostEngramOwner`) and `trainable_lookup` at the two source SHA-256
+values hard-coded in `flash_next_frozen_lookup_device_contract.py`. The older
+WORLD4 contract above compared `trainable_lookup` with its ordinary CPU tensor
+embedding branch; it did not cover `FrozenHostEngramOwner`.
+
+The new test uses a node-local copy of those exact two source files and its own
+research scripts, 4 ranks on 4 GPUs, one explicit NCCL group, CPU BF16 owner
+rows, CUDA request IDs/returned rows and a BF16 trainable consumer. A/A of the
+existing path precedes A/B for every case. **Pre-registered pass:** on every
+rank the reference A/A and candidate A/B outputs and consumer parameter
+gradients must be bitwise equal, the frozen owner table must be unchanged, all
+six one-rank validation faults must be rejected by all four ranks and each
+subsequent valid lookup must succeed; all four ranks and launcher must exit 0,
+and all descendants be reaped. Empty batches, the all-empty case, owner
+boundaries, duplicates, hotspots and 2-D IDs are mandatory. Any exception,
+missing rank, timeout or inability to prove cleanup is failure/incomplete; no
+numerical tolerance is relaxed after observing results.
+
+Before launch require both nodes free of GPU compute processes and any 16-GPU
+run, check all known cooperating locks on both nodes, atomically acquire and
+hold all locks relevant to the four selected devices, then recheck target GPU
+UUID, used memory, utilization and compute processes. Run once from a
+hash-verified node-local bundle; hold locks until the exact process subtree has
+exited and reaped. Recheck GPUs and record actual launcher status. A CPU/Gloo
+contract alone does not establish CUDA/NCCL behavior. This synthetic consumer
+is not the actual PLE projection, and neither test establishes 16-rank PP,
+training correctness, checkpoint recovery, throughput or MFU.
