@@ -15,6 +15,11 @@ spec=importlib.util.spec_from_file_location('flash_native_pack_group',path)
 pack_module=importlib.util.module_from_spec(spec)
 sys.modules[spec.name]=pack_module
 spec.loader.exec_module(pack_module)
+gate_path=ROOT/'tools'/'experimental'/'flash_native_pack_gate.py'
+gate_spec=importlib.util.spec_from_file_location('flash_native_pack_gate',gate_path)
+gate=importlib.util.module_from_spec(gate_spec)
+sys.modules[gate_spec.name]=gate
+gate_spec.loader.exec_module(gate)
 from qwen_sft.megatron.flash_next.loss_step import mtp_supervision_mask
 from qwen_sft.megatron.flash_next.mtp import shift_mtp_inputs
 from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
@@ -164,6 +169,34 @@ class PackingGroupContract(unittest.TestCase):
         self.samples[0].position_ids=None
         with self.assertRaisesRegex(ValueError,'mRoPE positions'):
             pack_module.pack_group(self.samples,target_length=32,pad_token_id=7)
+
+    def test_fixed_numeric_gate_rejects_shape_nan_and_undefined_relative(self):
+        ref=torch.tensor([1.,-1.])
+        self.assertIsNone(gate.compare_tensor('x',ref,ref.clone(),rtol=.05))
+        self.assertIsNone(gate.compare_tensor('x',ref,ref+0.01,rtol=.05))
+        self.assertIsNotNone(gate.compare_tensor('x',ref,ref+0.1,rtol=.05))
+        self.assertEqual(gate.compare_tensor('x',ref,torch.tensor([1.]),rtol=.05)['reason'],'shape_or_nonfinite')
+        self.assertEqual(gate.compare_tensor('x',ref,torch.tensor([1.,float('nan')]),rtol=.05)['reason'],'shape_or_nonfinite')
+        zero_failure=gate.compare_tensor('x',torch.zeros(1),torch.tensor([1e-9]),rtol=.05)
+        self.assertIsNone(zero_failure['rel_l2'])
+
+    def test_router_gate_detects_dropped_and_changed_real_token(self):
+        originals=[];packed=torch.zeros(32,12,dtype=torch.bool)
+        for source,batch in zip(self.sources,self.samples,strict=True):
+            route=torch.zeros(batch.input_ids.shape[1],12,dtype=torch.bool)
+            route[:,:10]=True
+            originals.append(route)
+            packed[source.target_start:source.target_end]=route[:source.source_physical]
+        self.assertEqual(gate.compare_valid_routes('router',originals,packed,self.sources),[])
+        changed=packed.clone();changed[0,0]=False;changed[0,10]=True
+        self.assertEqual(gate.compare_valid_routes('router',originals,changed,self.sources)[0]['name'],
+                         'router_exact:router:0')
+        dropped=packed.clone();dropped[0,0]=False
+        self.assertTrue(any('router_not_top10' in x['name'] for x in
+                            gate.compare_valid_routes('router',originals,dropped,self.sources)))
+        # Padding routing is intentionally not part of the valid-token gate.
+        padding=packed.clone();padding[23:,0]=True
+        self.assertEqual(gate.compare_valid_routes('router',originals,padding,self.sources),[])
 
 
 if __name__=='__main__':unittest.main()

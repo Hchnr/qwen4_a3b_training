@@ -33,6 +33,53 @@ QSA block selection or KL, GDN recurrence, routing, FSDP, GPU or MFU is tested.
 A one-segment padding tail still causes compute and expert routing; excluding
 padding from the loss does not demonstrate that it is free.
 
+## Pending real MFSDP tiny probe
+
+`tools/experimental/flash_native_pack_mfsdp_tiny.py` is a **prepared source
+prototype only**. It has passed `py_compile` and the separate CPU packing/gate
+tests; it has not been imported in the target training venv, launched under a
+GPU guard, or exercised on GPU. Do not treat it as a runnable or validated
+experiment until those steps pass. It requires explicit diagnostic opt-in,
+an existing node-local `/tmp` output directory and an externally enforced
+exclusive resource/process guard; it does not provide its own guard.
+
+The intended two-phase experiment uses the actual 48-layer random proxy VL
+builder, Megatron MFSDP v2, BF16 model weights, FP32 main gradient and gradient
+communication, native `flash_next_forward_step`, native mixed-loss numerators
+and `finalize_model_grads` with the real global CE divisor. WORLD=2×EP with
+EP=1, 2 or 8 and EDP2 is accepted; topology is checked after initialization.
+Each rank constructs four fixed 96-slot synthetic microbatches with different
+valid lengths and visual patches, and repacks them into one fixed 384-slot
+sequence. Trainable vision, PLE outside the frozen table, MTP, all 13 QSA
+indexers and actual Top10 routers are required. Tiny QSA may fall back to
+dense and the inputs are not Action58.
+
+First run `FLASH_NATIVE_PACK_TINY_MODE=baseline_aa` to compare the same GA4
+path against itself from independently retained model and Adam states, restoring
+CPU/CUDA/TE RNG at the comparison start. Only if this reference is understood
+should a separate `FLASH_NATIVE_PACK_TINY_MODE=ab` attempt compare native GA4
+and one packed forward/backward. Both modes intend two sequential updates,
+keeping each trajectory's BF16 shards and FP32 master/m/v/step separately.
+They require matching CE/MTP/13 KL, all 13 indexer and main group gradient
+coverage, unchanged frozen table, pre- and post-clipping gradients, global
+gradient norm, BF16 weights, FP32 Adam states, RNG state and registered-buffer
+state. All valid-token routing maps must contain exactly Top10 entries and
+match exactly per token; padding routes are excluded. Strict fixed pre-run
+gates include gradient relative L2 and per-tensor max of 5%, weight/master
+relative L2 of 1% and max absolute 0.0021, m 5%, v 10%, and loss relative
+L2 0.5% plus max absolute 1e-5. These gates are deliberately stringent;
+failure is preserved rather than made to pass by retuning thresholds.
+
+The script accesses real model/FSDP internals and performs a standalone pair
+of optimizer updates; it still lacks a verified launcher, failure-injection
+run, production data iterator, checkpoint/recovery and true 180B workload.
+Its route and tensor captures synchronize/copy to CPU and invalidate any
+timing comparison. Runtime failure of one rank may require the external
+supervisor to stop its peers. It cannot produce MFU or validate the broader
+layer-major block scheduler and must be validated on two ranks before any EP8
+test. If a pinned API assumption, route geometry or FSDP execution-order check
+fails, record the failure; do not change gates or silently disable hooks.
+
 ## Why this is a relevant FSDP experiment
 
 A packed sequence containing the same GA4 real examples can traverse the
