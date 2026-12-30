@@ -47,3 +47,46 @@ run met these conditions in the control container; the original seven CPU
 reference tests also passed. This is not a real Megatron dispatcher, NCCL,
 BF16, GPU, MFSDP, EDP replication, TE extra-state, distributed checkpoint,
 actual model output, performance, or MFU result.
+
+## Prepared BF16/NCCL research contract (not yet run)
+
+`tests/contract/owner_placement_nccl_runner.py` runs the same synthetic WORLD4
+route and actual variable-size bidirectional autograd-aware all-to-all on one
+node. The GPU version uses BF16 expert GEMMs with FP32 router, master weights,
+gradients and AdamW moments; casts are part of the synthetic graph. This does
+not reproduce BF16 parameter storage, grouped GEMM, TE, Megatron, FSDP or EDP.
+It computes logical Top-10 before mapping and checks each local owner against
+an independent complete logical reference, then checks all logical expert
+gradients and two optimizer updates. Varied token counts, an empty source,
+an empty owner, globally empty data and tied router scores are covered.
+
+A/A repeats must be bitwise identical. A/B and each arm against reference
+must satisfy the **predeclared** elementwise `rtol=0.02, atol=0.003` and
+relative L2 at most `0.01`, with non-finite values rejected. The runner records
+aggregate observed differences, uses deterministic CUDA algorithms with TF32
+disabled, and must fail rather than loosen these bounds. This tolerance is an
+experimental gate, not a production numerical acceptance limit. Rank-2 failure
+must produce a nonzero launcher exit, the injected-failure marker and ECHILD;
+the outer guard must neither time out nor force a cleanup signal. No claims of
+performance or MFU are possible from this synchronizing test.
+
+The research runner requires the explicit `--backend nccl --devices 0,1,2,3`
+form with four distinct local physical indices, holds both project per-device
+lock namespaces through ECHILD, and checks those GPUs for no active compute
+applications and at most 16 MiB of residual memory after acquiring locks.
+It does not preempt other tasks. If cleanup fails to reach ECHILD, it retains
+locks until ECHILD; as with any process, SIGKILL of the runner itself and a
+permanently uninterruptible child cannot be made safe by Python alone. GPU
+ownership in other lock namespaces and simultaneous non-cooperating jobs must
+also be checked by the operator. Do not run while a 16-card job is active.
+
+Control-container validation only:
+
+```
+python tests/contract/owner_placement_nccl_runner.py --backend gloo
+python -m unittest discover -s tests/unit -p test_owner_placement_nccl_runner.py -v
+```
+
+The Gloo mode executes the same protocol using CPU float64, with GPUs hidden,
+and has been run for normal and injected-failure modes. NCCL/BF16 was not run;
+the selected numeric thresholds and the CUDA zero-split cases are unvalidated.

@@ -1,0 +1,69 @@
+import fcntl
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+CONTRACT = Path(__file__).parents[1] / 'contract'
+sys.path.insert(0, str(CONTRACT))
+spec = importlib.util.spec_from_file_location('owner_placement_nccl_runner', CONTRACT / 'owner_placement_nccl_runner.py')
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+
+class RunnerAdmissionTest(unittest.TestCase):
+    def test_explicit_unique_local_device_indices(self):
+        self.assertEqual(runner.parse_devices('0,1,2,3'), [0, 1, 2, 3])
+        for bad in ('', '0,1,2', '0,1,2,2', '0,1,2,8', '0,1,2,-1', 'GPU-0,1,2,3'):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                runner.parse_devices(bad)
+
+    def test_lock_conflict_fails_closed_and_releases_partial_acquisition(self):
+        with TemporaryDirectory() as name:
+            root = Path(name)
+            blocker = os.open(root / 'qwen-expert-retain-gpu1.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    runner.lock_devices([0, 1], root)
+                # Earlier acquired locks must not leak on admission failure.
+                fd = os.open(root / 'qwen-selective-gpu0.lock', os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(blocker)
+
+    def test_nvml_query_requires_idle_targets_and_no_compute_app(self):
+        gpu = '0, GPU-a, 0\n1, GPU-b, 3\n2, GPU-c, 0\n3, GPU-d, 0\n'
+        with patch.object(runner.subprocess, 'check_output', side_effect=[gpu, '']):
+            runner.ensure_gpu_idle([0, 1, 2, 3])
+        with patch.object(runner.subprocess, 'check_output', side_effect=[gpu, 'GPU-b, 3\n']):
+            with self.assertRaisesRegex(RuntimeError, 'active compute'):
+                runner.ensure_gpu_idle([0, 1, 2, 3])
+        with patch.object(runner.subprocess, 'check_output', side_effect=[gpu.replace('GPU-b, 3', 'GPU-b, 17')]):
+            with self.assertRaisesRegex(RuntimeError, 'not idle'):
+                runner.ensure_gpu_idle([0, 1, 2, 3])
+        with patch.object(runner.subprocess, 'check_output', side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):
+                runner.ensure_gpu_idle([0, 1, 2, 3])
+
+    def test_nccl_worker_rejects_missing_opt_in_before_cuda(self):
+        root = CONTRACT.parents[1]
+        env = {key: value for key, value in os.environ.items() if not key.startswith('OWNER_TEST_')}
+        env.update(OWNER_TEST_BACKEND='nccl', CUDA_VISIBLE_DEVICES='',
+                   PYTHONPATH=str(root / 'src') + ':' + str(root))
+        result = subprocess.run([sys.executable, str(CONTRACT / 'owner_placement_nccl_worker.py')],
+                                env=env, capture_output=True, text=True, timeout=20, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('explicit NCCL opt-in required', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
