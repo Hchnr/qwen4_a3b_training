@@ -79,6 +79,26 @@ def check_bundle(bundle,source_sha,run_sha,proof,proof_sha):
     return {'source_sha256':source_sha,'run_sha256':run_sha,'proof_sha256':proof_sha}
 
 
+def runtime_info(python):
+    # Do not resolve symlinks: venv/bin/python often points to the base binary,
+    # and invoking the resolved path silently exits the intended environment.
+    python=Path(os.path.abspath(python))
+    if not python.is_file() or not os.access(python,os.X_OK):raise ValueError('invalid runtime python')
+    code=('import json,sys,torch,transformers,numpy,PIL; '
+          'print(json.dumps({"executable":sys.executable,"prefix":sys.prefix,'
+          '"base_prefix":sys.base_prefix,"torch":torch.__version__,'
+          '"transformers":transformers.__version__,"numpy":numpy.__version__,'
+          '"pillow":PIL.__version__},sort_keys=True))')
+    env={**os.environ,'CUDA_VISIBLE_DEVICES':'','PYTHONDONTWRITEBYTECODE':'1',
+         'OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1'}
+    result=subprocess.run([str(python),'-B','-c',code],env=env,capture_output=True,text=True,timeout=60,check=True)
+    info=json.loads(result.stdout)
+    if (info.get('executable')!=str(python) or info.get('prefix')==info.get('base_prefix')
+            or Path(info.get('prefix',''))!=python.parent.parent):
+        raise ValueError('runtime is not the selected virtual environment')
+    return info
+
+
 def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument('--bundle',type=Path,required=True);p.add_argument('--source-sha',required=True)
@@ -93,11 +113,12 @@ def main(argv=None):
     created=datetime.fromisoformat(a.created_utc.replace('Z','+00:00'))
     if created.tzinfo is None or created>datetime.now(timezone.utc):raise ValueError('invalid creation time')
     identity=check_bundle(a.bundle,a.source_sha,a.run_sha,a.proof,a.proof_sha)
-    python=a.python.resolve(strict=True);megatron=a.megatron.resolve(strict=True)
-    if not python.is_file() or not megatron.is_dir():raise ValueError('invalid pinned runtime')
+    python=Path(os.path.abspath(a.python));megatron=a.megatron.resolve(strict=True)
+    if not megatron.is_dir():raise ValueError('invalid pinned runtime')
+    runtime=runtime_info(python)
     command=['bash',str(a.bundle/'run/ga2-audit-node.sh'),str(a.bundle),a.phase,str(a.node),a.master,str(a.port)]
     print(json.dumps({'identity':identity,'phase':a.phase,'node':a.node,'session':a.session,
-                      'created_utc':a.created_utc,'command':command,'training_authorization':False,
+                      'created_utc':a.created_utc,'runtime':runtime,'command':command,'training_authorization':False,
                       'execute':a.execute},sort_keys=True),flush=True)
     if not a.execute:return 0
     if not a.exclusive_io_confirmed:raise ValueError('independent resource check required')
@@ -110,6 +131,7 @@ def main(argv=None):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         # Repeat immediately before spawn, after acquiring the cooperative lock.
         check_bundle(a.bundle,a.source_sha,a.run_sha,a.proof,a.proof_sha)
+        if runtime_info(python)!=runtime:raise ValueError('runtime identity changed')
         return subprocess.run(command,env=env,check=False).returncode
 
 if __name__=='__main__':sys.exit(main())

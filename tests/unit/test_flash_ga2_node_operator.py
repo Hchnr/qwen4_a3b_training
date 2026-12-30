@@ -57,7 +57,25 @@ def test_operator_dry_run_and_explicit_resource_guard(tmp_path,monkeypatch,capsy
           '--node','0','--phase','ga1','--master','127.0.0.1','--port','29001',
           '--python',sys.executable,'--megatron',str(tmp_path)]
     monkeypatch.setattr(op.subprocess,'run',lambda *args,**kwargs:pytest.fail('must not launch'))
+    monkeypatch.setattr(op,'runtime_info',lambda python:{'executable':str(python),'prefix':'mock'})
     assert op.main(args)==0
     assert '"training_authorization": false' in capsys.readouterr().out
     with pytest.raises(ValueError,match='resource check'):
         op.main(args+['--execute'])
+
+def test_runtime_preserves_venv_symlink_and_rejects_base_python(tmp_path,monkeypatch):
+    import json,sys
+    from types import SimpleNamespace
+    python=tmp_path/'venv/bin/python';python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    info={'executable':str(python),'prefix':str(tmp_path/'venv'),'base_prefix':'/usr',
+          'torch':'test','transformers':'test','numpy':'test','pillow':'test'}
+    def run(command,**kwargs):
+        assert command[0]==str(python)
+        assert command[0]!=str(python.resolve())
+        assert kwargs['env']['CUDA_VISIBLE_DEVICES']==''
+        return SimpleNamespace(stdout=json.dumps(info))
+    monkeypatch.setattr(op.subprocess,'run',run)
+    assert op.runtime_info(python)==info
+    info['prefix']='/usr'
+    with pytest.raises(ValueError,match='virtual environment'):op.runtime_info(python)
