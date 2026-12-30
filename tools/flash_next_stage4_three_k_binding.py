@@ -31,15 +31,31 @@ def bind_occurrences(captures,certificate,proof):
     try:
         if compare_captures(captures,certificate)!='matched':
             raise ValueError('different geometry')
-        verify(proof,certificate.types)
+        return bind_fresh_occurrences(captures,node=0,proof=proof,expected_types=certificate.types)
+    except Exception:
+        raise ValueError('binding rejected') from None
+
+
+def bind_fresh_occurrences(captures,*,node,proof,expected_types):
+    """Bind a newly solved private geometry proof to fresh node occurrences."""
+    from tools.flash_next_stage4_fresh_plan import FreshSourceCapture
+    try:
+        if (type(node) is not int or node not in (0,1) or type(captures) not in (tuple,list)
+                or len(captures)!=8 or any(type(c) is not FreshSourceCapture for c in captures)):
+            raise ValueError('invalid capture')
         ordered=sorted(captures,key=lambda c:c.rank)
+        if ([c.rank for c in ordered]!=list(range(node*8,node*8+8))
+                or any(len(c.records)!=4 for c in ordered)
+                or any(c.source_fingerprints!=ordered[0].source_fingerprints for c in ordered)):
+            raise ValueError('invalid source')
+        verify(proof,expected_types)
         packs=tuple(pack for capture in ordered for pack in capture.records)
-        _,samples=_validated_source(packs,0,1)
+        _,samples=_validated_source(packs,node,1)
         by_geometry={}
         for ident in sorted(samples):
             by_geometry.setdefault(_dims(samples[ident]),[]).append(ident)
         table={}
-        for index,(length,vision,count) in enumerate(certificate.types):
+        for index,(length,vision,count) in enumerate(expected_types):
             keys=by_geometry.pop((length,vision),None)
             if keys is None or len(keys)!=count:
                 raise ValueError('geometry differs')

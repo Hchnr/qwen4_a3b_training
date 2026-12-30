@@ -112,7 +112,8 @@ def compare_captures(captures, certificate):
 
 
 def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
-                           max_prepare_seconds=1200, max_capture_seconds=180, max_rss_bytes=8 << 30):
+                           max_prepare_seconds=1200, max_capture_seconds=180, max_rss_bytes=8 << 30,
+                           rank_offset=0):
     """Capture eight actual source ranks sequentially, without planning or saving."""
     from qwen_sft.data.loader import TransactionalLoader
     if (type(base_loader) is not TransactionalLoader or base_loader.dp_rank != 0 or base_loader.dp_size != 16
@@ -120,6 +121,7 @@ def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
             or base_loader.physical_workers or base_loader.prefetch_limit or base_loader.iteration != 0
             or base_loader.pending or base_loader._started or base_loader._closed
             or base_loader.pack_token_budget != 2048 or not callable(on_progress)
+            or type(rank_offset) is not int or rank_offset not in (0,8)
             or type(max_rss_bytes) is not int or max_rss_bytes <= 0
             or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0
                    for x in (max_prepare_seconds, max_capture_seconds))
@@ -135,7 +137,7 @@ def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
             raise RuntimeError('source capture budget exceeded')
         return now, peak
     try:
-        for rank in range(8):
+        for rank in range(rank_offset,rank_offset+8):
             capture_started, _ = check_budget()
             on_progress('source_started', rank, None, None)
             peer = TransactionalLoader(base_loader.schedule,

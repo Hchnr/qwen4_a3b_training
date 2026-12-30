@@ -34,20 +34,25 @@ def load_proof(certificate):
 
 
 def run_audit(base,runtime,settings,certificate,proof,progress):
-    from qwen_sft.data.schedule import EpisodeSharder
     from tools.flash_next_stage4_certificate_match import capture_node_for_match
     from tools.flash_next_stage4_three_k_binding import bind_occurrences
-    from tools.flash_next_stage4_fresh_plan import _validated_source
-    from tools.flash_next_stage4_real_data_audit import check_occurrence,check_pack,check_source_pack
-    from tools.flash_next_stage4_three_k_count_contract import _vector,audit_count_vectors
-
     captures,_=capture_node_for_match(base,runtime=runtime,settings=settings,on_progress=progress,
         max_prepare_seconds=1200,max_capture_seconds=180,max_rss_bytes=8<<30)
     progress('match_started',None,None,None)
     bound=bind_occurrences(captures,certificate,proof)
     progress('match_done',None,None,None)
     progress('audit_started',None,None,None)
-    source,samples=_validated_source(bound.source_packs,0,1)
+    audit_bound(base,bound,node=0)
+    _send(progress.fd,{'event':'audit_done','checks':{name:True for name in CHECKS}})
+
+
+def audit_bound(base,bound,*,node):
+    from qwen_sft.data.schedule import EpisodeSharder
+    from tools.flash_next_stage4_fresh_plan import _validated_source
+    from tools.flash_next_stage4_real_data_audit import check_occurrence,check_pack,check_source_pack
+    from tools.flash_next_stage4_three_k_count_contract import _vector,audit_count_vectors
+
+    source,samples=_validated_source(bound.source_packs,node,1)
     sharders={source_id:EpisodeSharder(sharder.blocks,seed=base.schedule.seed,
                     total_streams=16*base._workers[source_id]) for source_id,sharder in base._sharders.items()}
     fetched={}
@@ -60,7 +65,7 @@ def run_audit(base,runtime,settings,certificate,proof,progress):
             batches=[fetched[key].batch for key in group]
             vectors.append(_vector((check_pack(batches,physical,precompute_mrope=True),)))
         return tuple(map(sum,zip(*vectors,strict=True)))
-    for rank in range(8):
+    for target_rank,rank in enumerate(range(8*node,8*node+8)):
         source_groups=[]
         for slot in range(4):
             pack=source[(rank,slot)]
@@ -68,10 +73,9 @@ def run_audit(base,runtime,settings,certificate,proof,progress):
             check_source_pack(pack.to_record(),[fetched[ident] for ident in ids],base)
             source_groups.append(ids)
         source_totals.append(collate_rank(source_groups,2048))
-        a_totals.append(collate_rank(bound.aprime[rank],2048))
-        b_totals.append(collate_rank(bound.b[rank],3072))
+        a_totals.append(collate_rank(bound.aprime[target_rank],2048))
+        b_totals.append(collate_rank(bound.b[target_rank],3072))
     audit_count_vectors(source_totals,a_totals,b_totals)
-    _send(progress.fd,{'event':'audit_done','checks':{name:True for name in CHECKS}})
 
 
 def _run(fd):

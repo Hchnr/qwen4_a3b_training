@@ -5,7 +5,7 @@ import unittest
 from test_stage4_fresh_plan import sources
 from tools.flash_next_stage4_certificate_match import PrivateCertificate
 from tools.flash_next_stage4_fresh_plan import FreshSourceCapture
-from tools.flash_next_stage4_three_k_binding import bind_occurrences
+from tools.flash_next_stage4_three_k_binding import bind_occurrences,bind_fresh_occurrences
 from tools.flash_next_stage4_three_k_offline import generate_patterns,independently_verify
 
 
@@ -37,5 +37,17 @@ class BindingTest(unittest.TestCase):
         with self.assertRaises(ValueError): bind_occurrences(captures,PrivateCertificate(((401,100,64),)),proof)
         proof['ranks'][0][0][0][0]=proof['ranks'][0][0][1][0]
         with self.assertRaises(ValueError): bind_occurrences(captures,cert,proof)
+    def test_node1_requires_own_correct_ranks_and_exact_geometry(self):
+        captures,cert,proof=fixture()
+        node1=[]
+        for capture in captures:
+            rank=capture.rank+8
+            packs=tuple(replace(pack,rank=rank,samples=tuple(replace(sample,rank=rank) for sample in pack.samples))
+                        for pack in capture.records)
+            node1.append(replace(capture,rank=rank,records=packs))
+        bound=bind_fresh_occurrences(tuple(node1),node=1,proof=proof,expected_types=cert.types)
+        self.assertTrue(all(8<=ident[0]<16 for rank in bound.b for pack in rank for ident in pack))
+        with self.assertRaises(ValueError):bind_fresh_occurrences(captures,node=1,proof=proof,expected_types=cert.types)
+        with self.assertRaises(ValueError):bind_fresh_occurrences(tuple(node1),node=1,proof=proof,expected_types=((400,100,63),))
 
 if __name__=='__main__': unittest.main()
