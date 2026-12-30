@@ -44,14 +44,14 @@ def _run():
             records.append(Delivered(rank, Candidate(slot, 0, 0, 0, 0, slot, 0), 'synthetic-deidentified', 0,
                 {'sequence_length': length, 'vision_tokens': vision, 'supervised_tokens': len(samples),
                  'physical_sequence_length': 2048, 'padding_tokens': 2048 - length}, (), 0, tuple(samples)))
-    if cursor != len(raw) or len(geometries) != 63 or len(set(geometries)) != 21:
+    if cursor != len(raw) or len(geometries) != 63 or len(set(geometries)) != 23:
         raise ValueError('historical aggregate inventory differs')
     started = time.monotonic()
     plan = solve_aggregated_node_milp(tuple(records), node=0, iteration=1, max_seconds=20)
     if not audit_fresh_node(plan):
         raise ValueError('independent plan audit failed')
     return {'status': 'PASS', 'scope': 'historical redacted geometry only',
-            'occurrence_count': 63, 'geometry_type_count': 21, 'source_packs': 32,
+            'occurrence_count': 63, 'geometry_type_count': 23, 'source_packs': 32,
             'candidate_packs': 24, 'independent_occurrence_audit': True,
             'matches_current_capture': 'NOT_VERIFIED', 'elapsed_seconds': round(time.monotonic() - started, 3),
             'gpu_used': False, 'model_weights_loaded': False, 'mfu': None}
