@@ -98,6 +98,14 @@ with torch.no_grad():
         gen=torch.Generator(device=p.device).manual_seed((2026+ident+100003*owner_rank)%(2**63-1))
         p.normal_(mean=0.0,std=0.02,generator=gen)
 enable_flash_next_full_sft([model],expected_indexers=13,freeze_engram=True)
+# DP16 describes only the admission metadata being checked; this is WORLD2/EP1.
+from dataclasses import asdict
+from qwen_sft.megatron.flash_next.three_k_qsa_model_observer import ThreeKQSAModelObserver
+observer_loader = SimpleNamespace(variant='B', physical=3072, grad_accumulation=2, dp_size=16)
+model_observer = ThreeKQSAModelObserver(model, observer_loader)
+pre_wrap_qsa = model_observer.observe()
+if pre_wrap_qsa.packed_shortcut != out.name.startswith('b'):
+    raise RuntimeError('pre-wrap QSA observer mode mismatch')
 prepare_flash_next_fsdp_model([model],init=None,expected_world_size=2,expected_frozen_engram=True,
                               require_verified_import=False,dedicated_frozen_lookup_group=True)
 model.cuda(device)
@@ -122,6 +130,9 @@ ddp=DistributedDataParallelConfig(use_megatron_fsdp=True,megatron_fsdp_version=2
     megatron_fsdp_main_params_dtype=torch.bfloat16,megatron_fsdp_main_grads_dtype=torch.float32,
     overlap_grad_reduce=False,average_in_collective=False)
 wrapped=FullyShardedDataParallelV2(t,ddp,float16,device=device,pg_collection=pg)
+post_wrap_qsa = model_observer.observe()
+if post_wrap_qsa != pre_wrap_qsa:
+    raise RuntimeError('QSA observer changed during MFSDP wrapping')
 T=3072; real=2556; segments=(1101,843,612,516); gen=torch.Generator(device='cpu').manual_seed(312+rank)
 ids=torch.randint(20,120,(1,T),generator=gen)
 ids[0,1]=model.model_config.vision_start_token_id; ids[0,2]=model.model_config.image_token_id
@@ -161,6 +172,9 @@ with observe_qsa(qsa_attention,qsa_native,model, expected_arm=mode) as qsa_recor
     loss_tensors.update({f'qsa_{i}':value.detach().cpu().clone() for i,value in enumerate(output.qsa_sums)})
     numerator.backward()
     finalize_model_grads([wrapped],num_tokens=None,pg_collection=pg)
+post_backward_qsa = model_observer.observe()
+if post_backward_qsa != pre_wrap_qsa:
+    raise RuntimeError('QSA observer changed after forward/backward')
 torch.cuda.synchronize()
 def local(value): return value.to_local() if isinstance(value,DTensor) else value
 grads={}; sharded=0
@@ -208,6 +222,10 @@ report={'rank':rank,'world':dist.get_world_size(),'torch':torch.__version__,'cud
         'qsa_dense_implicit':os.environ['QWEN_FLASH_QSA_DENSE_IMPLICIT'],
         'qsa_packed_shortcut': bool(model_cfg.qsa_packed_shortcut),
         'observed_shortcut_attention': observed_shortcut,
+        'observer_pre_wrap':asdict(pre_wrap_qsa),
+        'observer_post_wrap':asdict(post_wrap_qsa),
+        'observer_post_backward':asdict(post_backward_qsa),
+        'observer_identity_equal_pre_post_backward':True,
         'compile': 'eager: no torch.compile requested',
         'te_inner_backend': 'unknown: dense child observed; internal dispatch/fallback not instrumented',
         'tf32_env':{k:os.environ.get(k) for k in ('NVIDIA_TF32_OVERRIDE','TORCH_ALLOW_TF32_CUBLAS_OVERRIDE')},

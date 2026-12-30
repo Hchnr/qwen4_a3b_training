@@ -15,7 +15,7 @@ for p in (here/'src').iterdir():
     if p.is_file() and p.suffix=='.py':
         shutil.copyfile(p,out/'src'/p.name)
 shutil.copytree(here/'guard',out/'guard',ignore=ignored)
-for p in ('probe.py','compare.py','cpu_contract.py','cpu_config_contract.py'):
+for p in ('probe.py','compare.py','cpu_contract.py','cpu_config_contract.py','cpu_model_observer_contract.py'):
     shutil.copyfile(here/p,out/p)
 probe_sha=hashlib.sha256((out/'probe.py').read_bytes()).hexdigest()
 p=out/'guard/verify_sources.py'
