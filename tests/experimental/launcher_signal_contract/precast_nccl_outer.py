@@ -5,12 +5,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from precast_bundle_integrity import verify
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise ValueError('expected immutable bundle and new node-local output')
-    bundle, out = map(Path, sys.argv[1:])
+    if len(sys.argv) != 4:
+        raise ValueError('expected immutable bundle, new node-local output and manifest SHA')
+    bundle, out = map(Path, sys.argv[1:3]); expected=sys.argv[3]
     expected_python = '/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
     if sys.executable != expected_python:
         raise ValueError('use pinned training venv')
@@ -19,6 +20,10 @@ def main():
         raise ValueError('new canonical local output required')
     if not bundle.is_absolute() or bundle.resolve(strict=True) != bundle or not bundle.is_relative_to('/tmp'):
         raise ValueError('canonical node-local bundle required')
+    if any(k.startswith(('GUARD_TEST_', 'OUTER_TEST_', 'QWEN_BARRIER_TEST_'))
+           or k == 'GUARD_ENABLE_TEST_INJECTION' for k in os.environ):
+        raise ValueError('inherited test injection variables forbidden')
+    verify(bundle,expected)
     out.mkdir(mode=0o700)
     outer=out/'outer';outer.mkdir(mode=0o700)
     sup=bundle/'tools/experimental/diagnostic_supervision'
@@ -36,7 +41,7 @@ def main():
     sys.path.insert(0,str(outer))
     from launcher_signal_supervisor import supervise
     return supervise(base=out,node=0,proxy=binary,proxy_sha256=digest,
-                     command=[sys.executable,str(src/'precast_nccl_sequence.py'),str(bundle),str(out)],
+                     command=[sys.executable,str(src/'precast_nccl_sequence.py'),str(bundle),str(out),expected],
                      lock_root=Path('/tmp'),devices=(2,3),expected_parent=os.getppid())
 
 

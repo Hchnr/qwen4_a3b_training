@@ -3,12 +3,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from precast_bundle_integrity import verify
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise ValueError('expected immutable bundle and private output')
-    bundle, out = map(Path, sys.argv[1:])
+    if len(sys.argv) != 4:
+        raise ValueError('expected immutable bundle, private output and manifest SHA')
+    bundle, out = map(Path, sys.argv[1:3]); expected=sys.argv[3]
+    verify(bundle, expected)
     nvidia = subprocess.run(['nvidia-smi', '--query-gpu=index,memory.used,utilization.gpu',
                              '--format=csv,noheader,nounits'], check=True, text=True,
                             stdout=subprocess.PIPE, timeout=10).stdout.splitlines()
