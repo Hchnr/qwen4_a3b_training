@@ -41,14 +41,19 @@ class PeerSampler:
         self.deadline=None;self.kill_deadline=None;self.term_sent=False;self.kill_sent=False
         self.buffer=b'';self.response=None;self.exit_status=None;self.reason='not_requested'
         self.started_ns=time.monotonic_ns();self.submitted_ns=None;self.reaped_ns=None
+        self.submit_outcome='not_submitted';self.manager_signals=[]
 
     def _send_signal(self, sig):
         if self.reaped:return
+        event={'signal':int(sig),'mono_ns':time.monotonic_ns(),'outcome':'unknown'}
         try:
             if self.pidfd is not None:signal.pidfd_send_signal(self.pidfd,sig)
             else:os.kill(self.pid,sig)  # child has not been waited on
-        except ProcessLookupError:pass
-        except OSError:self.reason='worker_signal_unavailable'
+            event['outcome']='sent'
+        except ProcessLookupError:event['outcome']='gone'
+        except OSError as exc:
+            event['outcome']=type(exc).__name__;self.reason='worker_signal_unavailable'
+        self.manager_signals.append(event)
 
     def submit(self, source_layer, event):
         if self.submitted or self.closing or self.reaped:return False
@@ -56,12 +61,12 @@ class PeerSampler:
         payload=(json.dumps({'source_layer':source_layer,'event':event},sort_keys=True,separators=(',',':'))+'\n').encode()
         self.submitted=True;self.submitted_ns=time.monotonic_ns();self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending'
         if len(payload)>8192:
-            self.reason='request_too_large';self._send_signal(signal.SIGTERM);self.term_sent=True;self.kill_deadline=time.monotonic()+self.kill_grace;return False
+            self.reason='request_too_large';self.submit_outcome='request_too_large';return False
         try:
             if self.sock.send(payload)!=len(payload):raise BlockingIOError('partial request')
-            return True
+            self.submit_outcome='sent';return True
         except (OSError,BlockingIOError):
-            self.reason='request_unavailable';self._send_signal(signal.SIGTERM);self.term_sent=True;self.kill_deadline=time.monotonic()+self.kill_grace;return False
+            self.reason='request_unavailable';self.submit_outcome='request_unavailable';return False
 
     def close_idle(self):
         if self.submitted or self.closing or self.reaped:return
@@ -75,7 +80,8 @@ class PeerSampler:
             try:data=self.sock.recv(8193-len(self.buffer))
             except BlockingIOError:break
             except OSError:
-                if not self.timed_out:self.reason='response_unavailable'
+                if not self.timed_out and self.submit_outcome not in ('request_unavailable','request_too_large'):
+                    self.reason='response_unavailable'
                 break
             if not data:break
             self.buffer+=data
@@ -85,7 +91,7 @@ class PeerSampler:
                     value=json.loads(line); kind=value.pop('kind',None)
                     if kind=='started':
                         if not self.submitted:
-                            self.submitted=True;self.submitted_ns=time.monotonic_ns();self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending'
+                            self.submitted=True;self.submitted_ns=time.monotonic_ns();self.deadline=time.monotonic()+self.timeout_seconds;self.reason='worker_pending';self.submit_outcome='trace_observed'
                         continue
                     allowed={'status','reason','source_layer','identity_proven','endpoint_proven','target_role','target_pid','target_starttime'}
                     if kind not in (None,'result') or not isinstance(value,dict) or set(value)-allowed or value.get('status') not in ('unknown','observed'):
@@ -155,7 +161,8 @@ class PeerSampler:
                       request_submitted_mono_ns=self.submitted_ns, worker_reaped_mono_ns=self.reaped_ns,
                       worker_exit_code=(os.WEXITSTATUS(self.exit_status) if self.exit_status is not None and os.WIFEXITED(self.exit_status) else None),
                       worker_exit_signal=(os.WTERMSIG(self.exit_status) if self.exit_status is not None and os.WIFSIGNALED(self.exit_status) else None),
-                      worker_timed_out=self.timed_out)
+                      worker_timed_out=self.timed_out,request_submit_outcome=self.submit_outcome,
+                      manager_signals=self.manager_signals)
         temp=self.status_path.with_name(self.status_path.name+'.tmp')
         fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
         try:os.write(fd,(json.dumps(result,sort_keys=True)+'\n').encode());os.fsync(fd)

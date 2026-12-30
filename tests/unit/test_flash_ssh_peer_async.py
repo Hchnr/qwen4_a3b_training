@@ -139,6 +139,40 @@ class PeerAsyncTest(unittest.TestCase):
         result=self.drive()
         self.assertEqual(result['status'],'unknown');self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
         self.assertIsNone(result['worker_exit_code']);self.assertFalse(result['identity_proven'])
+        self.assertEqual(result['manager_signals'],[])
+
+    def test_failed_request_reason_survives_closed_response_and_worker_exit(self):
+        marker=self.base/'worker.ready'
+        fake=self.fake_worker('import pathlib,socket,sys,time\n'
+                              'socket.socket(fileno=int(sys.argv[1])).close()\n'
+                              f'pathlib.Path({str(marker)!r}).write_text("ready")\n'
+                              'time.sleep(.12)\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=1)
+        end=time.monotonic()+1
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());self.assertFalse(self.sampler.submit('supervisor',{}))
+        result=self.drive()
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['reason'],'request_unavailable')
+        self.assertEqual(result['request_submit_outcome'],'request_unavailable')
+        self.assertEqual(result['manager_signals'],[]);self.assertEqual(result['worker_exit_code'],0)
+
+    def test_failed_request_does_not_immediately_term_worker(self):
+        marker=self.base/'worker.ready'
+        fake=self.fake_worker('import pathlib,socket,sys,time\n'
+                              'socket.socket(fileno=int(sys.argv[1])).close()\n'
+                              f'pathlib.Path({str(marker)!r}).write_text("ready")\nwhile True:time.sleep(.1)\n')
+        self.sampler=PeerSampler(self.base,0,self.event_fd,worker_script=fake,timeout_seconds=.3,kill_grace=.05)
+        end=time.monotonic()+1
+        while not marker.exists() and time.monotonic()<end:time.sleep(.005)
+        self.assertTrue(marker.exists());self.assertFalse(self.sampler.submit('supervisor',{}))
+        for _ in range(10):self.sampler.poll();time.sleep(.005)
+        self.assertFalse(self.sampler.reaped);self.assertEqual(self.sampler.manager_signals,[])
+        result=self.drive()
+        self.assertEqual(result['status'],'unknown');self.assertEqual(result['request_submit_outcome'],'request_unavailable')
+        self.assertEqual(result['manager_signals'][0]['signal'],signal.SIGTERM)
+        self.assertEqual(result['manager_signals'][0]['outcome'],'sent')
+        self.assertGreaterEqual(result['manager_signals'][0]['mono_ns']-result['request_submitted_mono_ns'],250_000_000)
+        self.assertEqual(result['worker_exit_signal'],signal.SIGTERM)
 
     def test_truncated_response_is_unknown(self):
         fake=self.fake_worker('import socket,sys\ns=socket.socket(fileno=int(sys.argv[1]));s.recv(8192);s.sendall(b"{bad\\n")\n')

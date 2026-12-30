@@ -47,10 +47,10 @@ if os.environ.get('TEST_STALL_PEER'):
  import ssh_peer_async
  init=ssh_peer_async.PeerSampler.__init__
  def stalled(self,*args,**kwargs):
-  kwargs['worker_script']=os.environ['TEST_STALL_PEER'];kwargs['timeout_seconds']=.1;kwargs['kill_grace']=.05
+  kwargs['worker_script']=os.environ['TEST_STALL_PEER'];kwargs['timeout_seconds']=float(os.environ.get('TEST_PEER_TIMEOUT','.1'));kwargs['kill_grace']=.05
   init(self,*args,**kwargs)
  ssh_peer_async.PeerSampler.__init__=stalled
- ssh_peer_async.PeerSampler._send_signal=lambda self,sig:None
+ if os.environ.get('TEST_SUPPRESS_PEER_SIGNALS')=='1':ssh_peer_async.PeerSampler._send_signal=lambda self,sig:None
 base=Path(sys.argv[2]); digest=sys.argv[3]
 raise SystemExit(supervise(base=base,node=0,proxy=base/'signal_trace_proxy',proxy_sha256=digest,
  command=['bash',str(base/'launch.sh')],lock_root=base/'locks',devices=range(2),expected_parent=os.getppid()))
@@ -100,9 +100,11 @@ while True:time.sleep(.1)
             self.sentinel.terminate(); self.sentinel.wait(timeout=5)
         self.tmp.cleanup()
 
-    def start(self, digest=None, peer=False, stall_worker=None):
+    def start(self, digest=None, peer=False, stall_worker=None, suppress_peer_signals=True, peer_timeout=None):
         env = dict(os.environ, TEST_BASE=str(self.base), TEST_SUPERVISION=str(SUPERVISION), QWEN_FLASH_SSH_PEER_OBSERVE="1" if peer else "0")
         if stall_worker: env['TEST_STALL_PEER'] = str(stall_worker)
+        if suppress_peer_signals: env['TEST_SUPPRESS_PEER_SIGNALS']='1'
+        if peer_timeout is not None: env['TEST_PEER_TIMEOUT']=str(peer_timeout)
         self.proc = subprocess.Popen([sys.executable, str(self.runner), str(SUPERVISION), str(self.base),
                                       self.digest if digest is None else digest], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -202,6 +204,23 @@ while True:time.sleep(.1)
         self.send(int(marker.read_text()),signal.SIGKILL); self.finish()
         status=json.loads((self.base/'peer-snapshot-status-node0.json').read_text())
         self.assertEqual(status['status'],'unknown'); self.assertTrue(status['worker_reaped'])
+
+    def test_failed_peer_request_keeps_lock_and_records_manager_term(self):
+        fake=self.base/'closed_worker.py';marker=self.base/'closed-worker.pid'
+        fake.write_text("import os,time,socket,sys,signal\nfrom pathlib import Path\n"
+                        "signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM})\n"
+                        "socket.socket(fileno=int(sys.argv[1])).close()\n"
+                        "Path('"+str(marker)+"').write_text(str(os.getpid()))\nwhile True:time.sleep(.1)\n")
+        self.start(peer=True,stall_worker=fake,suppress_peer_signals=False,peer_timeout=.6)
+        self.ready(); wait_path(marker,self.proc)
+        self.send(self.proc.pid,signal.SIGTERM);time.sleep(.15)
+        self.assertIsNone(self.proc.poll());self.assert_locks_held()
+        self.finish()
+        status=json.loads((self.base/'peer-snapshot-status-node0.json').read_text())
+        self.assertEqual(status['status'],'unknown');self.assertEqual(status['request_submit_outcome'],'request_unavailable')
+        self.assertEqual(status['manager_signals'][0]['signal'],signal.SIGTERM)
+        self.assertGreaterEqual(status['manager_signals'][0]['mono_ns']-status['request_submitted_mono_ns'],500_000_000)
+        self.assertEqual(status['worker_exit_signal'],signal.SIGTERM)
 
     def test_optional_peer_observer_shell_term(self):
         self.start(peer=True); info=self.ready(); self.send(info['shell_pid'], signal.SIGTERM); self.finish()
