@@ -59,7 +59,7 @@ def solve(types, cap, seconds=25):
     res = milp(c=np.zeros(len(patterns)), integrality=np.ones(len(patterns)),
                bounds=Bounds(np.zeros(len(patterns)), np.full(len(patterns), 24)),
                constraints=LinearConstraint(matrix.tocsc(), lower, upper),
-               options={'time_limit': seconds, 'node_limit': 100000, 'presolve': True})
+               options={'time_limit': seconds, 'node_limit': 100000, 'presolve': True, 'threads': 1})
     if res.x is None or not np.all(np.isfinite(res.x)) or np.max(np.abs(res.x - np.rint(res.x))) > 1e-7:
         return None
     counts = [int(x) for x in np.rint(res.x)]
