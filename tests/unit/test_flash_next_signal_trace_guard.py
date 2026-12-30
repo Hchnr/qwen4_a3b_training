@@ -185,9 +185,16 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.assertEqual(result['status'], 'INCOMPLETE')
         self.assertTrue(result['tree_empty_echild'])
 
+    def test_outer_rejects_incorrect_launcher_identity(self):
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID='99999999')
+        result = subprocess.run([sys.executable, str(self.runner / 'signal_outer_guard.py'),
+                                 str(self.out), str(self.config)], env=env, capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.out / 'ready.json').exists())
+
     def test_sigkill_guard_outer_reaps_its_tree(self):
         self.config.write_text(json.dumps(self.cfg))
-        env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()), QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
                    QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1', FAKE_HOLD='1', FAKE_IGNORE_TERM='1')
         lockfd = os.open(self.root / 'gpu.lock', os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)

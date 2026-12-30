@@ -2,9 +2,9 @@
 import ctypes, json, os, signal, subprocess, sys, time
 from pathlib import Path
 
-parent_pid = os.getppid()
-if parent_pid <= 1:
-    raise SystemExit('missing launcher parent')
+parent_pid = int(os.environ.pop('QWEN_FLASH_EXPECTED_LAUNCHER_PID', '0'))
+if parent_pid <= 1 or os.getppid() != parent_pid:
+    raise SystemExit('missing or mismatched launcher parent')
 libc = ctypes.CDLL(None, use_errno=True)
 if libc.prctl(36, 1, 0, 0, 0) != 0:
     raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER')

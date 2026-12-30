@@ -73,7 +73,7 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
            **({'signal_tracer_sha256': binary_sha} if traced else {})}
     config = out / 'config.json'
     config.write_text(json.dumps(cfg))
-    env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
+    env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()), QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
                QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1' if traced else '0',
                SIGNAL_CONTRACT_BACKEND=backend, SIGNAL_CONTRACT_OUT=str(out),
                SIGNAL_CONTRACT_HOLD='1' if inject_signal else '0',
