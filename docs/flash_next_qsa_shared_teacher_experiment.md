@@ -16,7 +16,7 @@ there is no environment override. If the gate is resolved in a later code
 change, only the actual native dense sentinel with implicit dense enabled may
 use the candidate; other selections retain the original implementation. The
 standalone loss rejects `teacher_shared_keys=True` in non-dense mode. The change
-is not approved for production or checkpoint/resume; no GPU or MFU claim.
+is not approved for production or checkpoint/resume; no model MFU claim.
 
 ## Why investigate
 
@@ -91,8 +91,43 @@ PYTHONPATH=src python tools/experimental/flash_qsa_shared_teacher_gpu_gate.py --
 PYTHONPATH=src python tools/experimental/flash_qsa_shared_teacher_gpu_gate.py --length 256 --mtp
 ```
 
-Neither command has been run. Before a model run, verify true QSA indexer and
+The MTP command above has not been run. Before a model run, verify true QSA indexer and
 MTP gradients, full model outputs and optimizer update, native selection, EP8,
 checkpoint replay, CUDA memory peaks and failures against the baseline. Then
 use a same-input, unprofiled multi-step 16-rank A/B to measure wall time,
-effective token/s and consistently calculated MFU. Current results are CPU only.
+effective token/s and consistently calculated MFU.
+
+## H100 synthetic microbenchmark, 2026-12-30
+
+One isolated GPU, single 1459-token synthetic document, true QSA head dimensions,
+no MTP, three warmups and ten alternating-order repetitions. Each comparison ran
+A/A and B/B bitwise checks before A/B; all four A/B strict gates failed and each
+process exited 1. The test explicitly permitted exploration after that failure.
+Timing is synchronized Python QSA teacher/indexer forward plus backward on one
+GPU, **not a single kernel or end-to-end training, and not MFU**. Differences
+are small relative to this short run and are not a measured training speedup.
+
+| dtype / TF32 | Loss absolute error | Q / K gradient max absolute error | Relative L2 Q / K | Wall median baseline / candidate ms | Peak allocated baseline / candidate MiB |
+|---|---:|---:|---:|---:|---:|
+| BF16 / on | 0 | 6.10e-5 / 0 | 3.78e-6 / 0 | 24.682 / 24.479 | 542.30 / 130.13 |
+| BF16 / off | 1.22e-4 | 1.22e-4 / 1.22e-4 | 1.02e-5 / 4.84e-6 | 24.989 / 25.037 | 542.30 / 130.13 |
+| FP32 / on | 0 | 7.44e-5 / 1.81e-4 | 6.05e-5 / 4.36e-5 | 23.110 / 22.907 | 485.52 / 141.45 |
+| FP32 / off | 0 | 5.96e-8 / 3.58e-7 | 1.17e-7 / 1.09e-7 | 23.175 / 23.210 | 485.52 / 141.45 |
+
+A separate dispatcher observation (excluded from timed loops) saw 23 teacher K
+gathers in the baseline, with largest BF16 output `[64,1411,2,256]` occupying
+92,471,296 bytes; it saw no gathers from that K storage in the candidate. This
+does not count other allocations or prove full-model memory savings. Comparing
+observed and unobserved execution separately for each arm yielded equal loss and
+indexer gradients. With FP32 input the same gather shape occupied 184,942,592
+bytes. The reported allocator peaks include the synthetic test's live tensors.
+
+Both nodes currently export `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`; clean Python
+reports matmul TF32 enabled, matching the default microbenchmark. Existing
+training logs do not record this flag, so historical training's actual value
+cannot be established from them. The off runs unset that override before Python
+startup and set `NVIDIA_TF32_OVERRIDE=0`.
+
+Raw node-local logs, scripts, exit codes and bundles were archived as
+`/tmp/qsa-shared-gpu0-experiments-20261230.tar.gz`, SHA-256
+`8fbcaa522a2bfe00639f2af20cc622167fd68ab6b9c2d3261c77931c567b97d8`.

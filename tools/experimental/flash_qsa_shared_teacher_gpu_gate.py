@@ -5,10 +5,12 @@ not exercise the real model, FSDP, EP or the training environment switch.
 """
 import argparse
 import json
+import os
 import statistics
 import time
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from qwen_sft.megatron.flash_next.qsa_loss import qsa_kl_loss
 
@@ -20,6 +22,8 @@ def main():
     parser.add_argument('--repeats', type=int, default=10)
     parser.add_argument('--mtp', action='store_true')
     parser.add_argument('--dtype', choices=('bf16', 'fp32'), default='bf16')
+    parser.add_argument('--tf32', choices=('default', 'on', 'off'), default='default')
+    parser.add_argument('--inspect-key-gathers', action='store_true')
     parser.add_argument('--benchmark-on-gate-failure', action='store_true',
                         help='run exploratory timing despite strict failure; still exit nonzero')
     args = parser.parse_args()
@@ -27,6 +31,14 @@ def main():
         parser.error('invalid length, warmup or repeat count')
     if not torch.cuda.is_available():
         raise SystemExit('CUDA required; no CPU result is a GPU benchmark')
+    if args.tf32 == 'off':
+        if os.environ.get('TORCH_ALLOW_TF32_CUBLAS_OVERRIDE') == '1' or os.environ.get('NVIDIA_TF32_OVERRIDE') != '0':
+            raise SystemExit('TF32 off requires launch with TORCH_ALLOW_TF32_CUBLAS_OVERRIDE unset and NVIDIA_TF32_OVERRIDE=0')
+        torch.backends.cuda.matmul.allow_tf32 = False
+    elif args.tf32 == 'on':
+        if os.environ.get('NVIDIA_TF32_OVERRIDE') == '0':
+            raise SystemExit('TF32 on conflicts with NVIDIA_TF32_OVERRIDE=0')
+        torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(512)
     torch.cuda.manual_seed_all(512)
     device = torch.device('cuda', torch.cuda.current_device())
@@ -65,13 +77,45 @@ def main():
     report = {'kind': 'synthetic_qsa_gpu_forward_backward_microbenchmark',
               'length': args.length, 'mtp': args.mtp, 'dtype': args.dtype,
               'torch': torch.__version__, 'device': torch.cuda.get_device_name(device),
-              'tf32_matmul': torch.backends.cuda.matmul.allow_tf32, 'checks': checks,
+              'tf32_matmul': torch.backends.cuda.matmul.allow_tf32,
+              'tf32_requested': args.tf32,
+              'tf32_env': {k: os.environ.get(k) for k in ('NVIDIA_TF32_OVERRIDE', 'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE')},
+              'checks': checks,
               'threshold': 'bitwise equality of loss and both indexer gradients'}
     failed = not all(row['bitwise_equal'] for values in checks.values() for row in values)
+    repeat_failed = not all(row['bitwise_equal'] for label in ('aa', 'bb') for row in checks[label])
+    if repeat_failed:
+        report['status'] = 'REPEATABILITY_GATE_FAILED_NO_BENCHMARK'
+        print(json.dumps(report, sort_keys=True), flush=True)
+        raise SystemExit(1)
     if failed and not args.benchmark_on_gate_failure:
         report['status'] = 'STRICT_GATE_FAILED_NO_BENCHMARK'
         print(json.dumps(report, sort_keys=True), flush=True)
         raise SystemExit(1)
+    if args.inspect_key_gathers:
+        class Observer(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.gathers = []
+
+            def __torch_dispatch__(self, function, types, args=(), kwargs=None):
+                output = function(*args, **(kwargs or {}))
+                if (function is torch.ops.aten.index.Tensor and args[0].device == tk.device
+                        and args[0].data_ptr() == tk.data_ptr() and isinstance(output, torch.Tensor)):
+                    self.gathers.append({'shape': list(output.shape), 'dtype': str(output.dtype),
+                                         'bytes': output.numel() * output.element_size()})
+                return output
+
+        evidence = {}
+        for name, shared, reference in (('baseline', False, a1), ('candidate', True, b1)):
+            observer = Observer()
+            with observer:
+                observed = run(shared)
+            evidence[name] = {'teacher_key_gather_count': len(observer.gathers),
+                              'largest_gather': max(observer.gathers, key=lambda v: v['bytes'], default=None),
+                              'observed_vs_unobserved_exact': all(v['bitwise_equal'] for v in compare(reference, observed))}
+            del observed
+        report['key_gather_dispatch_observation'] = evidence
     del a1, a2, b1, b2
     samples = {'baseline': [], 'candidate': []}
     device_samples = {'baseline': [], 'candidate': []}
