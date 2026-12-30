@@ -40,3 +40,15 @@ baseline-loss reproduction pass. It stages captured synthetic tensors on the
 device, alternates the two paths after warmup, and reports synchronized wall
 time, CUDA event span and allocator peak. It is neither whole-model timing nor
 evidence that the previously failed shared-K gate passed.
+
+## CPU synthetic check, 2026-12-30
+
+With seed 99777, BF16 tensors, T=2048, segments 701/545/802, valid lengths
+701/545/0, 8 Q heads, 2 KV heads, head width 32 and query chunk 64, the
+single-thread CPU analysis examined 20 chunks. Baseline, shared and pre-cast
+each repeated bitwise; their loss was 609.9677124023438 and their Q/K gradients were bitwise identical,
+as were all valid teacher logits and targets. This was a newly generated
+synthetic input on CPU, **not** the prior GPU tiny's captured tensors; it does
+not reproduce or explain the GPU divergence, prove GPU correctness, or provide
+performance data. The controlled GPU capture and replay remain pending while
+the target devices are occupied.
