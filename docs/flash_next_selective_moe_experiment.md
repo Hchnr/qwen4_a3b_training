@@ -21,8 +21,12 @@ recompute config. Merely setting `moe_layer_recompute` would therefore hide the
 internal MoE replay. The experiment gives selected MoE modules a private shallow
 config copy set to selective/moe; from source inspection, the collector should
 then mark the owning unit as partially replayed for backward unshard, while
-routed experts remain separate nested units. This has **not** been validated by
-executing the real collector, real FSDP scheduling, EP8 or CUDA.
+routed experts remain separate nested units. We executed the pinned collector's
+Python implementation against synthetic module types: the selected layer was
+marked partially recomputed, its expert remained a nested unit, and the other
+layer was unchanged. Source SHA-256 was
+`c90c6e462cbdefcef4b0ff95df0c8f7b902e0b5af7222edc18bba2625a599917`.
+This does not exercise real model types, FSDP scheduling, EP8 or CUDA.
 
 ## CPU result and unchanged strict gate
 
@@ -36,6 +40,7 @@ PYTHONPATH=src OMP_NUM_THREADS=1 python tools/experimental/flash_selective_moe_c
 PYTHONPATH=src OMP_NUM_THREADS=1 python tools/experimental/flash_selective_moe_cpu_strict_gate.py four
 PYTHONPATH=src OMP_NUM_THREADS=1 python tests/unit/test_flash_next_selective_moe_experiment.py -v
 PYTHONPATH=src OMP_NUM_THREADS=1 python tools/experimental/flash_selective_moe_cpu_diagnose.py
+python tools/experimental/flash_selective_moe_collector_cpu.py /path/to/megatron/core/distributed/fsdp/fsdp_unit_collector.py
 ```
 
 The CPU toy uses 12 synthetic experts with top-10 choices, QSA-like auxiliary
@@ -51,7 +56,7 @@ attention hook but without dispatcher tracing; instrumentation can itself alter
 execution, so this result does not establish the actual model's behavior.
 
 Before any GPU performance trial: investigate and resolve or explicitly assess
-the strict gate failure; exercise the actual pinned collector and FSDP reshard
-schedule; run real EP8/EDP2, GDN and QSA KL gradient/RNG comparisons for one and
+the strict gate failure; exercise the real model types and FSDP reshard schedule;
+run real EP8/EDP2, GDN and QSA KL gradient/RNG comparisons for one and
 four layers including vision and MTP; measure rankwise peak memory and allocator
 retries. No GPU speed, MFU, or real-model numerical claim is made here.
