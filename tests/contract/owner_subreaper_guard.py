@@ -12,7 +12,7 @@ def _children():
     return [int(value) for value in Path(f'/proc/self/task/{os.getpid()}/children').read_text().split()]
 
 
-def _signal_adopted(pid):
+def _signal_adopted(pid, signum=signal.SIGKILL):
     """Pin a direct child to a pidfd and recheck parent before signalling."""
     def parent_and_start():
         try:
@@ -32,7 +32,7 @@ def _signal_adopted(pid):
         if parent_and_start() != first:
             return False
         try:
-            signal.pidfd_send_signal(fd, signal.SIGKILL)
+            signal.pidfd_send_signal(fd, signum)
         except ProcessLookupError:
             return False
         return True
