@@ -51,7 +51,7 @@ class NodeSupervisorTest(unittest.TestCase):
         p = SafeProgress(0)
         event(p, 1, 'startup')
         result = {'status': 'INCOMPLETE', 'phase': 'source_provider', 'error_code': 'source_provider_failed',
-                  'error_type': 'ValueError', 'gpu_used': False, 'model_weights_loaded': False, 'mfu': None}
+                  'error_type': 'ValueError', 'plan_code': 'not_available', 'gpu_used': False, 'model_weights_loaded': False, 'mfu': None}
         with self.assertRaises(ValueError):
             event(p, 2, 'result', result={**result, 'message': 'PRIVATE'})
         event(p, 2, 'result', result=result)

@@ -66,11 +66,17 @@ class SafeProgress:
             phases = {'startup', 'imports', 'configuration', 'source_provider', 'preparation', 'source_started',
                       'source_done', 'plan_started', 'plan_done', 'validate_started', 'validate_done', 'runtime_cleanup'}
             errors = {'ValueError', 'RuntimeError', 'MemoryError', 'ModuleNotFoundError', 'OSError',
-                      'TimeoutError', 'AssertionError', 'TypeError', 'OtherError'}
-            failed = (type(result) is dict and set(result) == {'status', 'phase', 'error_code', 'error_type',
+                      'TimeoutError', 'AssertionError', 'TypeError', 'FreshPlanIssue', 'OtherError'}
+            plan_codes = {'capture_envelope', 'capture_identity', 'source_envelope', 'source_identity',
+                'sample_geometry', 'source_geometry', 'target_geometry', 'target_coverage', 'target_order',
+                'plan_envelope', 'geometry_infeasible', 'search_exhausted', 'search_timeout', 'search_configuration',
+                'resource_budget', 'source_timeout', 'source_capture', 'event_delivery', 'preparation_internal',
+                'not_available'}
+            failed = (type(result) is dict and set(result) == {'status', 'phase', 'error_code', 'error_type', 'plan_code',
                        'gpu_used', 'model_weights_loaded', 'mfu'} and result.get('status') == 'INCOMPLETE'
                       and result.get('phase') in phases and result.get('error_code') == result.get('phase') + '_failed'
-                      and result.get('error_type') in errors and result.get('gpu_used') is False
+                      and result.get('error_type') in errors and result.get('plan_code') in plan_codes
+                      and result.get('gpu_used') is False
                       and result.get('model_weights_loaded') is False and result.get('mfu') is None)
             if not (passed or failed):
                 raise ValueError('unsafe result')

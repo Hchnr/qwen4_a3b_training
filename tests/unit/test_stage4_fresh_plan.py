@@ -218,8 +218,10 @@ class FreshPlanTest(unittest.TestCase):
 
     def test_insufficient_documents_and_invalid_source_are_rejected(self):
         rows = sources()
-        singleton = tuple(replace(p, samples=p.samples[:1], trace={**p.trace, 'sequence_length': 400,
-                         'vision_tokens': 100, 'padding_tokens': 1648, 'supervised_tokens': 50}) for p in rows)
+        singleton = tuple(replace(p,
+            samples=(replace(p.samples[0], trace={**p.samples[0].trace, 'sequence_length': 1500}),),
+            trace={**p.trace, 'sequence_length': 1500, 'vision_tokens': 100,
+                   'padding_tokens': 548, 'supervised_tokens': 50}) for p in rows)
         with self.assertRaises(ValueError):
             build_fresh_node(singleton, node=0, iteration=1)
         with self.assertRaisesRegex(RuntimeError, 'source capture rejected'):

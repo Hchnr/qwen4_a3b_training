@@ -6,7 +6,7 @@ import time
 from unittest.mock import patch
 
 _SAFE_ERRORS = {'ValueError', 'RuntimeError', 'MemoryError', 'ModuleNotFoundError', 'OSError',
-                'TimeoutError', 'AssertionError', 'TypeError'}
+                'TimeoutError', 'AssertionError', 'TypeError', 'FreshPlanIssue'}
 _PHASE = 'startup'
 
 
@@ -107,8 +107,15 @@ def main():
         allowed = {'startup', 'imports', 'configuration', 'source_provider', 'preparation', 'source_started',
                    'source_done', 'plan_started', 'plan_done', 'validate_started', 'validate_done', 'runtime_cleanup'}
         phase = _PHASE if _PHASE in allowed else 'startup'
+        safe_codes = {'capture_envelope', 'capture_identity', 'source_envelope', 'source_identity',
+            'sample_geometry', 'source_geometry', 'target_geometry', 'target_coverage', 'target_order',
+            'plan_envelope', 'geometry_infeasible', 'search_exhausted', 'search_timeout', 'search_configuration',
+            'resource_budget', 'source_timeout', 'source_capture', 'event_delivery', 'preparation_internal'}
+        code = getattr(exc, 'code', None)
+        code = code if type(code) is str and code in safe_codes else 'not_available'
         result = {'status': 'INCOMPLETE', 'phase': phase, 'error_code': phase + '_failed',
-                  'error_type': error_type, 'gpu_used': False, 'model_weights_loaded': False, 'mfu': None}
+                  'error_type': error_type, 'plan_code': code,
+                  'gpu_used': False, 'model_weights_loaded': False, 'mfu': None}
     _send(fd, {'event': 'result', 'result': result})
     os.close(fd)
     return 0 if result['status'] == 'PASS' else 1

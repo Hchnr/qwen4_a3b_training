@@ -13,7 +13,7 @@ from test_stage4_callback_bridge import fetch
 from test_stage4_fresh_plan import sources
 from tools import flash_next_stage4_fresh_node_probe as probe
 from tools.flash_next_stage4_fresh_node_supervisor import SafeProgress
-from tools.flash_next_stage4_fresh_plan import NodePreparationMetrics, build_fresh_node
+from tools.flash_next_stage4_fresh_plan import NodePreparationMetrics, FreshPlanIssue, _PLAN_CODES, build_fresh_node
 
 
 class FreshNodeProbeTest(unittest.TestCase):
@@ -50,6 +50,28 @@ class FreshNodeProbeTest(unittest.TestCase):
         self.assertEqual((progress.phase, progress.completed), ('result', 8))
         self.assertTrue(progress.result['loss_counts_match'])
         self.assertEqual((progress.result['source_packs'], progress.result['b_packs']), (32, 24))
+
+
+    def test_all_plan_failure_codes_are_safe_and_accepted(self):
+        for code in sorted(_PLAN_CODES):
+            with self.subTest(code=code):
+                started = time.monotonic()
+                progress = SafeProgress(started)
+                read_fd, write_fd = os.pipe()
+                def fail(_fd):
+                    probe._PHASE = 'plan_started'
+                    raise FreshPlanIssue(code)
+                with patch.dict(os.environ, {'FRESH_NODE_RESULT_FD': str(write_fd)}), \
+                     patch.object(probe, '_run', fail):
+                    self.assertEqual(probe.main(), 1)
+                raw = os.read(read_fd, 65536)
+                os.close(read_fd)
+                self.assertNotIn(b'synthetic', raw)
+                for line in raw.splitlines():
+                    progress.feed(json.loads(line), time.monotonic())
+                self.assertEqual(progress.result['plan_code'], code)
+                self.assertEqual(progress.result['error_type'], 'FreshPlanIssue')
+
 
 
 if __name__ == '__main__':

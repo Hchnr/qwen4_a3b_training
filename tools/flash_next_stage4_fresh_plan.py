@@ -10,11 +10,27 @@ input/provenance admission are deliberately absent.
 from collections import Counter
 from dataclasses import dataclass
 import math
+import random
 import resource
 import sys
 import time
 
 from qwen_sft.data.loader import Delivered
+
+
+_PLAN_CODES = frozenset({'capture_envelope', 'capture_identity', 'source_envelope', 'source_identity',
+    'sample_geometry', 'source_geometry', 'target_geometry', 'target_coverage', 'target_order',
+    'plan_envelope', 'geometry_infeasible', 'search_exhausted', 'search_timeout', 'search_configuration',
+    'resource_budget', 'source_timeout', 'source_capture', 'event_delivery', 'preparation_internal'})
+
+
+class FreshPlanIssue(RuntimeError, ValueError):
+    """Fixed, non-sensitive diagnostic code; no private exception text."""
+    def __init__(self, code):
+        if code not in _PLAN_CODES:
+            raise ValueError('invalid plan diagnostic code')
+        self.code = code
+        super().__init__('independent node source preparation rejected')
 
 
 @dataclass(frozen=True, repr=False)
@@ -36,33 +52,33 @@ class FreshNodePlan:
 
 def _dims(sample):
     if type(sample) is not Delivered or sample.samples or sample.skips:
-        raise ValueError('requires whole, unskipped delivered samples')
+        raise FreshPlanIssue('sample_geometry')
     length, vision, supervised = (sample.trace.get(k) for k in
                                   ('sequence_length', 'vision_tokens', 'supervised_tokens'))
     if (any(type(x) is not int for x in (length, vision, supervised)) or
             not 0 < length <= 2048 or not 0 <= vision <= min(length, 730)
             or not 0 <= supervised <= length):
-        raise ValueError('invalid source sample geometry')
+        raise FreshPlanIssue('sample_geometry')
     return length, vision
 
 
 def _validated_source(source_packs, node, iteration):
     if (type(node) is not int or node not in (0, 1) or type(iteration) is not int or iteration < 1
             or type(source_packs) not in (tuple, list) or len(source_packs) != 32):
-        raise ValueError('requires one fresh update of 8 ranks times 4 packs')
+        raise FreshPlanIssue('source_envelope')
     expected = {(rank, slot) for rank in range(8 * node, 8 * node + 8)
                 for slot in range((iteration - 1) * 4, iteration * 4)}
     source = {}
     for pack in source_packs:
         if type(pack) is not Delivered or (pack.rank, pack.global_id) not in expected:
-            raise ValueError('unexpected source pack')
+            raise FreshPlanIssue('source_identity')
         key = (pack.rank, pack.global_id)
         if key in source or pack.skips or not pack.samples:
-            raise ValueError('duplicate, skipped or unpacked source pack')
+            raise FreshPlanIssue('source_identity')
         lengths, visions = [], []
         for ordinal, sample in enumerate(pack.samples):
             if sample.rank != pack.rank:
-                raise ValueError('source sample rank mismatch')
+                raise FreshPlanIssue('source_identity')
             length, vision = _dims(sample)
             lengths.append(length); visions.append(vision)
         if (sum(lengths) > 2048 or pack.trace.get('sequence_length') != sum(lengths)
@@ -70,10 +86,10 @@ def _validated_source(source_packs, node, iteration):
                 or pack.trace.get('supervised_tokens') != sum(s.trace['supervised_tokens'] for s in pack.samples)
                 or pack.trace.get('physical_sequence_length') != 2048
                 or pack.trace.get('padding_tokens') != 2048 - sum(lengths)):
-            raise ValueError('source pack geometry mismatch')
+            raise FreshPlanIssue('source_geometry')
         source[key] = pack
     if set(source) != expected:
-        raise ValueError('source pack coverage incomplete')
+        raise FreshPlanIssue('source_identity')
     samples = {}
     for (rank, slot), pack in sorted(source.items()):
         for ordinal, sample in enumerate(pack.samples):
@@ -84,71 +100,99 @@ def _validated_source(source_packs, node, iteration):
 
 def _validate_packs(groups, samples, *, ga, node):
     if type(groups) not in (tuple, list) or len(groups) != 8:
-        raise ValueError('target rank coverage incomplete')
+        raise FreshPlanIssue('target_geometry')
     seen = []
     for packs in groups:
         if type(packs) not in (tuple, list) or len(packs) != ga:
-            raise ValueError('target accumulation mismatch')
+            raise FreshPlanIssue('target_geometry')
         for pack in packs:
             if type(pack) not in (tuple, list) or not 1 <= len(pack) <= 3:
-                raise ValueError('invalid document count')
+                raise FreshPlanIssue('target_geometry')
             dims = []
             for ident in pack:
                 if type(ident) is not tuple or len(ident) != 3 or ident not in samples:
-                    raise ValueError('unknown source sample')
+                    raise FreshPlanIssue('target_coverage')
                 dims.append(_dims(samples[ident])); seen.append(ident)
             if sum(x[0] for x in dims) > 2048 or sum(x[1] for x in dims) > 730:
-                raise ValueError('target pack exceeds capacity')
+                raise FreshPlanIssue('target_geometry')
     if Counter(seen) != Counter({ident: 1 for ident in samples}):
-        raise ValueError('source occurrence coverage mismatch')
+        raise FreshPlanIssue('target_coverage')
 
 
 def audit_fresh_node(plan):
     """Independently enforce occurrence coverage, capacity and within-rank order."""
     if type(plan) is not FreshNodePlan:
-        raise ValueError('wrong plan type')
+        raise FreshPlanIssue('plan_envelope')
     _, samples = _validated_source(plan.source_packs, plan.node, plan.iteration)
     _validate_packs(plan.aprime, samples, ga=4, node=plan.node)
     _validate_packs(plan.b, samples, ga=3, node=plan.node)
     for four, three in zip(plan.aprime, plan.b, strict=True):
         if [x for group in four for x in group] != [x for group in three for x in group]:
-            raise ValueError('A-prime and B rank order differs')
+            raise FreshPlanIssue('target_order')
     return True
 
 
-def build_fresh_node(source_packs, *, node, iteration):
-    """Deterministic bounded greedy planner; reject if it cannot find a packing.
+def _bounded_pack_search(samples, *, max_attempts, max_seconds):
+    """Deterministic finite best/worst/first-fit search; unknown on exhaustion.
 
-    A is exactly source packs; A-prime and B preserve all source occurrences
-    on the same node and the same order on each target rank. This heuristic is
-    not a proof that a different feasible packing does not exist.
+    Every candidate uses the same capacity rules. Only elementary capacity
+    bounds prove infeasibility; search timeout/exhaustion do not prove it.
     """
-    source, samples = _validated_source(source_packs, node, iteration)
-    items = sorted(samples, key=lambda ident: (-_dims(samples[ident])[0],
-                                                -_dims(samples[ident])[1], ident))
-    bins = []
-    # Fill existing bins first while retaining at least enough items to open 24.
-    for index, ident in enumerate(items):
-        length, vision = _dims(samples[ident])
-        remaining = len(items) - index
-        needs = 24 - len(bins)
-        chosen = None
-        if remaining > needs:
-            for bucket in bins:
-                if (len(bucket[0]) < 3 and bucket[1] + length <= 2048
-                        and bucket[2] + vision <= 730):
-                    chosen = bucket
+    if (type(max_attempts) is not int or not 1 <= max_attempts <= 384
+            or type(max_seconds) not in (int, float) or not math.isfinite(max_seconds)
+            or max_seconds < 0 or max_seconds > 30):
+        raise FreshPlanIssue('search_configuration')
+    identities = sorted(samples)
+    dimensions = {ident: _dims(samples[ident]) for ident in identities}
+    if (not 32 <= len(identities) <= 72 or sum(x[0] for x in dimensions.values()) > 24 * 2048
+            or sum(x[1] for x in dimensions.values()) > 24 * 730):
+        raise FreshPlanIssue('geometry_infeasible')
+    deadline = time.monotonic() + max_seconds
+    for attempt in range(max_attempts):
+        if time.monotonic() >= deadline:
+            raise FreshPlanIssue('search_timeout')
+        seed, strategy = divmod(attempt, 3)
+        if seed == 0:
+            order = sorted(identities, key=lambda ident: (-dimensions[ident][0],
+                                                           -dimensions[ident][1], ident))
+        else:
+            rng = random.Random(seed)
+            jitter = {ident: rng.randrange(-256, 257) for ident in identities}
+            order = sorted(identities, key=lambda ident: (-dimensions[ident][0] + jitter[ident],
+                                                           -dimensions[ident][1], ident))
+        bins, failed = [], False
+        for index, ident in enumerate(order):
+            if index % 8 == 0 and time.monotonic() >= deadline:
+                raise FreshPlanIssue('search_timeout')
+            length, vision = dimensions[ident]
+            remaining, needs = len(order) - index, 24 - len(bins)
+            fits = ([bucket for bucket in bins if len(bucket[0]) < 3 and bucket[1] + length <= 2048
+                     and bucket[2] + vision <= 730] if remaining > needs else [])
+            if fits:
+                if strategy == 0:
+                    chosen = fits[0]
+                elif strategy == 1:
+                    chosen = max(fits, key=lambda bucket: (bucket[1], bucket[2]))
+                else:
+                    chosen = min(fits, key=lambda bucket: (bucket[1], bucket[2]))
+            else:
+                if len(bins) >= 24:
+                    failed = True
                     break
-        if chosen is None:
-            if len(bins) >= 24:
-                raise ValueError('bounded greedy planner found no packing')
-            chosen = [[], 0, 0]
-            bins.append(chosen)
-        chosen[0].append(ident); chosen[1] += length; chosen[2] += vision
-    multi = [bucket[0] for bucket in bins if len(bucket[0]) >= 2]
-    other = [bucket[0] for bucket in bins if len(bucket[0]) == 1]
-    if len(bins) != 24 or len(multi) < 8:
-        raise ValueError('bounded greedy planner cannot produce four A-prime packs per rank')
+                chosen = [[], 0, 0]
+                bins.append(chosen)
+            chosen[0].append(ident); chosen[1] += length; chosen[2] += vision
+        if not failed and len(bins) == 24 and sum(len(bucket[0]) >= 2 for bucket in bins) >= 8:
+            return [bucket[0] for bucket in bins]
+    raise FreshPlanIssue('search_exhausted')
+
+
+def build_fresh_node(source_packs, *, node, iteration, max_search_attempts=96, max_search_seconds=10):
+    """Bounded deterministic packing; exhaustion is unknown, never infeasible."""
+    source, samples = _validated_source(source_packs, node, iteration)
+    bins = _bounded_pack_search(samples, max_attempts=max_search_attempts, max_seconds=max_search_seconds)
+    multi = [bucket for bucket in bins if len(bucket) >= 2]
+    other = [bucket for bucket in bins if len(bucket) == 1]
     triples = [[multi.pop(0)] for _ in range(8)]
     rest = multi + other
     for row in triples:
@@ -209,7 +253,7 @@ def capture_fresh_action58_update(loader, *, precompute_mrope):
                     for source, sharder in loader._sharders.items()}
         for expected_slot, (pack, actual) in enumerate(zip(records, batches, strict=True)):
             if pack.rank != loader.dp_rank or pack.global_id != expected_slot or not pack.samples:
-                raise ValueError('unexpected source pack')
+                raise FreshPlanIssue('source_identity')
             fetched = [check_occurrence({'origin_rank': loader.dp_rank, 'sample': sample.to_record()},
                                         loader, sharders) for sample in pack.samples]
             for sample, item in zip(pack.samples, fetched, strict=True):
@@ -243,12 +287,12 @@ def assemble_fresh_node(captures, *, node):
     """
     if (type(node) is not int or node not in (0, 1) or type(captures) not in (tuple, list)
             or len(captures) != 8 or any(type(x) is not FreshSourceCapture for x in captures)):
-        raise ValueError('eight private source captures are required')
+        raise FreshPlanIssue('capture_envelope')
     ordered = sorted(captures, key=lambda capture: capture.rank)
     if ([x.rank for x in ordered] != list(range(node * 8, node * 8 + 8))
             or any(x.source_fingerprints != ordered[0].source_fingerprints for x in ordered)
             or any(len(x.records) != 4 for x in ordered)):
-        raise ValueError('source capture rank, settings or provenance mismatch')
+        raise FreshPlanIssue('capture_identity')
     return build_fresh_node(tuple(pack for capture in ordered for pack in capture.records),
                             node=node, iteration=1)
 
@@ -366,19 +410,24 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
         raise ValueError('mRoPE preparation differs from the project source recipe')
     node = base_loader.dp_rank // 8
     captures, elapsed, rss = [], [], []
+    def emit(event, rank=None, elapsed_ns=None, peak_rss=None):
+        if on_progress is not None:
+            try:
+                on_progress(event, rank, elapsed_ns, peak_rss)
+            except Exception:
+                raise FreshPlanIssue('event_delivery') from None
     started = time.monotonic_ns()
     deadline = started + int(max_prepare_seconds * 1e9)
     def check_budget():
         now = time.monotonic_ns()
         peak = _process_peak_rss_bytes()
         if now >= deadline or peak > max_rss_bytes:
-            raise RuntimeError('node preparation time or process peak RSS limit exceeded')
+            raise FreshPlanIssue('resource_budget')
         return now, peak
     try:
         for rank in range(node * 8, node * 8 + 8):
             capture_started, _ = check_budget()
-            if on_progress is not None:
-                on_progress('source_started', rank, None, None)
+            emit('source_started', rank)
             peer = TransactionalLoader(
                 base_loader.schedule, {key: sharder.blocks for key, sharder in base_loader._sharders.items()},
                 base_loader.fetch, dp_rank=rank, dp_size=16, grad_accumulation=4,
@@ -388,23 +437,26 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
                 samples_per_microbatch=base_loader.samples_per_microbatch,
                 pack_token_budget=base_loader.pack_token_budget, collate=base_loader.collate,
             )
-            captures.append(capture_fresh_action58_update(peer, precompute_mrope=precompute_mrope))
+            try:
+                captured = capture_fresh_action58_update(peer, precompute_mrope=precompute_mrope)
+            except Exception:
+                raise FreshPlanIssue('source_capture') from None
+            captures.append(captured)
             finished, peak = check_budget()
             if finished - capture_started > max_capture_seconds * 1e9:
-                raise RuntimeError('single source capture time limit exceeded')
+                raise FreshPlanIssue('source_timeout')
             elapsed.append(finished - capture_started)
             rss.append(peak)
-            if on_progress is not None:
-                on_progress('source_done', rank, elapsed[-1], peak)
-        if on_progress is not None:
-            on_progress('plan_started', None, None, None)
+            emit('source_done', rank, elapsed[-1], peak)
+        emit('plan_started')
         plan = assemble_fresh_node(captures, node=node)
         finished, _ = check_budget()
-        if on_progress is not None:
-            on_progress('plan_done', None, None, None)
+        emit('plan_done')
         return plan, NodePreparationMetrics(tuple(elapsed), tuple(rss), finished - started)
+    except FreshPlanIssue:
+        raise
     except Exception:
-        raise RuntimeError('independent node source preparation rejected') from None
+        raise FreshPlanIssue('preparation_internal') from None
 
 
 def _plan_fingerprint(plan):
