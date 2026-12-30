@@ -1,6 +1,7 @@
 /* Optional Linux torchrun-only diagnostic tracer. No syscall/rank tracing. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -38,6 +39,105 @@ static long long clock_ns(clockid_t clock_id) {
     struct timespec ts;
     if (clock_gettime(clock_id, &ts) != 0) return -1;
     return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+/* A /proc snapshot is best-effort, never proof that a reused numeric PID is the sender. */
+struct sender_stat { char state; long ppid, pgrp; unsigned long long starttime; };
+struct sender_snapshot {
+    const char *status, *ns_status;
+    char comm[64], pid_ns[64], tracer_pid_ns[64];
+    struct sender_stat stat;
+    bool ns_match;
+};
+static const char *proc_error(int error) {
+    if (error == ENOENT || error == ESRCH) return "gone";
+    if (error == EACCES || error == EPERM) return "permission";
+    return "unknown";
+}
+static int read_proc_file(const char *path, char *buf, size_t size) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    ssize_t n;
+    do { n = read(fd, buf, size - 1); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (n <= 0 || (size_t)n >= size - 1) { errno = n < 0 ? saved : EIO; return -1; }
+    buf[n] = 0;
+    return 0;
+}
+static bool parse_sender_stat(char *buf, struct sender_stat *out) {
+    char *end = strrchr(buf, ')');
+    if (!end || end[1] != ' ') return false;
+    char *save = NULL, *field = strtok_r(end + 2, " ", &save), *tail = NULL;
+    for (int i = 0; i <= 19; i++) {
+        if (!field) return false;
+        errno = 0;
+        if (i == 0) { if (strlen(field) != 1) return false; out->state = field[0]; }
+        if (i == 1 || i == 2) {
+            long v = strtol(field, &tail, 10);
+            if (errno || *tail || v < 0) return false;
+            if (i == 1) out->ppid = v; else out->pgrp = v;
+        }
+        if (i == 19) {
+            out->starttime = strtoull(field, &tail, 10);
+            if (errno || *tail || !out->starttime) return false;
+        }
+        field = strtok_r(NULL, " ", &save);
+    }
+    return true;
+}
+static bool same_sender_stat(const struct sender_stat *a, const struct sender_stat *b) {
+    return a->ppid == b->ppid && a->pgrp == b->pgrp && a->starttime == b->starttime;
+}
+static int proc_link(const char *path, char *out, size_t size) {
+    ssize_t n = readlink(path, out, size - 1);
+    if (n < 0) return -1;
+    if ((size_t)n >= size - 1) { errno = EIO; return -1; }
+    out[n] = 0;
+    return 0;
+}
+/* Test builds may inject a change between the two observations. */
+#ifdef SIGNAL_TRACE_TESTING
+extern void signal_trace_test_after_first_stat(pid_t);
+#endif
+static struct sender_snapshot sender_snapshot(const char *procroot, pid_t sender) {
+    struct sender_snapshot out = {.status="unknown", .ns_status="unknown"};
+    char path[PATH_MAX], buf[4096]; struct sender_stat first = {0}, second = {0};
+    if (sender <= 0) { out.status="not_visible"; return out; }
+    if (snprintf(path, sizeof(path), "%s/%ld/stat", procroot, (long)sender) >= (int)sizeof(path)) return out;
+    if (read_proc_file(path, buf, sizeof(buf)) < 0) { out.status=proc_error(errno); return out; }
+    if (!parse_sender_stat(buf, &first)) return out;
+#ifdef SIGNAL_TRACE_TESTING
+    signal_trace_test_after_first_stat(sender);
+#endif
+    if (snprintf(path, sizeof(path), "%s/%ld/comm", procroot, (long)sender) >= (int)sizeof(path)) return out;
+    if (read_proc_file(path, out.comm, sizeof(out.comm)) < 0) { out.status=proc_error(errno); return out; }
+    out.comm[strcspn(out.comm, "\n")] = 0;
+    if (snprintf(path, sizeof(path), "%s/%ld/ns/pid", procroot, (long)sender) >= (int)sizeof(path)) return out;
+    if (proc_link(path, out.pid_ns, sizeof(out.pid_ns)) < 0) out.ns_status=proc_error(errno);
+    else if (snprintf(path, sizeof(path), "%s/self/ns/pid", procroot) >= (int)sizeof(path)) return out;
+    else if (proc_link(path, out.tracer_pid_ns, sizeof(out.tracer_pid_ns)) < 0) out.ns_status=proc_error(errno);
+    else { out.ns_status="ok"; out.ns_match=!strcmp(out.pid_ns,out.tracer_pid_ns); }
+    if (snprintf(path, sizeof(path), "%s/%ld/stat", procroot, (long)sender) >= (int)sizeof(path)) return out;
+    if (read_proc_file(path, buf, sizeof(buf)) < 0) { out.status=proc_error(errno); return out; }
+    if (!parse_sender_stat(buf, &second)) return out;
+    if (!same_sender_stat(&first, &second)) { out.status="changed"; return out; }
+    out.stat=second; out.status="ok";
+    return out;
+}
+static bool json_string(const char *in, char *out, size_t size) {
+    size_t j=0;
+    for (const unsigned char *p=(const unsigned char *)in; *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            if (j+2 >= size) return false;
+            out[j++]='\\'; out[j++]=(char)*p;
+        } else if (*p < 0x20 || *p >= 0x7f) {
+            if (j+6 >= size) return false;
+            int n=snprintf(out+j,size-j,"\\u%04x",(unsigned)*p);
+            if (n != 6) return false;
+            j+=6;
+        } else { if (j+1 >= size) return false; out[j++]=(char)*p; }
+    }
+    out[j]=0; return true;
 }
 static pid_t wait_nointr(pid_t pid, int *status) {
     pid_t result;
@@ -151,9 +251,24 @@ int main(int argc, char **argv) {
         if (info.si_signo != signo) { fprintf(stderr, "signal identity mismatch\n"); kill_reap(); return 125; }
         bool sender_known = (info.si_code == SI_USER || info.si_code == SI_QUEUE || info.si_code == SI_TKILL) && info.si_pid > 0;
         mono = clock_ns(CLOCK_MONOTONIC); wall = clock_ns(CLOCK_REALTIME);
-        if (mono < 0 || wall < 0 || !emit("{\"type\":\"signal\",\"target_pid\":%ld,\"signal\":%d,\"si_code\":%d,\"sender_known\":%s,\"sender_pid\":%ld,\"sender_uid\":%lu,\"mono_ns\":%lld,\"wall_ns\":%lld}\n",
+        struct sender_snapshot snapshot = {.status="not_requested", .ns_status="not_requested"};
+        if (signo == SIGTERM) snapshot = sender_snapshot("/proc", sender_known ? info.si_pid : 0);
+        if (strcmp(snapshot.status, "ok")) {
+            snapshot.comm[0]=0; snapshot.pid_ns[0]=0; snapshot.tracer_pid_ns[0]=0;
+            snapshot.ns_status="not_available"; snapshot.ns_match=false;
+            snapshot.stat=(struct sender_stat){0};
+        }
+        char comm[384], sender_ns[384], tracer_ns[384], sender_state[8];
+        char sender_state_raw[2] = {snapshot.stat.state, 0};
+        bool escaped = json_string(sender_state_raw, sender_state, sizeof(sender_state)) &&
+                       json_string(snapshot.comm, comm, sizeof(comm)) &&
+                       json_string(snapshot.pid_ns, sender_ns, sizeof(sender_ns)) &&
+                       json_string(snapshot.tracer_pid_ns, tracer_ns, sizeof(tracer_ns));
+        if (mono < 0 || wall < 0 || !escaped || !emit("{\"type\":\"signal\",\"target_pid\":%ld,\"signal\":%d,\"si_code\":%d,\"sender_known\":%s,\"sender_pid\":%ld,\"sender_uid\":%lu,\"mono_ns\":%lld,\"wall_ns\":%lld,\"sender_proc_status\":\"%s\",\"sender_proc_identity_proven\":false,\"sender_comm\":\"%s\",\"sender_state\":\"%s\",\"sender_ppid\":%ld,\"sender_pgid\":%ld,\"sender_starttime_ticks\":%llu,\"sender_pid_ns_status\":\"%s\",\"sender_pid_ns\":\"%s\",\"tracer_pid_ns\":\"%s\",\"sender_ns_matches_tracer\":%s}\n",
                   (long)target, signo, info.si_code, sender_known ? "true" : "false",
-                  sender_known ? (long)info.si_pid : 0L, sender_known ? (unsigned long)info.si_uid : 0UL, mono, wall)) {
+                  sender_known ? (long)info.si_pid : 0L, sender_known ? (unsigned long)info.si_uid : 0UL, mono, wall,
+                  snapshot.status, comm, sender_state, snapshot.stat.ppid, snapshot.stat.pgrp,
+                  snapshot.stat.starttime, snapshot.ns_status, sender_ns, tracer_ns, snapshot.ns_match ? "true" : "false")) {
             fprintf(stderr, "signal event log failed\n"); kill_reap(); return 125;
         }
         if (ptrace(PTRACE_CONT, target, NULL, (void *)(long)signo) == -1) {

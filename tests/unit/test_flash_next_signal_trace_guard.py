@@ -150,9 +150,74 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.assertTrue(term[0]['sender_known'])
         self.assertEqual(term[0]['sender_pid'], os.getpid())
         self.assertEqual(term[0]['sender_uid'], os.getuid())
+        self.assertEqual(term[0]['sender_proc_status'], 'ok')
+        self.assertEqual(term[0]['sender_ppid'], os.getppid())
+        self.assertGreater(term[0]['sender_starttime_ticks'], 0)
+        self.assertIn(term[0]['sender_state'], 'RSDZTWtXxKWPIN')
+        self.assertEqual(term[0]['sender_pid_ns_status'], 'ok')
+        self.assertTrue(term[0]['sender_ns_matches_tracer'])
+        self.assertFalse(term[0]['sender_proc_identity_proven'])
         self.assertEqual(events[-1]['type'], 'exit')
         self.assertEqual(events[-1]['exit_code'], 128 + signal.SIGTERM)
         self.assertTrue(events[-1]['signaled'])
+
+    def test_fast_sender_is_not_promoted_to_verified_identity(self):
+        self.launch(FAKE_HOLD='1')
+        wait_file(self.out / 'ready.json', self.proc)
+        target = json.loads((self.out / 'ready.json').read_text())['agent']
+        sender = subprocess.Popen([sys.executable, '-c',
+            'import os,signal,sys; os.kill(int(sys.argv[1]),signal.SIGTERM)', str(target)])
+        self.assertEqual(sender.wait(timeout=10), 0)
+        self.finish(expected=1)
+        events = [e for e in self.events() if e.get('type') == 'signal' and e.get('signal') == signal.SIGTERM]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['sender_pid'], sender.pid)
+        self.assertIn(events[0]['sender_proc_status'], ('ok', 'gone', 'changed', 'permission', 'unknown'))
+        self.assertFalse(events[0]['sender_proc_identity_proven'])
+
+    def test_sender_proc_reuse_gone_and_namespace_fixtures(self):
+        # Compile-time fixture hook changes the fake stat after its first read;
+        # production builds contain no hook or configurable proc root.
+        root = self.root / 'fake-proc'; sender = root / '42'; (sender / 'ns').mkdir(parents=True)
+        (root / 'self' / 'ns').mkdir(parents=True)
+        (sender / 'comm').write_text('shortsender\n')
+        (sender / 'ns' / 'pid').symlink_to('pid:[222]')
+        (root / 'self' / 'ns' / 'pid').symlink_to('pid:[111]')
+        stat = '42 (shortsender) S 7 8 ' + ('0 ' * 16) + '12345 0\n'
+        (sender / 'stat').write_text(stat)
+        harness = self.root / 'proc_fixture.c'
+        harness.write_text(r"""#define SIGNAL_TRACE_TESTING
+#define main proxy_original_main
+#include """ + json.dumps(str(PROXY_SOURCE)) + r"""
+#undef main
+static const char *fixture_root, *action;
+void signal_trace_test_after_first_stat(pid_t pid) {
+ char path[4096]; snprintf(path,sizeof(path),"%s/%ld/stat",fixture_root,(long)pid);
+ if (!strcmp(action,"gone")) { unlink(path); return; }
+ if (!strcmp(action,"reuse")) {
+  FILE *f=fopen(path,"w"); if (!f) _exit(120);
+  fprintf(f,"42 (newprocess) S 7 8 ");
+  for (int i=0;i<16;i++) fprintf(f,"0 ");
+  fprintf(f,"54321 0\n"); fclose(f);
+ }
+}
+int main(int argc,char **argv) {
+ if (argc!=3) return 2;
+ fixture_root=argv[1]; action=argv[2];
+ if (!strcmp(action,"permission")) { puts(proc_error(EACCES)); return 0; }
+ struct sender_snapshot s=sender_snapshot(fixture_root,42);
+ printf("%s %s %d %llu\n",s.status,s.ns_status,(int)s.ns_match,s.stat.starttime); return 0;
+}
+""")
+        binary = self.root / 'proc_fixture'
+        subprocess.run([self.compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', str(harness), '-o', str(binary)], check=True, timeout=30)
+        def run(mode):
+            return subprocess.check_output([str(binary), str(root), mode], text=True, timeout=5).strip()
+        self.assertEqual(run('normal'), 'ok ok 0 12345')  # distinct PID namespaces
+        self.assertEqual(run('reuse').split()[0], 'changed')
+        (sender / 'stat').write_text(stat)
+        self.assertEqual(run('gone').split()[0], 'gone')
+        self.assertEqual(run('permission'), 'permission')
 
     def test_sigkill_is_reported_without_inventing_sender(self):
         self.launch(FAKE_HOLD='1')
