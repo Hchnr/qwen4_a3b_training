@@ -71,3 +71,18 @@ reduction. Separate streams/overlap of rectangles does not prove hidden
 communication latency or critical-path improvement. Source and dataset snapshot
 hashes and profiler overhead must be recorded, and MFU must be computed from a
 matching unsampled or audited controlled run.
+
+After a complete WORLD snapshot, compare all node-local files offline:
+
+```
+python tools/flash_next_fsdp_order_compare.py /path/to/copied/rank_*.json > order-comparison.json
+```
+
+The tool rejects missing or duplicate ranks, reports the first sequence mismatch
+against rank 0, and reproduces the pinned scheduler's non-wrapping whole-unit
+lookahead arithmetic for `None`, 0, 128M, and 350M element budgets. These numbers
+are scheduled event element sums, not allocated bytes, communication traffic,
+stream overlap, or measured speed. Matching full traces cannot prove collective
+compatibility or all later execution paths; differences between ranks may involve
+independent process groups and are not by themselves proof of deadlock. Validate
+group-specific collective ordering and real allocator peaks separately.
