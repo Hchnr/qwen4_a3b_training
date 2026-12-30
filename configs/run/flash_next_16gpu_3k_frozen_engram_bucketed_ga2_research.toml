@@ -1,0 +1,9 @@
+# Fresh no-save research only. Requires guarded 3K rank/provider/supervisor.
+# The same first-update occurrences are repeated; this is not a training recipe.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[sft]
+pack_token_budget = 3072
+
+[train]
+global_batch_size = 32
