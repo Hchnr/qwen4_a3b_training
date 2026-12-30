@@ -81,3 +81,40 @@ plan/inventory mismatch, missing coverage, oversize, PLE, leader mismatch and
 a divergent node source with matching corrupted local weights.
 A separate subprocess kills one peer and requires a nonzero torchrun outcome;
 that exercise is local and does not prove real cluster cleanup or performance.
+
+## Fixed eight-block window variant
+
+`flash_replay_window8.py` is a separate CPU-only comparison prototype. It
+preserves the identical, completely preflighted WORLD descriptor sequence,
+reads at most one bounded block at a time per node leader, broadcasts a status
+and same-sized payload within each node, and compares every rank's own bytes.
+On read failure the leader sends a fixed-size zero placeholder, records an
+error and completes the predetermined window rather than branching out of
+collectives. It retains only up to eight small digests/error records. Every
+rank makes one WORLD digest/error agreement at the end of each eight-block
+window, and rejects the whole attempt before the next window if any rank
+failed or references differ. A caught error can therefore take up to eight
+blocks to propagate globally; it is never accepted. Transport death or
+allocation failure requires Gloo timeout and external process supervision.
+Block-size instrumentation/tests do not bound Python/PyTorch/Gloo total RSS,
+which must be measured under realistic allocator, reader and transport loads.
+
+WORLD4 tests use 10 synthetic 128-byte blocks and simulate two nodes; tests
+assert all four ranks compared all blocks, full and partial window lengths,
+one rank at a time corrupted at first/middle/last positions, each node leader
+failing at those positions, locally matching divergent sources, shuffled block
+order and missing peer. The diagnostic prints one CPU timing of each protocol
+on those 10 blocks, only as a synthetic local measurement; it says nothing
+about speed on a real two-node job or peak memory at production block sizes.
+No GPU, real source weights, production code, fresh-replay proof or training
+admission is involved.
+
+With an illustrative 257.6 GB non-PLE payload and ideal 16 MiB blocks there
+are at least 15,355 blocks (tensor boundaries can increase the count). The
+per-block version has at least 30,710 WORLD reductions plus 15,355 WORLD
+digest agreements, whereas the window variant has at least 1,920 WORLD
+agreements. Both still execute two node broadcasts per block. This is a count,
+not a measured saving: the window digest includes up to eight hashes, and
+Gloo, I/O, CPU comparisons, copying, process scheduling and rank skew matter.
+Real ordering, abort cleanup, memory, source integrity and new proof gates
+listed above remain unvalidated.
