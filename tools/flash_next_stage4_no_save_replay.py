@@ -232,27 +232,48 @@ class NoSaveReplayLoader:
     close = abort
 
 
+def _validated_reduction_device(loader, dp_group, reduction_device):
+    """Validate the collective device before constructing a research session.
+
+    NCCL is explicitly opt-in and requires the caller to have already selected
+    its rank-local CUDA device. A CPU-only check does not validate NCCL itself.
+    """
+    device = torch.device(reduction_device)
+    if not dist.is_initialized():
+        if loader.dp_size != 1 or device.type != 'cpu' or device.index is not None:
+            raise ValueError('uninitialized research session requires one CPU rank')
+        return device
+    if (dist.get_world_size(dp_group) != loader.dp_size
+            or dist.get_rank(dp_group) != loader.dp_rank):
+        raise ValueError('research DP group rank or size mismatch')
+    backend = dist.get_backend(dp_group)
+    if backend == 'gloo':
+        if device.type != 'cpu' or device.index is not None:
+            raise ValueError('Gloo research session requires CPU reduction')
+    elif backend == 'nccl':
+        if (device.type != 'cuda' or device.index is None or not torch.cuda.is_available()
+                or device.index != torch.cuda.current_device()):
+            raise ValueError('NCCL research session requires explicit current CUDA device')
+    else:
+        raise ValueError('unsupported research DP backend')
+    return device
+
+
 class NoSaveReplaySession:
-    """An isolated UpdateBatchBuffer harness with fail-closed Gloo decisions.
+    """An isolated UpdateBatchBuffer harness with fail-closed decisions.
 
     A rank failure after optimizer/model mutation or a local commit cannot be
     rolled back.  Any such failure poisons this no-resume session on surviving
     ranks; no durable distributed transaction or training correctness is claimed.
     """
 
-    def __init__(self, loader, *, dp_group=None, trunk_qsa_layers=12):
+    def __init__(self, loader, *, dp_group=None, trunk_qsa_layers=12, reduction_device='cpu'):
+        device = _validated_reduction_device(loader, dp_group, reduction_device)
         self.loader = loader
         self.buffer = UpdateBatchBuffer(loader, accumulation=loader.grad_accumulation,
-                                        dp_group=dp_group, reduction_device='cpu',
+                                        dp_group=dp_group, reduction_device=device,
                                         trunk_qsa_layers=trunk_qsa_layers)
         self.dp_group, self._closed = dp_group, False
-        if dist.is_initialized():
-            if dist.get_backend(dp_group) != 'gloo' or dist.get_world_size(dp_group) != loader.dp_size:
-                raise ValueError('research session requires matching Gloo DP group')
-            if dist.get_rank(dp_group) != loader.dp_rank:
-                raise ValueError('research DP rank mismatch')
-        elif loader.dp_size != 1:
-            raise ValueError('multi-rank session requires initialized Gloo')
 
     def check_no_save_start(self, model_iteration, *, no_save):
         """Minimal isolated callback adapter; never produces checkpoint state."""
@@ -277,7 +298,7 @@ class NoSaveReplaySession:
         return next(self.buffer)
 
     def _agree(self, failed):
-        vote = torch.tensor([int(failed)], dtype=torch.int64)
+        vote = torch.tensor([int(failed)], dtype=torch.int64, device=self.buffer.device)
         if dist.is_initialized():
             dist.all_reduce(vote, op=dist.ReduceOp.SUM, group=self.dp_group)
         return int(vote.item()) == 0
