@@ -7,6 +7,7 @@ update, so this cannot reconstruct per-microbatch load or runtime speedup.
 """
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -111,6 +112,8 @@ def main():
     parser.add_argument("--holdout-first", type=int, default=35)
     parser.add_argument("--holdout-last", type=int, default=59)
     parser.add_argument("--seed", type=int, default=1230)
+    parser.add_argument("--placement-out", type=Path,
+                        help="optionally write a new offline-only placement file; never overwrite")
     args = parser.parse_args()
     if not (1 <= args.fit_first <= args.fit_last < args.holdout_first <= args.holdout_last <= args.steps):
         parser.error("fit and holdout must be nonempty, ordered, disjoint, and within the trace")
@@ -122,6 +125,21 @@ def main():
     random = np.stack([np.random.default_rng(args.seed + layer).permutation(512).reshape(8, 64)
                        for layer in range(49)])
     greedy = greedy_placement(fit, 8)
+    if args.placement_out is not None:
+        inputs = []
+        for node, directory in enumerate(args.node_dirs):
+            for path in sorted(directory.glob("dp_rank_*.jsonl")):
+                inputs.append({"node": node, "file": path.name,
+                               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+        placement_record = {"format": "offline_expert_placement_v1", "ep_size": 8,
+                            "experts": 512, "fit_steps": [args.fit_first, args.fit_last],
+                            "holdout_steps": [args.holdout_first, args.holdout_last],
+                            "layers": layers, "logical_experts_by_layer_and_owner": greedy.tolist(),
+                            "input_files": inputs,
+                            "note": "Offline diagnostic only; not a verified training/checkpoint mapping."}
+        with args.placement_out.open("x") as output:
+            json.dump(placement_record, output, sort_keys=True)
+            output.write("\n")
     print(json.dumps({
         "fit_steps": [args.fit_first, args.fit_last],
         "holdout_steps": [args.holdout_first, args.holdout_last],
