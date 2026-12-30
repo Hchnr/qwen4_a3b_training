@@ -150,3 +150,29 @@ A GPU attempt still requires a fresh unique output/port, separate proof that
 both devices and locks are idle, and coordination with all full-node runs.
 The v4 run and failure remain historical; no accuracy or MFU claim follows
 from either the failure or this observer change.
+
+## v5 a02/a03 attempts
+
+The v5 a02 attempt timed out after 45 seconds while importing the pinned Python
+runtime over shared storage. No rank started; the preflight subprocess exited,
+the guard returned 1, and all device locks were released. During the wait its
+wchan was `rpc_wait_bit_killable`; a subsequent pair of bounded CPU imports on
+the two nodes completed in 3.25 and 5.96 seconds. This event did not execute
+or numerically test the model.
+
+The authorized a03 retry started after five recorded idle observations. It
+captured an initial GPU0 NVML compute PID 755506 using 708 MiB, followed by
+snapshots with no compute applications; roughly 62 seconds after that first
+observation, GPU0/1 instead showed NVML PIDs 751533/751534. Both rank processes
+were still alive with the same local PIDs and starttimes. The guard recorded
+all raw PID/UUID snapshots and aborted because GPU0's observed PID changed;
+rank exits were -15/-15 and guard exit was 1. It reaped the tree, retained
+source-postflight evidence and released all device locks. Both rank result
+files are absent, and the independent auditor reports INCOMPLETE. Since the
+NVML and local PID namespaces cannot presently be mapped, these records do
+not prove which process owned the earlier or later GPU contexts. No new GA8
+numerical result or MFU is available.
+
+Both attempts, their launch logs, and the five pre-attempt samples were copied
+to `/tmp/flash-ga8-matched-run-a02-a03-final`; every file was checked against
+its worker SHA256. The forensic monitor and v5 bundle remain diagnostic-only.
