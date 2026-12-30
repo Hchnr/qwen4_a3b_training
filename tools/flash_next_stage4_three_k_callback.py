@@ -13,7 +13,7 @@ from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic,forb
 from tools.flash_next_stage4_callback import _ResearchBridge,_validate_native_callback_binding
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,source_settings_for_3k_variant
-from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding,plan_identity
+from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding,SameDataLedger,plan_identity
 
 
 def _vote(failed):
@@ -47,8 +47,8 @@ def _validate(callback,session,research,comparison_check,diagnostic,config,callb
     if (expected_source!=loader._source_settings or research.rank!=loader.dp_rank or research.variant!=loader.variant
             or research.physical!=loader.physical or research.steps!=loader._max_updates
             or research.node_plan_id!=plan_identity(loader._binding,loader.dp_rank//8)
-            or not callable(comparison_check) or comparison_check(research) is not True
-            or type(diagnostic.stop_step) is not int or not 1<=diagnostic.stop_step<=research.steps):
+            or type(comparison_check) is not SameDataLedger or not comparison_check.accepts(research)
+            or type(diagnostic.stop_step) is not int or diagnostic.stop_step!=research.steps):
         raise ValueError('research identity rejected')
     p,train=settings.parallel,settings.train
     if ((p.tp,p.pp,p.cp,p.ep,p.etp)!=(1,1,1,8,1) or not p.megatron_fsdp or p.megatron_fsdp_version!=2
@@ -81,10 +81,22 @@ def three_k_callback_scope(callback,session,research,*,comparison_check,diagnost
         bridge=_ResearchBridge(session,callback,callbacks_module)
         bridge._enforce_cuda_synchronize=True
         callback._no_save_research_bridge=bridge
-        try:yield bridge
+        try:
+            yield bridge
+            local_error=(session.loader.iteration!=research.steps or not bridge._clock_finished
+                         or len(bridge._clock_records)!=research.steps or not comparison_check.accepts(research))
+            accepted=_vote(local_error)
+            if local_error or not accepted:raise RuntimeError('research run is incomplete')
+            try:comparison_check._complete(research);local_error=False
+            except Exception:local_error=True
+            accepted=_vote(local_error)
+            if local_error or not accepted:raise RuntimeError('research comparison commit failed')
         finally:
             bridge.active=False
             if getattr(callback,'_no_save_research_bridge',None) is bridge:del callback._no_save_research_bridge
+    except BaseException:
+        if type(comparison_check) is SameDataLedger:comparison_check._poison()
+        raise
     finally:
         try:stack.close()
         finally:session.abort()

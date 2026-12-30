@@ -116,7 +116,7 @@ def capture_node_for_match(base_loader, *, runtime, settings, on_progress,
                            rank_offset=0):
     """Capture eight actual source ranks sequentially, without planning or saving."""
     from qwen_sft.data.loader import TransactionalLoader
-    if (type(base_loader) is not TransactionalLoader or base_loader.dp_rank != 0 or base_loader.dp_size != 16
+    if (type(base_loader) is not TransactionalLoader or base_loader.dp_rank not in (0,rank_offset) or base_loader.dp_size != 16
             or base_loader.grad_accumulation != 4 or base_loader.schedule.mode != 'fixed'
             or base_loader.physical_workers or base_loader.prefetch_limit or base_loader.iteration != 0
             or base_loader.pending or base_loader._started or base_loader._closed

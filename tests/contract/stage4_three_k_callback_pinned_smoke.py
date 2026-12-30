@@ -29,7 +29,8 @@ def run(variant):
         with patch('torch.distributed.get_rank',return_value=0), \
              patch('torch.distributed.get_world_size',return_value=1), \
              patch('torch.cuda.synchronize',return_value=None), \
-             patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))):
+             patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))), \
+             patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}):
             callback.on_train_start(context)
             callback._cpu_optimizer_audit=OptimizerAudit();callback.router_metrics_interval=1
             callback._router_topk={name:10 for name in [*(f'trunk.{i}' for i in range(48)),'mtp.0']}

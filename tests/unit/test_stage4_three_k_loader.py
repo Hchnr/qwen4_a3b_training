@@ -30,6 +30,7 @@ class LoaderTest(unittest.TestCase):
                 return SimpleNamespace(batch=fetch(None))
             with patch('tools.flash_next_stage4_three_k_loader.validate_project_action58_binding'), \
                  patch('tools.flash_next_stage4_real_data_audit.check_occurrence',side_effect=retrieve), \
+                 patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}), \
                  patch('tools.flash_next_stage4_no_save_replay._validated_reduction_device',return_value=torch.device('cpu')):
                 loader=ThreeKNoSaveLoader(binding,variant=variant,base_loader=base,runtime=None,
                     source_settings=settings,precompute_mrope=False,max_updates=60)
@@ -60,5 +61,16 @@ class LoaderTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'private replay fetch or collation failed'):next(loader)
             self.assertTrue(base._closed)
             with self.assertRaises(RuntimeError):next(loader)
+
+    def test_rehashed_tensor_mismatch_aborts(self):
+        captures,cert,proof=fixture();binding=bind_occurrences(captures,cert,proof)
+        base=Base();settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False))
+        with patch('tools.flash_next_stage4_three_k_loader.validate_project_action58_binding'), \
+             patch('tools.flash_next_stage4_real_data_audit.check_occurrence',return_value=SimpleNamespace(batch=fetch(None))), \
+             patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':401}):
+            loader=ThreeKNoSaveLoader(binding,variant='B',base_loader=base,runtime=None,
+                    source_settings=settings,precompute_mrope=False,max_updates=1)
+            with self.assertRaisesRegex(RuntimeError,'private replay fetch or collation failed'):next(loader)
+            self.assertTrue(base._closed)
 
 if __name__=='__main__':unittest.main()

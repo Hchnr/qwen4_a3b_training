@@ -37,6 +37,27 @@ class ThreeKResearchBinding:
     __getstate__=__reduce__
 
 
+class SameDataLedger:
+    """Process-local, nonserializable A-prime then B comparison anchor.
+
+    A separate orchestrator is needed to move the private anchor safely if
+    arms run in different processes. This object is not an admission proof.
+    """
+    def __init__(self):self._reference=None;self._complete_b=False;self._poisoned=False
+    def accepts(self,binding):
+        if type(binding) is not ThreeKResearchBinding or self._complete_b or self._poisoned:return False
+        if binding.variant=='A_prime':return self._reference is None
+        return binding.variant=='B' and self._reference==(binding.rank,binding.comparison_fingerprint,binding.steps)
+    def _complete(self,binding):
+        if not self.accepts(binding):raise ValueError('comparison identity rejected')
+        if binding.variant=='A_prime':self._reference=(binding.rank,binding.comparison_fingerprint,binding.steps)
+        else:self._complete_b=True
+    def _poison(self):self._reference=None;self._poisoned=True
+    def __repr__(self):return '<private comparison ledger>'
+    def __reduce__(self):raise RuntimeError('comparison ledger cannot be serialized')
+    __getstate__=__reduce__
+
+
 def _canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode('ascii')
 

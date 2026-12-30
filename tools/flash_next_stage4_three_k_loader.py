@@ -84,6 +84,7 @@ class ThreeKNoSaveLoader:
         return 0
     def __iter__(self):return self
     def __next__(self):
+        from qwen_sft.data.action58 import _batch_trace
         from tools.flash_next_stage4_real_data_audit import check_occurrence,check_pack
         if self._closed:raise RuntimeError('private replay closed')
         if self._iteration>=self._max_updates:raise StopIteration
@@ -91,8 +92,13 @@ class ThreeKNoSaveLoader:
         try:
             packs=(self._binding.aprime if self.variant=='A_prime' else self._binding.b)[self.dp_rank%8]
             ids=packs[len(self._pending)]
-            batches=[check_occurrence({'origin_rank':key[0],'sample':self._samples[key].to_record()},
-                                      self._base,self._sharders).batch for key in ids]
+            batches=[]
+            for key in ids:
+                sample=self._samples[key]
+                item=check_occurrence({'origin_rank':key[0],'sample':sample.to_record()},self._base,self._sharders)
+                actual=_batch_trace(item.batch)
+                if any(actual[k]!=sample.trace.get(k) for k in actual):raise ValueError('source tensor differs')
+                batches.append(item.batch)
             batch=check_pack(batches,self.physical,precompute_mrope=self._precompute_mrope)
             if not isinstance(batch.input_ids,torch.Tensor) or batch.input_ids.shape!=(1,self.physical):
                 raise ValueError('invalid physical shape')

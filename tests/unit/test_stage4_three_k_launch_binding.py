@@ -2,13 +2,14 @@ import copy
 from dataclasses import replace
 from datetime import timedelta
 import os
+import pickle
 import tempfile
 import unittest
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from test_stage4_three_k_binding import fixture
 from tools.flash_next_stage4_three_k_binding import bind_occurrences,bind_fresh_occurrences
-from tools.flash_next_stage4_three_k_launch_binding import _CLOCK,_SCHEME,_local,_coordinate,plan_identity
+from tools.flash_next_stage4_three_k_launch_binding import _CLOCK,_SCHEME,_local,_coordinate,plan_identity,SameDataLedger,ThreeKResearchBinding
 
 
 def bindings():
@@ -55,6 +56,18 @@ def gloo_worker(rank,path):
 
 
 class LaunchTest(unittest.TestCase):
+    def test_ledger_requires_completed_matching_reference(self):
+        ledger=SameDataLedger()
+        a=ThreeKResearchBinding(0,'a'*64,'b'*64,'A_prime',2048,60,'c'*64)
+        b=ThreeKResearchBinding(0,'d'*64,'b'*64,'B',3072,60,'c'*64)
+        self.assertFalse(ledger.accepts(b))
+        ledger._complete(a)
+        self.assertTrue(ledger.accepts(b))
+        self.assertFalse(ledger.accepts(replace(b,comparison_fingerprint='f'*64)))
+        self.assertFalse(ledger.accepts(replace(b,steps=59)))
+        ledger._complete(b)
+        self.assertFalse(ledger.accepts(b))
+        with self.assertRaises(RuntimeError):pickle.dumps(ledger)
     def test_local_recipe_and_plan_identity(self):
         bs=bindings();ids=[plan_identity(bs[i],i) for i in range(2)]
         a=manifest('A_prime',ids);b=manifest('B',ids)
@@ -69,6 +82,6 @@ class LaunchTest(unittest.TestCase):
         with self.assertRaises(ValueError):_local(b,copy.deepcopy(b),lambda *_:False,bs[0],0,0,'a'*64,16,8)
     def test_two_rank_gloo_rejects_one_peer_and_matches_arms(self):
         with tempfile.TemporaryDirectory() as d:
-            mp.start_processes(gloo_worker,args=(os.path.join(d,'init'),),nprocs=2,join=True,start_method='fork')
+            mp.start_processes(gloo_worker,args=(os.path.join(d,'init'),),nprocs=2,join=True,start_method='spawn')
 
 if __name__=='__main__':unittest.main()
