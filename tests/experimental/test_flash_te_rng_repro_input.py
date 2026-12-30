@@ -1,6 +1,11 @@
 """Validation only; no GPU, Megatron, TE or model weight access."""
 import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT=Path(__file__).resolve().parents[2]
@@ -39,6 +44,17 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'do not cover'):self.extract(record)
         record=sample();record['rng_scope_candidate'][0]['metadata']['max_seqlen_q']=3
         with self.assertRaisesRegex(ValueError,'disagrees'):self.extract(record)
+
+    def test_minimal_fixture_refuses_launch_without_explicit_guard_optin(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            source=Path(tmp)/'source.json';source.write_text(json.dumps(sample()))
+            env=dict(os.environ);env.pop('FLASH_TE_RNG_REPRO_EXPLICIT',None)
+            run=subprocess.run([sys.executable,str(ROOT/'tools/experimental/flash_te_rng_minimal.py'),
+                '--evidence',str(source),'--scope','root.attention','--output',str(Path(tmp)/'output.json')],
+                env=env,capture_output=True,text=True,timeout=5)
+            self.assertNotEqual(run.returncode,0)
+            self.assertIn('external GPU/process guard are required',run.stderr)
+            self.assertFalse((Path(tmp)/'output.json').exists())
 
 
 if __name__=='__main__':unittest.main()

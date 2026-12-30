@@ -70,8 +70,32 @@ assumed harmless. The source and failure evidence are archived at
 (SHA256 `773f5cbcde42acf17690f77d9dd77ac67da20f00d3b2855721a6200ea80c02c6`).
 `flash_te_rng_repro_input.py` is CPU-only preparation for a later isolated
 zero-dropout fixture: it requires an actually observed backend, exact BF16 QKV
-shapes, mask and complete THD offsets; it cannot launch that fixture or infer
-any data missing from the failed attempt.
+shapes, mask and complete THD offsets; it cannot infer data missing from the
+failed attempt.
+
+After a fresh resource check and explicit coordination, a single subsequent
+`860c7fe` attempt passed two instrumented-versus-uninstrumented A/A updates.
+The first A/B update retained the earlier CUDA RNG and A_log failures. In all
+15 calls per forward the actual invoked child was TE `FusedAttention`, in
+training mode with dropout 0. GA4 made two vision calls per forward with
+BF16 Q/K/V `[8,4,16]`, and 13 QSA-dense calls with Q `[96,8,32]`, K/V
+`[96,2,32]`; packed made two vision calls `[32,4,16]` and 13 calls with Q
+`[384,8,32]`, K/V `[384,2,32]`. The default CUDA RNG hash changed within
+every one of these child scopes. It remains possible for a child hook or its
+native implementation to account for the change; this is not an isolated
+proof or a claim about full-size sparse QSA.
+
+The corresponding two-rank data and source archive is
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-native-pack-evidence-860c7fe-0610b.tar.gz`
+(SHA256 `8cbb293407d4282676c20ddee8cba47283b1c0f22733c07a64f89328bc8f734c`).
+`flash_te_rng_minimal.py` is a **prepared, GPU-untested** single-rank fixture
+using synthetic zero Q/K/V and geometry extracted from one observed scope.
+It invokes actual Megatron `TEDotProductAttention` twice with zero attention
+dropout, requires the same observed backend, records default CUDA RNG before
+and after each call, and does not restore RNG between calls. It needs a new,
+independently verified one-GPU process/resource guard and fresh resource
+admission. The opt-in environment variable in the script is not a guard, and
+the fixture has not been run or shown to select the expected backend.
 Its injected state reader makes CPU regression possible. CPU tests exercise
 nested deterministic and random modules, outputs, gradients, RNG preservation,
 exceptions, and hook cleanup. They do not test CUDA, TE or MFSDP. No global
