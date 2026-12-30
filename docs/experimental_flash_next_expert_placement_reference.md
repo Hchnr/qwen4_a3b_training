@@ -174,3 +174,46 @@ reach ECHILD. Missing phase markers, SIGKILL of the guard, missing injected
 marker, or outer timeout remain FAIL. torchrun may terminate other ranks.
 This experiment has not run on NCCL; it cannot retroactively change a03, b01,
 or c01, and no NCCL recovery or production correctness is inferred.
+
+### Unwired pre-FSDP tiny adapter prototype
+
+`tools/experimental/flash_next_static_owner_tiny.py` is **not imported by the
+training code**. It is restricted to a fresh no-save WORLD4/EP2/EDP2 tiny with
+16 experts and 48 trunk layers plus one MTP layer. All WORLD ranks preflight
+the exact mapping, Cartesian EP/EDP group membership and expert shapes before
+any model mutation; Parameter aliases and unsupported dispatch/configuration
+are rejected. Before mutating any weights it compares each expert parameter
+with its EDP replica. It then gathers tiny unsharded FC1/FC2 parameters over
+each EP group, copies the mapped logical expert into each physical slot while
+preserving the Parameter object, verifies the copy and EDP replicas, and
+requires WORLD success. These explicit synchronizations are correctness
+instrumentation, **not** a throughput implementation.
+
+After weights are placed, the exact native all-to-all dispatcher input is
+wrapped to remap both dense logical Top-10 mask and probabilities; the router
+itself and its logical-ID metrics remain untouched. The immutable mapping is
+precreated on the parameter device. The prototype rejects graph/partial MoE,
+flex, megakernel, unsupported precision, capacity/drop/padding and changed
+dispatcher settings. It does not restore arbitrary mutated model state if a
+collective or process fails after movement: the entire ephemeral model must be
+discarded. EDP verification cannot repair a prior inconsistency.
+
+An active `TinyNoCheckpointScope` must patch the supplied, pinned Megatron
+training/checkpointing, torch DCP and dist-checkpointing save/load entry points
+and completion callback; dispatch rejects use after the scope exits or a target
+is altered. This does not prevent arbitrary direct filesystem writes or unlisted
+save APIs. A real tiny harness must instantiate the actual modules, audit the
+reachable save/resume paths, start fresh before any optimizer exists, keep the
+scope active through the run, and never treat the diagnostic output as a
+checkpoint. The prototype has no optimizer/gradient state migration or TE
+extra-state/checkpoint mapping.
+
+The fake-module CPU `owner_placement_tiny_adapter_runner.py` contract covers
+the full 49 layer identities and 784 local BF16 expert Parameter objects in a
+WORLD4/EP2/EDP2 Gloo topology, including value placement, identity preservation
+and remapped probability gradients. Six additional arms require WORLD rejection
+before mutation for no-save false, missing guard, inconsistent mapping, aliased
+parameters, unsupported dispatcher and unequal EDP replicas; a rank2 fault is
+reaped separately. The checkpoint guard is exercised against mock modules.
+This is not a real Megatron dispatcher, actual TE/MFSDP, GPU/NCCL, optimizer
+update, checkpoint, training speed or MFU validation.
