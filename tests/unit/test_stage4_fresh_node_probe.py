@@ -13,6 +13,7 @@ from test_stage4_callback_bridge import fetch
 from test_stage4_fresh_plan import sources
 from tools import flash_next_stage4_fresh_node_probe as probe
 from tools.flash_next_stage4_fresh_node_supervisor import SafeProgress
+from tools.flash_next_stage4_milp_plan import MilpPlanUnknown, _UNKNOWN
 from tools.flash_next_stage4_fresh_plan import NodePreparationMetrics, FreshPlanIssue, _PLAN_CODES, build_fresh_node
 
 
@@ -71,6 +72,27 @@ class FreshNodeProbeTest(unittest.TestCase):
                     progress.feed(json.loads(line), time.monotonic())
                 self.assertEqual(progress.result['plan_code'], code)
                 self.assertEqual(progress.result['error_type'], 'FreshPlanIssue')
+
+
+
+    def test_all_solver_unknown_codes_are_safe_and_accepted(self):
+        for code in sorted(_UNKNOWN):
+            with self.subTest(code=code):
+                progress = SafeProgress(time.monotonic())
+                read_fd, write_fd = os.pipe()
+                def fail(_fd):
+                    probe._PHASE = 'milp_started'
+                    raise MilpPlanUnknown(code)
+                with patch.dict(os.environ, {'FRESH_NODE_RESULT_FD': str(write_fd)}), \
+                     patch.object(probe, '_run', fail):
+                    self.assertEqual(probe.main(), 1)
+                raw = os.read(read_fd, 65536)
+                os.close(read_fd)
+                for line in raw.splitlines():
+                    progress.feed(json.loads(line), time.monotonic())
+                self.assertEqual(progress.result['plan_code'], code)
+                self.assertEqual(progress.result['error_type'], 'MilpPlanUnknown')
+                self.assertNotIn(b'synthetic', raw)
 
 
 

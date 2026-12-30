@@ -380,7 +380,7 @@ def _process_peak_rss_bytes():
 
 def rebuild_node_without_private_transport(base_loader, *, runtime, settings, precompute_mrope,
                                            max_prepare_seconds, max_capture_seconds, max_rss_bytes,
-                                           on_progress=None):
+                                           on_progress=None, milp_fallback=False):
     """Independently re-fetch all 8 same-node sources; no record transfer.
 
     The base loader must come directly from the project Action58 provider.
@@ -403,7 +403,7 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
             or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0
                    for x in (max_prepare_seconds, max_capture_seconds))
             or max_capture_seconds > max_prepare_seconds
-            or (on_progress is not None and not callable(on_progress))):
+            or (on_progress is not None and not callable(on_progress)) or type(milp_fallback) is not bool):
         raise ValueError('requires an untouched project Action58 source loader')
     validate_project_action58_binding(base_loader, runtime, settings)
     if precompute_mrope is not settings.data.precompute_mrope:
@@ -449,13 +449,30 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
             rss.append(peak)
             emit('source_done', rank, elapsed[-1], peak)
         emit('plan_started')
-        plan = assemble_fresh_node(captures, node=node)
+        try:
+            plan = assemble_fresh_node(captures, node=node)
+        except FreshPlanIssue as exc:
+            if not milp_fallback or exc.code not in ('search_exhausted', 'search_timeout'):
+                raise
+            from tools.flash_next_stage4_milp_plan import solve_fresh_node_milp
+            emit('milp_started')
+            milp_started = time.monotonic_ns()
+            ordered = sorted(captures, key=lambda capture: capture.rank)
+            source_packs = tuple(pack for capture in ordered for pack in capture.records)
+            plan = solve_fresh_node_milp(source_packs, node=node, iteration=1, max_seconds=20)
+            emit('milp_done', None, time.monotonic_ns() - milp_started)
         finished, _ = check_budget()
         emit('plan_done')
         return plan, NodePreparationMetrics(tuple(elapsed), tuple(rss), finished - started)
     except FreshPlanIssue:
         raise
-    except Exception:
+    except Exception as exc:
+        # MILP is an optional offline helper, imported only after heuristic
+        # exhaustion; preserve only its fixed unknown code.
+        if milp_fallback:
+            from tools.flash_next_stage4_milp_plan import MilpPlanUnknown
+            if isinstance(exc, MilpPlanUnknown):
+                raise
         raise FreshPlanIssue('preparation_internal') from None
 
 

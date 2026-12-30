@@ -15,7 +15,7 @@ from tools.flash_next_stage4_fresh_single_probe import partition_three
 from qwen_sft.data.loader import Candidate, Delivered, TransactionalLoader
 from tools.flash_next_stage4_fresh_plan import (FreshSourceCapture, assemble_fresh_node, audit_fresh_node,
     build_fresh_node, capture_fresh_action58_update, read_fresh_research_packs,
-    rebuild_node_without_private_transport, validate_project_action58_binding)
+    rebuild_node_without_private_transport, validate_project_action58_binding, FreshPlanIssue)
 
 
 def sources():
@@ -155,6 +155,45 @@ class FreshPlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rebuild_node_without_private_transport(base, runtime=None, settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=True)), precompute_mrope=True,
                 max_prepare_seconds=60, max_capture_seconds=30, max_rss_bytes=8 << 30)
+
+    def test_optional_milp_fallback_runs_only_after_unknown_and_propagates_failure(self):
+        from tools.flash_next_stage4_milp_plan import MilpPlanUnknown
+        rows = sources()
+        schedule = SourceSchedule([1], seed=0, mode='fixed', fixed_sources=[0])
+        fingerprints = {key: 'synthetic' for key in
+            ('run', 'manifest', 'source_specs', 'episode_metadata', 'megatron', 'hf')}
+        base = TransactionalLoader(schedule, {0: [(i, 1) for i in range(32)]}, lambda _c: None,
+            dp_rank=0, dp_size=16, grad_accumulation=4, fingerprints=fingerprints,
+            logical_workers=[1], pack_token_budget=2048, collate=lambda _s: None)
+        valid = build_fresh_node(rows, node=0, iteration=1)
+        def capture(peer, **_kwargs):
+            return FreshSourceCapture(peer.dp_rank, rows[peer.dp_rank * 4:peer.dp_rank * 4 + 4],
+                                      tuple(sorted(fingerprints.items())))
+        events = []
+        def progress(name, rank, elapsed, rss):
+            events.append(name)
+        settings = SimpleNamespace(data=SimpleNamespace(precompute_mrope=True))
+        with patch('tools.flash_next_stage4_fresh_plan.capture_fresh_action58_update', capture), \
+             patch('tools.flash_next_stage4_fresh_plan.validate_project_action58_binding', return_value=True), \
+             patch('tools.flash_next_stage4_fresh_plan.assemble_fresh_node', side_effect=FreshPlanIssue('search_exhausted')), \
+             patch('tools.flash_next_stage4_milp_plan.solve_fresh_node_milp', return_value=valid) as milp:
+            result, _ = rebuild_node_without_private_transport(base, runtime=None, settings=settings,
+                precompute_mrope=True, max_prepare_seconds=60, max_capture_seconds=30, max_rss_bytes=8 << 30,
+                on_progress=progress, milp_fallback=True)
+            self.assertIs(result, valid)
+            self.assertEqual(milp.call_count, 1)
+            self.assertEqual(events[-4:], ['plan_started', 'milp_started', 'milp_done', 'plan_done'])
+        with patch('tools.flash_next_stage4_fresh_plan.capture_fresh_action58_update', capture), \
+             patch('tools.flash_next_stage4_fresh_plan.validate_project_action58_binding', return_value=True), \
+             patch('tools.flash_next_stage4_fresh_plan.assemble_fresh_node', side_effect=FreshPlanIssue('search_exhausted')), \
+             patch('tools.flash_next_stage4_milp_plan.solve_fresh_node_milp',
+                   side_effect=MilpPlanUnknown('solver_timeout_or_unproven')):
+            with self.assertRaises(MilpPlanUnknown) as caught:
+                rebuild_node_without_private_transport(base, runtime=None, settings=settings,
+                    precompute_mrope=True, max_prepare_seconds=60, max_capture_seconds=30, max_rss_bytes=8 << 30,
+                    milp_fallback=True)
+            self.assertEqual(caught.exception.code, 'solver_timeout_or_unproven')
+        base.abort()
 
     def test_real_loader_type_capture_rechecks_every_pack_and_aborts(self):
         rows = sources()[:4]

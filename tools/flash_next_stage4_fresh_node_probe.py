@@ -6,7 +6,7 @@ import time
 from unittest.mock import patch
 
 _SAFE_ERRORS = {'ValueError', 'RuntimeError', 'MemoryError', 'ModuleNotFoundError', 'OSError',
-                'TimeoutError', 'AssertionError', 'TypeError', 'FreshPlanIssue'}
+                'TimeoutError', 'AssertionError', 'TypeError', 'FreshPlanIssue', 'MilpPlanUnknown'}
 _PHASE = 'startup'
 
 
@@ -58,7 +58,7 @@ def _run(fd):
             _PHASE = 'preparation'
             plan, metrics = rebuild_node_without_private_transport(base, runtime=runtime, settings=settings,
                 precompute_mrope=settings.data.precompute_mrope, max_prepare_seconds=1200,
-                max_capture_seconds=180, max_rss_bytes=8 << 30, on_progress=progress)
+                max_capture_seconds=180, max_rss_bytes=8 << 30, on_progress=progress, milp_fallback=True)
             _PHASE = 'validate_started'
             _send(fd, {'event': 'validate_started'})
             audit_fresh_node(plan)
@@ -105,12 +105,14 @@ def main():
     except BaseException as exc:
         error_type = type(exc).__name__ if type(exc).__name__ in _SAFE_ERRORS else 'OtherError'
         allowed = {'startup', 'imports', 'configuration', 'source_provider', 'preparation', 'source_started',
-                   'source_done', 'plan_started', 'plan_done', 'validate_started', 'validate_done', 'runtime_cleanup'}
+                   'source_done', 'plan_started', 'milp_started', 'milp_done', 'plan_done', 'validate_started', 'validate_done', 'runtime_cleanup'}
         phase = _PHASE if _PHASE in allowed else 'startup'
         safe_codes = {'capture_envelope', 'capture_identity', 'source_envelope', 'source_identity',
             'sample_geometry', 'source_geometry', 'target_geometry', 'target_coverage', 'target_order',
             'plan_envelope', 'geometry_infeasible', 'search_exhausted', 'search_timeout', 'search_configuration',
-            'resource_budget', 'source_timeout', 'source_capture', 'event_delivery', 'preparation_internal'}
+            'resource_budget', 'source_timeout', 'source_capture', 'event_delivery', 'preparation_internal',
+            'solver_unavailable', 'candidate_budget', 'solver_timeout_or_unproven', 'solver_failure',
+            'invalid_solution', 'solver_configuration', 'solver_child_uninterruptible', 'solver_version_mismatch'}
         code = getattr(exc, 'code', None)
         code = code if type(code) is str and code in safe_codes else 'not_available'
         result = {'status': 'INCOMPLETE', 'phase': phase, 'error_code': phase + '_failed',
