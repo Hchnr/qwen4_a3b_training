@@ -45,7 +45,8 @@ from qwen_sft.megatron.fsdp_optimizer import make_cpu_fsdp_optimizer
 from qwen_sft.megatron.flash_next.bucketed_cpu_adamw import BucketedCPUShardAdamW
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from flash_native_pack_group import pack_group
-from flash_native_pack_gate import buffer_changes, compare_tensor, compare_valid_routes, warm_vision_rotary
+from flash_native_pack_gate import (buffer_changes, compare_tensor, compare_valid_routes,
+                                    rng_fingerprint_changes, small_tensor_record, warm_vision_rotary)
 
 # Fixed prior to any GPU run; no automatic tolerance adjustment.
 GRAD_REL=0.05
@@ -185,13 +186,15 @@ class _BackendObserver:
 def _run_forward_backward(wrapped,batches,counts,pg,*,route_events):
     active=SimpleNamespace(global_counts=counts)
     observer=_BackendObserver();runtime=SimpleNamespace(update_buffer=active,flash_mfu_audit=observer)
-    losses=[];local_tokens=None
+    losses=[];local_tokens=None;rng_trace=[]
     for i,batch in enumerate(batches):
+        rng_trace.append({'stage':f'micro{i}:before_forward','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
         no_sync=wrapped.no_sync() if i<len(batches)-1 else nullcontext()
         with no_sync:
             before=len(observer.rows)
             output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,runtime=runtime)
             if len(observer.rows)-before!=13:raise RuntimeError('expected 13 observed native QSA calls')
+            rng_trace.append({'stage':f'micro{i}:after_forward','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
             if not isinstance(output,FlashNextLossOutput):raise RuntimeError('invalid output contract')
             numerator,tokens,_=loss_fn(output)
             if not bool(torch.isfinite(numerator)):raise RuntimeError('nonfinite loss')
@@ -202,10 +205,12 @@ def _run_forward_backward(wrapped,batches,counts,pg,*,route_events):
                            'numerator':float(numerator.detach())})
             local_tokens=tokens if local_tokens is None else local_tokens+tokens
             numerator.backward()
+            rng_trace.append({'stage':f'micro{i}:after_backward','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
     finalize_model_grads([wrapped],num_tokens=local_tokens,pg_collection=pg)
     torch.cuda.synchronize()
+    rng_trace.append({'stage':'after_finalize_model_grads','state':_rng_fingerprint(_capture_rng(torch.cuda.current_device()))})
     if local_tokens is None:raise RuntimeError('missing token count')
-    return losses,observer.rows
+    return losses,observer.rows,rng_trace
 
 
 def _snap_grads(optimizer):
@@ -287,6 +292,10 @@ def main():
     try:
         parallel_state.initialize_model_parallel(tensor_model_parallel_size=1,pipeline_model_parallel_size=1,
                                                  expert_model_parallel_size=ep,expert_tensor_parallel_size=1)
+        # A/A and A/B are separate processes. Bind the CPU generator too so
+        # their recorded starting state is comparable; CUDA trackers are then
+        # explicitly reset by Megatron's native rank-aware seeding routine.
+        torch.manual_seed(2026+rank)
         tensor_parallel.model_parallel_cuda_manual_seed(2026)
         raw=json.loads(Path('/share-mixed/project/eai_pwm/models/Qwen3.8-Flash-Next--de4b8e4/config.json').read_text())
         cfg=proxy_config(raw)
@@ -403,7 +412,7 @@ def main():
             if step==1:initial_rng_fingerprint=_rng_fingerprint(rng)
             buffers_before=_buffer_digest(wrapped)
             reference.zero_grad(set_to_none=True);captures.clear()
-            a_losses,a_backend=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures)
+            a_losses,a_backend,a_rng_trace=_run_forward_backward(wrapped,batches,counts,pg,route_events=captures)
             a_routes={k:list(v) for k,v in captures.items()}
             grad_a=_snap_grads(ref_opt)
             rng_a=_capture_rng(device)
@@ -411,7 +420,7 @@ def main():
             candidate.zero_grad(set_to_none=True);captures.clear()
             _restore_weights(weights_b,wrapped,device);_restore_rng(rng,device)
             buffers_before_b=_buffer_digest(wrapped)
-            b_losses,b_backend=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures)
+            b_losses,b_backend,b_rng_trace=_run_forward_backward(wrapped,[packed] if mode=='ab' else batches,counts,pg,route_events=captures)
             b_routes={k:list(v) for k,v in captures.items()}
             grad_b=_snap_grads(candidate_opt)
             rng_b=_capture_rng(device)
@@ -454,6 +463,14 @@ def main():
                         if not torch.equal(a_routes[name][index][:source.source_physical],
                                            b_routes[name][index][:source.source_physical]):
                             failures.append({'name':f'router_exact:{name}:{index}'})
+            targets=[p for p in ref_opt.state if any(f'.decoder.layers.{i}.self_attention.A_log' in names[id(p)]
+                                                       for i in (0,17,42))]
+            target_initial={p:{'weight_a':small_tensor_record(weights_a[p]),'weight_b':small_tensor_record(weights_b[p]),
+                               'master_a':small_tensor_record(ref_opt.state[p]['master_param']),
+                               'master_b':small_tensor_record(candidate_opt.state[p]['master_param']),
+                               'gradient_a':small_tensor_record(grad_a[p]) if p in grad_a else None,
+                               'gradient_b':small_tensor_record(grad_b[p]) if p in grad_b else None}
+                            for p in targets}
             _restore_weights(weights_a,wrapped,device);_restore_grads(ref_opt.state,grad_a)
             first=reference.step();torch.cuda.synchronize()
             if not first[0]:raise RuntimeError('reference optimizer skipped')
@@ -465,6 +482,18 @@ def main():
             clipped_b=_snap_grads(candidate_opt)
             weights_a=ref_weights
             weights_b=_snapshot_weights(candidate_opt.state)
+            target_diagnostics=[]
+            for p in targets:
+                target_diagnostics.append({'name':names[id(p)],'before_update':target_initial[p],
+                    'clipped_gradient_a':small_tensor_record(clipped_a[p]) if p in clipped_a else None,
+                    'clipped_gradient_b':small_tensor_record(clipped_b[p]) if p in clipped_b else None,
+                    'weight_a':small_tensor_record(ref_weights[p]),'weight_b':small_tensor_record(local(p)),
+                    'master_a':small_tensor_record(ref_opt.state[p]['master_param']),
+                    'master_b':small_tensor_record(candidate_opt.state[p]['master_param']),
+                    'm_a':small_tensor_record(ref_opt.state[p]['exp_avg']),
+                    'm_b':small_tensor_record(candidate_opt.state[p]['exp_avg']),
+                    'v_a':small_tensor_record(ref_opt.state[p]['exp_avg_sq']),
+                    'v_b':small_tensor_record(candidate_opt.state[p]['exp_avg_sq'])})
             if item:=compare_tensor('grad_norm',torch.as_tensor(first[1]),torch.as_tensor(second[1]),
                                     rtol=GRAD_REL):failures.append(item)
             if set(clipped_a)!=set(clipped_b):failures.append({'name':'clipped_gradient_presence'})
@@ -497,6 +526,9 @@ def main():
                          'packed_max_segment':max(packed.segment_lengths),
                          'packed_padding_segments':list(packed.segment_lengths[len([n for x in sources for n in x.segments]):])},
                     'qsa_backend_reference':a_backend,'qsa_backend_candidate':b_backend,
+                    'rng_trace_reference':a_rng_trace,'rng_trace_candidate':b_rng_trace,
+                    'rng_after_backward_difference':rng_fingerprint_changes(_rng_fingerprint(rng_a),_rng_fingerprint(rng_b)),
+                    'a_log_diagnostics':target_diagnostics,
                     'max_allocated':torch.cuda.max_memory_allocated(),'max_reserved':torch.cuda.max_memory_reserved(),
                     'limits':{'grad_rel':GRAD_REL,'weight_rel':WEIGHT_REL,'weight_max':WEIGHT_MAX,
                               'm_rel':M_REL,'v_rel':V_REL,'loss_rtol':LOSS_RTOL,'loss_atol':LOSS_ATOL,

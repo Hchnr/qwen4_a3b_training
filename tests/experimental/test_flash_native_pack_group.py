@@ -161,6 +161,18 @@ class PackingGroupContract(unittest.TestCase):
         self.assertEqual(original['cache'][1],(2,))
         self.assertEqual(gate.buffer_changes(original,original),[])
 
+    def test_rng_components_and_exact_small_tensor_records(self):
+        a={'cpu':'a','cuda':'b','tracker':{'data':'c','model':'d'}}
+        b={'cpu':'a','cuda':'x','tracker':{'data':'z','model':'d','expert':'e'}}
+        self.assertEqual(gate.rng_fingerprint_changes(a,b),{'cpu':False,'cuda':True,
+                         'tracker':{'data':True,'expert':True,'model':False}})
+        x=torch.tensor([0.0,0.5,-0.25],dtype=torch.bfloat16)
+        record=gate.small_tensor_record(x)
+        self.assertEqual(record['shape'],[3]);self.assertEqual(record['values'],[0.,0.5,-0.25])
+        self.assertAlmostEqual(record['l2'],(0.5**2+0.25**2)**0.5)
+        with self.assertRaises(ValueError):gate.small_tensor_record(torch.ones(65))
+        with self.assertRaises(ValueError):gate.small_tensor_record(torch.tensor([float('nan')]))
+
     def test_vision_rotary_preparation_uses_actual_grids_and_exact_values(self):
         class Rotary(torch.nn.Module):
             def __init__(self):super().__init__();self.dim=8;self.theta=10000.0

@@ -129,6 +129,19 @@ identity, every other registered buffer, all parameter hashes and CPU/CUDA/TE
 RNG states. The original whole-model post-forward buffer gate remains intact.
 This setup is specific to the pinned implementation; it is not a general
 exemption for changed buffers or a claim that unregistered TE state is captured.
+
+The first actual A/B failed at update 1: both ranks observed differing RNG
+states after backward, and rank 1 failed the fixed 1% weight/master relative
+gate on three GDN A_log shards. No update 2 or throughput was measured. The
+old records contain only one undifferentiated RNG failure flag; they cannot
+establish which generator changed. The next diagnostic seeds the CPU generator
+per rank before the existing Megatron CUDA tracker seed, then records SHA256
+for CPU, CUDA and all named Megatron tracker states at each microbatch forward,
+backward and finalization. It also records exact small A_log tensors before and
+after the optimizer, gradients, clipped gradients and Adam moments for layers
+0, 17 and 42. It does not record any unregistered TE internal RNG that is not
+owned by the Megatron tracker. The checks and fixed numeric thresholds are
+unchanged; a fresh GPU attempt is required to collect these details.
 Its route and tensor captures synchronize/copy to CPU and invalidate any
 timing comparison. Runtime failure of one rank may require the external
 supervisor to stop its peers. It cannot produce MFU or validate the broader

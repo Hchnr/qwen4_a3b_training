@@ -44,6 +44,22 @@ def warm_vision_rotary(vision,grid):
             'output_shape':list(result.shape),'inv_freq':rotary.inv_freq}
 
 
+def rng_fingerprint_changes(reference,candidate):
+    """Identify changed CPU, CUDA and named tracker hashes without exposing state."""
+    keys=sorted(set(reference['tracker'])|set(candidate['tracker']))
+    return {'cpu':reference['cpu']!=candidate['cpu'],'cuda':reference['cuda']!=candidate['cuda'],
+            'tracker':{key:reference['tracker'].get(key)!=candidate['tracker'].get(key) for key in keys}}
+
+
+def small_tensor_record(value):
+    """Exact compact CPU record for small diagnostic tensors, never thresholds."""
+    value=value.detach().cpu().float()
+    if value.numel()>64 or not bool(torch.isfinite(value).all()):
+        raise ValueError('small tensor diagnostics require <=64 finite values')
+    return {'shape':list(value.shape),'values':value.reshape(-1).tolist(),
+            'l2':float(torch.linalg.vector_norm(value.double()))}
+
+
 def compare_tensor(name,reference,candidate,*,rtol,absolute_limit=None,absolute_floor=1e-7):
     a=reference.detach().cpu().double();b=candidate.detach().cpu().double()
     if a.shape!=b.shape or not bool(torch.isfinite(a).all() and torch.isfinite(b).all()):
