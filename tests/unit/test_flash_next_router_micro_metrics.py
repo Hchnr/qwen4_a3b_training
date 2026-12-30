@@ -67,6 +67,8 @@ class RouterMicroMetricsTest(unittest.TestCase):
         self.assertEqual(record['dp_rank'], 3)
         self.assertEqual(record['world_rank'], 11)
         self.assertEqual([r['layer'] for r in record['observations']], ['trunk.0', 'mtp.0'])
+        self.assertEqual(record['observations'][0]['num_experts'], 4)
+        self.assertEqual(record['observations'][0]['topk'], 2)
         with self.assertRaisesRegex(ValueError, 'coverage'):
             build_record(iteration=4, rank=3, observations=observations[:1],
                          expected_layers=['trunk.0', 'mtp.0'], microbatches=1)

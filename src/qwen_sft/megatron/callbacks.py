@@ -475,6 +475,8 @@ class ActionTrainCallback(Callback):
                     raise RuntimeError("Router metrics require distinct positive decoder layer numbers")
             if module.config.moe_pad_expert_input_to_capacity:
                 raise RuntimeError("Router metrics require unpadded expert assignments")
+            if self.router_micro_metrics and (module.config.num_moe_experts != 512 or module.topk != 10):
+                raise RuntimeError('router micro metrics require the actual 512-expert Top-10 router')
             routers[layer] = module
         if not routers:
             raise RuntimeError("Router metrics enabled but no native TopKRouter modules were found")

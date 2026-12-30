@@ -24,7 +24,9 @@ fixed-shape device counters. At sampled step end, counters are copied to host
 and written as a separate node-local 0600 JSONL file under
 `router_micro_metrics/dp_rank_XXXXX.jsonl`. Each record gives iteration,
 WORLD/DP rank, layer and microbatch slot, physical/non-padding/eligible token
-counts, per-expert assignment counts, and invalid physical token row counts.
+counts, the observed expert count and top-k, per-expert assignment counts, and
+invalid physical token row counts. Registration rejects routers other than
+the actual 512-expert/Top-10 configuration.
 It never stores inputs, labels, sample IDs, per-token routing maps, or tensor
 contents. For trunk layers, eligible is the non-padding prefix. For `mtp.0`,
 eligible also excludes the last position of each real packed document; its

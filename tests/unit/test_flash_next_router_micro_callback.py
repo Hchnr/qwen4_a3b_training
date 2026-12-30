@@ -90,6 +90,24 @@ class CallbackMicroTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'boolean'):
                 self.module.ActionTrainCallback(runtime, Path(tmp), None, router_micro_metrics=1)
 
+    def test_real_512_top10_required_before_registering_hooks(self):
+        class TopKRouter:
+            config = SimpleNamespace(num_moe_experts=4, moe_pad_expert_input_to_capacity=False)
+            topk = 2
+
+        router = TopKRouter()
+        model = SimpleNamespace(named_modules=lambda: [('language_model.decoder.layers.0.mlp.router', router)])
+        names = ['megatron', 'megatron.core', 'megatron.core.transformer',
+                 'megatron.core.transformer.moe', 'megatron.core.transformer.moe.router']
+        stubs = {name: ModuleType(name) for name in names}
+        stubs[names[-1]].TopKRouter = TopKRouter
+        runtime = SimpleNamespace(update_buffer=object())
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, stubs):
+            cb = self.module.ActionTrainCallback(runtime, Path(tmp), None, memory_diagnostic=True,
+                                                 router_metrics_interval=1, router_micro_metrics=True)
+            with self.assertRaisesRegex(RuntimeError, '512-expert Top-10'):
+                cb._register_router_observers(model, rank=0, expected=0)
+
     def test_step_end_writes_only_aggregate_counts_to_private_file(self):
         class Record:
             trace = {'sequence_length': 5}

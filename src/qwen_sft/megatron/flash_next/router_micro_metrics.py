@@ -25,6 +25,8 @@ class Observation:
     slot: int
     physical_tokens: int
     nonpadding_tokens: int
+    num_experts: int
+    topk: int
     physical_counts: torch.Tensor
     nonpadding_counts: torch.Tensor
     mtp_eligible_counts: torch.Tensor
@@ -71,7 +73,7 @@ def capture(*, layer, slot, routing_map, experts, topk, nonpadding_tokens,
         invalid_rows = (~valid).any(dim=1) | (sorted_ids[:, 1:] == sorted_ids[:, :-1]).any(dim=1)
     else:
         raise ValueError('unsupported router representation')
-    return Observation(layer, slot, physical, nonpadding_tokens, physical_counts.detach(),
+    return Observation(layer, slot, physical, nonpadding_tokens, experts, topk, physical_counts.detach(),
                        nonpadding, eligible, mtp_eligible_mask.sum(dtype=torch.int64),
                        invalid_rows.sum(dtype=torch.int64))
 
@@ -94,6 +96,7 @@ def build_record(*, iteration, rank, observations, expected_layers, microbatches
     for obs, (physical, nonpadding, eligible), (eligible_tokens, invalid_rows) in zip(
             observations, vectors, scalars, strict=True):
         rows.append({'layer': obs.layer, 'microbatch': obs.slot,
+                     'num_experts': obs.num_experts, 'topk': obs.topk,
                      'physical_tokens': obs.physical_tokens,
                      'nonpadding_tokens': obs.nonpadding_tokens,
                      'mtp_eligible_tokens': eligible_tokens,
