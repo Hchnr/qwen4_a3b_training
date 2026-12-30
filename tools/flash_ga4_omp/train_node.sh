@@ -182,7 +182,7 @@ if [ "$stage" = diagnostic ]; then
     printf '%s\n' "$local_output_parent" > "$node_dir/local-training-path"
 fi
 diagnostic_omp_threads=${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS:-2}
-case "$diagnostic_omp_threads" in 2|8) ;; *) echo 'diagnostic OMP threads must be 2 or 8' >&2; exit 2 ;; esac
+case "$diagnostic_omp_threads" in 2|8|16) ;; *) echo 'diagnostic OMP threads must be 2, 8 or 16' >&2; exit 2 ;; esac
 if [ -n "${QWEN_FLASH_DIAGNOSTIC_OMP_THREADS:-}" ] && { [ "$stage" != diagnostic ] || [ "$diagnostic_ga" != 4 ] || [ "$diagnostic_steps" != 60 ]; }; then
     echo 'diagnostic OMP threads require local 60-step GA4 diagnostic' >&2; exit 2
 fi

@@ -43,6 +43,8 @@ def main():
         assert verify_local_diagnostic_world([], snapshot={'flash_diagnostic_omp_threads': 2}, **identity) == []
         require_world_failure(lambda: verify_local_diagnostic_world([], snapshot={
             'flash_diagnostic_omp_threads': 2 if rank == 0 else 8}, **identity), 'differ across WORLD')
+        require_world_failure(lambda: verify_local_diagnostic_world([], snapshot={
+            'flash_diagnostic_omp_threads': 8 if rank == 0 else 16}, **identity), 'differ across WORLD')
         for mode in ('actual_mismatch', 'environment_mismatch'):
             os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS'] = '2'
             os.environ['OMP_NUM_THREADS'] = '2' if mode != 'environment_mismatch' or rank == 0 else '8'
@@ -54,7 +56,7 @@ def main():
                                        eps=1e-8, bucket_bytes=16, synchronize_preflight=True)
             require_world_failure(opt.step, 'preflight failed across WORLD')
             assert torch.equal(parameter.detach(), before) and not opt.state and not opt.poisoned
-        for threads in (2, 8):
+        for threads in (2, 8, 16):
             os.environ['QWEN_FLASH_DIAGNOSTIC_OMP_THREADS'] = str(threads)
             os.environ['OMP_NUM_THREADS'] = str(threads)
             torch.set_num_threads(threads)
@@ -73,7 +75,7 @@ def main():
             assert not opt.pending_global_commit
         (root/f'rank{rank}.json').write_text(json.dumps({'rank':rank,'identity_match':'PASS',
             'identity_mismatch_world':'PASS','actual_mismatch_world':'PASS',
-            'environment_mismatch_world':'PASS','valid_update':'PASS', 'recorded_thread_counts':[2,8],
+            'environment_mismatch_world':'PASS','valid_update':'PASS', 'recorded_thread_counts':[2,8,16],
             'limitations':['two CPU/Gloo ranks, synthetic shards, not FSDP or WORLD16']})+'\n')
         dist.barrier()
     finally:

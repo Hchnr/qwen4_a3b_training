@@ -9,8 +9,8 @@ def requested_diagnostic_threads(environ=None):
     value = env.get('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS')
     if value is None:
         return None
-    if value not in ('2', '8') or env.get('OMP_NUM_THREADS') != value:
-        raise ValueError('diagnostic OMP threads must be 2 or 8 and match OMP_NUM_THREADS')
+    if value not in ('2', '8', '16') or env.get('OMP_NUM_THREADS') != value:
+        raise ValueError('diagnostic OMP threads must be 2, 8 or 16 and match OMP_NUM_THREADS')
     return int(value)
 
 
