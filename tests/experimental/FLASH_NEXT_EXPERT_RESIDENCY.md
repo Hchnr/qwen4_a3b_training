@@ -55,13 +55,28 @@ actual hook count, a peak-memory guarantee, or a speed prediction. Holding all
 49 units would be around 28.7 GiB of full BF16 buffers before extra overhead
 and is not this experiment. Current headroom is small and must be measured.
 
-A separately developed residency implementation was measured on an isolated
-WORLD2 EP1/DP2 tiny model for two GA4 updates with all prefetch disabled: its
-selected-unit method gather counts were 8→1, reductions stayed 4, and recorded
-loss/gradient/weight/Adam/router digests matched. Both test ranks exited 0.
-That implementation and lifecycle hooks differ from this branch. This is
-useful motivation for the experiment only; it does not validate this branch,
-prefetch, EP8/EDP2, full-model numerics, or throughput.
+A separately developed residency implementation was measured on isolated
+WORLD2 EP1/DP2 and WORLD4 EP2/EDP2 tiny models for two GA4 updates with all
+prefetch disabled. The selected-unit method gather counts were 8→1 and
+reductions stayed 4. WORLD2 recorded exact loss/gradient/weight/Adam/router
+digests. WORLD4's first baseline and hold diverged in digest; a subsequent
+same-config baseline repeat matched hold exactly in the recorded digests,
+but this one A/A repeat cannot determine the cause or magnitude of the first
+divergence. All three WORLD4 guard processes reported all rank exit codes 0.
+That implementation and lifecycle hooks differ from this branch. These are
+motivation only; they do not validate this branch, prefetch, EP8/EDP2,
+full-model numerics, or throughput.
+
+As a scale check, seven method gathers out of the 1,406 rank0 Nsight AllGather
+kernel launches would be about 0.50% of launches only *if* each selected method
+call produced exactly one such kernel; that mapping and the selected unit's
+latency are not established. The OMP8 run's most occupied worker GPU had a
+sampled minimum 2,436 MiB of nominal NVML headroom, of which one 600 MiB buffer
+is roughly 24.6%; sampling can miss peaks and says nothing conclusive about
+allocator fragmentation or simultaneous buffers. At fixed workload/estimator,
+1.21211%→20% would require about 16.5× throughput, or 22.97→1.39 seconds per
+update. A single unit is therefore principally a lifecycle/scalability check;
+there is no measured or defensible projected MFU gain for it yet.
 
 Both modes record per-rank JSONL `group_allgather_calls`, reshard/suppression
 counts and clean optimizer-boundary checks to node-local diagnostic output.
