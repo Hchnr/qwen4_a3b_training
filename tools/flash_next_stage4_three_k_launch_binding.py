@@ -22,7 +22,8 @@ _KEYS=frozenset({'scheme','variant','physical_seqlen','micro_batch_size','grad_a
     'precision','fp8','expert_topk','expert_parallel','world_size','data_parallel','tensor_parallel',
     'pipeline_parallel','context_parallel','expert_tensor_parallel','fsdp_version','no_save','resume',
     'data_kind','router_sample_interval','mfu_sample_interval','timing_definition','source_identity',
-    'model_identity','code_identity','runtime_identity','run_identity','node_plan_ids','steps','repeat_first_update'})
+    'model_identity','code_identity','runtime_identity','run_identity','node_plan_ids','steps','repeat_first_update',
+    'qsa_mode','qsa_force_sparse','qsa_dense_implicit','qsa_compress_ratio','qsa_budget_tokens','qsa_layers'})
 _IDS=('source_identity','model_identity','code_identity','runtime_identity','run_identity')
 _ARM=frozenset({'variant','physical_seqlen','grad_accumulation','global_batch_size','run_identity'})
 _HEX=re.compile('[0-9a-f]{64}')
@@ -111,9 +112,13 @@ def _local(manifest,observed,verify_private_evidence,binding,rank,local_rank,nod
         'world_size':16,'data_parallel':16,'tensor_parallel':1,'pipeline_parallel':1,'context_parallel':1,
         'expert_tensor_parallel':1,'fsdp_version':2,'no_save':True,'resume':False,
         'data_kind':'private_fixed_whole_samples','router_sample_interval':1,'mfu_sample_interval':1,
-        'timing_definition':_CLOCK,'repeat_first_update':True}
+        'timing_definition':_CLOCK,'repeat_first_update':True,'qsa_mode':'native_unmodified',
+        'qsa_force_sparse':False,'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13}
     if any(type(manifest[k]) is not type(v) or manifest[k]!=v for k,v in fixed.items()):raise ValueError('identity rejected')
-    if (type(manifest['steps']) is not int or not 1<=manifest['steps']<=60
+    implicit=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')
+    if (implicit not in ('0','1') or type(manifest['qsa_dense_implicit']) is not bool
+            or manifest['qsa_dense_implicit']!=(implicit=='1')
+            or type(manifest['steps']) is not int or not 1<=manifest['steps']<=60
             or any(type(manifest[k]) is not str or _HEX.fullmatch(manifest[k]) is None for k in _IDS)
             or type(manifest['node_plan_ids']) is not list or len(manifest['node_plan_ids'])!=2
             or any(type(x) is not str or _HEX.fullmatch(x) is None for x in manifest['node_plan_ids'])

@@ -31,7 +31,9 @@ def manifest(variant,plans):
         'data_kind':'private_fixed_whole_samples','router_sample_interval':1,'mfu_sample_interval':1,
         'timing_definition':_CLOCK,'source_identity':'1'*64,'model_identity':'2'*64,'code_identity':'3'*64,
         'runtime_identity':'4'*64,'run_identity':('5' if variant=='A_prime' else '6')*64,
-        'node_plan_ids':plans,'steps':60,'repeat_first_update':True}
+        'node_plan_ids':plans,'steps':60,'repeat_first_update':True,
+        'qsa_mode':'native_unmodified','qsa_force_sparse':False,'qsa_dense_implicit':False,
+        'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13}
 
 
 def gloo_worker(rank,path):
@@ -98,7 +100,7 @@ class LaunchTest(unittest.TestCase):
         a_result=_local(a,copy.deepcopy(a),lambda *_:True,bs[0],0,0,'a'*64,16,8)
         b_result=_local(b,copy.deepcopy(b),lambda *_:True,bs[0],0,0,'a'*64,16,8)
         self.assertEqual(a_result[1],b_result[1])
-        for key,value in [('physical_seqlen',2048),('grad_accumulation',3),('repeat_first_update',False),('steps',61),('fp8',True)]:
+        for key,value in [('physical_seqlen',2048),('grad_accumulation',3),('repeat_first_update',False),('steps',61),('fp8',True),('qsa_mode','shortcut'),('qsa_force_sparse',True),('qsa_dense_implicit',True)]:
             bad=copy.deepcopy(b);bad[key]=value
             with self.assertRaises(ValueError):_local(bad,copy.deepcopy(bad),lambda *_:True,bs[0],0,0,'a'*64,16,8)
         wrong=copy.deepcopy(b);wrong['node_plan_ids'][0]='0'*64
