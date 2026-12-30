@@ -13,9 +13,10 @@ import admission
 import finish
 import three_k_preflight as local_preflight
 import outer_reaper
+import three_k_gpu_locks
 
 
-def launch(args):
+def _launch(args):
     run = Path(args.run).resolve(strict=True)
     if not run.is_relative_to('/tmp') or run != Path(args.run):
         raise ValueError('local run must be an absolute unaliased /tmp path')
@@ -78,6 +79,13 @@ def launch(args):
     result = finish.record(run, local, peer, error)
     print(json.dumps({'status': result['status'], 'node': args.node, 'launcher_exit': rc}, sort_keys=True))
     return 0 if result['status'] == 'BOTH_LAUNCHERS_EXIT_ZERO_PENDING_INDEPENDENT_COLLECTION' else 1
+
+
+def launch(args):
+    # Keep the cooperative reservations through both admission rounds and the
+    # outer reaper's complete descendant cleanup. GPU inventory is still checked.
+    with three_k_gpu_locks.hold():
+        return _launch(args)
 
 
 def main():

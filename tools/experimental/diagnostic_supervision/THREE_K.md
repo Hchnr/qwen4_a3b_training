@@ -17,6 +17,9 @@ twice, performs authenticated two-node exchanges, and invokes the outer reaper;
 the historical 2K audit there checks source provenance only. Its adapter has
 passed a mocked CPU contract but not a real two-node runtime smoke. The node
 script's legacy marker existence checks by themselves are not authentication.
+The launcher holds both existing cooperative GPU lock families through
+outer-reaper cleanup. These process-held locks do not survive a forced SIGKILL
+of the launcher; the independent GPU inventory check remains necessary.
 
 The 3K proof checker `tools.flash_next_stage4_three_k_proof_check` uses the
 original import proof and verifies the no-save BF16 recipe; its real proof and

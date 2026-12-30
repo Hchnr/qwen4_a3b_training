@@ -1,4 +1,5 @@
 import importlib.util
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -29,10 +30,11 @@ class ThreeKLauncherTest(unittest.TestCase):
         finish.local_evidence.return_value = {'node': 0}
         finish.exchange.return_value = ({'node': 1}, None)
         finish.record.return_value = {'status': 'BOTH_LAUNCHERS_EXIT_ZERO_PENDING_INDEPENDENT_COLLECTION'}
+        locks = MagicMock(); locks.hold.return_value = nullcontext()
         spec = importlib.util.spec_from_file_location('three_k_launcher_test', launcher_path)
         module = importlib.util.module_from_spec(spec)
         with patch.dict('sys.modules', {'admission': admission, 'three_k_preflight': preflight,
-                                       'outer_reaper': reaper, 'finish': finish}):
+                                       'outer_reaper': reaper, 'finish': finish, 'three_k_gpu_locks': locks}):
             spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory(prefix='three-k-launch-test-', dir='/tmp') as run:
             args = SimpleNamespace(run=run, node=0, precast_mode=0, qsa_mode=0,
@@ -41,6 +43,7 @@ class ThreeKLauncherTest(unittest.TestCase):
             with patch.dict('os.environ', {}, clear=True):
                 self.assertEqual(module.launch(args), 0)
             self.assertEqual(preflight.run.call_count, 2)
+            locks.hold.assert_called_once()
             self.assertEqual(admission.run.call_count, 2)
             command, env, *_ = reaper.run_guarded.call_args.args
             self.assertIn('configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml', command)
@@ -54,11 +57,12 @@ class ThreeKLauncherTest(unittest.TestCase):
     def test_preflight_failure_never_starts_guard(self):
         path = Path(__file__).resolve().parents[2] / 'tools/experimental/diagnostic_supervision/three_k_launcher.py'
         admission, preflight, reaper, finish = (MagicMock() for _ in range(4))
+        locks = MagicMock(); locks.hold.return_value = nullcontext()
         preflight.run.return_value = {'status': 'FAIL', 'identity': {'mode': '3k'}}
         spec = importlib.util.spec_from_file_location('three_k_launcher_failure_test', path)
         module = importlib.util.module_from_spec(spec)
         with patch.dict('sys.modules', {'admission': admission, 'three_k_preflight': preflight,
-                                       'outer_reaper': reaper, 'finish': finish}):
+                                       'outer_reaper': reaper, 'finish': finish, 'three_k_gpu_locks': locks}):
             spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory(prefix='three-k-launch-test-', dir='/tmp') as run:
             args = SimpleNamespace(run=run, node=0, precast_mode=0, rendezvous_port=24000,

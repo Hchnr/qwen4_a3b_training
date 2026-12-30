@@ -31,6 +31,7 @@ BASE_REQUIRED = {'admission.py', 'environment_identity.py', 'exec_shell.py', 'fi
 OVERLAYS = {
     'launcher.py': 'tools/experimental/diagnostic_supervision/three_k_launcher.py',
     'three_k_preflight.py': 'tools/experimental/diagnostic_supervision/three_k_preflight.py',
+    'three_k_gpu_locks.py': 'tools/experimental/diagnostic_supervision/three_k_gpu_locks.py',
     'train_node.sh': 'tools/flash_next_stage4_three_k_train_node.sh',
     'rank_start_barrier.py': 'tools/experimental/diagnostic_supervision/three_k_rank_barrier.py',
     'precast_mode.py': 'tools/experimental/diagnostic_supervision/precast_mode.py',
