@@ -303,7 +303,7 @@ if [ "$stage" = diagnostic ]; then
         sleep 1
     done
     if [ ! -s "$activity_dir/ranks-ready.json" ]; then echo 'rank registration timeout' >&2; exit 2; fi
-    "$control_python" "$run/rank_start_barrier.py" "$node" "$master" "$((port + 5))" "$peer_token" "$run" "$activity_dir" "${QWEN_FLASH_QSA_DENSE_IMPLICIT:-}"         > "$activity_dir/rank-barrier.log" 2>&1 || { echo 'cross-node rank barrier failed' >&2; exit 2; }
+    "$control_python" "$run/rank_start_barrier.py" "$node" "$master" "$((port + 5))" "$peer_token" "$run" "$activity_dir" "${QWEN_FLASH_QSA_DENSE_IMPLICIT:-}" "${QWEN_FLASH_QSA_PRECAST_TEACHER:-}" > "$activity_dir/rank-barrier.log" 2>&1 || { echo 'cross-node rank barrier failed' >&2; exit 2; }
     : > "$activity_dir/supervisor.ready"
     read -r uptime_value _ < /proc/uptime
     last_supervisor=${uptime_value%%.*}

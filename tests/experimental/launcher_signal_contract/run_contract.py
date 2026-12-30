@@ -39,14 +39,14 @@ def wait_locks_free(lockroot, devices):
         for fd in held: os.close(fd)
 
 
-def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_peer_term=False):
+def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_peer_term=False, precast_mode='0'):
     case = out / name; case.mkdir(mode=0o700)
     (case/'supervisor.ready').touch(mode=0o600)
-    cfg = {'local_world_size': 2, 'qsa_mode': '1', 'absolute_timeout_seconds': 120,
+    cfg = {'local_world_size': 2, 'qsa_mode': '1', 'qsa_precast_mode': precast_mode, 'absolute_timeout_seconds': 120,
            'module': 'rank_workload', 'module_args': [], 'torchrun_args': ['--standalone','--nnodes=1','--nproc-per-node=2'],
            'signal_tracer_sha256': binary_sha}
     (case/'config.json').write_text(json.dumps(cfg))
-    env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1',
+    env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_QSA_PRECAST_TEACHER=precast_mode, QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1',
                SIGNAL_CONTRACT_BACKEND=backend, SIGNAL_CONTRACT_OUT=str(case), SIGNAL_CONTRACT_HOLD='0',
                CUDA_VISIBLE_DEVICES=','.join(map(str,devices)) if backend=='nccl' else '', PYTHONPATH=str(runner),
                CONTRACT_DEVICES=','.join(map(str,devices)),
@@ -168,7 +168,7 @@ def run_case(out, runner, binary_sha, backend, lockroot, name, devices, inject_p
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');ap.add_argument('--inject-peer-worker-term',action='store_true');a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--devices',default='0,1');ap.add_argument('--precast-mode',choices=('0','1'),default='0');ap.add_argument('--inject-peer-worker-term',action='store_true');a=ap.parse_args()
     devices=tuple(int(x) for x in a.devices.split(','))
     if len(devices)!=2 or len(set(devices))!=2 or any(x<0 or x>7 for x in devices): raise ValueError('expected two distinct device indexes')
     if sys.executable != EXPECTED_PYTHON: raise ValueError('use exact pinned venv python')
@@ -176,7 +176,7 @@ def main():
         raise ValueError('out must be a new node-local directory')
     a.out.mkdir(mode=0o700); runner=a.out/'runner'; runner.mkdir(mode=0o700)
     for name in ('launcher_signal_supervisor.py','preheld_gpu_locks.py','outer_signal_observer.py','signal_wait_outer_guard.py',
-                 'runtime_guard.py','rank_gate.py','rank_parent_death.py','exec_guard.py','exec_agent.py',
+                 'runtime_guard.py','rank_gate.py','precast_mode.py','rank_parent_death.py','exec_guard.py','exec_agent.py',
                  'ssh_peer_async.py','ssh_peer_worker.py','ssh_peer_snapshot.py','signal_sender_snapshot.py'):
         shutil.copyfile(SUPERVISION/name,runner/name)
     shutil.copyfile(WORKLOAD,runner/'rank_workload.py')
@@ -189,8 +189,8 @@ def main():
     (runner/'runtime.sh').write_text('''#!/usr/bin/env bash\nset -u\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/runtime.pid"\njob=\nfinish() { rc=$?; trap - EXIT TERM INT HUP; if [ -n "$job" ]; then kill -TERM "$job" 2>/dev/null || :; wait "$job" 2>/dev/null || :; fi; exit "$rc"; }\ntrap finish EXIT\ntrap 'exit 143' TERM INT HUP\nQWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$CONTRACT_PYTHON" "$CONTRACT_RUNNER/signal_wait_outer_guard.py" "$CONTRACT_CASE" "$CONTRACT_CASE/config.json" > "$CONTRACT_CASE/outer.log" 2>&1 &\njob=$!\nwait "$job"; rc=$?; job=\nexit "$rc"\n''')
     if a.backend=='gloo': lockroot=a.out/'locks';lockroot.mkdir(mode=0o700)
     else: lockroot=Path('/tmp')
-    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices,a.inject_peer_worker_term) for name in ('proof_term','normal','train_term')}
-    summary={'status':'PASS','backend':a.backend,'binary_sha256':digest,'cases':results,
+    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name,devices,a.inject_peer_worker_term,a.precast_mode) for name in ('proof_term','normal','train_term')}
+    summary={'status':'PASS','backend':a.backend,'qsa_precast_mode':a.precast_mode,'binary_sha256':digest,'cases':results,
              'scope':'two ranks tiny collective; no model or MFU', 'shell_scope':'leader only; no descendant tracing',
              'supervisor_sigkill':'unknown; independently verify descendants and locks'}
     (a.out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n'); print(json.dumps(summary))

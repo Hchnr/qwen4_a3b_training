@@ -1,11 +1,14 @@
 import ctypes,hashlib,json,os,re,secrets,signal,socket,stat,struct,subprocess,sys,time
 from pathlib import Path
+from precast_mode import expected_from_environment
 L=ctypes.CDLL(None,use_errno=True)
 if L.prctl(36,1,0,0,0)!=0:raise OSError(ctypes.get_errno(),'PR_SET_CHILD_SUBREAPER')
 D=Path(sys.argv[1]);test_mode=os.environ.get('GUARD_ENABLE_TEST_INJECTION')=='1'
 cfg=json.loads(Path(sys.argv[2]).read_text());world=cfg['local_world_size'];mode=cfg.get('qsa_mode')
 if type(world) is not int or not 1<=world<=8:raise ValueError('invalid local world size')
 if mode not in ('0','1') or os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT')!=mode:raise ValueError('QSA mode mismatch before torchrun')
+precast=expected_from_environment(os.environ,qsa_mode=mode)
+if cfg.get('qsa_precast_mode')!=precast:raise ValueError('QSA precast mode mismatch before torchrun')
 trace_mode=os.environ.get('QWEN_FLASH_TRACE_TORCHRUN_SIGNALS','0')
 if trace_mode not in ('0','1'):raise ValueError('invalid signal tracer mode')
 trace_enabled=trace_mode=='1'
@@ -59,7 +62,7 @@ signal.signal(signal.SIGTERM,request_stop);signal.signal(signal.SIGINT,request_s
 signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
 known={};con=[];ranks=[];failure=None;reason='simulated_memory_abort';agent=None;torchrun_pid=None;trace_socket=None;event_fd=None
 try:
- env['GUARD_MODULE']=cfg['module'];env['GUARD_MODULE_ARGS']=json.dumps(cfg['module_args']);env['GUARD_EXPECTED_QSA_MODE']=mode
+ env['GUARD_MODULE']=cfg['module'];env['GUARD_MODULE_ARGS']=json.dumps(cfg['module_args']);env['GUARD_EXPECTED_QSA_MODE']=mode;env['GUARD_EXPECTED_QSA_PRECAST_MODE']=precast
  launch=[sys.executable,str(Path(__file__).with_name('exec_agent.py')),*cfg['torchrun_args'],str(Path(__file__).with_name('rank_gate.py'))]
  if trace_enabled:
   env['QWEN_FLASH_SIGNAL_GUARD_PID']=str(os.getpid())
@@ -106,14 +109,14 @@ try:
    continue
   con.append(s);s.settimeout(5)
   pid,uid,_=struct.unpack('3i',s.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12));msg=json.loads(s.recv(4096));x=info(pid)
-  if uid!=os.getuid() or msg.get('token')!=token or not x or x['ppid']!=torchrun_pid or type(msg.get('rank')) is not int or msg['rank'] not in range(world) or msg['rank'] in ranks or msg.get('qsa_mode') != mode:raise RuntimeError('rank registration rejected')
+  if uid!=os.getuid() or msg.get('token')!=token or not x or x['ppid']!=torchrun_pid or type(msg.get('rank')) is not int or msg['rank'] not in range(world) or msg['rank'] in ranks or msg.get('qsa_mode') != mode or msg.get('qsa_precast_mode') != precast:raise RuntimeError('rank registration rejected')
   c=capture(pid)
   rank_info=info(pid)
   if not c or not rank_info or rank_info['ppid']!=torchrun_pid or rank_info['start']!=c[1]:
    if c:os.close(c[0])
    raise RuntimeError('rank identity unverifiable')
   known[pid]=c;ranks.append(msg['rank'])
- write('ranks-ready.json',{'registered':sorted(ranks),'qsa_mode':mode,'guard_pid':os.getpid()})
+ write('ranks-ready.json',{'registered':sorted(ranks),'qsa_mode':mode,'qsa_precast_mode':precast,'guard_pid':os.getpid()})
  # Ranks cannot execute the training module until the external supervisor
  # explicitly confirms the local observers are ready.
  deadline=min(absolute_deadline,time.monotonic()+(float(os.environ.get('GUARD_TEST_READY_TIMEOUT','30')) if test_mode else 90))

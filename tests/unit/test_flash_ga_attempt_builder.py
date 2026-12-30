@@ -11,7 +11,9 @@ ROOT=Path(__file__).resolve().parents[2]
 spec=importlib.util.spec_from_file_location('flash_ga_builder',ROOT/'tools/experimental/diagnostic_supervision/build_ga_attempt.py')
 builder=importlib.util.module_from_spec(spec);spec.loader.exec_module(builder)
 TEMPLATE=Path('/tmp/flash-ga4-omp16-c22')
-COMPONENTS=ROOT/'tools/experimental/diagnostic_supervision'
+# This branch changes local_preflight; baseline builder tests must use the
+# actual, pinned c26 components rather than the new precast overlay.
+COMPONENTS=Path('/tmp/flash-ga4-omp16-c26/run')
 
 
 class GaAttemptBuilderTest(unittest.TestCase):
@@ -44,7 +46,7 @@ class GaAttemptBuilderTest(unittest.TestCase):
                 p.write_text(text.replace(pins[filenames[1]],wrong))
                 with self.assertRaisesRegex(ValueError,'GA pin mismatch'):builder.validate_ga_pins(base)
 
-    @unittest.skipUnless(TEMPLATE.is_dir(),'original verified c22 template unavailable')
+    @unittest.skipUnless(TEMPLATE.is_dir() and COMPONENTS.is_dir(),'original verified c22/c26 artifacts unavailable')
     def test_real_template_build_preserves_data_pins_and_training_source(self):
         with tempfile.TemporaryDirectory(prefix='ga-build-test-',dir='/tmp') as d:
             dest=Path(d)/'flash-ga4-omp16-c26'
@@ -62,7 +64,7 @@ class GaAttemptBuilderTest(unittest.TestCase):
             self.assertFalse((dest/'run/diagnostic-peer-token').exists())
             self.assertFalse(any(dest.glob('launch-go-admitted-*')))
 
-    @unittest.skipUnless(TEMPLATE.is_dir(),'original verified c22 template unavailable')
+    @unittest.skipUnless(TEMPLATE.is_dir() and COMPONENTS.is_dir(),'original verified c22/c26 artifacts unavailable')
     def test_tampered_outer_script_and_manifest_fail_before_build(self):
         with tempfile.TemporaryDirectory(prefix='ga-template-test-',dir='/tmp') as d:
             template=Path(d)/'flash-ga4-omp16-c22';shutil.copytree(TEMPLATE,template)
@@ -77,7 +79,7 @@ class GaAttemptBuilderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'outer template manifest digest mismatch'):
                 builder.validate_outer(template,expected_manifest_sha=builder.TEMPLATE_OUTER_SHA)
 
-    @unittest.skipUnless(TEMPLATE.is_dir(),'original verified c22 template unavailable')
+    @unittest.skipUnless(TEMPLATE.is_dir() and COMPONENTS.is_dir(),'original verified c22/c26 artifacts unavailable')
     def test_tampered_helper_fails_before_destination_creation(self):
         with tempfile.TemporaryDirectory(prefix='ga-build-test-',dir='/tmp') as d:
             root=Path(d);components=root/'components';components.mkdir()

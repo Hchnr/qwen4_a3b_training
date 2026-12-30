@@ -8,6 +8,11 @@ import subprocess
 import sys
 import tempfile
 import time
+try:
+    from precast_mode import ENV as PRECAST_ENV, parse_mode
+except ModuleNotFoundError as exc:
+    if exc.name != 'precast_mode': raise
+    from tools.experimental.diagnostic_supervision.precast_mode import ENV as PRECAST_ENV, parse_mode
 
 
 
@@ -126,6 +131,10 @@ def ga_data_command(args, *, run_root, node, timeout=300):
 
 
 def run(args):
+    # The launch interface is explicit even though the model switch defaults off.
+    if type(args.precast_mode) is not int or args.precast_mode not in (0, 1):
+        raise ValueError('explicit QSA precast mode required')
+    precast = parse_mode(str(args.precast_mode), qsa_mode=str(args.qsa_mode))
     run_root = Path(args.run).resolve(strict=True)
     audit_root = Path(args.audit).resolve(strict=True)
     baseline = Path(args.baseline).resolve(strict=True)
@@ -158,6 +167,7 @@ def run(args):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONDONTWRITEBYTECODE='1', PYTHONOPTIMIZE='0',
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
                    QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
+                   **{PRECAST_ENV: precast},
                    PYTHONPATH=f'{run_root}/src:/tmp/qwen4-kickoff-megatron',
                    HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
         output = command([expected, str(run_root/'environment_identity.py')], env=env)
@@ -249,6 +259,7 @@ def run(args):
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', FLASH_FINAL_RUN=str(run_root),
                    FLASH_INITIAL_DIR=str(Path(args.init).parent),
                    QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
+                   **{PRECAST_ENV: precast},
                    PYTHONPATH=f'{run_root}/src:/tmp/qwen4-kickoff-megatron',
                    HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
         result = command([args.python, str(run_root / 'proof-check.py')], env=env)
@@ -265,6 +276,7 @@ def run(args):
         'baseline_sha256': args.baseline_sha256, 'proof_sha256': args.proof_sha256,
         'checkpoint': str(args.init),
         'hf_source': args.hf_source, 'ga': args.ga, 'qsa_mode': args.qsa_mode,
+        'qsa_precast_mode': int(precast),
         'fla_tilelang': os.environ.get('FLA_TILELANG'), 'environment': details.get('environment'), 'steps': 60, 'mfu_window': '10:59',
         'session': args.session}
     return {'status': 'FAIL' if failures else 'PASS', 'training_authorization': False,
@@ -283,6 +295,7 @@ def main():
     p.add_argument('--node', type=int, choices=(0,1), required=True)
     p.add_argument('--ga', type=int, choices=(4,), required=True)
     p.add_argument('--qsa-mode', type=int, choices=(0,1), required=True)
+    p.add_argument('--precast-mode', type=int, choices=(0,1), required=True)
     args = p.parse_args()
     report = run(args)
     fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

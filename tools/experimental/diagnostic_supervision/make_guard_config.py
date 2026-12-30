@@ -4,6 +4,11 @@ Experimental artifact only: launcher/supervisor integration is not yet validated
 """
 import hashlib,json,os,re,stat,sys
 from pathlib import Path
+try:
+ from precast_mode import expected_from_environment
+except ModuleNotFoundError as exc:
+ if exc.name != 'precast_mode':raise
+ from tools.experimental.diagnostic_supervision.precast_mode import expected_from_environment
 
 def build(dest,node,master,port,run,config,out,steps,checkpoint,proof):
  dest,run,config,out,checkpoint,proof=map(Path,(dest,run,config,out,checkpoint,proof))
@@ -15,7 +20,8 @@ def build(dest,node,master,port,run,config,out,steps,checkpoint,proof):
  if not checkpoint.is_absolute() or not checkpoint.is_dir() or not proof.is_absolute() or not proof.is_file():raise ValueError('original checkpoint and proof required')
  mode=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT')
  if mode not in ('0','1'):raise ValueError('explicit QSA mode 0 or 1 required')
- payload={'qsa_mode':mode,'local_world_size':8,'module':'qwen_sft.train','torchrun_args':['--nnodes=2','--nproc-per-node=8',f'--node-rank={node}',f'--master-addr={master}',f'--master-port={port}','--max-restarts=0'],'module_args':['--config',str(config),'--out',str(out),'--native-fault-diagnostics','--init',str(checkpoint),'--import-proof',str(proof),'--memory-diagnostic','--no-checkpoint','--stop-after-step',str(steps),'--diagnostic-local-output']}
+ precast=expected_from_environment(os.environ,qsa_mode=mode)
+ payload={'qsa_mode':mode,'qsa_precast_mode':precast,'local_world_size':8,'module':'qwen_sft.train','torchrun_args':['--nnodes=2','--nproc-per-node=8',f'--node-rank={node}',f'--master-addr={master}',f'--master-port={port}','--max-restarts=0'],'module_args':['--config',str(config),'--out',str(out),'--native-fault-diagnostics','--init',str(checkpoint),'--import-proof',str(proof),'--memory-diagnostic','--no-checkpoint','--stop-after-step',str(steps),'--diagnostic-local-output']}
  trace_mode=os.environ.get('QWEN_FLASH_TRACE_TORCHRUN_SIGNALS','0')
  if trace_mode not in ('0','1'):raise ValueError('invalid signal tracer mode')
  required=run/'signal-trace-required.json'

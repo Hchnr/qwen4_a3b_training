@@ -13,6 +13,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SUPERVISION = ROOT / 'tools/experimental/diagnostic_supervision'
@@ -39,7 +40,9 @@ sys.exit(p.wait())
 FAKE_RANK = r'''import json,os,signal,socket,time
 if os.environ.get('FAKE_IGNORE_TERM')=='1':signal.signal(signal.SIGTERM,signal.SIG_IGN)
 s=socket.socket(socket.AF_UNIX);s.connect(os.environ['GUARD_SOCKET'])
-s.sendall((json.dumps({'rank':int(os.environ['LOCAL_RANK']),'token':os.environ['GUARD_TOKEN'],'qsa_mode':os.environ['GUARD_EXPECTED_QSA_MODE']})+'\n').encode())
+precast=os.environ['GUARD_EXPECTED_QSA_PRECAST_MODE']
+if os.environ.get('FAKE_BAD_PRECAST_RANK')==os.environ['LOCAL_RANK']:precast='1' if precast=='0' else '0'
+s.sendall((json.dumps({'rank':int(os.environ['LOCAL_RANK']),'token':os.environ['GUARD_TOKEN'],'qsa_mode':os.environ['GUARD_EXPECTED_QSA_MODE'],'qsa_precast_mode':precast})+'\n').encode())
 if s.makefile('rb').readline()!=b'GO\n':raise SystemExit(2)
 s.close()
 if os.environ.get('FAKE_HOLD')=='1':
@@ -67,12 +70,15 @@ class SignalTraceGuardTest(unittest.TestCase):
         cls.compiler = cc
 
     def setUp(self):
+        self.env_patch = patch.dict(os.environ, {'QWEN_FLASH_QSA_PRECAST_TEACHER': '0'})
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory(prefix='flash-trace-guard-')
         self.root = Path(self.tmp.name).resolve()
         self.runner = self.root / 'runner'
         self.runner.mkdir()
         shutil.copyfile(GUARD_SOURCE, self.runner / 'runtime_guard.py')
-        for name in ('exec_guard.py', 'signal_outer_guard.py', 'signal_wait_outer_guard.py', 'outer_signal_observer.py'):
+        for name in ('exec_guard.py', 'signal_outer_guard.py', 'signal_wait_outer_guard.py', 'outer_signal_observer.py', 'precast_mode.py'):
             shutil.copyfile(SUPERVISION / name, self.runner / name)
         (self.runner / 'exec_agent.py').write_text(FAKE_AGENT)
         (self.runner / 'fake_middle.py').write_text(FAKE_MIDDLE)
@@ -84,7 +90,7 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.out.mkdir()
         (self.out / 'supervisor.ready').touch()
         self.config = self.root / 'config.json'
-        self.cfg = {'local_world_size': 2, 'qsa_mode': '1', 'absolute_timeout_seconds': 15,
+        self.cfg = {'local_world_size': 2, 'qsa_mode': '1', 'qsa_precast_mode': '0', 'absolute_timeout_seconds': 15,
                     'module': 'fake', 'module_args': [], 'torchrun_args': [],
                     'signal_tracer_sha256': hashlib.sha256(self.proxy.read_bytes()).hexdigest()}
         self.proc = None
@@ -122,6 +128,13 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.assertEqual(sorted(result['registered_ranks']), [0, 1])
         self.assertFalse((self.out / 'signal-events.jsonl').exists())
         self.assertNotIn('tracer', json.loads((self.out / 'ready.json').read_text()))
+
+    def test_mismatched_rank_precast_refused_before_ready(self):
+        self.launch(trace=False, FAKE_BAD_PRECAST_RANK='1')
+        result = self.finish(expected=1)
+        self.assertEqual(result['status'], 'INCOMPLETE')
+        self.assertIn('rank registration rejected', result['failure'])
+        self.assertFalse((self.out / 'ranks-ready.json').exists())
 
     def test_enabled_success_pins_real_agent_and_drains(self):
         self.launch()

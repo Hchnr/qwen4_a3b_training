@@ -29,13 +29,15 @@ class SignalGuardConfigTest(unittest.TestCase):
         self.temp.cleanup()
 
     def build(self, env):
-        with patch.dict(os.environ, {'QWEN_FLASH_QSA_DENSE_IMPLICIT': '1', **env}, clear=True):
+        with patch.dict(os.environ, {'QWEN_FLASH_QSA_DENSE_IMPLICIT': '1',
+                                    'QWEN_FLASH_QSA_PRECAST_TEACHER': '0', **env}, clear=True):
             return module.build(str(self.root / 'guard.json'), '0', '127.0.0.1', '39321', str(self.run),
                                 str(self.cfg), str(self.root / 'training'), '60',
                                 str(self.checkpoint), str(self.proof))
 
     def test_default_is_untraced(self):
         out = self.build({})
+        self.assertEqual(out['qsa_precast_mode'], '0')
         self.assertNotIn('signal_tracer_sha256', out)
         self.assertNotIn('signal_tracer_sha256', (self.root / 'guard.json').read_text())
 

@@ -145,7 +145,7 @@ class PrivateGaOutputTest(unittest.TestCase):
               '--init',str(initial),'--proof',str(proof),'--python',preflight.EXPECTED_PYTHON,
               '--hf-source',str(hf),'--session','unit','--source-sha256',digest,'--ga-source-sha256',digest,
               '--ga-node0-sha256',digest,'--ga-node1-sha256',digest,'--baseline-sha256',digest,
-              '--proof-sha256',digest,'--output',str(output),'--node','0','--ga','4','--qsa-mode','1']
+              '--proof-sha256',digest,'--output',str(output),'--node','0','--ga','4','--qsa-mode','1','--precast-mode','0']
         monitor=types.ModuleType('preflight')
         monitor.data_checks=lambda *a: {'status':'PASS'}
         monitor.gpu_inventory=lambda: [{'index':i,'name':'H100','memory_total_mib':80000,
