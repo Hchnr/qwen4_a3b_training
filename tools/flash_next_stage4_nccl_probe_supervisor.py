@@ -39,8 +39,12 @@ def main():
     timeout_profile = os.environ.get('STAGE4_TIMEOUT_PROFILE', 'baseline')
     if timeout_profile not in ('baseline', 'blocking'):
         raise ValueError('invalid timeout profile')
+    run_modes = os.environ.get('STAGE4_RUN_MODES', 'all')
+    if run_modes not in ('all', 'timeout'):
+        raise ValueError('invalid run mode')
+    modes = ('normal', 'stage_error', 'commit_error', 'peer_timeout') if run_modes == 'all' else ('peer_timeout',)
     outcomes = {}
-    for mode in ('normal', 'stage_error', 'commit_error', 'peer_timeout'):
+    for mode in modes:
         mode_dir = result_dir / mode
         mode_dir.mkdir(mode=0o700)
         env = {**base_env, 'STAGE4_TEST_MODE': mode, 'STAGE4_TEST_OUT': str(mode_dir)}
@@ -77,10 +81,10 @@ def main():
     gpus, active = gpu_snapshot()
     after_idle = all(i in gpus and gpus[i][1] < 50 and gpus[i][0] not in active for i in (2, 3))
     result = {'scope': 'two-rank synthetic NCCL data transaction, no model/checkpoint/MFU',
-              'timeout_profile': timeout_profile,
+              'timeout_profile': timeout_profile, 'run_modes': run_modes,
               'outcomes': outcomes, 'after_idle': after_idle}
     (result_dir / 'summary.json').write_text(json.dumps(result, sort_keys=True) + '\n')
-    return 0 if after_idle and len(outcomes) == 4 and all(x['passed'] for x in outcomes.values()) else 1
+    return 0 if after_idle and len(outcomes) == len(modes) and all(x['passed'] for x in outcomes.values()) else 1
 
 
 if __name__ == '__main__':
