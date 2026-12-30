@@ -187,6 +187,7 @@ def capture_fresh_action58_update(loader, *, precompute_mrope):
     import copy
     import torch
     from qwen_sft.data.loader import TransactionalLoader
+    from qwen_sft.data.action58 import _batch_trace
     from qwen_sft.data.schedule import EpisodeSharder
     from tools.flash_next_stage4_real_data_audit import check_occurrence, check_pack, check_source_pack
 
@@ -211,6 +212,10 @@ def capture_fresh_action58_update(loader, *, precompute_mrope):
                 raise ValueError('unexpected source pack')
             fetched = [check_occurrence({'origin_rank': loader.dp_rank, 'sample': sample.to_record()},
                                         loader, sharders) for sample in pack.samples]
+            for sample, item in zip(pack.samples, fetched, strict=True):
+                actual_trace = _batch_trace(item.batch)
+                if any(actual_trace[key] != sample.trace.get(key) for key in actual_trace):
+                    raise ValueError('freshly hashed source tensor differs from captured trace')
             check_source_pack(pack.to_record(), fetched, loader)
             rebuilt = check_pack([item.batch for item in fetched], 2048, precompute_mrope=precompute_mrope)
             for name in ('input_ids', 'labels', 'loss_mask', 'pixel_values', 'image_grid_thw', 'position_ids'):
@@ -330,7 +335,8 @@ def _process_peak_rss_bytes():
 
 
 def rebuild_node_without_private_transport(base_loader, *, runtime, settings, precompute_mrope,
-                                           max_prepare_seconds, max_capture_seconds, max_rss_bytes):
+                                           max_prepare_seconds, max_capture_seconds, max_rss_bytes,
+                                           on_progress=None):
     """Independently re-fetch all 8 same-node sources; no record transfer.
 
     The base loader must come directly from the project Action58 provider.
@@ -352,7 +358,8 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
             or type(max_rss_bytes) is not int or max_rss_bytes <= 0
             or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0
                    for x in (max_prepare_seconds, max_capture_seconds))
-            or max_capture_seconds > max_prepare_seconds):
+            or max_capture_seconds > max_prepare_seconds
+            or (on_progress is not None and not callable(on_progress))):
         raise ValueError('requires an untouched project Action58 source loader')
     validate_project_action58_binding(base_loader, runtime, settings)
     if precompute_mrope is not settings.data.precompute_mrope:
@@ -370,6 +377,8 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
     try:
         for rank in range(node * 8, node * 8 + 8):
             capture_started, _ = check_budget()
+            if on_progress is not None:
+                on_progress('source_started', rank, None, None)
             peer = TransactionalLoader(
                 base_loader.schedule, {key: sharder.blocks for key, sharder in base_loader._sharders.items()},
                 base_loader.fetch, dp_rank=rank, dp_size=16, grad_accumulation=4,
@@ -385,8 +394,14 @@ def rebuild_node_without_private_transport(base_loader, *, runtime, settings, pr
                 raise RuntimeError('single source capture time limit exceeded')
             elapsed.append(finished - capture_started)
             rss.append(peak)
+            if on_progress is not None:
+                on_progress('source_done', rank, elapsed[-1], peak)
+        if on_progress is not None:
+            on_progress('plan_started', None, None, None)
         plan = assemble_fresh_node(captures, node=node)
         finished, _ = check_budget()
+        if on_progress is not None:
+            on_progress('plan_done', None, None, None)
         return plan, NodePreparationMetrics(tuple(elapsed), tuple(rss), finished - started)
     except Exception:
         raise RuntimeError('independent node source preparation rejected') from None

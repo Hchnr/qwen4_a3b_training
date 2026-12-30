@@ -26,7 +26,9 @@ def sources():
             for i in range(2):
                 candidate = Candidate(slot * 2 + i, 0, 0, 0, 0, slot * 2 + i, 0)
                 samples.append(Delivered(rank, candidate, 'synthetic', 0,
-                    {'sequence_length': 400, 'vision_tokens': 100, 'supervised_tokens': 50}, (), 0))
+                    {'sequence_length': 400, 'vision_tokens': 100, 'supervised_tokens': 50,
+                     'input_ids_hash': 'synthetic', 'labels_hash': 'synthetic', 'mask_hash': 'synthetic',
+                     'pixels_hash': 'synthetic', 'grid': [[1, 1, 1]]}, (), 0))
             rows.append(Delivered(rank, replace(samples[0].candidate, global_id=slot), 'synthetic', 0,
                 {'sequence_length': 800, 'vision_tokens': 200, 'physical_sequence_length': 2048,
                  'padding_tokens': 1248, 'supervised_tokens': 100}, (), 0, tuple(samples)))
@@ -184,6 +186,7 @@ class FreshPlanTest(unittest.TestCase):
         with patch.object(TransactionalLoader, '__next__', next_batch), \
              patch.object(TransactionalLoader, 'abort', abort), \
              patch('tools.flash_next_stage4_real_data_audit.check_occurrence', occurrence), \
+             patch('qwen_sft.data.action58._batch_trace', return_value=rows[0].samples[0].trace), \
              patch('tools.flash_next_stage4_real_data_audit.check_source_pack', source_check), \
              patch('tools.flash_next_stage4_real_data_audit.check_pack', packed):
             captured = capture_fresh_action58_update(loader, precompute_mrope=True)
@@ -197,8 +200,18 @@ class FreshPlanTest(unittest.TestCase):
         with patch.object(TransactionalLoader, '__next__', next_batch), \
              patch.object(TransactionalLoader, 'abort', abort), \
              patch('tools.flash_next_stage4_real_data_audit.check_occurrence', occurrence), \
+             patch('qwen_sft.data.action58._batch_trace', return_value=rows[0].samples[0].trace), \
              patch('tools.flash_next_stage4_real_data_audit.check_source_pack', source_check), \
              patch('tools.flash_next_stage4_real_data_audit.check_pack', return_value=different):
+            with self.assertRaisesRegex(RuntimeError, 'source capture rejected'):
+                capture_fresh_action58_update(loader, precompute_mrope=True)
+        self.assertTrue(loader._closed)
+        loader._pending, loader._started, loader._closed = [], False, False
+        bad_trace = {**rows[0].samples[0].trace, 'pixels_hash': 'mismatch'}
+        with patch.object(TransactionalLoader, '__next__', next_batch), \
+             patch.object(TransactionalLoader, 'abort', abort), \
+             patch('tools.flash_next_stage4_real_data_audit.check_occurrence', occurrence), \
+             patch('qwen_sft.data.action58._batch_trace', return_value=bad_trace):
             with self.assertRaisesRegex(RuntimeError, 'source capture rejected'):
                 capture_fresh_action58_update(loader, precompute_mrope=True)
         self.assertTrue(loader._closed)
