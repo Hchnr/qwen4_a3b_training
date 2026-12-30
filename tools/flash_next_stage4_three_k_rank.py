@@ -16,6 +16,7 @@ from tools.flash_next_stage4_three_k_evidence import ThreeKRuntimeEvidence
 from tools.flash_next_stage4_three_k_integration import ThreeKIntegration
 from tools.flash_next_stage4_three_k_launch_binding import SameDataLedger
 from tools.flash_next_stage4_three_k_loader import source_settings_for_3k_variant
+from tools.flash_next_stage4_safe_diagnostics import emit
 
 
 class RankRunner:
@@ -83,6 +84,6 @@ def main():
 
 if __name__=='__main__':
     try:raise SystemExit(main())
-    except Exception:
-        print(json.dumps({'status':'INCOMPLETE','phase':'research_rank'}),file=sys.stderr,flush=True)
+    except Exception as exc:
+        emit('rank',exc)
         raise SystemExit(1)

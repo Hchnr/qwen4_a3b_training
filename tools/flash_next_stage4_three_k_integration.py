@@ -15,6 +15,7 @@ from tools.flash_next_stage4_real_data_audit import _readonly_metadata
 from tools.flash_next_stage4_three_k_entry import three_k_research_entry
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,source_settings_for_3k_variant
 from tools.flash_next_stage4_three_k_node_transport import _world_vote
+from tools.flash_next_stage4_safe_diagnostics import emit
 
 
 def _verified_init_hook(config,diagnostic):
@@ -68,6 +69,7 @@ class ThreeKIntegration:
 
     def hook(self,models):
         """Run immediately after verified initialization and before FSDP."""
+        emit('prewrap_start')
         if not dist.is_initialized() or dist.get_world_size()!=16:
             raise RuntimeError('research WORLD unavailable')
         failed=(not self._installed or self._used or type(models) is not list or len(models)!=1
@@ -82,11 +84,13 @@ class ThreeKIntegration:
         from qwen_sft.data.action58 import build_action58_loader
         self._stack.enter_context(patch.object(windows,'load_episode_metadata',side_effect=_readonly_metadata))
         groups=[dist.new_group(ranks=list(range(i*8,(i+1)*8)),backend='gloo',timeout=timedelta(seconds=1800)) for i in range(2)]
+        emit('groups_ready')
         rank=dist.get_rank();source_settings=None;failed=False
         try:source_settings=source_settings_for_3k_variant(self.settings,self.variant)
-        except Exception:failed=True
+        except Exception as exc:emit('source_settings',exc);failed=True
         if not _world_vote(failed) or failed:
             raise RuntimeError('research source settings rejected')
+        emit('source_loader')
         build_action58_loader(source_settings,self.runtime,dp_group=dist.group.WORLD)
         backend=dist.get_backend()
         if backend=='nccl':device=torch.device('cuda',torch.cuda.current_device())
@@ -102,6 +106,7 @@ class ThreeKIntegration:
         return models
 
     def _provider(self,sample_counts,dataset,*,native_context):
+        emit('provider')
         failed=False
         try:
             from qwen_sft.megatron.provider import Action58DatasetConfig
@@ -115,7 +120,8 @@ class ThreeKIntegration:
                     or self.runtime.update_buffer.loader is not self.runtime.loader
                     or self.runtime.loader.iteration!=0 or self.runtime.loader.pending):
                 raise ValueError('research dataset provider rejected')
-        except Exception:
+        except Exception as exc:
+            emit('provider',exc)
             failed=True
         try:accepted=_world_vote(failed)
         except Exception:accepted=False

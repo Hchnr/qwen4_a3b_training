@@ -16,12 +16,14 @@ from tools.flash_next_stage4_three_k_launch_binding import (coordinate_three_k_p
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,source_settings_for_3k_variant
 from tools.flash_next_stage4_three_k_node_transport import _world_vote
 from tools.flash_next_stage4_three_k_provider import prepare_three_k_binding
+from tools.flash_next_stage4_safe_diagnostics import emit
 
 
-def _phase(operation):
+def _phase(operation, phase):
     value=None;failed=False
+    emit(phase)
     try:value=operation()
-    except Exception:failed=True
+    except Exception as exc:emit(phase,exc);failed=True
     accepted=_world_vote(failed)
     if failed or not accepted:raise RuntimeError('research entry rejected on WORLD') from None
     return value
@@ -57,8 +59,10 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
                     or not callable(callback_factory) or source_settings_for_3k_variant(train_settings,variant)!=source_settings
                     or config.data.dataset.settings!=train_settings):
                 raise ValueError('invalid research entry')
-        _phase(preflight)
+        _phase(preflight,'entry_preflight')
+        emit('entry_binding')
         binding=prepare_three_k_binding(base,runtime,source_settings,node_group=node_group,on_progress=on_progress)
+        emit('entry_plan_ids')
         node_plan_ids=coordinate_three_k_plan_ids(binding)
         def initialize():
             nonlocal loader,session
@@ -67,9 +71,9 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
             session=NoSaveReplaySession(loader,dp_group=dp_group,reduction_device=reduction_device)
             runtime.loader=loader;runtime.update_buffer=session.buffer
             return callback_factory(runtime)
-        callback=_phase(initialize)
-        _phase(lambda:_require_unwrapped_model(prewrap_model))
-        observer=_phase(lambda:create_world16_model_observer(prewrap_model,loader,device=session.buffer.device))
+        callback=_phase(initialize,'entry_loader')
+        _phase(lambda:_require_unwrapped_model(prewrap_model),'entry_model')
+        observer=_phase(lambda:create_world16_model_observer(prewrap_model,loader,device=session.buffer.device),'entry_observer')
         def identity_inputs():
             values=manifest_factory(node_plan_ids)
             if type(values) is not tuple or len(values)!=3:raise ValueError('invalid identity inputs')
@@ -78,10 +82,12 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
                     or manifest.get('variant')!=variant or manifest.get('steps')!=steps):
                 raise ValueError('identity differs from prepared data')
             return manifest,observed,node_identity
-        manifest,observed,node_identity=_phase(identity_inputs)
+        manifest,observed,node_identity=_phase(identity_inputs,'entry_identity')
         rank=dist.get_rank()
+        emit('entry_bound')
         research=validate_three_k_launcher_binding(manifest,observed,verify_private_evidence,binding,
                                                    local_rank=rank%8,node_identity=node_identity)
+        emit('entry_callback')
         with three_k_callback_scope(callback,session,research,comparison_check=ledger,observer=observer,diagnostic=diagnostic,
                 config=config,callbacks=[callback],training=training,dcp=dcp,callbacks_module=callbacks_module) as bridge:
             yield callback,session,bridge
