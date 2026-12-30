@@ -6,6 +6,8 @@ validated model/code/data/runtime evidence. Do not install in production.
 """
 from contextlib import ExitStack
 from datetime import timedelta
+from functools import partial
+from pathlib import Path
 from unittest.mock import patch
 import torch
 import torch.distributed as dist
@@ -13,6 +15,21 @@ from tools.flash_next_stage4_real_data_audit import _readonly_metadata
 from tools.flash_next_stage4_three_k_entry import three_k_research_entry
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,source_settings_for_3k_variant
 from tools.flash_next_stage4_three_k_node_transport import _world_vote
+
+
+def _verified_init_hook(config,diagnostic):
+    from qwen_sft.megatron.flash_next.pre_wrap import prepare_flash_next_fsdp_model
+    hooks=config.model.pre_wrap_hooks
+    if type(hooks) is not list:raise ValueError('research hook list rejected')
+    matches=[i for i,h in enumerate(hooks) if isinstance(h,partial) and h.func is prepare_flash_next_fsdp_model]
+    if len(matches)!=1:raise ValueError('verified initialization hook required')
+    index=matches[0];kwargs=hooks[index].keywords
+    if (kwargs.get('require_verified_import') is not True or kwargs.get('verified_import_proof') is None
+            or kwargs.get('init') is None or diagnostic is None
+            or Path(kwargs['verified_import_proof']).resolve(strict=True)!=diagnostic.proof.resolve(strict=True)
+            or Path(kwargs['init']).resolve(strict=True)!=diagnostic.init.resolve(strict=True)):
+        raise ValueError('verified initialization proof differs')
+    return hooks,index
 
 
 class ThreeKIntegration:
@@ -25,6 +42,7 @@ class ThreeKIntegration:
         self.runtime=config.data.dataset._runtime
         self.settings=config.data.dataset.settings
         self._stack=ExitStack();self._installed=False;self._ready=False;self._used=False
+        self._hook_ref=self.hook;self._hooks=None;self._init_hook=None
 
     def __enter__(self):
         from megatron.training.datasets.base import DATASET_PROVIDERS
@@ -33,15 +51,30 @@ class ThreeKIntegration:
                 or self.runtime.loader is not None or self.runtime.update_buffer is not None
                 or self.callback.runtime is not self.runtime):
             raise RuntimeError('research integration rejected')
-        self._stack.enter_context(patch.dict(DATASET_PROVIDERS,{Action58DatasetConfig:self._provider}))
+        hooks,index=_verified_init_hook(self.config,self.diagnostic)
+        self._hooks,self._init_hook=hooks,hooks[index]
+        hooks.insert(index+1,self._hook_ref)
+        def remove_hook():
+            matches=[i for i,h in enumerate(hooks) if h is self._hook_ref]
+            if len(matches)!=1:raise RuntimeError('research hook identity changed')
+            hooks.pop(matches[0])
+        self._stack.callback(remove_hook)
+        try:self._stack.enter_context(patch.dict(DATASET_PROVIDERS,{Action58DatasetConfig:self._provider}))
+        except Exception:
+            self._stack.close()
+            raise RuntimeError('research integration rejected') from None
         self._installed=True
         return self
 
     def hook(self,models):
-        """Append after the pinned init/proof pre-wrap hook, before FSDP."""
+        """Run immediately after verified initialization and before FSDP."""
         if not dist.is_initialized() or dist.get_world_size()!=16:
             raise RuntimeError('research WORLD unavailable')
-        failed=not self._installed or self._used or type(models) is not list or len(models)!=1
+        failed=(not self._installed or self._used or type(models) is not list or len(models)!=1
+                or self._hooks is None or sum(h is self._init_hook for h in self._hooks)!=1
+                or sum(h is self._hook_ref for h in self._hooks)!=1)
+        if not failed:
+            failed=self._hooks.index(self._hook_ref)!=self._hooks.index(self._init_hook)+1
         if not _world_vote(failed) or failed:
             raise RuntimeError('research pre-wrap hook rejected')
         self._used=True
