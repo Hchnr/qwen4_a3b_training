@@ -59,6 +59,19 @@ hashes from the training venv and Megatron. Its TE native binaries are not
 hash-pinned by this check. The added hooks have passed CPU mock tests only and
 must themselves pass the same two-update GPU A/A control before interpreting
 their backend observations.
+
+The first attempt to collect those extra backend hooks (`860c7fe`) was stopped
+by the GPU guard during A/A initialization when the two NVML compute PIDs
+changed and their namespace ownership could not be established. Both owned
+ranks received TERM, the owned child tree was cleared, and A/B did not start.
+No backend metadata was produced, and the process identity anomaly must not be
+assumed harmless. The source and failure evidence are archived at
+`/share-mixed/project/eai_pwm/home/hcr/tmp/flash-native-pack-evidence-860c7fe-1230.tar.gz`
+(SHA256 `773f5cbcde42acf17690f77d9dd77ac67da20f00d3b2855721a6200ea80c02c6`).
+`flash_te_rng_repro_input.py` is CPU-only preparation for a later isolated
+zero-dropout fixture: it requires an actually observed backend, exact BF16 QKV
+shapes, mask and complete THD offsets; it cannot launch that fixture or infer
+any data missing from the failed attempt.
 Its injected state reader makes CPU regression possible. CPU tests exercise
 nested deterministic and random modules, outputs, gradients, RNG preservation,
 exceptions, and hook cleanup. They do not test CUDA, TE or MFSDP. No global
