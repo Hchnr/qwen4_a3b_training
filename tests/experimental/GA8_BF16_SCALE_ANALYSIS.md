@@ -121,3 +121,32 @@ rounding and cannot be claimed to improve this error without an experiment.
 Any such change needs an exact inverse scale applied once after collective
 aggregation and before clipping/optimizer update, plus finite/skip and empty
 count tests, so that all three objective denominators remain unchanged.
+
+## a01 stop and forensic guard revision
+
+The first v4 attempt started after b07 exited and the two GPUs and locks were
+idle. During initialization the GPU observer saw more than one distinct NVML
+compute PID on a target GPU, sent TERM and returned rank codes `[-15,-15]`.
+The observer had not saved the anomalous raw PID list, so that record cannot
+prove whether those PIDs were the two training ranks or an unrelated workload.
+Both ranks produced no gradient result. The guard proved an empty reaped tree;
+its source postflight passed. Its own exit was 1. Complete logs were preserved
+under `/tmp/flash-ga8-matched-run-a01-final` and cross-checked against worker.
+
+The v5 guard preserves the same hard rule that more than one observed compute
+PID per target GPU aborts. It additionally stops if a target GPU's first
+observed runtime PID later changes, even if only one PID is present at a time.
+It fsyncs each raw NVML GPU inventory and PID/UUID/memory list, local rank
+PID/starttime/NSpid/namespace, and the error record before signaling. These
+records do not prove PID ownership: the worker's namespace and NVML PID domain
+have not been reliably mapped. Locks remain cooperative. Preflight must see
+idle GPUs; an extra or changing unknown PID during runtime remains fatal.
+
+The v5 worker bundle is `/tmp/flash-ga8-matched-snapshot-v5-1230`, source
+manifest SHA256 `953ed1acf10cf094c391ce0c1aacb720bce76aae8bed717581f3fdf1ae30c5cb`.
+The v5 standalone auditor is `/tmp/flash-ga8-matched-audit-v5-1230.py`, SHA256
+`682ebde3b04f9a39859bf034b85c205398bebf723446af3acd452cc9897d961f`.
+A GPU attempt still requires a fresh unique output/port, separate proof that
+both devices and locks are idle, and coordination with all full-node runs.
+The v4 run and failure remain historical; no accuracy or MFU claim follows
+from either the failure or this observer change.

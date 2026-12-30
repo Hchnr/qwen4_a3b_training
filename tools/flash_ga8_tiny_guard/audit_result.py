@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import re
 
-EXPECTED_MANIFEST = '1833b683504430cdea4c2a3081c8484ca2ab78c801b1ec711b8b1c4a9f4a7625'
+EXPECTED_MANIFEST = '953ed1acf10cf094c391ce0c1aacb720bce76aae8bed717581f3fdf1ae30c5cb'
 REQUIRED = ('vision','mtp_indexer','mtp','ple_non_table','trunk_indexer',
             'experts','output_head','input_embedding')
 
@@ -96,7 +96,13 @@ def audit(path):
             groups = set().union(*(set(r.get(kind,{})) for r in reports))
             if not set(REQUIRED).issubset(groups):
                 errors.append(f'{kind} group reports are incomplete')
+    namespace_status='NOT_RECORDED'
+    try:
+        namespace_status=read_json(root/'namespace-status.json').get('status','MALFORMED')
+    except (OSError,ValueError,json.JSONDecodeError):
+        pass
     return {'status':'PASS' if not errors else 'INCOMPLETE_OR_FAILED', 'errors':errors,
+            'nvml_pid_namespace_mapping':namespace_status,
             'scope':'matched-scale WORLD2 tiny proxy; not FP64 gradient, 16-GPU training or MFU',
             'expert_relative_l2':[r.get('gradients',{}).get('experts',{}).get('relative_l2') for r in reports]}
 
