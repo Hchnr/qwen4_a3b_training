@@ -383,6 +383,9 @@ GUARD_PROCESS = textwrap.dedent('''
         guard.authenticated_exchange = auth_fail
     actual_runner = guard._run_subreaped
     def synthetic_runner(_command, env, output, _timeout, **kwargs):
+        expected = directory / 'out'
+        for key, name in [('PYTHONPYCACHEPREFIX', 'pycache'), ('TRITON_CACHE_DIR', 'triton-cache'), ('TMPDIR', 'tmp')]:
+            assert Path(env[key]) == expected / name and (expected / name).is_dir()
         spawned.write_text('started')
         if mode in ('lock_until_echild', 'drain_retry'):
             subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'])

@@ -511,9 +511,11 @@ def guard_run(*, node, identity, token, devices, root, config, python, megatron_
         hashes = source_preflight(identity, root, config, python, megatron_root, runtime_root)
         env = make_worker_env(os.environ, identity=identity, node=node, devices=devices,
                               root=root, config=config, megatron_root=megatron_root)
-        cache = out / 'pycache'
-        cache.mkdir(mode=0o700)
-        env['PYTHONPYCACHEPREFIX'] = str(cache.resolve())
+        cache, triton_cache, scratch = (out / 'pycache', out / 'triton-cache', out / 'tmp')
+        for directory in (cache, triton_cache, scratch):
+            directory.mkdir(mode=0o700)
+        env.update({'PYTHONPYCACHEPREFIX': str(cache.resolve()),
+                    'TRITON_CACHE_DIR': str(triton_cache.resolve()), 'TMPDIR': str(scratch.resolve())})
         runtime = validate_runtime_origins(python, runtime_root, env)
         if runtime['runtime_sha256'] != identity['runtime_sha256']:
             raise ValueError('runtime SHA mismatch')
