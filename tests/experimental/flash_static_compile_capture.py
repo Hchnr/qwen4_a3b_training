@@ -33,6 +33,8 @@ class Capture:
     def __init__(self, *, rank, out, rng_provider):
         self.rank, self.out, self.rng_provider = rank, Path(out), rng_provider
         self.values, self.order = {}, []
+        self.grad_enabled = {}
+        self.initial_open = True
 
     @torch.compiler.disable
     def put(self, name, value):
@@ -40,6 +42,12 @@ class Capture:
             raise RuntimeError(f'duplicate capture: {name}')
         self.values[name] = _copy_tensor(value)
         self.order.append(name)
+        self.grad_enabled[name] = torch.is_grad_enabled()
+
+    def mark_forward_done(self):
+        if not self.initial_open:
+            raise RuntimeError('initial forward already marked complete')
+        self.initial_open = False
 
     @torch.compiler.disable
     def rng(self, stage):
@@ -50,10 +58,12 @@ class Capture:
             self.put(f'{stage}.rng.{name}', values[name])
 
     def qsa(self, row, index_q, index_keys, teacher_q, teacher_k, args, kwargs):
-        if row['grad_enabled'] or row['name'] != 'language_model.decoder.layers.3.self_attention.indexer':
+        if not self.initial_open or row['name'] != 'language_model.decoder.layers.3.self_attention.indexer':
             return
         if kwargs.get('dense_implicit') is not True or len(args) != 1:
             raise RuntimeError('first QSA input is not the expected dense implicit invocation')
+        if not isinstance(index_keys, (tuple, list)) or len(index_keys) != 3:
+            raise RuntimeError('first QSA input must include all three packed segments')
         self.rng('qsa3')
         self.put('qsa3.index_q', index_q)
         for index, value in enumerate(index_keys):
@@ -62,8 +72,11 @@ class Capture:
         self.put('qsa3.teacher_k', teacher_k)
 
     def finish(self):
+        if self.initial_open:
+            raise RuntimeError('initial forward has not completed')
         required = {'pre_forward.rng.cpu', 'pre_forward.rng.cuda',
                     'qsa3.index_q', 'qsa3.teacher_q', 'qsa3.teacher_k'}
+        required.update(f'qsa3.index_k.{index}' for index in range(3))
         required.update(f'gdn{i}.{phase}' for i in range(3) for phase in ('input', 'output'))
         required.update(f'router{i}.{phase}' for i in range(4) for phase in ('logits', 'probs', 'map'))
         if not required.issubset(self.values):
@@ -72,7 +85,8 @@ class Capture:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             with os.fdopen(fd, 'wb') as stream:
-                torch.save({'values': self.values, 'order': self.order}, stream)
+                torch.save({'values': self.values, 'order': self.order,
+                            'grad_enabled': self.grad_enabled}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
         except BaseException:
@@ -80,6 +94,7 @@ class Capture:
         with target.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         return {'file': target.name, 'sha256': digest, 'names': list(self.order),
+                'grad_enabled': self.grad_enabled,
                 'synchronizing': True, 'synthetic_only': True}
 
 
@@ -99,14 +114,14 @@ def capture_initial_forward(model, *, rank, out, rng_provider):
 
                 def gate(value, *, _original=original, _index=index):
                     logits = _original(value)
-                    if not torch.is_grad_enabled():
+                    if result.initial_open:
                         result.put(f'router{_index}.logits', logits)
                     return logits
 
                 stack.enter_context(patch.object(router, 'gating', gate))
 
                 def router_output(_module, _args, value, *, _index=index):
-                    if not torch.is_grad_enabled():
+                    if result.initial_open:
                         if not isinstance(value, (tuple, list)) or len(value) != 2:
                             raise TypeError('router must return probabilities and routing map')
                         result.put(f'router{_index}.probs', value[0])
@@ -115,11 +130,11 @@ def capture_initial_forward(model, *, rank, out, rng_provider):
                 handles.append(router.register_forward_hook(router_output))
                 if index < 3:
                     def gdn_input(_module, args, *, _index=index):
-                        if not torch.is_grad_enabled():
+                        if result.initial_open:
                             result.put(f'gdn{_index}.input', _first_tensor(args))
 
                     def gdn_output(_module, _args, value, *, _index=index):
-                        if not torch.is_grad_enabled():
+                        if result.initial_open:
                             result.put(f'gdn{_index}.output', _first_tensor(value))
 
                     handles.append(layer.self_attention.register_forward_pre_hook(gdn_input))

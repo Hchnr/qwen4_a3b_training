@@ -19,11 +19,14 @@ def load_capture(directory, rank):
     if actual != meta.get('sha256'):
         raise ValueError('capture SHA mismatch')
     capture = torch.load(path, map_location='cpu', weights_only=True)
-    if (not isinstance(capture, dict) or set(capture) != {'values', 'order'}
+    if (not isinstance(capture, dict) or set(capture) != {'values', 'order', 'grad_enabled'}
             or not isinstance(capture['values'], dict) or not isinstance(capture['order'], list)
+            or not isinstance(capture['grad_enabled'], dict)
             or len(set(capture['order'])) != len(capture['order'])
             or set(capture['order']) != set(capture['values'])
-            or capture['order'] != meta.get('names')):
+            or set(capture['order']) != set(capture['grad_enabled'])
+            or any(type(value) is not bool for value in capture['grad_enabled'].values())
+            or capture['order'] != meta.get('names') or capture['grad_enabled'] != meta.get('grad_enabled')):
         raise ValueError('invalid capture structure')
     return capture
 
@@ -38,7 +41,8 @@ def compare_capture(a, b):
             raise ValueError('capture contains a non-tensor')
         same_shape_dtype = x.shape == y.shape and x.dtype == y.dtype
         same = same_shape_dtype and bitwise_equal(x, y)
-        row = {'name': name, 'shape_dtype_equal': same_shape_dtype, 'bitwise_equal': same}
+        row = {'name': name, 'shape_dtype_equal': same_shape_dtype, 'bitwise_equal': same,
+               'grad_enabled_equal': a['grad_enabled'][name] == b['grad_enabled'][name]}
         if same_shape_dtype and not same and x.numel():
             xx, yy = x.to(torch.float64), y.to(torch.float64)
             finite = torch.isfinite(xx) & torch.isfinite(yy)
@@ -46,7 +50,8 @@ def compare_capture(a, b):
             row['nonfinite_elements'] = int((~finite).sum())
             row['max_abs'] = float((xx[finite] - yy[finite]).abs().max()) if finite.any() else None
         rows.append(row)
-    return {'order_equal': True, 'first_difference': next((r['name'] for r in rows if not r['bitwise_equal']), None),
+    return {'order_equal': True, 'first_difference': next((r['name'] for r in rows
+                                                           if not r['bitwise_equal'] or not r['grad_enabled_equal']), None),
             'rows': rows}
 
 

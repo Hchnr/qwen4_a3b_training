@@ -185,6 +185,11 @@ with capture_context as capture, \
      observe_qsa(qsa_attention,qsa_native,model,required_dense=_DENSE_QSA_SELECTION,
                  capture=None if capture is None else capture.qsa) as qsa_records:
     output,loss_fn=flash_next_forward_step(iter([batch]),wrapped,update_buffer=SimpleNamespace(global_counts=counts))
+    # PLE layers are not checkpointed and execute their first forward with
+    # gradients enabled. Close the capture window by forward boundary, not by
+    # grad mode; checkpoint replay during backward must not be captured again.
+    if capture is not None:
+        capture.mark_forward_done()
     if not isinstance(output,FlashNextLossOutput) or len(output)!=16:
         raise RuntimeError('invalid loss contract')
     numerator,local_tokens,logs=loss_fn(output)

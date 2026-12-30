@@ -57,23 +57,41 @@ class CaptureTest(unittest.TestCase):
             original = [layer.mlp.router.gating.__func__ for layer in layers]
             with capture.capture_initial_forward(model, rank=0, out=tmp, rng_provider=rng) as recorder:
                 with torch.no_grad():
-                    for layer in layers[:3]:
-                        layer.self_attention(torch.tensor([[1.0, -1.0]]))
-                        layer.mlp.router(torch.tensor([[1.0, -1.0]]))
+                    layers[0].self_attention(torch.tensor([[1.0, -1.0]]))
+                    layers[0].mlp.router(torch.tensor([[1.0, -1.0]]))
+                # The PLE layer's first forward is grad-enabled, unlike the
+                # checkpointed neighbors. It must still be captured.
+                with torch.enable_grad():
+                    layers[1].self_attention(torch.tensor([[1.0, -1.0]]))
+                    layers[1].mlp.router(torch.tensor([[1.0, -1.0]]))
+                with torch.no_grad():
+                    layers[2].self_attention(torch.tensor([[1.0, -1.0]]))
+                    layers[2].mlp.router(torch.tensor([[1.0, -1.0]]))
                     layers[3].mlp.router(torch.tensor([[1.0, -1.0]]))
                     row = {'grad_enabled': False,
                            'name': 'language_model.decoder.layers.3.self_attention.indexer'}
-                    recorder.qsa(row, torch.ones(2), [torch.ones(1)], torch.ones(2), torch.ones(2),
+                    recorder.qsa(row, torch.ones(2), [torch.ones(1), torch.ones(1), torch.empty(0)], torch.ones(2), torch.ones(2),
+                                 ((2,),), {'dense_implicit': True})
+                recorder.mark_forward_done()
+                # Replays are ignored irrespective of their grad mode.
+                with torch.enable_grad():
+                    layers[0].self_attention(torch.tensor([[2.0, -2.0]]))
+                    layers[0].mlp.router(torch.tensor([[2.0, -2.0]]))
+                    recorder.qsa(row, torch.zeros(2), [torch.zeros(1), torch.zeros(1), torch.empty(0)], torch.zeros(2), torch.zeros(2),
                                  ((2,),), {'dense_implicit': True})
             result = recorder.finish()
             file = Path(tmp) / result['file']
             self.assertEqual(stat.S_IMODE(file.stat().st_mode), 0o600)
             self.assertEqual(len(result['sha256']), 64)
             self.assertEqual(original, [layer.mlp.router.gating.__func__ for layer in layers])
-            values = torch.load(file, weights_only=True)['values']
+            saved = torch.load(file, weights_only=True)
+            values = saved['values']
             self.assertTrue(torch.equal(values['router0.logits'], torch.tensor([[2.0, -2.0]])))
             self.assertEqual(values['router0.map'].dtype, torch.bool)
             self.assertTrue(torch.equal(values['pre_forward.rng.cuda'], torch.tensor([3, 4], dtype=torch.uint8)))
+            self.assertIs(saved['grad_enabled']['gdn0.input'], False)
+            self.assertIs(saved['grad_enabled']['gdn1.input'], True)
+            self.assertIs(saved['grad_enabled']['router1.logits'], True)
 
     def test_duplicate_capture_fails_closed(self):
         with TemporaryDirectory(dir='/tmp') as tmp:
@@ -81,12 +99,17 @@ class CaptureTest(unittest.TestCase):
             recorder.put('same', torch.ones(1))
             with self.assertRaisesRegex(RuntimeError, 'duplicate capture'):
                 recorder.put('same', torch.ones(1))
+            with self.assertRaisesRegex(RuntimeError, 'initial forward has not completed'):
+                recorder.finish()
+            recorder.mark_forward_done()
             with self.assertRaisesRegex(RuntimeError, 'missing required capture'):
                 recorder.finish()
 
     def test_capture_order_and_reference_snapshot_paths(self):
-        a = {'order': ['rng', 'hidden'], 'values': {'rng': torch.tensor([1]), 'hidden': torch.tensor([2.0])}}
-        b = {'order': ['rng', 'hidden'], 'values': {'rng': torch.tensor([1]), 'hidden': torch.tensor([3.0])}}
+        a = {'order': ['rng', 'hidden'], 'values': {'rng': torch.tensor([1]), 'hidden': torch.tensor([2.0])},
+             'grad_enabled': {'rng': True, 'hidden': False}}
+        b = {'order': ['rng', 'hidden'], 'values': {'rng': torch.tensor([1]), 'hidden': torch.tensor([3.0])},
+             'grad_enabled': {'rng': True, 'hidden': False}}
         result = gate.compare_capture(a, b)
         self.assertEqual(result['first_difference'], 'hidden')
         self.assertEqual(result['rows'][1]['max_abs'], 1.0)

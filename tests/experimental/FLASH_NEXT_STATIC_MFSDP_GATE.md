@@ -68,6 +68,11 @@ router logits/probabilities/per-token routing map and QSA Q/K inputs to CPU;
 the CPU, CUDA and Megatron RNG tracker states are also captured at the forward
 and QSA boundaries. Captures are per-rank local 0600 files under the fresh
 0700 result directory. No real training sample or credential is captured.
+The first capture attempt c01 failed because layer 1 is a non-checkpointed PLE
+layer and its initial forward is grad-enabled. The revised probe uses the
+explicit return of `flash_next_forward_step` as the end of the first-forward
+capture window, records the actual grad mode per captured tensor, and ignores
+subsequent checkpoint replay; it does not infer first-forward from grad mode.
 Instrumentation changes graph boundaries and scheduling. The separate capture
 gate must first verify four-arm repeats **and** reproduce each corresponding
 uninstrumented b01 arm's complete loss, gradients, input/weight hashes and
