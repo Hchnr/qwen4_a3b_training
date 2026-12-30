@@ -320,8 +320,13 @@ class ActionTrainCallback(Callback):
                 dp_rank=loader.dp_rank, dp_size=loader.dp_size)
             self.runtime.flash_mfu_audit = self._flash_mfu_audit
         expected = self.resume_iteration or 0
-        state = buffer.save_state() if buffer is not None else loader.save_state()
-        if context.train_state.iteration != expected or state["iteration"] != expected:
+        research = getattr(self, '_no_save_research_bridge', None)
+        if research is None:
+            state = buffer.save_state() if buffer is not None else loader.save_state()
+            state_iteration = state["iteration"]
+        else:
+            state_iteration = research.start(self, context)
+        if context.train_state.iteration != expected or state_iteration != expected:
             raise RuntimeError("Model and loader disagree on the starting iteration")
         wrapped_model = context.model[0]
         model = unwrap_model(wrapped_model)
@@ -626,6 +631,9 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        research = getattr(self, '_no_save_research_bridge', None)
+        if research is not None:
+            return research.begin_step(self, context)
         if self._flash_mfu_audit is not None:
             self._flash_mfu_audit.begin(context.train_state.iteration + 1)
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
@@ -657,6 +665,9 @@ class ActionTrainCallback(Callback):
             buffer.begin_update()
 
     def on_train_step_end(self, context):
+        research = getattr(self, '_no_save_research_bridge', None)
+        if research is not None:
+            return research.end_step(self, context)
         if self._flash_mfu_audit is not None:
             self._flash_mfu_audit.end()
         loader = self.runtime.loader
@@ -866,6 +877,8 @@ class ActionTrainCallback(Callback):
                                       megatron_tflops_per_gpu=throughput)
 
     def on_checkpoint_saved(self, context):
+        if getattr(self, '_no_save_research_bridge', None) is not None:
+            raise RuntimeError('no-save research forbids checkpoint completion')
         if self.memory_diagnostic:
             raise RuntimeError('memory diagnostic forbids checkpoint completion')
         loader = self.runtime.loader
@@ -923,6 +936,9 @@ class ActionTrainCallback(Callback):
         _synchronize_checkpoint_callback(error, 'completion publication')
 
     def on_train_end(self, context):
+        research = getattr(self, '_no_save_research_bridge', None)
+        if research is not None:
+            research.finish_training(self, context)
         if self._frozen_engram is not None:
             error = None
             try:
