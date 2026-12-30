@@ -32,7 +32,23 @@ class RunnerAdmissionTest(unittest.TestCase):
                 with self.assertRaises(BlockingIOError):
                     runner.lock_devices([0, 1], root)
                 # Earlier acquired locks must not leak on admission failure.
-                fd = os.open(root / 'qwen-selective-gpu0.lock', os.O_RDWR)
+                fd = os.open(root / 'qwen-expert-retain-gpu0.lock', os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(blocker)
+
+    def test_conflicting_pair_lock_blocks_member_and_releases_acquired_locks(self):
+        with TemporaryDirectory() as name:
+            root = Path(name)
+            blocker = os.open(root / 'qwen-qsa-gpu45.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    runner.lock_devices([4], root)
+                fd = os.open(root / 'qwen-expert-retain-gpu4.lock', os.O_RDWR)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:

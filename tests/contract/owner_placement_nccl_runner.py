@@ -25,19 +25,24 @@ def parse_devices(raw):
 
 
 def lock_devices(devices, lock_root=Path('/tmp')):
-    """Coordinate with both existing project per-device lock namespaces."""
+    """Atomically acquire applicable project per-device and pair namespaces."""
     held = []
     try:
-        for device in sorted(devices):
-            for group in ('selective', 'expert-retain'):
-                path = lock_root / f'qwen-{group}-gpu{device}.lock'
-                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except Exception:
-                    os.close(fd)
-                    raise
-                held.append(fd)
+        groups = ('selective', 'expert-retain', 'flash-next', 'offset', 'overlap-world4', 'qsa')
+        names = {f'qwen-{group}-gpu{device}.lock' for device in devices for group in groups}
+        for first in (0, 2, 4, 6):
+            if first in devices or first + 1 in devices:
+                for group in ('flash-next', 'qsa'):
+                    names.add(f'qwen-{group}-gpu{first}{first + 1}.lock')
+        for name in sorted(names):
+            path = lock_root / name
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except Exception:
+                os.close(fd)
+                raise
+            held.append(fd)
         return held
     except Exception:
         for fd in held:

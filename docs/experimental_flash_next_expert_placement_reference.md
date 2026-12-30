@@ -71,8 +71,9 @@ the outer guard must neither time out nor force a cleanup signal. No claims of
 performance or MFU are possible from this synchronizing test.
 
 The research runner requires the explicit `--backend nccl --devices 0,1,2,3`
-form with four distinct local physical indices, holds both project per-device
-lock namespaces through ECHILD, and checks those GPUs for no active compute
+form with four distinct local physical indices, holds selective, expert-retain,
+flash-next, offset, overlap-world4 and qsa per-device locks and applicable
+flash-next/qsa pair locks through ECHILD, and checks those GPUs for no active compute
 applications and at most 16 MiB of residual memory after acquiring locks.
 It does not preempt other tasks. If cleanup fails to reach ECHILD, it retains
 locks until ECHILD; as with any process, SIGKILL of the runner itself and a
