@@ -325,7 +325,7 @@ class _ResearchBridge:
                 if (any(type(entry[name]) is not int or entry[name] < 0 for name in numeric_fields)
                         or entry['topk'] != 10 or not isinstance(counts, list) or len(counts) != 512
                         or any(type(value) is not int or value < 0 for value in counts)
-                        or entry['tokens'] != ga * 2048 or entry['useful_tokens'] > entry['tokens']
+                        or entry['tokens'] != ga * self.session.loader.physical or entry['useful_tokens'] > entry['tokens']
                         or entry['actual_assignments'] != entry['tokens'] * 10
                         or entry['expected_assignments'] != entry['actual_assignments']
                         or entry['omitted_assignments'] != 0 or sum(counts) != entry['actual_assignments']

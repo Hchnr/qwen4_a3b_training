@@ -1,0 +1,74 @@
+import copy
+from dataclasses import replace
+from datetime import timedelta
+import os
+import tempfile
+import unittest
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from test_stage4_three_k_binding import fixture
+from tools.flash_next_stage4_three_k_binding import bind_occurrences,bind_fresh_occurrences
+from tools.flash_next_stage4_three_k_launch_binding import _CLOCK,_SCHEME,_local,_coordinate,plan_identity
+
+
+def bindings():
+    captures,cert,proof=fixture();first=bind_occurrences(captures,cert,proof);other=[]
+    for capture in captures:
+        rank=capture.rank+8
+        packs=tuple(replace(pack,rank=rank,samples=tuple(replace(s,rank=rank) for s in pack.samples)) for pack in capture.records)
+        other.append(replace(capture,rank=rank,records=packs))
+    second=bind_fresh_occurrences(tuple(other),node=1,proof=proof,expected_types=cert.types)
+    return first,second
+
+
+def manifest(variant,plans):
+    physical,ga=(2048,4) if variant=='A_prime' else (3072,2)
+    return {'scheme':_SCHEME,'variant':variant,'physical_seqlen':physical,'micro_batch_size':1,
+        'grad_accumulation':ga,'global_batch_size':16*ga,'precision':'bf16','fp8':False,'expert_topk':10,
+        'expert_parallel':8,'world_size':16,'data_parallel':16,'tensor_parallel':1,'pipeline_parallel':1,
+        'context_parallel':1,'expert_tensor_parallel':1,'fsdp_version':2,'no_save':True,'resume':False,
+        'data_kind':'private_fixed_whole_samples','router_sample_interval':1,'mfu_sample_interval':1,
+        'timing_definition':_CLOCK,'source_identity':'1'*64,'model_identity':'2'*64,'code_identity':'3'*64,
+        'runtime_identity':'4'*64,'run_identity':('5' if variant=='A_prime' else '6')*64,
+        'node_plan_ids':plans,'steps':60,'repeat_first_update':True}
+
+
+def gloo_worker(rank,path):
+    dist.init_process_group('gloo',init_method='file://'+path,rank=rank,world_size=2,timeout=timedelta(seconds=20))
+    try:
+        bs=bindings();ids=[plan_identity(bs[i],i) for i in range(2)]
+        results=[]
+        for variant in ('A_prime','B'):
+            m=manifest(variant,ids)
+            r=_coordinate(m,copy.deepcopy(m),lambda *_:True,bs[rank],local_rank=0,
+                          node_identity=('a' if rank==0 else 'b')*64,world_size=2,local_world_size=1)
+            results.append(r)
+        assert results[0].comparison_fingerprint==results[1].comparison_fingerprint
+        assert results[0].arm_fingerprint!=results[1].arm_fingerprint
+        m=manifest('B',ids);observed=copy.deepcopy(m)
+        if rank==1:observed['no_save']=False
+        try:_coordinate(m,observed,lambda *_:True,bs[rank],local_rank=0,
+                        node_identity=('a' if rank==0 else 'b')*64,world_size=2,local_world_size=1)
+        except RuntimeError:pass
+        else:raise AssertionError('rank error must reject on both ranks')
+    finally:dist.destroy_process_group()
+
+
+class LaunchTest(unittest.TestCase):
+    def test_local_recipe_and_plan_identity(self):
+        bs=bindings();ids=[plan_identity(bs[i],i) for i in range(2)]
+        a=manifest('A_prime',ids);b=manifest('B',ids)
+        a_result=_local(a,copy.deepcopy(a),lambda *_:True,bs[0],0,0,'a'*64,16,8)
+        b_result=_local(b,copy.deepcopy(b),lambda *_:True,bs[0],0,0,'a'*64,16,8)
+        self.assertEqual(a_result[1],b_result[1])
+        for key,value in [('physical_seqlen',2048),('grad_accumulation',3),('repeat_first_update',False),('steps',61),('fp8',True)]:
+            bad=copy.deepcopy(b);bad[key]=value
+            with self.assertRaises(ValueError):_local(bad,copy.deepcopy(bad),lambda *_:True,bs[0],0,0,'a'*64,16,8)
+        wrong=copy.deepcopy(b);wrong['node_plan_ids'][0]='0'*64
+        with self.assertRaises(ValueError):_local(wrong,copy.deepcopy(wrong),lambda *_:True,bs[0],0,0,'a'*64,16,8)
+        with self.assertRaises(ValueError):_local(b,copy.deepcopy(b),lambda *_:False,bs[0],0,0,'a'*64,16,8)
+    def test_two_rank_gloo_rejects_one_peer_and_matches_arms(self):
+        with tempfile.TemporaryDirectory() as d:
+            mp.start_processes(gloo_worker,args=(os.path.join(d,'init'),),nprocs=2,join=True,start_method='fork')
+
+if __name__=='__main__':unittest.main()

@@ -69,6 +69,7 @@ class ThreeKNoSaveLoader:
         self.physical,self.grad_accumulation=(2048,4) if variant=='A_prime' else (3072,2)
         self._repetitions=10;self._max_updates=max_updates
         self._binding,self._samples,self._base=binding,samples,base_loader
+        self._source_settings=source_settings
         self._precompute_mrope=precompute_mrope
         self._sharders={key:EpisodeSharder(sharder.blocks,seed=base_loader.schedule.seed,
             total_streams=16*base_loader._workers[key]) for key,sharder in base_loader._sharders.items()}
