@@ -82,6 +82,21 @@ class OuterLocksTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'GPU resources busy'):module.main()
         v.assert_called_once();q.assert_called_once();execute.assert_not_called()
 
+    def test_locked_exec_rejects_busy_rendezvous_port(self):
+        with mock.patch.object(sys, 'path', [str(EXPERIMENT)]+sys.path):
+            spec=importlib.util.spec_from_file_location('world16_locked_exec', EXPERIMENT/'world16_locked_exec.py')
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        args=['locked_exec','/tmp/bundle','0'*64,'/tmp/flash-ga4-omp16-c90104','0',
+              '/tmp/flash-ga4-omp16-c90104-extra-node0']
+        rows='\n'.join(f'{i}, 0, 0' for i in range(8))
+        busy=mock.MagicMock();busy.__enter__.return_value.bind.side_effect=OSError('port busy')
+        with mock.patch.object(sys,'argv',args), mock.patch.object(module,'verify_bundle'), \
+             mock.patch.object(module,'verify_locks'), \
+             mock.patch.object(module.subprocess,'check_output',side_effect=[rows,'']), \
+             mock.patch.object(module.socket,'socket',return_value=busy), mock.patch.object(module.os,'execv') as execute:
+            with self.assertRaisesRegex(OSError,'port busy'):module.main()
+        execute.assert_not_called()
+
     def test_nested_inner_kill_reaps_detached_descendant_before_outer_unlock(self):
         orphan=self.base/'orphan.py';orphan.write_text("import os,signal,time\nfrom pathlib import Path\nos.setsid()\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nPath(os.environ['ORPHAN_PID']).write_text(str(os.getpid()))\nwhile True:time.sleep(.1)\n")
         shell=self.base/'inner.sh';shell.write_text('exec python3 "$ORPHAN_SCRIPT"\n')

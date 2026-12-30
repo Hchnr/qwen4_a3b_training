@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import socket
 import sys
 from precast_bundle_integrity import verify as verify_bundle
 from world16_extra_locks import verify as verify_locks
@@ -23,6 +24,10 @@ def main():
     if len(rows) != 8 or {x[0] for x in rows} != set(range(8)) or any(mem > 3 or util for _, mem, util in rows):
         raise RuntimeError('GPU resources busy while outer locks held')
     if query('--query-compute-apps=pid'): raise RuntimeError('GPU compute processes present')
+    # Rendezvous plus its +2/+3/+4 barriers and outer admission port.
+    for port in (39961, 39962, 39963, 39964, 39965):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(('0.0.0.0', port))
     if out != Path(f'/tmp/flash-ga4-omp16-c90104-extra-node{node}'):
         raise ValueError('unexpected outer output')
     marker = out / 'inner-intent.json'
