@@ -18,6 +18,9 @@ IFS= read -r token < "$token_file" || exit 2
 : "${QWEN_FLASH_B759_MANIFEST_SHA256:?missing source manifest SHA}"
 : "${QWEN_FLASH_B759_PROOF_SHA256:?missing proof SHA}"
 : "${QWEN_FLASH_B759_SESSION:?missing unique session}"
+: "${QWEN_FLASH_AUDIT_SESSION:?missing fresh audit session}"
+: "${QWEN_FLASH_AUDIT_NOT_BEFORE_UTC:?missing audit creation time}"
+[ "$QWEN_FLASH_AUDIT_SESSION" = "$QWEN_FLASH_B759_SESSION" ] || { echo 'audit session differs from run session' >&2; exit 2; }
 : "${QWEN_FLASH_GA2_AUDIT_ROOT:?missing GA2 audit root}"
 : "${QWEN_FLASH_GA2_SOURCE_SHA256:?missing source audit SHA}"
 : "${QWEN_FLASH_GA2_GA1_NODE0_SHA256:?missing GA1 node0 SHA}"
@@ -30,7 +33,9 @@ IFS= read -r token < "$token_file" || exit 2
 : "${QWEN_FLASH_B759_PREFLIGHT1_SHA256:?missing node1 preflight SHA}"
 export FLASH_PERF_OUTPUT="$(dirname "$run")/perf-output"
 export FLASH_ALLOCATOR_OUTPUT="$FLASH_PERF_OUTPUT/allocator"
-export FLASH_PERF_FIRST=9 FLASH_PERF_LAST=11 FLASH_PERF_NVTX=0 FLASH_PERF_TEARDOWN=1
+export FLASH_PERF_NVTX=0 FLASH_PERF_TEARDOWN=1
+if [ "$steps" = 60 ]; then export FLASH_PERF_FIRST=60 FLASH_PERF_LAST=60
+else export FLASH_PERF_FIRST=9 FLASH_PERF_LAST=11; fi
 export FLASH_ALLOCATOR_BOUNDARY_MODE=reclaim QWEN_FLASH_HEAD_RECOMPUTE=1
 export QWEN_FLASH_CE_CHUNK_TOKENS=64 QWEN_FLASH_MFU_INTERVAL=1
 if [ "$steps" = 60 ]; then

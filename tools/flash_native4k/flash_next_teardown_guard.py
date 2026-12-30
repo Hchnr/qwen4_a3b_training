@@ -58,7 +58,9 @@ def check_trace(trace, rank, final_step):
         raise ValueError('GA2 trace does not contain exactly two microbatches per step')
     for index, row in enumerate(rows):
         step = index // 2 + 1
-        if (row.get('rank') != rank or row.get('iteration') != step or row.get('optimizer_step') != step
+        if (not isinstance(row,dict) or any(type(row.get(key)) is not int for key in
+                ('rank','iteration','optimizer_step','global_id'))
+                or row.get('rank') != rank or row.get('iteration') != step or row.get('optimizer_step') != step
                 or row.get('global_id') != index):
             raise ValueError('rank, iteration, optimizer step or global ID differs')
         loss=row.get('loss');norm=row.get('grad_norm')

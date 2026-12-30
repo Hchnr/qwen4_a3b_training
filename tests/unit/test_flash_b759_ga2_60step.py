@@ -10,7 +10,7 @@ from tools.flash_native4k.flash_next_perf_probe import invoke_and_validate,valid
 from tools.flash_native4k.flash_next_teardown_guard import check_trace,run_and_mark
 
 
-def candidate(session='s1'):
+def candidate(session='window-session-1234567890'):
     return {'status':'PROVISIONAL_REQUIRES_ZERO_LAUNCHER_EXIT_AND_16_RANK_TRACES',
             'timing_scope':'coordinator_monotonic_encloses_all_ranks_and_updates',
             'first_iteration':10,'last_iteration':59,'world_size':16,
@@ -19,13 +19,13 @@ def candidate(session='s1'):
 
 
 def test_explicit_horizon_and_session_window():
-    assert check_mode(12,{},'s1') is None
-    assert check_mode(60,{'QWEN_FLASH_MFU_WINDOW':'10:59','QWEN_FLASH_MFU_SESSION':'s1'},'s1')=='10:59'
-    for steps,env,session in [(12,{'QWEN_FLASH_MFU_WINDOW':'10:59'},'s1'),
-                              (60,{},'s1'),(60,{'QWEN_FLASH_MFU_WINDOW':'9:58',
-                              'QWEN_FLASH_MFU_SESSION':'s1'},'s1'),
+    assert check_mode(12,{},'window-session-1234567890') is None
+    assert check_mode(60,{'QWEN_FLASH_MFU_WINDOW':'10:59','QWEN_FLASH_MFU_SESSION':'window-session-1234567890'},'window-session-1234567890')=='10:59'
+    for steps,env,session in [(12,{'QWEN_FLASH_MFU_WINDOW':'10:59'},'window-session-1234567890'),
+                              (60,{},'window-session-1234567890'),(60,{'QWEN_FLASH_MFU_WINDOW':'9:58',
+                              'QWEN_FLASH_MFU_SESSION':'window-session-1234567890'},'window-session-1234567890'),
                               (60,{'QWEN_FLASH_MFU_WINDOW':'10:59',
-                              'QWEN_FLASH_MFU_SESSION':'other'},'s1'),(59,{},'s1'),(60,{},'../bad')]:
+                              'QWEN_FLASH_MFU_SESSION':'other'},'window-session-1234567890'),(59,{},'window-session-1234567890'),(60,{},'../bad')]:
         with pytest.raises(ValueError):check_mode(steps,env,session)
 
 
@@ -34,9 +34,9 @@ def test_explicit_horizon_and_session_window():
     ('coordinator_end_ns',100),('status','PASS')])
 def test_candidate_rejects_window_or_result_tampering(tmp_path,field,value):
     p=tmp_path/'candidate.json';row=candidate();p.write_text(json.dumps(row))
-    assert check_candidate(p,'s1')==row
+    assert check_candidate(p,'window-session-1234567890')==row
     row[field]=value;p.write_text(json.dumps(row))
-    with pytest.raises(ValueError):check_candidate(p,'s1')
+    with pytest.raises(ValueError):check_candidate(p,'window-session-1234567890')
 
 
 @pytest.mark.parametrize('steps',[12,60])
@@ -53,14 +53,16 @@ def test_ga2_trace_requires_two_ordered_microbatches_and_step_ids(tmp_path,steps
     with pytest.raises(ValueError,match='global ID'):check_trace(p,3,steps)
     rows[1]['global_id']=1;rows[1]['loss']=float('nan');write()
     with pytest.raises(ValueError,match='nonfinite'):check_trace(p,3,steps)
+    rows[1]['loss']=1.0;rows[1]['global_id']=True;write()
+    with pytest.raises(ValueError,match='global ID'):check_trace(p,3,steps)
 
 
 def test_systemexit_zero_still_checks_all_steps_and_candidate(tmp_path):
-    output=tmp_path/'training';p=output/'flash_mfu_window'/'s1'/'candidate.json'
+    output=tmp_path/'training';p=output/'flash_mfu_window'/'window-session-1234567890'/'candidate.json'
     p.parent.mkdir(parents=True);p.write_text(json.dumps(candidate()))
     def exit_zero():raise SystemExit(0)
     b=SimpleNamespace(steps=59)
-    def validate():validate_completed_run(b,60,output,0,'s1',check_candidate)
+    def validate():validate_completed_run(b,60,output,0,'window-session-1234567890',check_candidate)
     with pytest.raises(RuntimeError,match='boundary call count'):
         invoke_and_validate(exit_zero,validate)
     b.steps=60

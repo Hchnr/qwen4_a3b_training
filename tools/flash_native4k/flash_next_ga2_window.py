@@ -7,7 +7,7 @@ import re
 def check_mode(steps, environ, session):
     if type(steps) is not int or steps not in (12,60):
         raise ValueError('GA2 diagnostic horizon must be 12 or 60')
-    if not isinstance(session,str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',session) is None:
+    if not isinstance(session,str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{15,127}',session) is None:
         raise ValueError('GA2 requires a run-unique safe session')
     window=environ.get('QWEN_FLASH_MFU_WINDOW')
     runtime_session=environ.get('QWEN_FLASH_MFU_SESSION')

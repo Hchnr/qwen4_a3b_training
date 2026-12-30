@@ -26,19 +26,22 @@ def admissions(paths,shas,run,node=0):
 
 def fixture(tmp,steps=12):
     now=time.time_ns(); run=str(tmp/'run');checkpoint=str(tmp/'checkpoint')
-    env={'node':0,'steps':steps,'run':run,'checkpoint':checkpoint,'training_python':'/tmp/python','session':'session-1',
+    env={'node':0,'steps':steps,'run':run,'checkpoint':checkpoint,'training_python':'/tmp/python','session':'ga2-unit-session-1234567890',
+         'audit_not_before_utc':'2020-01-01T00:00:00+00:00',
          'source_sha':'a'*64,'proof_sha':'b'*64,'audit_sha':'c'*64,
          'probe_sha':'d'*64,'preflight_sha':'e'*64,
          'node_shas':{'ga1':['1'*64,'2'*64],'ga2':['3'*64,'4'*64]},'now_ns':now}
     identity={'mode':'native4k_ga2_b759_ce64_no_save_v1','run':run,'checkpoint':checkpoint,
-        'training_python':'/tmp/python','session':'session-1','manifest_sha256':env['source_sha'],
+        'training_python':'/tmp/python','session':'ga2-unit-session-1234567890','manifest_sha256':env['source_sha'],
+        'audit_session':env['session'],'audit_not_before_utc':env['audit_not_before_utc'],
         'proof_sha256':env['proof_sha'],'audit_source_sha256':env['audit_sha'],
         'probe_sha256':env['probe_sha'],'preflight_sha256':env['preflight_sha'],
         'reference_node0_sha256':'1'*64,'reference_node1_sha256':'2'*64,
         'candidate_node0_sha256':'3'*64,'candidate_node1_sha256':'4'*64,
         'ce_chunk_tokens':64,'head_recompute':True,'mfu_interval':1,
         'allocator_boundary_mode':'reclaim','steps':steps,'sequence_length':4096,'ga':2,
-        'probe_first':9,'probe_last':11,'mfu_window':'10:59' if steps==60 else None}
+        'probe_first':60 if steps==60 else 9,'probe_last':60 if steps==60 else 11,
+        'mfu_window':'10:59' if steps==60 else None}
     paths=[]
     for node in (0,1):
         gpus=[{'index':i,'uuid':f'GPU-{node}-{i}','name':'H100 HBM3',
@@ -46,7 +49,8 @@ def fixture(tmp,steps=12):
         row={'node':node,'status':'PASS','training_authorization':False,f'proof_{steps}':'PASS',
              'wall_time_ns':now,'identity':identity,
              'data_gate':{'status':'PASS','training_authorization':False,'world_size':16,
-                          'sequence_length':4096,'ga1_updates':60,'ga2_updates':60,'ga2_packs':1920},
+                          'sequence_length':4096,'ga1_updates':60,'ga2_updates':60,'ga2_packs':1920,
+                          'audit_session':env['session'],'audit_not_before_utc':env['audit_not_before_utc']},
              'resources':[{'gpus':gpus} for _ in range(3)]}
         path=tmp/f'preflight{node}.json';path.write_text(json.dumps(row));paths.append(path)
     shas=[sha(p) for p in paths];admissions(paths,shas,run)
@@ -81,6 +85,8 @@ def test_60_step_preflight_requires_exact_window_and_proof(tmp_path):
     (lambda r:r.__setitem__('status','FAIL'),'status or freshness'),
     (lambda r:r.__setitem__('wall_time_ns',0),'status or freshness'),
     (lambda r:r['data_gate'].__setitem__('ga2_packs',1919),'data gate differs'),
+    (lambda r:r['data_gate'].__setitem__('audit_session','other-session-12345678'),'data gate differs'),
+    (lambda r:r['data_gate'].__setitem__('audit_not_before_utc','2019-01-01T00:00:00+00:00'),'data gate differs'),
     (lambda r:r['identity'].__setitem__('ga',1),'identity differs'),
     (lambda r:r['resources'][0]['gpus'][0].__setitem__('memory_used_mib',4),'device preflight differs'),
     (lambda r:r['resources'][0]['gpus'][0].__setitem__('uuid','GPU-0-0'),'unstable GPU identity'),

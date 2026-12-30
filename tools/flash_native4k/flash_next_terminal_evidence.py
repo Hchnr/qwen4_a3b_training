@@ -1,4 +1,4 @@
-"""Fail-closed checks for a node-local 12-step diagnostic terminal record."""
+"""Fail-closed checks for a node-local 12- or 60-step terminal record."""
 import argparse
 import json
 from pathlib import Path

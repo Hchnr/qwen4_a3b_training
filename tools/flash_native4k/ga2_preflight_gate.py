@@ -11,7 +11,7 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def check(paths, shas, *, node, steps, run, checkpoint, training_python, session, probe_sha, preflight_sha,
+def check(paths, shas, *, node, steps, run, checkpoint, training_python, session, audit_not_before_utc, probe_sha, preflight_sha,
           source_sha, proof_sha, audit_sha, node_shas, now_ns=None):
     if node not in (0,1):raise ValueError('invalid local node')
     if type(steps) is not int or steps not in (12,60):raise ValueError('invalid diagnostic horizon')
@@ -32,7 +32,8 @@ def check(paths, shas, *, node, steps, run, checkpoint, training_python, session
         if (gate.get('status')!='PASS' or gate.get('training_authorization') is not False
             or gate.get('world_size')!=16 or gate.get('sequence_length')!=4096
             or gate.get('ga1_updates')!=60 or gate.get('ga2_updates')!=60
-            or gate.get('ga2_packs')!=1920):
+            or gate.get('ga2_packs')!=1920 or gate.get('audit_session')!=session
+            or gate.get('audit_not_before_utc')!=audit_not_before_utc):
             raise ValueError(f'node{node}: GA2 data gate differs')
         resources=row.get('resources')
         if not isinstance(resources,list) or len(resources)!=3:
@@ -59,12 +60,14 @@ def check(paths, shas, *, node, steps, run, checkpoint, training_python, session
     required={'mode':'native4k_ga2_b759_ce64_no_save_v1','run':str(run),
               'manifest_sha256':source_sha,'proof_sha256':proof_sha,'audit_source_sha256':audit_sha,
               'checkpoint':str(checkpoint),'training_python':str(training_python),'session':session,
+              'audit_session':session,'audit_not_before_utc':audit_not_before_utc,
               'probe_sha256':probe_sha,'preflight_sha256':preflight_sha,
               'reference_node0_sha256':node_shas['ga1'][0],'reference_node1_sha256':node_shas['ga1'][1],
               'candidate_node0_sha256':node_shas['ga2'][0],'candidate_node1_sha256':node_shas['ga2'][1],
               'ce_chunk_tokens':64,'head_recompute':True,'mfu_interval':1,
               'allocator_boundary_mode':'reclaim','steps':steps,'sequence_length':4096,'ga':2,
-              'probe_first':9,'probe_last':11,'mfu_window':'10:59' if steps==60 else None}
+              'probe_first':60 if steps==60 else 9,'probe_last':60 if steps==60 else 11,
+              'mfu_window':'10:59' if steps==60 else None}
     if any(ident.get(k)!=v for k,v in required.items()) or not session:
         raise ValueError('preflight runtime identity differs')
     canonical_sha=[hashlib.sha256(json.dumps(row,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -86,7 +89,7 @@ def main():
     p.add_argument('--node',type=int,choices=(0,1),required=True)
     p.add_argument('--steps',type=int,choices=(12,60),required=True)
     for name in ('preflight0','preflight1','preflight0-sha256','preflight1-sha256','run','checkpoint',
-                 'training-python','session','probe-sha256','preflight-sha256','source-sha256',
+                 'training-python','session','audit-not-before-utc','probe-sha256','preflight-sha256','source-sha256',
                  'proof-sha256','audit-sha256','ga1-node0-sha256','ga1-node1-sha256',
                  'ga2-node0-sha256','ga2-node1-sha256'):
         p.add_argument('--'+name,required=True)
@@ -94,6 +97,7 @@ def main():
     shas={phase:[getattr(a,f'{phase}_node{node}_sha256') for node in (0,1)] for phase in ('ga1','ga2')}
     result=check([a.preflight0,a.preflight1],[a.preflight0_sha256,a.preflight1_sha256],node=a.node,steps=a.steps,run=a.run,
                  checkpoint=a.checkpoint,training_python=a.training_python,session=a.session,
+                 audit_not_before_utc=a.audit_not_before_utc,
                  probe_sha=a.probe_sha256,preflight_sha=a.preflight_sha256,
                  source_sha=a.source_sha256,proof_sha=a.proof_sha256,audit_sha=a.audit_sha256,node_shas=shas)
     print(json.dumps(result,sort_keys=True))

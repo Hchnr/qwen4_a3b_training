@@ -66,6 +66,8 @@ def run_fixture(tmp,steps=12):
              'preflight_sha256':sha(run/'tools/flash_next_headce_preflight.py')}
     for node in (0,1):
         data=json.loads(paths[node].read_text());data['identity'].update(changes)
+        data['identity']['audit_not_before_utc']=fixture_module.NOT_BEFORE
+        data['data_gate']['audit_not_before_utc']=fixture_module.NOT_BEFORE
         data['wall_time_ns']=time.time_ns();paths[node].write_text(json.dumps(data));pre_sha[node]=sha(paths[node])
     preflight_fixture.admissions(paths,pre_sha,run)
     env={**os.environ,'CUDA_VISIBLE_DEVICES':'','FLASH_PERF_OUTPUT':str(perf),
@@ -74,13 +76,16 @@ def run_fixture(tmp,steps=12):
          'QWEN_FLASH_HEAD_RECOMPUTE':'1','QWEN_FLASH_CE_CHUNK_TOKENS':'64','QWEN_FLASH_MFU_INTERVAL':'1',
          'QWEN_FLASH_B759_MANIFEST_SHA256':source_sha,'QWEN_FLASH_B759_PROOF_SHA256':sha(proof),
          'QWEN_FLASH_GA2_AUDIT_ROOT':str(audit),'QWEN_FLASH_GA2_SOURCE_SHA256':audit_sha,
-         'QWEN_FLASH_B759_SESSION':'session-1',
+         'QWEN_FLASH_B759_SESSION':'ga2-unit-session-1234567890',
+         'QWEN_FLASH_AUDIT_SESSION':'ga2-unit-session-1234567890',
+         'QWEN_FLASH_AUDIT_NOT_BEFORE_UTC':fixture_module.NOT_BEFORE,
          'QWEN_FLASH_B759_PREFLIGHT0':str(paths[0]),'QWEN_FLASH_B759_PREFLIGHT1':str(paths[1]),
          'QWEN_FLASH_B759_PREFLIGHT0_SHA256':pre_sha[0],'QWEN_FLASH_B759_PREFLIGHT1_SHA256':pre_sha[1]}
     for phase in ('ga1','ga2'):
         for node in (0,1):env[f'QWEN_FLASH_GA2_{phase.upper()}_NODE{node}_SHA256']=node_shas[phase][node]
     if steps==60:
-        env.update(QWEN_FLASH_MFU_WINDOW='10:59',QWEN_FLASH_MFU_SESSION='session-1')
+        env.update(QWEN_FLASH_MFU_WINDOW='10:59',QWEN_FLASH_MFU_SESSION='ga2-unit-session-1234567890',
+                   FLASH_PERF_FIRST='60',FLASH_PERF_LAST='60')
     else:
         env.pop('QWEN_FLASH_MFU_WINDOW',None);env.pop('QWEN_FLASH_MFU_SESSION',None)
     token=hashlib.sha256(str(tmp).encode()).hexdigest()
@@ -132,6 +137,19 @@ def test_wrong_window_aborts_before_training(tmp_path,steps,key,value):
     assert not (run/'diagnostic-node0/started-utc').exists()
 
 
+def test_cannot_authorize_60_with_12_step_preflight(tmp_path):
+    run,env,command=run_fixture(tmp_path,steps=12)
+    command[-1]='60'
+    env.update(QWEN_FLASH_MFU_WINDOW='10:59',QWEN_FLASH_MFU_SESSION=env['QWEN_FLASH_B759_SESSION'],
+               FLASH_PERF_FIRST='60',FLASH_PERF_LAST='60')
+    parent=[sys.executable,str(run/'tools/flash_next_subreap_diagnostic.py'),
+            '--output',str(tmp_path/'outer.log'),'--result',str(tmp_path/'subreaper.json'),
+            '--timeout-seconds','30','--',*command]
+    result=subprocess.run(parent,env=env,capture_output=True,text=True,timeout=40)
+    assert result.returncode==2 and 'native4k GA2 preflight gate failed' in (tmp_path/'outer.log').read_text()
+    assert not (run/'diagnostic-node0/started-utc').exists()
+
+
 def test_synthetic_successful_proof_reaches_monitor_and_fails_closed(tmp_path):
     run,env,command=run_fixture(tmp_path)
     (run/'proof-check.py').write_text('print("synthetic proof PASS")\n')
@@ -177,8 +195,10 @@ def test_direct_or_wrong_recipe_cannot_launch(tmp_path):
     ('QWEN_FLASH_GA2_GA1_NODE0_SHA256','f'*64,'native4k GA2 data gate failed'),
     ('QWEN_FLASH_B759_PREFLIGHT1_SHA256','f'*64,'native4k GA2 preflight gate failed'),
     ('QWEN_FLASH_HEAD_RECOMPUTE','0','head-recompute 4K diagnostic requires'),
-    ('FLASH_PERF_LAST','10','bound 9..11 host probe window'),
+    ('FLASH_PERF_LAST','10','bound host probe window'),
     ('PYTHONOPTIMIZE','1','requires Python assertions enabled'),
+    ('QWEN_FLASH_AUDIT_SESSION','different-audit-session-1234','same fresh audit/run session'),
+    ('QWEN_FLASH_AUDIT_NOT_BEFORE_UTC','2099-01-01T00:00:00+00:00','native4k GA2 data gate failed'),
 ])
 def test_changed_inputs_abort_before_gpu(tmp_path,key,value,error):
     run,env,command=run_fixture(tmp_path);env[key]=value

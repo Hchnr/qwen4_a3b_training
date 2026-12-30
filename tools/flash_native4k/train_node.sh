@@ -67,8 +67,10 @@ else
         echo '60-step diagnostic requires MFU window 10:59 and the bound session' >&2; exit 2
     fi
 fi
-if [ "${FLASH_PERF_FIRST:-}" != 9 ] || [ "${FLASH_PERF_LAST:-}" != 11 ] || [ "${FLASH_PERF_NVTX:-0}" != 0 ]; then
-    echo 'b759 GA2 requires the bound 9..11 host probe window without NVTX' >&2; exit 2
+if [ "$diagnostic_steps" = 12 ]; then expected_probe_first=9; expected_probe_last=11
+else expected_probe_first=60; expected_probe_last=60; fi
+if [ "${FLASH_PERF_FIRST:-}" != "$expected_probe_first" ] || [ "${FLASH_PERF_LAST:-}" != "$expected_probe_last" ] || [ "${FLASH_PERF_NVTX:-0}" != 0 ]; then
+    echo 'b759 GA2 requires the bound host probe window without NVTX' >&2; exit 2
 fi
 case "$config_relative" in configs/run/*.toml) ;; *) echo 'invalid snapshot config path' >&2; exit 2 ;; esac
 case "/$config_relative/" in *'/../'*|*'/./'*) echo 'unsafe config path' >&2; exit 2 ;; esac
@@ -204,6 +206,10 @@ if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 1 ]; then
        > "$node_dir/native4k-data-admission.json" || { echo 'native4k data evidence gate failed' >&2; exit 2; }
 fi
 if [ "$stage" = diagnostic ] && [ "$diagnostic_native4k" = 2 ]; then
+    if [ -z "${QWEN_FLASH_B759_SESSION:-}" ] || [ "${QWEN_FLASH_AUDIT_SESSION:-}" != "$QWEN_FLASH_B759_SESSION" ] \
+       || [ -z "${QWEN_FLASH_AUDIT_NOT_BEFORE_UTC:-}" ]; then
+        echo 'native4k GA2 requires the same fresh audit/run session and creation time' >&2; exit 2
+    fi
     for required in ga2_admission.py ga2_preflight_gate.py native4k_admission.py proof-check.py \
         tools/flash_next_perf_probe.py tools/allocator_boundary.py tools/allocator_patch_pinned.py \
         tools/flash_next_headce_preflight.py \
@@ -238,6 +244,7 @@ PY
     fi
     /usr/bin/python3 "$run/ga2_admission.py" --audit-root "$QWEN_FLASH_GA2_AUDIT_ROOT" \
         --target-root "$run" --source-sha256 "$QWEN_FLASH_GA2_SOURCE_SHA256" \
+        --audit-session "$QWEN_FLASH_B759_SESSION" --audit-not-before-utc "$QWEN_FLASH_AUDIT_NOT_BEFORE_UTC" \
         --ga1-node0-sha256 "$QWEN_FLASH_GA2_GA1_NODE0_SHA256" \
         --ga1-node1-sha256 "$QWEN_FLASH_GA2_GA1_NODE1_SHA256" \
         --ga2-node0-sha256 "$QWEN_FLASH_GA2_GA2_NODE0_SHA256" \
@@ -257,6 +264,7 @@ PY
         --preflight0-sha256 "$QWEN_FLASH_B759_PREFLIGHT0_SHA256" \
         --preflight1-sha256 "$QWEN_FLASH_B759_PREFLIGHT1_SHA256" \
         --run "$run" --checkpoint "$checkpoint" --training-python "$python" --session "$QWEN_FLASH_B759_SESSION" \
+        --audit-not-before-utc "$QWEN_FLASH_AUDIT_NOT_BEFORE_UTC" \
         --probe-sha256 "$probe_sha" --preflight-sha256 "$preflight_sha" \
         --source-sha256 "$QWEN_FLASH_B759_MANIFEST_SHA256" --proof-sha256 "$QWEN_FLASH_B759_PROOF_SHA256" \
         --audit-sha256 "$QWEN_FLASH_GA2_SOURCE_SHA256" \

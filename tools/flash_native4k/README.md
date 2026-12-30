@@ -1,5 +1,10 @@
 # Native 4K diagnostic preparation
 
+For this b759-derived GA2 branch, use `B759_GA2_RUNBOOK.md` and
+`GA2_AUDIT.md` for the current launcher and 12/60-step admission; the older
+GA1 launch examples below describe the historical baseline only and are not
+accepted by this branch's launcher.
+
 Status: CPU unit-tested configuration and audit tooling only. No 4K real data,
 proof preflight, GPU, numerical gradient equivalence or throughput has been tested.
 The prior 2K GA audit does not validate this changed 4K workload. Do not begin

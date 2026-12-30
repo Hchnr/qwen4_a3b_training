@@ -50,13 +50,17 @@ def resource_sample():
 def run(args):
     boundary_mode = os.environ.get('FLASH_ALLOCATOR_BOUNDARY_MODE')
     window=check_mode(args.steps,os.environ,args.session)
+    if (os.environ.get('QWEN_FLASH_AUDIT_SESSION') != args.session
+            or os.environ.get('QWEN_FLASH_AUDIT_NOT_BEFORE_UTC') != args.audit_not_before_utc):
+        raise ValueError('audit session and creation time must match the run session')
     if os.environ.get('PYTHONOPTIMIZE') or sys.flags.optimize:
         raise ValueError('Python assertions must be enabled for preflight')
     if os.environ.get('PYTORCH_CUDA_ALLOC_CONF') or os.environ.get('PYTORCH_ALLOC_CONF'):
         raise ValueError('default CUDA allocator configuration is required')
     if boundary_mode != 'reclaim':
         raise ValueError('allocator reclaim mode is required')
-    if (os.environ.get('FLASH_PERF_FIRST') != '9' or os.environ.get('FLASH_PERF_LAST') != '11'
+    expected_probe=('60','60') if args.steps==60 else ('9','11')
+    if ((os.environ.get('FLASH_PERF_FIRST'),os.environ.get('FLASH_PERF_LAST')) != expected_probe
             or os.environ.get('FLASH_PERF_NVTX', '0') != '0' or os.environ.get('FLASH_PERF_TEARDOWN') != '1'):
         raise ValueError('the exact b759 probe window and teardown mode are required')
     evidence = Path(os.environ.get('FLASH_ALLOCATOR_OUTPUT', ''))
@@ -91,6 +95,7 @@ def run(args):
     probe_sha = digest(root / 'tools/flash_next_perf_probe.py')
     data_cmd = [sys.executable, str(root / 'ga2_admission.py'), '--audit-root', args.audit_root,
                 '--target-root', str(root), '--source-sha256', args.audit_source_sha256,
+                '--audit-session',args.session,'--audit-not-before-utc',args.audit_not_before_utc,
                 '--ga1-node0-sha256', args.reference_node0_sha256,
                 '--ga1-node1-sha256', args.reference_node1_sha256,
                 '--ga2-node0-sha256', args.candidate_node0_sha256,
@@ -141,6 +146,7 @@ def run(args):
     identity = {'mode': 'native4k_ga2_b759_ce64_no_save_v1', 'run': str(root),
                 'manifest_sha256': args.manifest_sha256, 'probe_sha256': probe_sha,
                 'audit_source_sha256': args.audit_source_sha256,
+                'audit_session':args.session,'audit_not_before_utc':args.audit_not_before_utc,
                 'reference_node0_sha256': args.reference_node0_sha256,
                 'reference_node1_sha256': args.reference_node1_sha256,
                 'candidate_node0_sha256': args.candidate_node0_sha256,
@@ -149,7 +155,8 @@ def run(args):
                 'preflight_sha256': digest(__file__), 'training_python': args.training_python,
                 'fla_tilelang': os.environ.get('FLA_TILELANG'),
                 'session': args.session, 'ce_chunk_tokens': 64, 'head_recompute': True, 'mfu_interval': 1, 'allocator_boundary_mode': boundary_mode, 'steps': args.steps, 'sequence_length': 4096, 'ga': 2,
-                'probe_first': 9, 'probe_last': 11, 'mfu_window': window}
+                'probe_first': 60 if args.steps==60 else 9,
+                'probe_last': 60 if args.steps==60 else 11, 'mfu_window': window}
     return {'status': 'PASS', 'training_authorization': False, 'node': args.node,
             'identity': identity, 'data_gate': data_gate, 'resources': samples,
             'memory': {'current': current, 'max': maximum, 'unreclaimable_proxy': proxy,
@@ -163,7 +170,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--node', type=int, choices=(0, 1), required=True)
     p.add_argument('--steps', type=int, choices=(12, 60), required=True)
-    for field in ('run', 'checkpoint', 'proof', 'audit-root', 'manifest-sha256', 'audit-source-sha256',
+    for field in ('run', 'checkpoint', 'proof', 'audit-root', 'manifest-sha256', 'audit-source-sha256', 'audit-not-before-utc',
                   'reference-node0-sha256', 'reference-node1-sha256',
                   'candidate-node0-sha256', 'candidate-node1-sha256', 'session', 'training-python', 'output'):
         p.add_argument('--' + field, required=True)
