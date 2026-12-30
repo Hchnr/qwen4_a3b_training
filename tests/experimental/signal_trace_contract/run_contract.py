@@ -91,7 +91,8 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
         if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent_pid:
             os._exit(125)
     with (out / 'guard-stdout.log').open('x') as stdout, (out / 'guard-stderr.log').open('x') as stderr:
-        proc = subprocess.Popen([sys.executable, str(runner / 'signal_outer_guard.py'), str(out), str(config)],
+        outer_name = 'signal_wait_outer_guard.py' if traced else 'signal_outer_guard.py'
+        proc = subprocess.Popen([sys.executable, str(runner / outer_name), str(out), str(config)],
                                 env=env, stdout=stdout, stderr=stderr, pass_fds=tuple(locks),
                                 preexec_fn=parent_death_guard)
         try:
@@ -110,10 +111,13 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
             if inject_signal:
                 if not traced:
                     raise RuntimeError('signal injection requires explicit tracer case')
-                fd = os.pidfd_open(ready['agent'])
+                outer_parent, outer_start = agent_parent_and_start(proc.pid)
+                if outer_parent != os.getpid():
+                    raise RuntimeError('outer parent mismatch before signal')
+                fd = os.pidfd_open(proc.pid)
                 try:
-                    if agent_parent_and_start(ready['agent']) != (ready['tracer'], start):
-                        raise RuntimeError('agent identity changed before signal')
+                    if agent_parent_and_start(proc.pid) != (outer_parent, outer_start):
+                        raise RuntimeError('outer identity changed before signal')
                     signal.pidfd_send_signal(fd, signal.SIGTERM)
                 finally:
                     os.close(fd)
@@ -148,9 +152,12 @@ def run_case(base, runner, binary_sha, backend, devices, locks, name, traced, in
         if events[0].get('target_pid') != ready['agent']:
             raise RuntimeError('signal trace target mismatch')
         if inject_signal:
-            term = [e for e in events if e.get('type') == 'signal' and e.get('signal') == signal.SIGTERM]
-            if len(term) != 1 or not term[0].get('sender_known') or term[0].get('sender_pid') != os.getpid():
-                raise RuntimeError('signal sender missing or incorrect')
+            outer_events = [json.loads(x) for x in (out / 'outer-signal-events.jsonl').read_text().splitlines()]
+            term = [e for e in outer_events if e.get('type') == 'signal' and e.get('signal') == signal.SIGTERM]
+            if (len(term) != 1 or not term[0].get('sender_known') or term[0].get('sender_pid') != os.getpid()
+                    or not term[0].get('forwarded') or term[0].get('cmdline_sha256_status') != 'ok'
+                    or term[0].get('cmdline_sha256') != hashlib.sha256(Path('/proc/self/cmdline').read_bytes()).hexdigest()):
+                raise RuntimeError('outer signal capture, digest, or forwarding mismatch')
         elif events[-1].get('type') != 'exit' or events[-1].get('exit_code') != 0:
             raise RuntimeError('normal trace exit missing')
     return {'status': result['status'], 'rank_output': workloads}
@@ -183,7 +190,7 @@ def main():
         out.mkdir(mode=0o700)
         runner = out / 'runner'
         runner.mkdir(mode=0o700)
-        for name in ('runtime_guard.py', 'rank_gate.py', 'exec_agent.py', 'rank_parent_death.py', 'exec_guard.py', 'signal_outer_guard.py'):
+        for name in ('runtime_guard.py', 'rank_gate.py', 'exec_agent.py', 'rank_parent_death.py', 'exec_guard.py', 'signal_outer_guard.py', 'signal_wait_outer_guard.py', 'outer_signal_observer.py'):
             shutil.copyfile(SUPERVISION / name, runner / name)
         binary = runner / 'signal_trace_proxy'
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
@@ -197,7 +204,8 @@ def main():
         summary = {'status': 'PASS', 'backend': args.backend, 'binary_sha256': binary_sha,
                    'baseline': baseline['status'], 'traced': traced['status'],
                    'injected_term': injected['status'], 'scope': 'two-rank tiny collective, not FSDP or MFU',
-                   'signal_trace_scope': 'torchrun leader thread only; other threads can miss delivery'}
+                   'signal_trace_scope': 'torchrun leader thread only; other threads can miss delivery',
+                   'outer_signal_scope': 'single-thread outer; direct sender only, noncatchable signals not observed'}
         with (out / 'summary.json').open('x') as stream:
             json.dump(summary, stream, indent=2)
             stream.write('\n')

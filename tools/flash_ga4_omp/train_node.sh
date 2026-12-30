@@ -69,6 +69,14 @@ finish() {
             exit 1
         fi
     fi
+    if [ "$guard_launched" = 1 ] && [ "${QWEN_FLASH_TRACE_OUTER_SIGNALS:-0}" = 1 ]; then
+        if ! "$control_python" -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("tree_empty_echild") is True else 1)' "$activity_dir/outer-signal-result.json" 2>/dev/null; then
+            printf '%s\n' 'INCOMPLETE: outer guard did not prove its descendant tree empty' >&2
+            printf '%s\n' 1 > "$node_dir/exit.tmp"
+            mv "$node_dir/exit.tmp" "$node_dir/exit"
+            exit 1
+        fi
+    fi
     if [ "$stage" = diagnostic ] && [ -n "$activity_dir" ]; then
         : > "$activity_dir/supervisor.stop"
         : > "$activity_dir/memory.stop"
@@ -252,7 +260,13 @@ fi
 printf '%s\n' "$(date -u +%FT%TZ)" > "$node_dir/started-utc"
 if [ "$stage" != diagnostic ]; then echo 'guard candidate supports diagnostic only' >&2; exit 2; fi
 "$control_python" "$run/make_guard_config.py" "$activity_dir/guard-config.json" "$node" "$master" "$port" "$run" "$run/$config_relative" "$train_output" "$diagnostic_steps" "$checkpoint" "$proof" || exit 2
-if [ "${QWEN_FLASH_TRACE_TORCHRUN_SIGNALS:-0}" = 1 ]; then
+if [ -f "$run/outer-signal-trace-required" ] && [ "${QWEN_FLASH_TRACE_OUTER_SIGNALS:-0}" != 1 ]; then
+    echo 'outer signal tracing required by source snapshot' >&2; exit 2
+fi
+if [ "${QWEN_FLASH_TRACE_OUTER_SIGNALS:-0}" = 1 ]; then
+    [ "${QWEN_FLASH_TRACE_TORCHRUN_SIGNALS:-0}" = 1 ] || { echo 'outer tracing requires torchrun tracing' >&2; exit 2; }
+    QWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$python" "$run/signal_wait_outer_guard.py" "$activity_dir" "$activity_dir/guard-config.json" > "$activity_dir/guard.log" 2>&1 &
+elif [ "${QWEN_FLASH_TRACE_TORCHRUN_SIGNALS:-0}" = 1 ]; then
     QWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$python" "$run/signal_outer_guard.py" "$activity_dir" "$activity_dir/guard-config.json" > "$activity_dir/guard.log" 2>&1 &
 else
     "$python" "$run/runtime_guard.py" "$activity_dir" "$activity_dir/guard-config.json" > "$activity_dir/guard.log" 2>&1 &

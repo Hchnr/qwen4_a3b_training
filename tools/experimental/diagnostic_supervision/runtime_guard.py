@@ -54,9 +54,9 @@ def write(name,obj):
 env=dict(((k,v) for k,v in os.environ.items() if not k.startswith(('PET_','TORCHELASTIC_','MASTER_','RANK','WORLD_SIZE','LOCAL_RANK','GROUP_RANK','ROLE_RANK','LOCAL_WORLD_SIZE'))),GUARD_SOCKET=sock,GUARD_TOKEN=token,CHILD_INFO=str(D/'child.json'))
 class StopRequested(Exception):pass
 def request_stop(signum,frame):raise StopRequested(f'signal {signum}')
-signal.signal(signal.SIGTERM,request_stop);signal.signal(signal.SIGINT,request_stop)
+signal.signal(signal.SIGTERM,request_stop);signal.signal(signal.SIGINT,request_stop);signal.signal(signal.SIGHUP,request_stop)
 # Prevent a signal from interrupting Popen before its identity is recorded.
-signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT})
+signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
 known={};con=[];ranks=[];failure=None;reason='simulated_memory_abort';agent=None;torchrun_pid=None;trace_socket=None;event_fd=None
 try:
  env['GUARD_MODULE']=cfg['module'];env['GUARD_MODULE_ARGS']=json.dumps(cfg['module_args']);env['GUARD_EXPECTED_QSA_MODE']=mode
@@ -77,7 +77,7 @@ try:
  if not known[agent.pid] or not agent_info or agent_info['ppid']!=os.getpid() or agent_info['start']!=known[agent.pid][1]:raise RuntimeError('agent identity unverifiable')
  # The agent identity is pinned; do not delay delivery of a pending stop signal
  # during the (bounded) tracer handshake.
- signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM,signal.SIGINT})
+ signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
  if trace_enabled:
   trace_socket.settimeout(min(30,max(0.001,absolute_deadline-time.monotonic())))
   hello=b''
@@ -142,8 +142,8 @@ except Exception as e:
  failure=f'{type(e).__name__}: {e}';reason='startup_or_runtime_exception'
 finally:
  # Repeated TERM/INT cannot interrupt an already active drain.
- signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.signal(signal.SIGINT,signal.SIG_IGN)
- signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM,signal.SIGINT})
+ signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.signal(signal.SIGINT,signal.SIG_IGN);signal.signal(signal.SIGHUP,signal.SIG_IGN)
+ signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
  if trace_socket is not None:trace_socket.close()
  if event_fd is not None:os.close(event_fd)
  for s in con:

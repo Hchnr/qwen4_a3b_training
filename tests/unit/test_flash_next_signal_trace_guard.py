@@ -72,7 +72,7 @@ class SignalTraceGuardTest(unittest.TestCase):
         self.runner = self.root / 'runner'
         self.runner.mkdir()
         shutil.copyfile(GUARD_SOURCE, self.runner / 'runtime_guard.py')
-        for name in ('exec_guard.py', 'signal_outer_guard.py'):
+        for name in ('exec_guard.py', 'signal_outer_guard.py', 'signal_wait_outer_guard.py', 'outer_signal_observer.py'):
             shutil.copyfile(SUPERVISION / name, self.runner / name)
         (self.runner / 'exec_agent.py').write_text(FAKE_AGENT)
         (self.runner / 'fake_middle.py').write_text(FAKE_MIDDLE)
@@ -305,18 +305,19 @@ int main(int argc,char **argv) {
 
     def test_outer_rejects_incorrect_launcher_identity(self):
         env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID='99999999')
-        result = subprocess.run([sys.executable, str(self.runner / 'signal_outer_guard.py'),
-                                 str(self.out), str(self.config)], env=env, capture_output=True, timeout=5)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse((self.out / 'ready.json').exists())
+        for name in ('signal_outer_guard.py', 'signal_wait_outer_guard.py'):
+            result = subprocess.run([sys.executable, str(self.runner / name),
+                                     str(self.out), str(self.config)], env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((self.out / 'ready.json').exists())
 
-    def test_sigkill_guard_outer_reaps_its_tree(self):
+    def _sigkill_guard_outer_reaps_its_tree(self, name):
         self.config.write_text(json.dumps(self.cfg))
         env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()), QWEN_FLASH_QSA_DENSE_IMPLICIT='1',
                    QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1', FAKE_HOLD='1', FAKE_IGNORE_TERM='1')
         lockfd = os.open(self.root / 'gpu.lock', os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_outer_guard.py'),
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / name),
                                       str(self.out), str(self.config)], env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, pass_fds=(lockfd,))
         os.close(lockfd)
@@ -342,6 +343,132 @@ int main(int argc,char **argv) {
         self.assertFalse(outer['errors'])
         for pid in (guard, ready['tracer'], ready['agent']):
             self.assertFalse(Path(f'/proc/{pid}').exists(), pid)
+
+    def test_sigkill_guard_outer_reaps_its_tree(self):
+        self._sigkill_guard_outer_reaps_its_tree('signal_outer_guard.py')
+
+    def test_sigkill_guard_sigwait_outer_retains_lock_until_reaped(self):
+        self._sigkill_guard_outer_reaps_its_tree('signal_wait_outer_guard.py')
+
+    def _outer_sigwait_case(self, signum):
+        self.config.write_text(json.dumps(self.cfg))
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()),
+                   QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1', FAKE_HOLD='1')
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_wait_outer_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_file(self.out / 'ready.json', self.proc)
+        fd = os.pidfd_open(self.proc.pid)
+        try:
+            signal.pidfd_send_signal(fd, signum)
+        finally:
+            os.close(fd)
+        stdout, stderr = self.proc.communicate(timeout=20)
+        self.assertNotEqual(self.proc.returncode, 0, (stdout, stderr))
+        inner = json.loads((self.out / 'result.json').read_text())
+        outer = json.loads((self.out / 'outer-signal-result.json').read_text())
+        self.assertEqual(inner['status'], 'INCOMPLETE')
+        self.assertTrue(inner['tree_empty_echild'])
+        self.assertIn(f'signal {int(signum)}', inner['failure'])
+        self.assertTrue(outer['tree_empty_echild'])
+        self.assertIn(int(signum), outer['signals_seen'])
+        self.assertFalse(outer['outer_signal_coverage_complete'])
+        self.assertFalse(outer['errors'])
+        events = [json.loads(x) for x in (self.out / 'outer-signal-events.jsonl').read_text().splitlines()]
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event['sender_pid'], os.getpid())
+        self.assertEqual(event['signal'], int(signum))
+        self.assertTrue(event['forwarded'])
+        if signum == signal.SIGTERM:
+            self.assertEqual(event['sender']['proc_status'], 'ok')
+            self.assertFalse(event['sender']['identity_proven'])
+            self.assertEqual(event['cmdline_sha256_status'], 'ok')
+            self.assertEqual(event['cmdline_sha256'], hashlib.sha256(Path('/proc/self/cmdline').read_bytes()).hexdigest())
+        else:
+            self.assertEqual(event['capture_status'], 'not_requested')
+
+    def test_outer_sigwait_sender_ancestry_hash_never_logs_plaintext(self):
+        self.config.write_text(json.dumps(self.cfg))
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()),
+                   QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1', FAKE_HOLD='1')
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_wait_outer_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_file(self.out / 'ready.json', self.proc)
+        sentinel = 'dummy_outer_secret_DO_NOT_LOG_2718'
+        program = ('import os,signal,sys,time; print("READY",flush=True); '
+                   'sys.stdin.read(1); os.kill(int(sys.argv[1]),signal.SIGTERM); time.sleep(30)')
+        sender = subprocess.Popen([sys.executable, '-c', program, str(self.proc.pid), sentinel],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertEqual(sender.stdout.readline(), b'READY\n')
+            digest = hashlib.sha256(Path(f'/proc/{sender.pid}/cmdline').read_bytes()).hexdigest()
+            sender.stdin.write(b'G'); sender.stdin.flush()
+            self.proc.communicate(timeout=20)
+            self.assertNotEqual(self.proc.returncode, 0)
+            raw = (self.out / 'outer-signal-events.jsonl').read_text()
+            self.assertNotIn(sentinel, raw)
+            event = json.loads(raw)
+            self.assertEqual(event['sender_pid'], sender.pid)
+            self.assertEqual(event['cmdline_sha256_status'], 'ok')
+            self.assertEqual(event['cmdline_sha256'], digest)
+            self.assertEqual(event['parent']['pid'], os.getpid())
+            self.assertEqual(event['parent']['proc_status'], 'ok')
+            self.assertEqual(event['grandparent']['pid'], os.getppid())
+            self.assertTrue(event['forwarded'])
+            self.assertTrue(json.loads((self.out / 'outer-signal-result.json').read_text())['tree_empty_echild'])
+        finally:
+            if sender.poll() is None:
+                sender.terminate(); sender.wait(timeout=10)
+            for stream in (sender.stdin, sender.stdout, sender.stderr):
+                if stream is not None: stream.close()
+
+    def test_outer_sigwait_signal_during_guard_spawn(self):
+        self.config.write_text(json.dumps(self.cfg))
+        marker = self.root / 'exec-guard-started'
+        (self.runner / 'exec_guard.py').write_text(
+            'import pathlib,signal,sys,time\n'
+            'signal.signal(signal.SIGTERM,lambda *_:sys.exit(143))\n'
+            'signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})\n'
+            f'pathlib.Path({str(marker)!r}).write_text("ready")\n'
+            'while True:time.sleep(.1)\n')
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()),
+                   QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1')
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_wait_outer_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_file(marker, self.proc)
+        self.proc.send_signal(signal.SIGTERM)
+        self.proc.communicate(timeout=20)
+        self.assertNotEqual(self.proc.returncode, 0)
+        self.assertFalse((self.out / 'ready.json').exists())
+        result = json.loads((self.out / 'outer-signal-result.json').read_text())
+        self.assertTrue(result['tree_empty_echild'])
+        self.assertIn(signal.SIGTERM, result['signals_seen'])
+        event = json.loads((self.out / 'outer-signal-events.jsonl').read_text())
+        self.assertTrue(event['forwarded'])
+
+    def test_outer_sigwait_refuses_existing_event_file_before_spawn(self):
+        (self.out / 'outer-signal-events.jsonl').write_text('existing\n')
+        self.config.write_text(json.dumps(self.cfg))
+        env = dict(os.environ, QWEN_FLASH_EXPECTED_LAUNCHER_PID=str(os.getpid()),
+                   QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1')
+        self.proc = subprocess.Popen([sys.executable, str(self.runner / 'signal_wait_outer_guard.py'),
+                                      str(self.out), str(self.config)], env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.proc.communicate(timeout=10)
+        self.assertNotEqual(self.proc.returncode, 0)
+        self.assertFalse((self.out / 'ready.json').exists())
+
+    def test_outer_sigwait_captures_and_forwards_term(self):
+        self._outer_sigwait_case(signal.SIGTERM)
+
+    def test_outer_sigwait_forwards_hup_without_losing_cleanup(self):
+        self._outer_sigwait_case(signal.SIGHUP)
+
+    def test_outer_sigwait_forwards_int_without_losing_cleanup(self):
+        self._outer_sigwait_case(signal.SIGINT)
 
     def test_nonleader_thread_signal_can_bypass_provenance(self):
         # This documents a real coverage limit, not successful sender capture.
