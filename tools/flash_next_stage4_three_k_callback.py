@@ -7,6 +7,7 @@ back; no resume is permitted. Known save entry points are blocked only within
 this scope, not arbitrary external APIs.
 """
 from contextlib import ExitStack,contextmanager
+import os
 import torch
 import torch.distributed as dist
 from qwen_sft.megatron.flash_next.memory_diagnostic import MemoryDiagnostic,forbid_checkpoint_publication
@@ -46,6 +47,9 @@ def _validate(callback,session,research,comparison_check,diagnostic,config,callb
     expected_source=source_settings_for_3k_variant(settings,loader.variant)
     if (expected_source!=loader._source_settings or research.rank!=loader.dp_rank or research.variant!=loader.variant
             or research.physical!=loader.physical or research.steps!=loader._max_updates
+            or research.qsa_mode!='native_unmodified' or type(research.qsa_dense_implicit) is not bool
+            or os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0') not in ('0','1')
+            or research.qsa_dense_implicit!=(os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')=='1')
             or research.node_plan_id!=plan_identity(loader._binding,loader.dp_rank//8)
             or type(comparison_check) is not SameDataLedger or not comparison_check.accepts(research)
             or type(diagnostic.stop_step) is not int or diagnostic.stop_step!=research.steps):

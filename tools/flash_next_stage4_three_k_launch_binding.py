@@ -38,6 +38,8 @@ class ThreeKResearchBinding:
     physical: int
     steps: int
     node_plan_id: str
+    qsa_mode: str='native_unmodified'
+    qsa_dense_implicit: bool=False
     def __repr__(self):return '<private research binding; launch incomplete>'
     def __reduce__(self):raise RuntimeError('research binding cannot be serialized')
     __getstate__=__reduce__
@@ -156,7 +158,8 @@ def _coordinate(manifest,observed,verify_private_evidence,binding,*,local_rank,n
     except Exception:
         raise RuntimeError('research WORLD identity rejected') from None
     return ThreeKResearchBinding(rank,arm.hex(),comparison.hex(),manifest['variant'],manifest['physical_seqlen'],
-                                 manifest['steps'],manifest['node_plan_ids'][rank//local_world_size])
+                                 manifest['steps'],manifest['node_plan_ids'][rank//local_world_size],
+                                 manifest['qsa_mode'],manifest['qsa_dense_implicit'])
 
 
 def validate_three_k_launcher_binding(manifest,observed,verify_private_evidence,binding,*,local_rank,node_identity):
