@@ -35,7 +35,8 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
                 valid_lengths: list[int] | tuple[int, ...] | None = None, block_size: int = 4,
                 budget_blocks: int = 512, query_chunk: int = 64, mtp: bool = False,
                 attention_scale: float | None = None, record_selections: bool = False,
-                selected_block_ids: list[torch.Tensor] | None = None, dense_implicit: bool = False) -> QSAKLLoss:
+                selected_block_ids: list[torch.Tensor] | None = None, dense_implicit: bool = False,
+                precast_teacher: bool = False) -> QSAKLLoss:
     """Compute the unnormalized KL over true queries in packed documents.
 
     ``index_q`` is [T,index_heads,index_dim] and ``index_keys`` contains one
@@ -85,6 +86,8 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
         raise ValueError("attention scale must be positive and finite")
     if type(dense_implicit) is not bool:
         raise ValueError("dense_implicit must be bool")
+    if type(precast_teacher) is not bool or (precast_teacher and not dense_implicit):
+        raise ValueError("precast teacher requires implicit dense selection")
     if dense_implicit and (selected_block_ids is not None or record_selections
                            or any(real // block_size > budget_blocks for real in valid)):
         raise ValueError("implicit dense selection requires all real blocks within budget")
@@ -115,6 +118,7 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
     selections = []
     valid_queries = pruned_queries = offset = 0
     tq, tk = teacher_q.detach(), teacher_k.detach()
+    teacher_prepared = False
     device = index_q.device
     for doc, (physical, real, keys) in enumerate(zip(lengths, valid, index_keys)):
         end = max(0, real - int(mtp))
@@ -149,6 +153,9 @@ def qsa_kl_loss(index_q: torch.Tensor, index_keys: list[torch.Tensor], teacher_q
                 selected = selected.clamp(max=max_candidates - 1)
             student = scores.gather(1, selected).masked_fill(~selected_valid, -torch.inf)
             with torch.no_grad():
+                if precast_teacher and not teacher_prepared:
+                    tq, tk = tq.to(dtype), tk.to(dtype)
+                    teacher_prepared = True
                 block_offsets = torch.arange(block_size, device=device)
                 tokens = (selected.unsqueeze(-1) * block_size + block_offsets).reshape(stop - start, -1)
                 block_mask = selected_valid.unsqueeze(-1).expand(-1, -1, block_size).reshape(stop - start, -1)

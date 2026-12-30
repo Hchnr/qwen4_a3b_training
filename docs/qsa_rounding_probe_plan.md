@@ -92,3 +92,41 @@ Both ranks and guards must exit normally. Preserve failed gates and don't
 integrate the candidate. Only if the full-tiny strict gate passes may a further
 precast microbenchmark be run; it cannot establish end-to-end MFU or certify
 full-scale 16-rank training. The past shared-K gate remains failed regardless.
+
+## Precast full-tiny result
+
+Four independent arms completed normally at 2026-12-30 08:56–09:00 UTC;
+all rank exits were 0, all guard incidents empty and all guard process trees
+were empty/ECHILD. Baseline A/A, precast B/B, and baseline/precast A/B each
+passed the unchanged strict bitwise loss/gradient gate and all invariants.
+Ranks 0 and 1 each reported 2514 gradient tensors (1832 and 665 empty shards
+respectively); no nonfinite or differing gradient values occurred. TF32 was
+on. This is 2K synthetic BF16 Megatron MFSDP tiny with EP1/DP2, random model
+and data, no optimizer update, no 16-rank/real-data certification or MFU.
+The earlier shared-K failure remains intact. Source commit `6d2032a`, bundle
+manifest SHA256 `80a8eefe944943d29de27564c965e391aacec75ea4433f8fc8adcb76a0f4f77e`,
+probe SHA256 `80b83729608e84943f78ecef56d9c1c9f3a54bd4ee99307992c88bd7f543ffef`.
+Archive: `outputs/flash-next.bbCEKuZ4/runs/qsa-precast-fulltiny-a01-20261230.tar.gz`
+SHA256 `2034f01080d1b690662b5a1940c9a92665ca176bf83c0947fe959b4c55f84143`.
+Full gradient files remain node-local; their hashes are in the archive.
+
+## Default-off integration candidate
+
+An isolated branch proposes `QWEN_FLASH_QSA_PRECAST_TEACHER=1`, fixed on first
+read and defaulting to off. The run snapshot records an explicitly provided
+setting; pre-wrap WORLD agreement rejects mismatched rank modes. The switch is
+allowed by the main launcher only for an implicit-dense node-local no-save
+diagnostic. Only the exact native implicit-dense sentinel is eligible; all
+other selections follow the original path. Detached teacher Q/K are converted
+lazily, once per call, and never cached across calls. This is a candidate, not
+an approval to change active training.
+
+The preceding real two-rank test used test-only injection, not this integrated
+entrypoint. Before even a full-model diagnostic, run identical-input A/A/B/B
+through the integrated entrypoint with the same original bitwise criteria,
+verify distributed agreement and native dense/non-dense routing, then run a
+real-data EP8/WORLD16 diagnostic with the proper GPU and host-memory budget,
+TE backend, data, MTP, checkpoint replay, optimizer update, and explicit
+memory/grad/numerical audit. Independently measure a clean steady-step window
+and calculate effective MFU from the original accounting; the tiny result and
+isolated GPU timings establish neither full-scale correctness nor MFU gain.

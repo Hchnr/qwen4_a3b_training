@@ -16,6 +16,21 @@ from .qsa_loss import qsa_kl_loss
 
 
 _DENSE_MODE = None
+_PRECAST_MODE = None
+
+def precast_teacher_enabled():
+    """Freeze the default-off diagnostic switch on first read."""
+    global _PRECAST_MODE
+    value = os.environ.get("QWEN_FLASH_QSA_PRECAST_TEACHER", "0")
+    if value not in ("0", "1"):
+        raise ValueError("QWEN_FLASH_QSA_PRECAST_TEACHER must be 0 or 1")
+    enabled = value == "1"
+    if _PRECAST_MODE is None:
+        _PRECAST_MODE = enabled
+    elif _PRECAST_MODE != enabled:
+        raise RuntimeError("QSA teacher precast mode cannot change within a process")
+    return enabled
+
 
 def dense_implicit_enabled():
     """Opt-in mode is fixed at first read and included in run snapshots."""
@@ -156,11 +171,14 @@ def qsa_core_with_aux(*, core_attention, indexer, selection, hidden_states, rota
                                 attention_bias=attention_bias, packed_seq_params=packed_seq_params)
     features = project_indexer_features(indexer, hidden_states.squeeze(1), freqs[:, 0, 0],
                                         lengths, valid_lengths=valid)
+    # Apply only to the native dense sentinel; all other selection paths are original.
+    precast_kwargs = {"precast_teacher": True} if dense_implicit and precast_teacher_enabled() else {}
     stats = qsa_kl_loss(features.queries, list(features.keys), query, key, lengths,
                         valid_lengths=valid, block_size=indexer.compress_ratio,
                         budget_blocks=indexer.token_budget // indexer.compress_ratio,
                         query_chunk=query_chunk, mtp=mtp,
                         selected_block_ids=None if dense_implicit else list(ids),
                         dense_implicit=dense_implicit,
-                        attention_scale=getattr(core_attention, 'softmax_scale', None))
+                        attention_scale=getattr(core_attention, 'softmax_scale', None),
+                        **precast_kwargs)
     return QSACoreResult(output, stats.loss_sum, stats.valid_queries, stats.pruned_queries)
