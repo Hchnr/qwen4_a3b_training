@@ -124,3 +124,45 @@ prewarmed and repeated forwards can distinguish one-time lazy setup from
 per-forward state changes. Do not reset RNG inside scopes, change routing or
 disable dropout to make the result pass. Record observer overhead and never
 interpret this run as MFU or production 180B correctness.
+
+## Preserving call order while reducing materialization
+
+For both ranks, the first short microbatch and the long packed input invoked
+the same 15 FusedAttention modules in the same order, and every corresponding
+module's before/after CUDA RNG hashes matched. The four-short path invoked
+60 such calls per update; one long forward invoked 15. This is an observation
+for the tiny shapes and captured tracker, not a general Philox increment rule.
+Calling unrelated random ops or resetting/seeking the generator to force the
+final hash would change how intervening or future stochastic operations see
+randomness and would not resolve the independently observed GDN gradients.
+
+`flash_rng_schedule_proxy.py` is a CPU counterexample and validation sketch.
+Its fake zero-dropout attention deliberately advances a CPU generator; it is
+not TE or a model of exact CUDA random offsets. Under fixed synthetic inputs:
+
+* Processing the original microbatches in original order while simulating one
+  retained parameter materialization preserves outputs, gradients, event order,
+  final RNG and the next stochastic draw. The 4→1 gather count is a simulated
+  callback, not a real FSDP or NCCL result.
+* One concatenated fake attention call can preserve the toy's outputs and
+  gradient while changing the final RNG and the next caller's random value.
+* Reordering calls across layers can keep the same number of random calls and
+  final RNG but assign different random values to an intervening stochastic
+  operation, changing outputs. A matching final hash alone is insufficient.
+* A real CPU FP32 AdamW first step, using the previously recorded clipped
+  A_log gradient elements and unchanged lr=0.001/eps=1e-8, reproduces the
+  approximately 0.000886 and 0.001792 master differences. This does not explain
+  which BF16/GDN operation introduced the original gradient difference.
+
+The viable next experiment is bounded **parameter residency with the original
+microbatch/forward/backward order**, not a scheduler that compensates RNG or
+accepts the failed long-pack comparison. The separate one-expert-unit MFSDP v2
+prototype documents its private lifecycle, native event/binding checks and
+earlier separate WORLD2/4 observations. It must first pass its own same-source
+observer A/A and hold A/B with the real vision, 13 QSA KL, MTP, Top-10,
+gradient/Adam, CUDA RNG and TE module coverage. Hooks, reduce-scatter order,
+prefetch, CUDA storage lifetime and rank-failure cleanup remain unproven for
+production EP8/EDP2. Its estimated 600 MiB full BF16 buffer and hypothetical
+8→1 EDP2 gathers for one unit are capacity/traffic calculations, not a speed
+result. One unit alone has no demonstrated path to the MFU goal; scale only
+after measuring actual rank-level peaks, retries, collectives and wall time.
