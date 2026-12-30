@@ -32,6 +32,22 @@ def fixture_files(tmp_path):
     return checkpoint, proof
 
 
+@pytest.mark.parametrize('stage', ['fresh', 'diagnostic'])
+@pytest.mark.parametrize('name', [
+    'flash_next_16gpu_stage4_2k_ga3_diagnostic.toml.draft',
+    'flash_next_16gpu_stage4_3k_ga2_diagnostic.toml.draft',
+])
+def test_stage4_drafts_cannot_launch_as_fresh_or_diagnostic(tmp_path, stage, name):
+    checkpoint, proof = fixture_files(tmp_path)
+    args = ['bash', str(SCRIPT), str(tmp_path), '0', stage, '29600',
+            str(checkpoint), str(proof), f'configs/run/{name}', 'a' * 64]
+    if stage == 'diagnostic':
+        args.append('60')
+    result = subprocess.run(args, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 2 and 'invalid snapshot config path' in result.stderr
+    assert not (tmp_path / f'{stage}-node0').exists()
+
+
 def test_no_launch_without_both_stage_admissions(tmp_path):
     checkpoint, proof = fixture_files(tmp_path)
     (tmp_path / 'fresh-admission-node0.ok').touch()
