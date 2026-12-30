@@ -1,0 +1,114 @@
+"""In-memory 3K/2K repeated-update research loader; not launch admission."""
+from collections import Counter
+from dataclasses import replace
+import torch
+from tools.flash_next_stage4_fresh_plan import _dims,_validated_source,validate_project_action58_binding
+from tools.flash_next_stage4_no_save_replay import _Pending
+from tools.flash_next_stage4_three_k_binding import PrivateBinding
+
+
+def source_settings_for_3k_variant(settings,variant):
+    from qwen_sft.config import RunSettings
+    if type(settings) is not RunSettings or variant not in ('A_prime','B'):
+        raise ValueError('invalid research settings')
+    settings.validate()
+    physical,ga=(2048,4) if variant=='A_prime' else (3072,2)
+    if (settings.sft.sequence_length!=physical or settings.sft.max_sequence_length!=2048
+            or not settings.sft.packing or not settings.sft.fixed_length_padding
+            or settings.train.micro_batch_size!=1 or settings.train.global_batch_size!=16*ga):
+        raise ValueError('invalid research geometry')
+    source=replace(settings,sft=replace(settings.sft,pack_token_budget=2048),
+                   train=replace(settings.train,global_batch_size=64))
+    source.validate()
+    return source
+
+
+def audit_binding(binding,node):
+    if type(binding) is not PrivateBinding or type(node) is not int or node not in (0,1):
+        raise ValueError('private binding rejected')
+    _,samples=_validated_source(binding.source_packs,node,1)
+    if (type(binding.aprime) is not tuple or type(binding.b) is not tuple
+            or len(binding.aprime)!=8 or len(binding.b)!=8):
+        raise ValueError('private binding rejected')
+    expected=Counter({ident:1 for ident in samples})
+    for rank in range(8):
+        a,b=binding.aprime[rank],binding.b[rank]
+        if (type(a) is not tuple or len(a)!=4 or type(b) is not tuple or len(b)!=2
+                or any(type(p) is not tuple or not p for p in a+b)
+                or b[0]!=a[0]+a[1] or b[1]!=a[2]+a[3]):
+            raise ValueError('private binding rejected')
+        for pack in a+b:
+            if any(ident not in samples for ident in pack):raise ValueError('private binding rejected')
+        for pack in a:
+            dims=[_dims(samples[ident]) for ident in pack]
+            if sum(x[0] for x in dims)>2048 or sum(x[1] for x in dims)>730:
+                raise ValueError('private binding rejected')
+        for pack in b:
+            dims=[_dims(samples[ident]) for ident in pack]
+            if len(pack)>6 or sum(x[0] for x in dims)>3072 or sum(x[1] for x in dims)>1024:
+                raise ValueError('private binding rejected')
+    for groups in (binding.aprime,binding.b):
+        if Counter(x for rank in groups for pack in rank for x in pack)!=expected:
+            raise ValueError('private binding rejected')
+    return samples
+
+
+class ThreeKNoSaveLoader:
+    """Replay one freshly captured node update, with 1–60 explicit repeats."""
+    def __init__(self,binding,*,variant,base_loader,runtime,source_settings,precompute_mrope,max_updates):
+        from qwen_sft.data.schedule import EpisodeSharder
+        validate_project_action58_binding(base_loader,runtime,source_settings)
+        rank=base_loader.dp_rank
+        if (type(rank) is not int or not 0<=rank<16 or variant not in ('A_prime','B')
+                or type(precompute_mrope) is not bool or precompute_mrope is not source_settings.data.precompute_mrope
+                or type(max_updates) is not int or not 1<=max_updates<=60
+                or base_loader._started or base_loader._closed or base_loader.pending):
+            raise ValueError('private replay configuration rejected')
+        samples=audit_binding(binding,rank//8)
+        self.dp_rank,self.dp_size,self.variant=rank,16,variant
+        self.physical,self.grad_accumulation=(2048,4) if variant=='A_prime' else (3072,2)
+        self._repetitions=10;self._max_updates=max_updates
+        self._binding,self._samples,self._base=binding,samples,base_loader
+        self._precompute_mrope=precompute_mrope
+        self._sharders={key:EpisodeSharder(sharder.blocks,seed=base_loader.schedule.seed,
+            total_streams=16*base_loader._workers[key]) for key,sharder in base_loader._sharders.items()}
+        self._iteration,self._pending,self._closed=0,[],False
+
+    @property
+    def pending(self):return tuple(self._pending)
+    @property
+    def iteration(self):return self._iteration
+    def start_iteration(self):
+        if self._closed or self._iteration or self._pending:raise RuntimeError('private replay already started')
+        return 0
+    def __iter__(self):return self
+    def __next__(self):
+        from tools.flash_next_stage4_real_data_audit import check_occurrence,check_pack
+        if self._closed:raise RuntimeError('private replay closed')
+        if self._iteration>=self._max_updates:raise StopIteration
+        if len(self._pending)>=self.grad_accumulation:raise RuntimeError('private replay awaits commit')
+        try:
+            packs=(self._binding.aprime if self.variant=='A_prime' else self._binding.b)[self.dp_rank%8]
+            ids=packs[len(self._pending)]
+            batches=[check_occurrence({'origin_rank':key[0],'sample':self._samples[key].to_record()},
+                                      self._base,self._sharders).batch for key in ids]
+            batch=check_pack(batches,self.physical,precompute_mrope=self._precompute_mrope)
+            if not isinstance(batch.input_ids,torch.Tensor) or batch.input_ids.shape!=(1,self.physical):
+                raise ValueError('invalid physical shape')
+            slot=self._iteration*self.grad_accumulation+len(self._pending)
+            self._pending.append(_Pending(self.dp_rank,slot,{'sequence_length':batch.lengths.physical,
+                'physical_sequence_length':self.physical,'supervised_tokens':int(batch.loss_mask.sum().item())}))
+            return batch
+        except Exception:
+            self.abort()
+            raise RuntimeError('private replay fetch or collation failed') from None
+    def _commit_local(self):
+        if self._closed or len(self._pending)!=self.grad_accumulation:raise RuntimeError('private replay incomplete')
+        self._pending.clear();self._iteration+=1
+    def abort(self):
+        if not self._closed:
+            self._closed=True;self._binding=self._samples=None;self._pending.clear();self._base.abort()
+    close=abort
+    def _reject(self,*args,**kwargs):raise RuntimeError('private replay cannot be saved or serialized')
+    commit_update=save_state=restore_state=state_dict=load_state_dict=_reject
+    __getstate__=__reduce__=_reject
