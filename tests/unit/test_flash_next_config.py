@@ -69,6 +69,27 @@ def test_long_packed_diagnostics_keep_real_examples_and_freeze_scope():
     assert len({ga2.fingerprint, four.fingerprint, eight.fingerprint}) == 3
 
 
+def test_stage4_configs_have_matching_physical_work_and_training_scope():
+    baseline = load_run_settings(RUNS / 'flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml')
+    b = load_run_settings(RUNS / 'flash_next_16gpu_stage4_2k_ga3_diagnostic.toml.draft')
+    c = load_run_settings(RUNS / 'flash_next_16gpu_stage4_3k_ga2_diagnostic.toml.draft')
+    for settings, budget, batch, ga in ((b, 2048, 48, 3), (c, 3072, 32, 2)):
+        assert settings.model.freeze_ngram_embeddings and settings.model.trainable == 'all'
+        assert not settings.model.text_only and settings.model.mtp
+        assert settings.data.mode == 'fixed' and settings.data.flash_context_mode == 'native'
+        assert settings.sft.max_sequence_length == 2048 and settings.sft.sequence_length == budget
+        assert settings.sft.packing and settings.sft.fixed_length_padding
+        assert settings.train.precision == 'bf16' and settings.train.micro_batch_size == 1
+        assert settings.train.global_batch_size == batch and settings.gradient_accumulation(16) == ga
+        assert settings.train.optimizer_cpu_offload and settings.train.cpu_optimizer_bucket_bytes == 3 << 30
+        assert settings.train.train_iters == 60 and settings.ordinary_dp_size(16) == 16
+    assert b.sft.sequence_length * b.gradient_accumulation(16) == 6144
+    assert c.sft.sequence_length * c.gradient_accumulation(16) == 6144
+    assert baseline.sft.sequence_length * baseline.gradient_accumulation(16) == 8192
+    assert len({baseline.fingerprint, b.fingerprint, c.fingerprint}) == 3
+
+
+
 def test_stable_engram_mode_is_explicit_and_persisted_for_strict_resume():
     from qwen_sft.train import _run_snapshot
 
