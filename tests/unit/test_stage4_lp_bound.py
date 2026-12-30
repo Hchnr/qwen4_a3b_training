@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from tools.flash_next_stage4_lp_bound import _patterns, _verify_exact, solve_lp_lower_bound
 from tools.flash_next_stage4_milp_plan import MilpPlanUnknown
+from tools.flash_next_stage4_lp_certificate_verify import verify_certificate
 
 
 class ExactLpBoundTest(unittest.TestCase):
@@ -21,6 +22,21 @@ class ExactLpBoundTest(unittest.TestCase):
         with self.assertRaises(MilpPlanUnknown) as caught:
             _verify_exact(types, patterns, [1], 1)
         self.assertEqual(caught.exception.code, 'invalid_solution')
+
+    def test_standalone_certificate_rejects_missing_pattern_and_forgery(self):
+        cert = {'schema':'redacted-lp-bound-v1', 'scope':'historical redacted geometry only',
+                'matches_current_capture':False, 'types':[[1200,0,32]], 'scale':1,
+                'weights':[1], 'numerator':32}
+        self.assertEqual(verify_certificate(cert, [[0]])['proved_at_least_bins'], 25)
+        for bad, patterns in ((cert, []), ({**cert, 'weights':[0]}, [[0]]),
+                              ({**cert, 'matches_current_capture':True}, [[0]]),
+                              ({**cert, 'numerator':31}, [[0]])):
+            with self.assertRaises(ValueError):
+                verify_certificate(bad, patterns)
+        # A valid 2-document pattern makes this claimed weight invalid.
+        paired = {**cert, 'types':[[1024,0,48]], 'numerator':48}
+        with self.assertRaises(ValueError):
+            verify_certificate(paired, [[0], [0,0]])
 
     def test_actual_pinned_highs_proof_and_unknown(self):
         venv = '/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
