@@ -1,0 +1,13 @@
+# Research draft only: the current launcher rejects the .draft suffix.
+# The default greedy fixed-source loader DOES NOT preserve A/A'/B/C samples.
+# Per-document QSA, capacity and visual peak are not validated at 3K.
+# Requires a verified private replay plan and guarded no-save launcher.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml"]
+
+[sft]
+max_sequence_length = 2048
+pack_token_budget = 3072
+
+[train]
+global_batch_size = 32
+train_iters = 60

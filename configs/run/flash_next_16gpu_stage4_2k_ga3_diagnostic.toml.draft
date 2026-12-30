@@ -1,0 +1,9 @@
+# Research draft only: the current launcher rejects the .draft suffix.
+# The default greedy fixed-source loader DOES NOT preserve A/A'/B/C samples.
+# Requires the separately verified private replay plan, training identity,
+# data/optimizer/scheduler gates and node-local no-save launcher before use.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml"]
+
+[train]
+global_batch_size = 48
+train_iters = 60
