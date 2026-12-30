@@ -40,7 +40,7 @@ def verify_solution(types, cap, patterns, counts, max_docs=3):
     return max(sum(types[i][1] for i in p) for p in packs)
 
 
-def solve(types, cap, seconds=25, max_docs=3):
+def solve(types, cap, seconds=25, max_docs=3, diagnostics=None):
     import numpy as np
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import lil_matrix
@@ -61,6 +61,9 @@ def solve(types, cap, seconds=25, max_docs=3):
                bounds=Bounds(np.zeros(len(patterns)), np.full(len(patterns), 24)),
                constraints=LinearConstraint(matrix.tocsc(), lower, upper),
                options={'time_limit': seconds, 'node_limit': 100000, 'presolve': True, 'threads': 1})
+    if diagnostics is not None:
+        diagnostics.update({'solver_status': int(res.status) if int(res.status) in (0,1,2,3,4) else None,
+                            'incumbent_returned': res.x is not None})
     if res.x is None or not np.all(np.isfinite(res.x)) or np.max(np.abs(res.x - np.rint(res.x))) > 1e-7:
         return None
     counts = [int(x) for x in np.rint(res.x)]
@@ -75,9 +78,10 @@ def main():
         cap = int(sys.argv[1])
         max_docs = int(sys.argv[2]) if len(sys.argv) > 2 else 3
         certificate = load_private_certificate()
-        max_vision = solve(certificate.types, cap, max_docs=max_docs)
+        diagnostics = {}
+        max_vision = solve(certificate.types, cap, max_docs=max_docs, diagnostics=diagnostics)
         result = {'cap':cap, 'max_documents':max_docs, 'status':'found' if max_vision is not None else 'unknown',
-                  'elapsed_seconds':round(time.monotonic()-started,2)}
+                  'elapsed_seconds':round(time.monotonic()-started,2), **diagnostics}
         if max_vision is not None:
             result['maximum_used_vision'] = max_vision
         print(json.dumps(result), flush=True)
