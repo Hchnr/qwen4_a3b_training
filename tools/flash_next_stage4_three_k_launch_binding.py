@@ -23,7 +23,8 @@ _KEYS=frozenset({'scheme','variant','physical_seqlen','micro_batch_size','grad_a
     'pipeline_parallel','context_parallel','expert_tensor_parallel','fsdp_version','no_save','resume',
     'data_kind','router_sample_interval','mfu_sample_interval','timing_definition','source_identity',
     'model_identity','code_identity','runtime_identity','run_identity','node_plan_ids','steps','repeat_first_update',
-    'qsa_mode','qsa_force_sparse','qsa_dense_implicit','qsa_compress_ratio','qsa_budget_tokens','qsa_layers'})
+    'qsa_mode','qsa_force_sparse','qsa_dense_implicit','qsa_compress_ratio','qsa_budget_tokens','qsa_layers',
+    'comparison_scope'})
 _IDS=('source_identity','model_identity','code_identity','runtime_identity','run_identity')
 _ARM=frozenset({'variant','physical_seqlen','grad_accumulation','global_batch_size','run_identity'})
 _HEX=re.compile('[0-9a-f]{64}')
@@ -40,6 +41,7 @@ class ThreeKResearchBinding:
     node_plan_id: str
     qsa_mode: str='native_unmodified'
     qsa_dense_implicit: bool=False
+    comparison_scope: str='paired'
     def __repr__(self):return '<private research binding; launch incomplete>'
     def __reduce__(self):raise RuntimeError('research binding cannot be serialized')
     __getstate__=__reduce__
@@ -51,9 +53,14 @@ class SameDataLedger:
     A separate orchestrator must hold and deliver pipe receipts if arms run in
     different processes. This object is not an admission proof.
     """
-    def __init__(self):self._reference=None;self._complete_b=False;self._poisoned=False
+    def __init__(self,*,single_arm=False):
+        if type(single_arm) is not bool:raise ValueError('comparison scope rejected')
+        self.single_arm=single_arm;self._reference=None;self._complete_b=False;self._poisoned=False
     def accepts(self,binding):
         if type(binding) is not ThreeKResearchBinding or self._complete_b or self._poisoned:return False
+        if self.single_arm:
+            return binding.variant=='B' and binding.comparison_scope=='single_arm' and self._reference is None
+        if binding.comparison_scope!='paired':return False
         if binding.variant=='A_prime':return self._reference is None
         return binding.variant=='B' and self._reference==(binding.rank,binding.comparison_fingerprint,binding.steps)
     def _complete(self,binding):
@@ -120,6 +127,8 @@ def _local(manifest,observed,verify_private_evidence,binding,rank,local_rank,nod
     implicit=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')
     if (implicit not in ('0','1') or type(manifest['qsa_dense_implicit']) is not bool
             or manifest['qsa_dense_implicit']!=(implicit=='1')
+            or manifest['comparison_scope'] not in ('paired','single_arm')
+            or (manifest['comparison_scope']=='single_arm' and variant!='B')
             or type(manifest['steps']) is not int or not 1<=manifest['steps']<=60
             or any(type(manifest[k]) is not str or _HEX.fullmatch(manifest[k]) is None for k in _IDS)
             or type(manifest['node_plan_ids']) is not list or len(manifest['node_plan_ids'])!=2
@@ -159,7 +168,7 @@ def _coordinate(manifest,observed,verify_private_evidence,binding,*,local_rank,n
         raise RuntimeError('research WORLD identity rejected') from None
     return ThreeKResearchBinding(rank,arm.hex(),comparison.hex(),manifest['variant'],manifest['physical_seqlen'],
                                  manifest['steps'],manifest['node_plan_ids'][rank//local_world_size],
-                                 manifest['qsa_mode'],manifest['qsa_dense_implicit'])
+                                 manifest['qsa_mode'],manifest['qsa_dense_implicit'],manifest['comparison_scope'])
 
 
 def validate_three_k_launcher_binding(manifest,observed,verify_private_evidence,binding,*,local_rank,node_identity):
@@ -198,7 +207,8 @@ def coordinate_three_k_plan_ids(binding):
     return _coordinate_plan_ids(binding,world_size=16,local_world_size=8)
 
 
-def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,code_identity,runtime_identity,run_identity):
+def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,code_identity,runtime_identity,run_identity,
+                          comparison_scope='paired'):
     """Derive declarations from actual loader/config, with external evidence IDs.
 
     External IDs still require independent provenance verification; hashing
@@ -209,6 +219,7 @@ def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,c
             or len(node_plan_ids)!=2 or type(steps) is not int or steps!=loader._max_updates
             or any(type(x) is not str or _HEX.fullmatch(x) is None for x in
                    (model_identity,code_identity,runtime_identity,run_identity,*node_plan_ids))
+            or comparison_scope not in ('paired','single_arm') or (comparison_scope=='single_arm' and loader.variant!='B')
             or source_settings_for_3k_variant(settings,loader.variant)!=loader._source_settings):
         raise ValueError('runtime identity rejected')
     p,t=settings.parallel,settings.train
@@ -226,4 +237,4 @@ def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,c
         'code_identity':code_identity,'runtime_identity':runtime_identity,'run_identity':run_identity,
         'node_plan_ids':list(node_plan_ids),'steps':steps,'repeat_first_update':True,
         'qsa_mode':'native_unmodified','qsa_force_sparse':False,'qsa_dense_implicit':implicit=='1',
-        'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13}
+        'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13,'comparison_scope':comparison_scope}

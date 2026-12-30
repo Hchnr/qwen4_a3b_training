@@ -40,5 +40,8 @@ class RankTest(unittest.TestCase):
         with TemporaryDirectory() as temp:
             for variant,steps,nonce in (('bad',1,'a'*64),('B',61,'a'*64),('B',1,'bad')):
                 with self.assertRaises(ValueError):RankRunner(variant=variant,steps=steps,nonce=nonce,ledger=SameDataLedger(),root=temp)
+            RankRunner(variant='B',steps=60,nonce='a'*64,ledger=SameDataLedger(single_arm=True),root=temp)
+            with self.assertRaises(ValueError):
+                RankRunner(variant='A_prime',steps=60,nonce='a'*64,ledger=SameDataLedger(single_arm=True),root=temp)
 
 if __name__=='__main__':unittest.main()

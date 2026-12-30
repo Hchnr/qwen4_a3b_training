@@ -33,7 +33,7 @@ def manifest(variant,plans):
         'runtime_identity':'4'*64,'run_identity':('5' if variant=='A_prime' else '6')*64,
         'node_plan_ids':plans,'steps':60,'repeat_first_update':True,
         'qsa_mode':'native_unmodified','qsa_force_sparse':False,'qsa_dense_implicit':False,
-        'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13}
+        'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13,'comparison_scope':'paired'}
 
 
 def gloo_worker(rank,path):
@@ -63,6 +63,13 @@ def gloo_worker(rank,path):
 
 
 class LaunchTest(unittest.TestCase):
+    def test_single_arm_does_not_forge_paired_reference(self):
+        ledger=SameDataLedger(single_arm=True)
+        b=ThreeKResearchBinding(0,'a'*64,'b'*64,'B',3072,60,'c'*64,comparison_scope='single_arm')
+        self.assertTrue(ledger.accepts(b))
+        self.assertFalse(ledger.accepts(replace(b,comparison_scope='paired')))
+        ledger._complete(b)
+        self.assertFalse(ledger.accepts(b))
     def test_ledger_requires_completed_matching_reference(self):
         ledger=SameDataLedger()
         a=ThreeKResearchBinding(0,'a'*64,'b'*64,'A_prime',2048,60,'c'*64)
@@ -100,7 +107,7 @@ class LaunchTest(unittest.TestCase):
         a_result=_local(a,copy.deepcopy(a),lambda *_:True,bs[0],0,0,'a'*64,16,8)
         b_result=_local(b,copy.deepcopy(b),lambda *_:True,bs[0],0,0,'a'*64,16,8)
         self.assertEqual(a_result[1],b_result[1])
-        for key,value in [('physical_seqlen',2048),('grad_accumulation',3),('repeat_first_update',False),('steps',61),('fp8',True),('qsa_mode','shortcut'),('qsa_force_sparse',True),('qsa_dense_implicit',True)]:
+        for key,value in [('physical_seqlen',2048),('grad_accumulation',3),('repeat_first_update',False),('steps',61),('fp8',True),('qsa_mode','shortcut'),('qsa_force_sparse',True),('qsa_dense_implicit',True),('comparison_scope','unknown')]:
             bad=copy.deepcopy(b);bad[key]=value
             with self.assertRaises(ValueError):_local(bad,copy.deepcopy(bad),lambda *_:True,bs[0],0,0,'a'*64,16,8)
         wrong=copy.deepcopy(b);wrong['node_plan_ids'][0]='0'*64

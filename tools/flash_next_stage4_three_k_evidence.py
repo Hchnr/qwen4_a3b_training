@@ -68,12 +68,15 @@ def _digest(value):
 
 class ThreeKRuntimeEvidence:
     """Recompute live declarations at admission; never serialize evidence."""
-    def __init__(self,*,runtime,train_settings,source_settings,diagnostic,variant,steps,run_nonce,root):
+    def __init__(self,*,runtime,train_settings,source_settings,diagnostic,variant,steps,run_nonce,root,
+                 comparison_scope='paired'):
         if (type(run_nonce) is not str or len(run_nonce)!=64 or any(c not in '0123456789abcdef' for c in run_nonce)
-                or variant not in ('A_prime','B') or type(steps) is not int or not 1<=steps<=60):
+                or variant not in ('A_prime','B') or type(steps) is not int or not 1<=steps<=60
+                or comparison_scope not in ('paired','single_arm') or (comparison_scope=='single_arm' and variant!='B')):
             raise ValueError('runtime evidence rejected')
         self.runtime,self.train_settings,self.source_settings=runtime,train_settings,source_settings
         self.diagnostic,self.variant,self.steps,self.run_nonce,self.root=diagnostic,variant,steps,run_nonce,Path(root)
+        self.comparison_scope=comparison_scope
     def _manifest(self,node_plan_ids):
         loader=self.runtime.loader
         if loader.variant!=self.variant or loader._source_settings!=self.source_settings:
@@ -81,7 +84,7 @@ class ThreeKRuntimeEvidence:
         return manifest_from_runtime(self.train_settings,loader,node_plan_ids,steps=self.steps,
             model_identity=_hash_file(self.diagnostic.proof),code_identity=_code_digest(self.root),
             runtime_identity=_digest(_runtime_facts(self.source_settings)),
-            run_identity=_digest({'nonce':self.run_nonce,'variant':self.variant}))
+            run_identity=_digest({'nonce':self.run_nonce,'variant':self.variant}),comparison_scope=self.comparison_scope)
     def manifest_factory(self,node_plan_ids):
         manifest=self._manifest(node_plan_ids)
         observed=self._manifest(node_plan_ids)
