@@ -1,0 +1,7 @@
+# Experimental bounded gradient staging; tiny FSDP and 16-rank recovery gates
+# must pass before this configuration is used for the full 180B model.
+include = ["flash_next_16gpu_2k_frozen_engram.toml"]
+
+[train]
+cpu_optimizer_bucket_bytes = 3221225472
+cpu_optimizer_pageable_master = false

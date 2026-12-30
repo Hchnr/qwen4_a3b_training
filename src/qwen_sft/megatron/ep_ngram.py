@@ -41,6 +41,9 @@ def _embed_owner_rows(embedding, row_ids):
     owner = getattr(embedding, "_host_engram_owner", None)
     if owner is not None:
         return owner.lookup(row_ids)
+    frozen_owner = getattr(embedding, "_frozen_host_engram_owner", None)
+    if frozen_owner is not None:
+        return frozen_owner.lookup(row_ids)
     weight = embedding.weight
     # Match the pinned VocabParallelEmbedding contract for native DDP buffers.
     if (
@@ -84,14 +87,15 @@ def trainable_lookup(self, row_ids):
                 f"Invalid Engram receive count from peer {peer}: {count} "
                 f"(deduplicated row limit={limit})"
             )
+    lookup_group = _lookup_group(self)
     local_rows = requests.new_empty(sum(receive_splits))
-    dist.all_to_all_single(local_rows, requests, receive_splits, send_splits, group=self.ep_group)
+    dist.all_to_all_single(local_rows, requests, receive_splits, send_splits, group=lookup_group)
     if observe_rows is not None:
         observe_rows(local_rows)
     local_values = _embed_owner_rows(self, local_rows)
     returned = all_to_all_single(
         local_values.new_empty((requests.numel(), self.embedding_dim)),
-        local_values, send_splits, receive_splits, group=self.ep_group,
+        local_values, send_splits, receive_splits, group=lookup_group,
     )
     returned = torch.empty_like(returned).index_copy(0, order, returned)
     if inverse is not None:
@@ -122,6 +126,18 @@ class _LookupPlan:
         return self.requests, self.order, self.inverse, *self.splits
 
 
+def _lookup_group(embedding):
+    """Keep checkpoint ownership on WORLD while allowing frozen lookups to isolate traffic."""
+    group = getattr(embedding, '_qwen_sft_frozen_lookup_group', None)
+    if group is None:
+        return embedding.ep_group
+    if (not getattr(embedding, '_qwen_sft_frozen_engram', False)
+            or getattr(embedding, '_frozen_host_engram_owner', None) is None
+            or embedding.weight.requires_grad):
+        raise RuntimeError('dedicated Engram lookup group requires the frozen CPU owner')
+    return group
+
+
 def _prepare_lookup(embedding, rows, *, asynchronous):
     inverse = None
     if getattr(embedding, "_qwen_sft_deduplicate_requests", False):
@@ -133,7 +149,7 @@ def _prepare_lookup(embedding, rows, *, asynchronous):
     send_counts = torch.bincount(owners, minlength=embedding.ep_size)
     receive_counts = torch.empty_like(send_counts)
     work = dist.all_to_all_single(
-        receive_counts, send_counts, group=embedding.ep_group, async_op=asynchronous,
+        receive_counts, send_counts, group=_lookup_group(embedding), async_op=asynchronous,
     )
     return _LookupPlan(requests, order, inverse, send_counts, receive_counts, work)
 

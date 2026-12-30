@@ -49,3 +49,14 @@ def test_requires_initialized_process_group():
     with pytest.raises(ValueError, match='initialized process group'):
         with world_engram_cpu_initialization():
             pass
+
+
+def test_deferred_patch_still_rejects_construction_without_world():
+    assert not dist.is_initialized()
+    before = FrozenEPNgramEmbedding.__init__
+    cfg = SimpleNamespace(expert_tensor_parallel_size=1, use_cpu_initialization=False,
+                          params_dtype=torch.bfloat16, perform_initialization=False)
+    with world_engram_cpu_initialization(defer_distributed_init=True):
+        with pytest.raises(ValueError, match='initialized process group'):
+            FrozenEPNgramEmbedding(cfg, 4, 2, init_method=lambda _: None, ep_group=None, expt_dp_group=None)
+    assert FrozenEPNgramEmbedding.__init__ is before

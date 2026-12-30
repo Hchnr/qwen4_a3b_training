@@ -11,7 +11,7 @@ from torch.nn import functional as F
 
 @pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')
 @pytest.mark.parametrize('lengths,budget', [([8, 5], 2), ([12, 8], 2)])
-def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budget):
+def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budget, tmp_path):
     from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
         QwenSparseSelfAttention, QSASelection, build_qsa_dense_mask,
     )
@@ -113,7 +113,17 @@ def test_project_attention_matches_native_and_returns_trainable_kl(lengths, budg
     rope = torch.randn(total, 1, 1, 2)
     ref_output, ref_bias = QwenSparseSelfAttention.forward(attention, hidden, None,
                                                            rotary_pos_emb=rope, packed_seq_params=packed)
-    result = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    from qwen_sft.megatron.flash_next.mfu_runtime import FlashRuntimeAudit, capture_forward
+    audit = FlashRuntimeAudit(tmp_path, 1, rank=0, world_size=1, dp_rank=0, dp_size=1,
+                              synchronize=lambda: None, clock=iter((1., 2.)).__next__)
+    audit.begin(1)
+    with capture_forward(audit):
+        result = qsa_attention_forward(attention, hidden, None, rope, packed, lengths, query_chunk=3)
+    audit.end()
+    assert len(audit.qsa) == 1
+    assert audit.qsa[0]['useful_main_queries'] == total
+    assert audit.qsa[0]['main_attention_backend'] == 'UNOBSERVED'  # mock core has no dense child
+    assert audit.qsa[0]['selection_type'] in ('_DenseQSASelection', 'QSASelection')
     assert ref_bias is result.bias is None
     torch.testing.assert_close(result.output, ref_output)
     main_params = (hidden, *attention.qkv.parameters(), *attention.linear_proj.parameters())

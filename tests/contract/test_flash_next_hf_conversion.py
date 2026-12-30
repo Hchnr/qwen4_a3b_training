@@ -17,7 +17,7 @@ class Settings:
 
 
 @pytest.mark.parametrize('bad', ['topology', 'checkpoint_in_source', 'checkpoint_exists',
-                                  'missing_parent', 'asset_hash', 'inventory'])
+                                  'missing_parent', 'asset_hash', 'inventory', 'free_space'])
 def test_invalid_request_fails_before_model_construction(tmp_path, monkeypatch, bad):
     source = tmp_path / 'hf'
     source.mkdir()
@@ -26,7 +26,8 @@ def test_invalid_request_fails_before_model_construction(tmp_path, monkeypatch, 
     monkeypatch.setattr(hf_conversion, 'validate_flash_next_import_topology', lambda _pg: None)
     monkeypatch.setattr(hf_conversion, 'verify_model_assets', lambda *_: {'config.json': 'ok'})
     monkeypatch.setattr(hf_conversion, 'inspect_weights', lambda _: {
-        **{f'mtp.{i}': None for i in range(31)}, **{f'other.{i}': None for i in range(1627)},
+        **{f'mtp.{i}': SimpleNamespace(size=1) for i in range(31)},
+        **{f'other.{i}': SimpleNamespace(size=1) for i in range(1627)},
     })
     monkeypatch.setattr(hf_conversion, 'build_flash_next_vl_model',
                         lambda *_a, **_kw: pytest.fail('model construction must not begin'))
@@ -44,6 +45,8 @@ def test_invalid_request_fails_before_model_construction(tmp_path, monkeypatch, 
         def bad_hash(*_args):
             raise ValueError('asset hash mismatch')
         monkeypatch.setattr(hf_conversion, 'verify_model_assets', bad_hash)
+    elif bad == 'free_space':
+        monkeypatch.setattr(hf_conversion.shutil, 'disk_usage', lambda _: SimpleNamespace(free=0))
     else:
         monkeypatch.setattr(hf_conversion, 'inspect_weights', lambda _: {'mtp.only': None})
     with pytest.raises(ValueError):

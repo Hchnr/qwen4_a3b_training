@@ -77,3 +77,25 @@ def test_stable_engram_mode_is_explicit_and_persisted_for_strict_resume():
     old_enabled = replace(old, train=replace(old.train, stable_engram_reduction=True))
     with pytest.raises(ValueError, match='requires the pinned Flash-Next model'):
         old_enabled.validate()
+
+
+def test_frozen_table_mode_is_explicit_and_changes_resume_identity():
+    from qwen_sft.train import _run_snapshot
+
+    trainable = load_run_settings(RUNS / 'flash_next_16gpu_2k.toml')
+    frozen = load_run_settings(RUNS / 'flash_next_16gpu_2k_frozen_engram.toml')
+    assert frozen == replace(trainable, model=replace(trainable.model, freeze_ngram_embeddings=True))
+    assert frozen.model.trainable == 'all' and not frozen.model.text_only
+    assert frozen.train.host_engram and frozen.train.optimizer_cpu_offload
+    assert frozen.fingerprint != trainable.fingerprint
+    saved = _run_snapshot(frozen, 16)
+    assert saved['settings']['model']['freeze_ngram_embeddings'] is True
+    assert saved != _run_snapshot(trainable, 16)
+
+    invalid = replace(frozen, train=replace(frozen.train, stable_engram_reduction=True))
+    with pytest.raises(ValueError, match='requires a trainable n-gram table'):
+        invalid.validate()
+    old = load_run_settings(RUNS / 'debug8.toml')
+    old_frozen = replace(old, model=replace(old.model, freeze_ngram_embeddings=True))
+    with pytest.raises(ValueError, match='Unsupported model'):
+        old_frozen.validate()

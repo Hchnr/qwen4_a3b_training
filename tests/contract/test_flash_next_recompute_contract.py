@@ -80,7 +80,8 @@ def run(model, x):
     return hidden, losses, mtp_out, mtp_kl
 
 
-def test_native_checkpoint_replays_rng_and_runs_layer_hooks(monkeypatch):
+@pytest.mark.parametrize('eager', [(), (0,), (2,)])
+def test_native_checkpoint_replays_rng_and_runs_layer_hooks(monkeypatch, eager):
     # No CUDA on the test host. Patch only the RNG transport to a CPU analogue;
     # precision_aware_checkpoint and CheckpointFunction remain the pinned code.
     monkeypatch.setattr(tp_random, '_get_all_rng_states', lambda: (torch.get_rng_state(), None, {}))
@@ -103,8 +104,8 @@ def test_native_checkpoint_replays_rng_and_runs_layer_hooks(monkeypatch):
     events = [[] for _ in layers]
     hooks = [layer.register_forward_pre_hook(lambda m, a, bucket=bucket: bucket.append(
         (torch.is_grad_enabled(), is_activation_recomputing()))) for layer, bucket in zip(layers, events)]
-    enable_flash_next_recompute([model])
-    assert model.language_model.flash_checkpoint_indices == (0, 2)
+    enable_flash_next_recompute([model], eager_layer_indices=eager)
+    assert model.language_model.flash_checkpoint_indices == tuple(i for i in (0, 2) if i not in eager)
     assert model.language_model.flash_non_recomputable_indices == (1,)
     assert model.language_model.decoder.config is not original_decoder_config
     assert model.vision_model.decoder.config is not original_vision_config
@@ -116,9 +117,9 @@ def test_native_checkpoint_replays_rng_and_runs_layer_hooks(monkeypatch):
     (output2[0].square().sum() + sum(output2[1]) + output2[2].square().sum() + output2[3]).backward()
     actual = [x.grad] + [p.grad for p in model.parameters()]
     for a, b in zip(expected, actual, strict=True): torch.testing.assert_close(a, b)
-    assert events[0] == [(False, False), (True, True)]
+    assert events[0] == ([(True, False)] if 0 in eager else [(False, False), (True, True)])
     assert events[1] == [(True, False)]
-    assert events[2] == [(False, False), (True, True)]
+    assert events[2] == ([(True, False)] if 2 in eager else [(False, False), (True, True)])
     assert events[3] == [(False, False), (True, True)]
     for hook in hooks: hook.remove()
 
@@ -132,3 +133,15 @@ def test_recompute_rejects_unsafe_topology_and_missing_mtp():
     model.mtp.decoder.qsa_auxiliary = False
     with pytest.raises(ValueError, match='MTP replay'):
         enable_flash_next_recompute([model])
+
+
+@pytest.mark.parametrize('selection', [None, 0, (True,), (-1,), (3,), (1,), (0, 2)])
+def test_single_eager_validation_precedes_model_mutation(selection):
+    model = make_model()
+    decoder_config = model.language_model.decoder.config
+    vision_config = model.vision_model.decoder.config
+    with pytest.raises(ValueError, match='single eager layer'):
+        enable_flash_next_recompute([model], eager_layer_indices=selection)
+    assert model.language_model.decoder.config is decoder_config
+    assert model.vision_model.decoder.config is vision_config
+    assert not hasattr(model.language_model, 'flash_checkpoint_indices')

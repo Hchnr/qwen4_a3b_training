@@ -243,6 +243,10 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]
     del legacy_params["train"]["stable_engram_reduction"]
+    del legacy_params["train"]["flash_next_eager_layer"]
+    del legacy_params["train"]["cpu_optimizer_bucket_bytes"]
+    del legacy_params["train"]["cpu_optimizer_pageable_master"]
+    del legacy_params["train"]["flash_streaming_dcp"]
     del legacy_params["data"]["text_path"], legacy_params["data"]["text_sha256"]
     del legacy_params["data"]["balance_fixed_packs"], legacy_params["data"]["pack_segment_alignment"]
     del legacy_params["data"]["compact_pack_padding"]

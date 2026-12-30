@@ -62,6 +62,23 @@ def test_multirank_packed_step_uses_real_tokens_and_observed_qsa():
     assert (work['lm_head_tokens'], work['mtp_head_tokens']) == (28, 20)
 
 
+def test_router_per_token_verification_requires_all_rank_layer_records():
+    model, traces, routers, audits = example()
+    assert not parse(model, traces, routers, audits)['summary']['router_output_per_token_topk_verified']
+    for rank in routers:
+        for layer in rank['layers']:
+            layer['invalid_token_rows'] = 0
+    assert parse(model, traces, routers, audits)['summary']['router_output_per_token_topk_verified']
+    useful = routers[1]['layers'][0].pop('useful_tokens')
+    assert not parse(model, traces, routers, audits)['summary']['router_output_per_token_topk_verified']
+    routers[1]['layers'][0]['useful_tokens'] = useful
+    del routers[1]['layers'][0]['invalid_token_rows']
+    assert not parse(model, traces, routers, audits)['summary']['router_output_per_token_topk_verified']
+    routers[1]['layers'][0]['invalid_token_rows'] = 1
+    with pytest.raises(ValueError, match='invalid per-token output'):
+        parse(model, traces, routers, audits)
+
+
 def test_missing_physical_qsa_never_claims_executed_geometry():
     model, traces, routers, audits = example()
     for audit in audits:

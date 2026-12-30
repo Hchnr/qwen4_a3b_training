@@ -1,5 +1,7 @@
 """FP32 CPU AdamW over the optimizer shards owned by native Megatron FSDP v2."""
 
+import math
+
 import torch
 from torch.distributed.tensor import DTensor
 
@@ -127,7 +129,8 @@ class CPUShardAdamW(torch.optim.Optimizer):
                     tensor.copy_(value)
 
 
-def make_cpu_fsdp_optimizer(native_cls, *, owner_key, load_owner_key):
+def make_cpu_fsdp_optimizer(native_cls, *, owner_key, load_owner_key,
+                            optimizer_factory=CPUShardAdamW, enforce_global_finite=False):
     """Reuse native FSDP gradient checks, clipping, and parameter refresh."""
 
     class CPUFullyShardedOptimizer(native_cls):
@@ -138,12 +141,72 @@ def make_cpu_fsdp_optimizer(native_cls, *, owner_key, load_owner_key):
                 raise ValueError("Native FSDP CPU-shard updates require the explicit AdamW adapter")
             if not config.use_precision_aware_optimizer or config.main_params_rounding != "nearest":
                 raise ValueError("Native FSDP CPU AdamW requires FP32 optimizer gradients and nearest rounding")
+            if enforce_global_finite and (not math.isfinite(config.clip_grad) or config.clip_grad <= 0
+                                          or config.dsa_indexer_clip_grad is not None):
+                raise ValueError('bounded CPU optimizer requires ordinary positive global clipping')
             if optimizer is not None:
-                optimizer = CPUShardAdamW(
+                optimizer = optimizer_factory(
                     optimizer.param_groups, lr=config.lr, weight_decay=config.weight_decay,
                     betas=(config.adam_beta1, config.adam_beta2), eps=config.adam_eps,
                 )
             super().__init__(optimizer, config, grad_scaler, None, model_chunks=model_chunks)
+            self._finite_norm_verified = False
+
+        def prepare_grads(self):
+            self._finite_norm_verified = False
+            return super().prepare_grads()
+
+        def get_grad_norm(self):
+            if enforce_global_finite:
+                error = None
+                try:
+                    if self.get_grad_stats_parallel_group() is not torch.distributed.group.WORLD:
+                        raise ValueError('bounded CPU optimizer requires WORLD gradient norm')
+                except Exception as exc:
+                    error = f'{type(exc).__name__}: {exc}'
+                failures = [None] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(failures, error)
+                if any(failures):
+                    raise RuntimeError(f'gradient norm group failed across WORLD: {failures}')
+            norm = super().get_grad_norm()
+            if enforce_global_finite:
+                from .flash_next.optimizer_guard import require_finite_global_norm
+
+                require_finite_global_norm(norm)
+                self._finite_norm_verified = True
+            return norm
+
+        def step_with_ready_grads(self):
+            if not enforce_global_finite:
+                return super().step_with_ready_grads()
+            tokens = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(tokens, self._finite_norm_verified)
+            if not all(token is True for token in tokens):
+                self.optimizer.poisoned = True
+                self._finite_norm_verified = False
+                raise RuntimeError('bounded CPU optimizer requires a finite WORLD norm on every rank before updates')
+            error, result = None, None
+            try:
+                result = super().step_with_ready_grads()
+                if not result:
+                    raise RuntimeError('native FSDP optimizer did not report a successful update')
+                if self.optimizer.poisoned or not self.optimizer.pending_global_commit:
+                    raise RuntimeError('bounded optimizer did not leave a valid pending update')
+            except Exception as exc:
+                error = exc
+            finally:
+                self._finite_norm_verified = False
+            try:
+                failures = [None] * torch.distributed.get_world_size()
+                torch.distributed.all_gather_object(
+                    failures, None if error is None else f'{type(error).__name__}: {error}')
+                if any(failures):
+                    raise RuntimeError(f'bounded CPU optimizer update failed across WORLD: {failures}') from error
+                self.optimizer.confirm_global_commit()
+            except Exception:
+                self.optimizer.poisoned = True
+                raise
+            return result
 
         def local_master_weight(self, parameter):
             self.optimizer.initialize()

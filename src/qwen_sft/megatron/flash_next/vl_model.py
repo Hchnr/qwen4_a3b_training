@@ -18,6 +18,22 @@ from .mtp import shift_mtp_inputs
 from .qsa_stack import run_layers_with_qsa
 
 
+def _checkpoint_head_ce(language, hidden, labels, chunk_rows, name):
+    # Recompute can execute while audit capture is still active: guard it explicitly.
+    from torch.utils.checkpoint import checkpoint
+    from .chunked_ce import chunked_native_ce
+    from .mfu_runtime import record_head_part
+    first = True
+    def project_and_loss(h, target):
+        nonlocal first
+        logits = _project_logits(language, h, None, None)
+        if first:
+            record_head_part(name, h, logits)
+            first = False
+        return chunked_native_ce(language, target, logits, chunk_rows)
+    return checkpoint(project_and_loss, hidden, labels, use_reentrant=False)
+
+
 def _packed_lengths(metadata, packed_seq_params, total):
     if not isinstance(metadata, dict) or set(metadata) != {'segment_lengths', 'valid_lengths'}:
         raise ValueError('Flash-Next requires explicit physical and valid segment lengths')
@@ -95,10 +111,25 @@ def flash_language_forward(language, input_ids, position_ids, attention_mask, *,
                                   rotary_pos_emb=positions, packed_seq_params=packed_seq_params,
                                   segment_lengths=lengths, valid_lengths=valid,
                                   query_chunk=getattr(language, 'flash_qsa_query_chunk', 64))
-        main_logits = _project_logits(language, main_hidden, None, None)
-        mtp_logits = _project_logits(language, mtp_hidden, None, None)
-        ce = language.compute_language_model_loss(labels, main_logits)
-        mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+        from .chunked_ce import chunked_native_ce, configured_chunk_rows
+        from .head_recompute import head_recompute_enabled
+        chunk_rows = configured_chunk_rows()
+        if head_recompute_enabled():
+            if chunk_rows != 64:
+                raise ValueError('head recompute requires CE64')
+            ce = _checkpoint_head_ce(language, main_hidden, labels, chunk_rows, 'main')
+            mtp_ce = _checkpoint_head_ce(language, mtp_hidden, shifted.labels.unsqueeze(0), chunk_rows, 'mtp')
+        else:
+            main_logits = _project_logits(language, main_hidden, None, None)
+            mtp_logits = _project_logits(language, mtp_hidden, None, None)
+            from .mfu_runtime import record_heads
+            record_heads(main_hidden, mtp_hidden, main_logits, mtp_logits)
+            if chunk_rows is None:
+                ce = language.compute_language_model_loss(labels, main_logits)
+                mtp_ce = language.compute_language_model_loss(shifted.labels.unsqueeze(0), mtp_logits)
+            else:
+                ce = chunked_native_ce(language, labels, main_logits, chunk_rows)
+                mtp_ce = chunked_native_ce(language, shifted.labels.unsqueeze(0), mtp_logits, chunk_rows)
         trunk_count = sum(max(0, n - 3) for n in valid)
         mtp_count = sum(max(0, n - 4) for n in valid)
         return FlashNextLossOutput.create(
@@ -127,6 +158,8 @@ def flash_vl_forward(model, input_ids, *, labels, pixel_values, image_grid_thw,
     if vision_data is None or not vision_data.numel():
         raise ValueError('no visual features reached the vision model')
     visual, _ = model.vision_model(hidden_states=vision_data, grid_thw=grid_thw)
+    from .mfu_runtime import record_vision
+    record_vision(vision_data, grid_thw, visual)
     if int(vision_mask.sum().item()) != visual.shape[0] or visual.shape[0] == 0:
         raise ValueError('visual token count differs from the vision encoder output')
     embeddings = embeddings.transpose(0, 1).clone()
