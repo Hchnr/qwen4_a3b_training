@@ -11,7 +11,12 @@ from torch.utils.checkpoint import checkpoint
 
 
 @pytest.mark.skipif(os.environ.get('QWEN_MEGATRON_CPU_CONTRACT') != '1', reason='requires pinned Megatron')
-def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
+@pytest.mark.parametrize('chunk_rows', [None, '4'])
+def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch, tmp_path, chunk_rows):
+    if chunk_rows is None:
+        monkeypatch.delenv('QWEN_FLASH_CE_CHUNK_TOKENS', raising=False)
+    else:
+        monkeypatch.setenv('QWEN_FLASH_CE_CHUNK_TOKENS', chunk_rows)
     from qwen_sft.megatron.flash_next import vl_model
     from qwen_sft.megatron.flash_next.mtp import MTPInputFusion
     from qwen_sft.megatron.flash_next.mtp_decoder import MTPAdapter, MTPDecoder
@@ -25,7 +30,7 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
         def forward(self, hidden, **kwargs):
             out = hidden * self.weight
             if self.qsa:
-                assert kwargs['valid_lengths'] == (8, 7)
+                assert kwargs['valid_lengths'] in ((8, 7), (15, 0))
                 return out, (hidden - 0.3).square().mean() * self.weight
             return out, None
 
@@ -51,8 +56,8 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
             super().__init__()
             self.weight = nn.Parameter(torch.tensor(0.9))
         def forward(self, hidden, **kwargs):
-            assert kwargs['mtp'] is True and kwargs['segment_lengths'] == (8, 8)
-            assert kwargs['valid_lengths'] == (8, 7)
+            assert kwargs['mtp'] is True and kwargs['segment_lengths'] in ((8, 8), (15, 1))
+            assert kwargs['valid_lengths'] in ((8, 7), (15, 0))
             return hidden * self.weight, (hidden - 0.1).square().mean() * self.weight
 
     class Language(nn.Module):
@@ -87,7 +92,7 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
             super().__init__()
             self.proj = nn.Linear(3, 4, bias=False)
         def forward(self, *, hidden_states, grid_thw):
-            return self.proj(hidden_states), None
+            return self.proj(hidden_states.to(self.proj.weight.dtype)), None
 
     class VL(nn.Module):
         def __init__(self):
@@ -102,7 +107,8 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
 
     monkeypatch.setattr(vl_model, 'resolve_cp_group', lambda group, _: group)
     monkeypatch.setattr(vl_model, '_rotary_embedding', lambda language, decoder, packed, infer: torch.zeros(16, 1, 1, 2))
-    monkeypatch.setattr(vl_model, '_project_logits', lambda language, hidden, weight, gather: language.output_layer(hidden))
+    monkeypatch.setattr(vl_model, '_project_logits', lambda language, hidden, weight, gather:
+                        language.output_layer(hidden).bfloat16() if chunk_rows else language.output_layer(hidden))
     monkeypatch.setattr(vl_model, 'reorganize_inputs', lambda **kw: (
         kw['pixel_values'], kw['image_grid_thw'], kw['input_ids'].eq(19)))
     monkeypatch.setattr(vl_model, 'get_rope_index', lambda *args, **kwargs: (torch.zeros(3, 1, 16, dtype=torch.long), None))
@@ -115,8 +121,13 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
                              cu_seqlens_q_padded=None, cu_seqlens_kv_padded=None, local_cp_size=None)
     shifted_embeddings = []
     hook = model.mtp.fusion.register_forward_pre_hook(lambda module, args: shifted_embeddings.append(args[1].detach().clone()))
-    output = model(ids, labels=labels, pixel_values=pixels, image_grid_thw=torch.ones(1, 3, dtype=torch.long),
-                   packed_seq_params=packed, flash_metadata={'segment_lengths': (8, 8), 'valid_lengths': (8, 7)})
+    from qwen_sft.megatron.flash_next.mfu_runtime import FlashRuntimeAudit, capture_forward
+    audit = FlashRuntimeAudit(tmp_path, 1, rank=0, world_size=1, dp_rank=0, dp_size=1,
+                              synchronize=lambda: None, clock=iter((1., 2.)).__next__)
+    audit.begin(1)
+    with capture_forward(audit):
+        output = model(ids, labels=labels, pixel_values=pixels, image_grid_thw=torch.ones(1, 3, dtype=torch.long),
+                       packed_seq_params=packed, flash_metadata={'segment_lengths': (8, 8), 'valid_lengths': (8, 7)})
     hook.remove()
     assert output.ce.shape == output.mtp.shape == (1, 16)
     assert len(output.qsa_sums) == 13 and output.qsa_queries == (9,) * 12 + (7,)
@@ -128,6 +139,13 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     torch.testing.assert_close(shifted_embeddings[0][0, 0], model.vision_model.proj(pixels)[0])
     loss = output.ce.sum() + output.mtp.sum() + sum(output.qsa_sums)
     loss.backward()
+    audit.end()
+    assert len(audit.vision) == len(audit.heads) == 1
+    assert audit.vision[0]['input_shape'] == [2, 3]
+    assert audit.vision[0]['grid_thw'] == [[1, 1, 1]]
+    assert audit.vision[0]['output_shape'] == [2, 4]
+    assert audit.heads[0]['main_logits']['shape'] == [16, 1, 20]
+    assert audit.heads[0]['mtp_logits']['shape'] == [16, 1, 20]
     assert pixels.grad.abs().sum() > 0 and model.vision_model.proj.weight.grad.abs().sum() > 0
     assert model.language_model.output_layer.weight.grad.abs().sum() > 0
     assert all(layer.weight.grad is not None for layer in model.language_model.decoder.layers)
@@ -139,3 +157,27 @@ def test_project_vl_forward_preserves_visual_and_mtp_gradients(monkeypatch):
     with pytest.raises(ValueError, match='packed offsets'):
         model(ids, labels=labels, pixel_values=pixels, image_grid_thw=torch.ones(1, 3, dtype=torch.long),
               packed_seq_params=packed, flash_metadata={'segment_lengths': (7, 9), 'valid_lengths': (7, 8)})
+
+    # Exercise the real project VL/language forward through its production
+    # forward-step adapter, not just a stand-in that accepts arbitrary kwargs.
+    # A single collated sample can have no explicit segment lengths; its
+    # trailing padding must become a separate, zero-valid THD segment.
+    from qwen_sft.megatron.flash_next.forward_step import flash_next_forward_step
+    from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
+
+    model.zero_grad(set_to_none=True)
+    mask = torch.tensor([[0., 0., 0., 1., 1., 1., 1., 1., 0., 0., 1., 1., 1., 1., 1., 0.]])
+    batch = SimpleNamespace(input_ids=ids, labels=labels, loss_mask=mask,
+                            lengths=SimpleNamespace(physical=15), segment_lengths=(), position_ids=None,
+                            pixel_values=pixels.detach(), image_grid_thw=torch.ones(1, 3, dtype=torch.long))
+    counts = batch_loss_counts(batch)
+    assert counts.qsa == (12,) * 12 + (11,)
+    result, loss_fn = flash_next_forward_step(iter([batch]), model,
+                                              update_buffer=SimpleNamespace(global_counts=counts))
+    numerator, tokens, _ = loss_fn(result)
+    assert tokens.item() == int(mask.sum()) and result.qsa_queries == counts.qsa
+    numerator.backward()
+    assert model.vision_model.proj.weight.grad.abs().sum() > 0
+    assert model.language_model.output_layer.weight.grad.abs().sum() > 0
+    assert all(layer.weight.grad is not None for layer in model.language_model.decoder.layers)
+    assert all(p.grad is not None for p in model.mtp.parameters())

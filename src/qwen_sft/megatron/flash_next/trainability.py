@@ -16,8 +16,9 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import QSAIndexer
 from qwen_sft.megatron.ep_ngram import trainable_lookup
 
 
-def _validate_flash_next_full_sft(models, fused_wgrad, expected_indexers, stable_engram_reduction):
+def _validate_flash_next_full_sft(models, fused_wgrad, expected_indexers, stable_engram_reduction, freeze_engram):
     if (type(fused_wgrad) is not bool or type(stable_engram_reduction) is not bool
+            or type(freeze_engram) is not bool or (freeze_engram and stable_engram_reduction)
             or type(expected_indexers) is not int or expected_indexers < 2):
         raise ValueError('Flash-Next requires boolean gradient switches and at least two QSA indexers')
     if len(models) != 1 or not dist.is_initialized():
@@ -44,7 +45,8 @@ def _validate_flash_next_full_sft(models, fused_wgrad, expected_indexers, stable
             (embedding.local_num_embeddings, embedding.embedding_dim)):
         raise ValueError('Flash-Next Engram requires an unwrapped BF16 owner parameter')
     if (getattr(embedding, '_qwen_sft_flash_next_enabled', False)
-            or hasattr(embedding, '_host_engram_owner') or hasattr(weight, '__fsdp_param__')):
+            or hasattr(embedding, '_host_engram_owner') or hasattr(embedding, '_frozen_host_engram_owner')
+            or hasattr(weight, '__fsdp_param__')):
         raise RuntimeError('Flash-Next Engram must be enabled exactly once before FSDP or host ownership')
 
     indexers = [m for m in model.modules() if isinstance(m, QSAIndexer)]
@@ -69,12 +71,12 @@ def _validate_flash_next_full_sft(models, fused_wgrad, expected_indexers, stable
     # Check every condition before modifying the model; failed validation must
     # not leave partially installed lookup or config state.
     config = copy(ple.config)
-    config.ple_freeze_ngram_embeddings = False
+    config.ple_freeze_ngram_embeddings = freeze_engram
     return embedding, ple, config
 
 
 def enable_flash_next_full_sft(models, *, fused_wgrad=False, expected_indexers=13,
-                               stable_engram_reduction=False):
+                               stable_engram_reduction=False, freeze_engram=False):
     """Validate and enable the unique WORLD-sharded Engram before wrapping.
 
     Every rank in WORLD must call this hook. Validation errors are synchronized
@@ -88,26 +90,28 @@ def enable_flash_next_full_sft(models, *, fused_wgrad=False, expected_indexers=1
     error, validated = None, None
     try:
         validated = _validate_flash_next_full_sft(models, fused_wgrad, expected_indexers,
-                                                  stable_engram_reduction)
+                                                  stable_engram_reduction, freeze_engram)
     except Exception as exc:
         error = exc
     backend = dist.get_backend()
     if backend not in ('gloo', 'nccl'):
         raise RuntimeError(f'unsupported Flash-Next trainability preflight backend {backend}')
     device = torch.device('cuda', torch.cuda.current_device()) if backend == 'nccl' else torch.device('cpu')
-    preflight = torch.tensor([int(error is not None), int(stable_engram_reduction is True)],
+    preflight = torch.tensor([int(error is not None), int(stable_engram_reduction is True), int(freeze_engram is True)],
                              dtype=torch.int32, device=device)
     dist.all_reduce(preflight, op=dist.ReduceOp.SUM)
-    failures, stable_ranks = preflight.tolist()
+    failures, stable_ranks, frozen_ranks = preflight.tolist()
     if failures:
         if error is not None:
             raise error
         raise RuntimeError('Flash-Next trainability preflight failed on another rank')
     if stable_ranks not in (0, dist.get_world_size()):
         raise RuntimeError('Flash-Next stable Engram reduction differs across WORLD ranks')
+    if frozen_ranks not in (0, dist.get_world_size()):
+        raise RuntimeError('Flash-Next frozen Engram mode differs across WORLD ranks')
     embedding, ple, config = validated
     weight = embedding.weight
-    weight.requires_grad_(True)
+    weight.requires_grad_(not freeze_engram)
     embedding.forward = MethodType(trainable_lookup, embedding)
     embedding._qwen_sft_fused_wgrad = fused_wgrad
     if stable_engram_reduction:
@@ -116,4 +120,5 @@ def enable_flash_next_full_sft(models, *, fused_wgrad=False, expected_indexers=1
         set_stable_engram_reduction(embedding, True)
     ple.config = config
     embedding._qwen_sft_flash_next_enabled = True
+    embedding._qwen_sft_frozen_engram = freeze_engram
     return models

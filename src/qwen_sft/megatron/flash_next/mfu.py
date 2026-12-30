@@ -40,7 +40,7 @@ def _count(obj, key):
     return _integer(obj[key], key)
 
 
-def estimate(model, shapes, work, *, world_size, peak_bf16_tflops, seconds):
+def estimate(model, shapes, work, *, world_size, peak_bf16_tflops, seconds, engram_trainable):
     """Estimate dominant forward/backward model FLOPs and step MFU.
 
     ``model`` is the HF config with ``text_config`` and ``vision_config``.
@@ -59,9 +59,14 @@ def estimate(model, shapes, work, *, world_size, peak_bf16_tflops, seconds):
     Routed and QSA counts must come from actual execution or verified geometry;
     do not infer them from physical sequence length. The caller supplies peak
     dense BF16 TFLOP/s per GPU and the synchronized slowest-rank step duration.
+    ``engram_trainable`` must explicitly describe the actual n-gram table mode;
+    when frozen, its key/value projections still train but their input-gradient
+    matrix multiplies are omitted. Lookup and optimizer work are not counted.
     """
     if not isinstance(model, Mapping) or not isinstance(shapes, Mapping) or not isinstance(work, Mapping):
         raise ValueError("model, shapes, and work must be mappings")
+    if type(engram_trainable) is not bool:
+        raise ValueError('engram_trainable must be a boolean')
     try:
         t, v = model['text_config'], model['vision_config']
         layer_types = t['layer_types']
@@ -168,7 +173,12 @@ def estimate(model, shapes, work, *, world_size, peak_bf16_tflops, seconds):
         layer(prefix, kind, stats, f'trunk.{i}')
         if i + 1 in ple_layers:
             p = prefix + 'ple.'
-            out['ple'] += 6 * _count(stats, 'tokens') * (_elements(shapes, p, 'key_proj.weight', 'value_proj.weight', 'conv1d.weight') + hc * hidden)
+            # Frozen lookup outputs do not require gradients: projection weight
+            # gradients still run, but projection input gradients do not.
+            ple_tokens = _count(stats, 'tokens')
+            projection_factor = 6 if engram_trainable else 4
+            out['ple'] += projection_factor * ple_tokens * _elements(shapes, p, 'key_proj.weight', 'value_proj.weight')
+            out['ple'] += 6 * ple_tokens * (_elements(shapes, p, 'conv1d.weight') + hc * hidden)
     mtp_tokens = _count(mtp_work, 'tokens')
     if mtp_tokens > observed_tokens:
         raise ValueError('MTP useful positions exceed trunk useful positions')
@@ -200,8 +210,9 @@ def estimate(model, shapes, work, *, world_size, peak_bf16_tflops, seconds):
     return {'dominant_flops': total, 'dominant_flops_by_component': dict(sorted(out.items())),
             'estimated_mfu_percent': 100 * total / (world_size * peak_bf16_tflops * 1e12 * seconds),
             'world_size': world_size, 'peak_bf16_tflops_per_gpu': peak_bf16_tflops, 'seconds': seconds,
+            'engram_trainable': engram_trainable,
             'acceptance_ready': False,
             'limitations': ['dominant-operation estimate, not a validated complete model FLOP count',
                             'GDN recurrence uses the existing Megatron proxy',
-                            'excludes pointwise, normalization, lookup, scatter, KL reductions and recomputation',
+                            'excludes pointwise, normalization, lookup, scatter, optimizer updates, KL reductions and recomputation',
                             'indexer backward counts selected block scores rather than hardware-dense gradient work']}

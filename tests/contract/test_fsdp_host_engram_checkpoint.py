@@ -88,8 +88,9 @@ def _run_distributed(directory):
                 kwargs["device"] = "cpu"
             return native_tensor(*args, **kwargs)
 
-        def cpu_host_optimizer(owner, config, *, ep_group, reduction_device):
-            return HostEngramOptimizer(owner, config, ep_group=ep_group, reduction_device="cpu")
+        def cpu_host_optimizer(owner, config, *, ep_group, reduction_device, zero_weight_decay=False):
+            return HostEngramOptimizer(owner, config, ep_group=ep_group, reduction_device="cpu",
+                                       zero_weight_decay=zero_weight_decay)
 
         def make_runtime(init):
             with world_engram_rows():

@@ -114,3 +114,39 @@ def test_core_aux_explicit_checkpoint_outputs_match_gradients():
     indexer.requires_grad_(False)
     with pytest.raises(ValueError, match='unfrozen'):
         invoke(q, k, v, hidden, freqs)
+
+
+def test_qsa_sampling_preserves_actual_forward_and_gradient(tmp_path):
+    from qwen_sft.megatron.flash_next.mfu_runtime import FlashRuntimeAudit, capture_forward
+
+    torch.manual_seed(82)
+    indexer, selection = _Indexer(), selection_for([12, 8])
+    core = _Core(selection)
+    hidden = torch.randn(20, 1, 6, requires_grad=True)
+    freqs = torch.randn(20, 1, 1, 2)
+    q = torch.randn(20, 2, 4, requires_grad=True)
+    k = torch.randn(20, 1, 4, requires_grad=True)
+    v = torch.randn(20, 1, 4, requires_grad=True)
+    packed = SimpleNamespace(qkv_format='thd', local_cp_size=None)
+
+    def run():
+        return qsa_core_with_aux(core_attention=core, indexer=indexer, selection=selection, hidden_states=hidden,
+                                 rotary_pos_emb=freqs, query=q, key=k, value=v, attention_mask=None,
+                                 packed_seq_params=packed, segment_lengths=[12, 8], query_chunk=3)
+
+    params = (q, k, v, *indexer.parameters())
+    baseline = run()
+    bg = torch.autograd.grad(baseline.attention_output.square().sum() + baseline.kl_sum, params)
+    ticks = iter((1., 2.))
+    audit = FlashRuntimeAudit(tmp_path, 1, rank=0, world_size=1, dp_rank=0, dp_size=1,
+                              synchronize=lambda: None, clock=lambda: next(ticks))
+    audit.begin(1)
+    with capture_forward(audit):
+        sampled = run()
+    sg = torch.autograd.grad(sampled.attention_output.square().sum() + sampled.kl_sum, params)
+    audit.end()
+    torch.testing.assert_close(baseline.attention_output, sampled.attention_output, rtol=0, atol=0)
+    torch.testing.assert_close(baseline.kl_sum, sampled.kl_sum, rtol=0, atol=0)
+    for x, y in zip(bg, sg, strict=True):
+        torch.testing.assert_close(x, y, rtol=0, atol=0)
+    assert len(audit.qsa) == 1 and audit.qsa[0]['kl_queries'] == sampled.valid_queries

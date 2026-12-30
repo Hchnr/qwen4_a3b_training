@@ -60,8 +60,9 @@ def fixture():
     return model, weights, work
 
 
-def compute(model, weights, work, seconds=2):
-    return estimate(model, weights, work, world_size=16, peak_bf16_tflops=989.4, seconds=seconds)
+def compute(model, weights, work, seconds=2, *, engram_trainable=True):
+    return estimate(model, weights, work, world_size=16, peak_bf16_tflops=989.4, seconds=seconds,
+                    engram_trainable=engram_trainable)
 
 
 def test_dominant_components_and_global_mfu():
@@ -90,6 +91,20 @@ def test_independent_mtp_and_sparse_geometry_change_result():
     changed = compute(model, weights, edited)
     assert changed['dominant_flops'] - base['dominant_flops'] == 12 * 4
     assert compute(model, weights, work, seconds=4)['estimated_mfu_percent'] == pytest.approx(base['estimated_mfu_percent'] / 2)
+
+
+def test_frozen_table_removes_only_projection_input_gradients():
+    model, weights, work = fixture()
+    trainable = compute(model, weights, work, engram_trainable=True)
+    frozen = compute(model, weights, work, engram_trainable=False)
+    tokens = work['layers'][0]['tokens']
+    # Two 2x2 projections omit one 2-FLOP-per-weight input-gradient matmul.
+    expected_delta = 2 * tokens * (4 + 4)
+    assert trainable['dominant_flops'] - frozen['dominant_flops'] == expected_delta
+    assert trainable['dominant_flops_by_component']['ple'] - frozen['dominant_flops_by_component']['ple'] == expected_delta
+    assert frozen['engram_trainable'] is False and frozen['acceptance_ready'] is False
+    with pytest.raises(ValueError, match='must be a boolean'):
+        compute(model, weights, work, engram_trainable=None)
 
 
 @pytest.mark.parametrize('case', ['missing_weight', 'missing_route', 'dropped_route', 'missing_qsa',

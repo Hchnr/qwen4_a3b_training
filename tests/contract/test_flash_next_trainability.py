@@ -79,6 +79,108 @@ def test_enables_owner_lookup_and_preserves_shared_config(group):
         enable_flash_next_full_sft([model], expected_indexers=2)
 
 
+def test_frozen_cpu_table_keeps_other_parameters_trainable_and_restores(group):
+    from torch.distributed.tensor import DTensor
+    from qwen_sft.megatron.flash_next.pre_wrap import prepare_flash_next_fsdp_model
+
+    model, embedding, ple = make_model(group)
+    original = embedding.weight.detach().clone()
+    enable_flash_next_full_sft([model], expected_indexers=2, freeze_engram=True)
+    assert not embedding.weight.requires_grad and ple.config.ple_freeze_ngram_embeddings
+    prepare_flash_next_fsdp_model([model], init=None, expected_frozen_engram=True)
+    assert not isinstance(embedding.weight, nn.Parameter)
+    assert embedding.weight.device.type == 'cpu' and not embedding.weight.requires_grad
+    assert hasattr(embedding, '_frozen_host_engram_owner') and not hasattr(embedding, '_host_engram_owner')
+    owner = embedding._frozen_host_engram_owner
+    assert not any(hasattr(owner, name) for name in ('master', 'gradient', 'exp_avg', 'exp_avg_sq'))
+    assert all(p is not embedding.weight for p in model.parameters())
+    out = model.linear(embedding(torch.tensor([0, 2, 2]))).float().sum()
+    out.backward()
+    assert model.linear.weight.grad is not None and embedding.weight.grad is None
+    assert torch.equal(embedding.weight, original)
+    state = {name: value.clone() for name, value in model.state_dict().items()}
+    key = 'ple.ple_embedding.ngram_embedding.weight'
+    assert isinstance(state[key], DTensor)
+    embedding.weight.zero_()
+    model.load_state_dict(state, strict=True)
+    assert torch.equal(embedding.weight, original)
+    assert embedding._frozen_host_engram_owner.checkpoint_weight is embedding.weight
+
+
+def test_frozen_table_rejects_stable_backward(group):
+    model, embedding, ple = make_model(group)
+    embedding._qwen_sft_deduplicate_requests = True
+    with pytest.raises(ValueError, match='gradient switches'):
+        enable_flash_next_full_sft([model], expected_indexers=2, freeze_engram=True,
+                                   stable_engram_reduction=True)
+    assert not embedding.weight.requires_grad and ple.config.ple_freeze_ngram_embeddings
+
+
+def test_frozen_owner_audit_detects_byte_changes_and_optimizer_aliases(group):
+    from qwen_sft.megatron.callbacks import _FrozenEngramAudit
+    from qwen_sft.megatron.flash_next.pre_wrap import prepare_flash_next_fsdp_model
+
+    model, embedding, _ = make_model(group)
+    enable_flash_next_full_sft([model], expected_indexers=2, freeze_engram=True)
+    prepare_flash_next_fsdp_model([model], init=None, expected_frozen_engram=True)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    audit = _FrozenEngramAudit('ple.weight', embedding, optimizer)
+    report = audit.report()
+    assert report['start_sha256'] == report['end_sha256']
+    assert report['global_rows'] == [0, 4] and not report['optimizer_alias_found']
+    assert report['lookup_group'] == {'mode': 'world', 'world_ranks': [0], 'backend': 'gloo'}
+    embedding._qwen_sft_frozen_lookup_group = dist.new_group(ranks=[0], backend='gloo')
+    with pytest.raises(RuntimeError, match='lookup group changed'):
+        audit.report()
+    dedicated = _FrozenEngramAudit('ple.weight', embedding, optimizer)
+    assert dedicated.report()['lookup_group'] == {'mode': 'dedicated', 'world_ranks': [0], 'backend': 'gloo'}
+    alias = nn.Parameter(embedding.weight)
+    aliased_optimizer = torch.optim.SGD([alias], lr=0.01)
+    with pytest.raises(RuntimeError, match='aliases'):
+        _FrozenEngramAudit('ple.weight', embedding, aliased_optimizer)
+    embedding.weight[0, 0] += 1
+    with pytest.raises(RuntimeError, match='bytes changed'):
+        dedicated.report()
+
+
+def test_frozen_audit_checkpoint_requires_exact_restored_bytes(group, tmp_path, monkeypatch):
+    from qwen_sft.megatron import callbacks
+    from qwen_sft.megatron.flash_next.pre_wrap import prepare_flash_next_fsdp_model
+
+    model, embedding, _ = make_model(group)
+    enable_flash_next_full_sft([model], expected_indexers=2, freeze_engram=True)
+    prepare_flash_next_fsdp_model([model], init=None, expected_frozen_engram=True)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    loader = SimpleNamespace(dp_rank=0, dp_size=1, grad_accumulation=1, save_state=lambda: {'iteration': 0})
+    runtime = SimpleNamespace(loader=loader)
+    context = SimpleNamespace(model=[model], optimizer=optimizer,
+                              train_state=SimpleNamespace(iteration=0), durable_iteration=0)
+    monkeypatch.setattr(callbacks, 'publish_completion', lambda *args, **kwargs: None)
+    cb = callbacks.ActionTrainCallback(runtime, tmp_path, None, expect_frozen_engram=True)
+    cb.on_train_start(context)
+    require_group = callbacks.ActionTrainCallback(runtime, tmp_path, None, expect_frozen_engram=True,
+                                                  expect_dedicated_frozen_lookup_group=True)
+    with pytest.raises(RuntimeError, match='requires its dedicated lookup group'):
+        require_group.on_train_start(context)
+    cb.trace.touch()
+    cb.on_checkpoint_saved(context)
+    cb.on_train_end(context)
+    report = tmp_path / 'frozen_engram/iter_0000000/dp_rank_00000.json'
+    assert report.is_file()
+    restored = callbacks.ActionTrainCallback(runtime, tmp_path, 0, expect_frozen_engram=True)
+    restored.on_train_start(context)
+    embedding._qwen_sft_frozen_lookup_group = dist.new_group(ranks=[0], backend='gloo')
+    changed_group = callbacks.ActionTrainCallback(runtime, tmp_path, 0, expect_frozen_engram=True,
+                                                  expect_dedicated_frozen_lookup_group=True)
+    with pytest.raises(RuntimeError, match='resume differs'):
+        changed_group.on_train_start(context)
+    del embedding._qwen_sft_frozen_lookup_group
+    embedding.weight[0, 0] += 1
+    corrupt = callbacks.ActionTrainCallback(runtime, tmp_path, 0, expect_frozen_engram=True)
+    with pytest.raises(RuntimeError, match='resume differs'):
+        corrupt.on_train_start(context)
+
+
 def test_stable_reduction_is_opt_in_and_requires_deduplicated_rows(group):
     model, embedding, ple = make_model(group)
     old_forward, old_config = embedding.forward, ple.config
@@ -187,6 +289,24 @@ def run_distributed():
         with pytest.raises(RuntimeError, match='differs across WORLD ranks'):
             enable_flash_next_full_sft([invalid_model], expected_indexers=2,
                                        stable_engram_reduction=(rank == 0))
+        assert not invalid_embedding.weight.requires_grad
+        assert invalid_ple.config is old_config and invalid_embedding.forward == old_forward
+
+        from qwen_sft.megatron.flash_next.pre_wrap import prepare_flash_next_fsdp_model
+        frozen, rows, _ = make_model(dist.group.WORLD, owner_groups[rank])
+        enable_flash_next_full_sft([frozen], expected_indexers=2, freeze_engram=True)
+        prepare_flash_next_fsdp_model([frozen], init=None, expected_frozen_engram=True)
+        result = rows(torch.tensor([0, 2, 2]))
+        assert torch.equal(result, torch.tensor([[0, 1], [4, 5], [4, 5]]).bfloat16())
+        frozen.linear(result).float().sum().backward()
+        assert frozen.linear.weight.grad is not None and rows.weight.grad is None
+        assert not hasattr(rows, '_host_engram_owner')
+        assert not hasattr(rows._frozen_host_engram_owner, 'master')
+
+        invalid_model, invalid_embedding, invalid_ple = make_model(dist.group.WORLD, owner_groups[rank])
+        old_config, old_forward = invalid_ple.config, invalid_embedding.forward
+        with pytest.raises(RuntimeError, match='frozen Engram mode differs'):
+            enable_flash_next_full_sft([invalid_model], expected_indexers=2, freeze_engram=(rank == 0))
         assert not invalid_embedding.weight.requires_grad
         assert invalid_ple.config is old_config and invalid_embedding.forward == old_forward
     finally:

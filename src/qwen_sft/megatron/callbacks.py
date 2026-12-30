@@ -133,13 +133,147 @@ def _prewarm_fsdp2_scalar_collectives(model, optimizer, mesh):
         torch.cuda.current_stream(device).synchronize()
 
 
+class _FrozenEngramAudit:
+    """Boundary audit of a read-only CPU owner, without table-sized copies."""
+
+    def __init__(self, name, module, optimizer):
+        self.name, self.module, self.optimizer = name, module, optimizer
+        self.weight = module.weight
+        self._lookup_group = getattr(module, '_qwen_sft_frozen_lookup_group', None)
+        self._validate()
+        self.start_sha256 = self._sha256()
+
+    def _validate(self):
+        module, weight = self.module, self.weight
+        owner = getattr(module, '_frozen_host_engram_owner', None)
+        if (owner is None or getattr(module, '_host_engram_owner', None) is not None
+                or module.weight is not weight or owner.checkpoint_weight is not weight
+                or not isinstance(weight, torch.Tensor) or isinstance(weight, torch.nn.Parameter)
+                or weight.device.type != 'cpu' or weight.dtype != torch.bfloat16
+                or weight.requires_grad or weight.grad is not None or not weight.is_contiguous()
+                or tuple(weight.shape) != (module.local_num_embeddings, module.embedding_dim)
+                or module.ep_group is not dist.group.WORLD or module.sharding_group is not dist.group.WORLD
+                or module.ep_rank != dist.get_rank() or module.ep_size != dist.get_world_size()
+                or module.global_num_embeddings != module.ep_size * module.local_num_embeddings
+                or module.row_start != module.ep_rank * module.local_num_embeddings
+                or module.row_end != module.row_start + module.local_num_embeddings
+                or any(hasattr(owner, attr) for attr in ('master', 'gradient', 'optimizer', 'exp_avg', 'exp_avg_sq'))):
+            raise RuntimeError('Frozen Engram CPU buffer or owner is invalid')
+        if getattr(module, '_qwen_sft_frozen_lookup_group', None) is not self._lookup_group:
+            raise RuntimeError('Frozen Engram lookup group changed during training')
+        lookup_group = self._lookup_group or dist.group.WORLD
+        ranks = dist.get_process_group_ranks(lookup_group)
+        backend = str(dist.get_backend(lookup_group))
+        if (ranks != list(range(dist.get_world_size()))
+                or backend != str(dist.get_backend(dist.group.WORLD))
+                or (self._lookup_group is not None and self._lookup_group is dist.group.WORLD)):
+            raise RuntimeError('Frozen Engram lookup group has incorrect membership or backend')
+        self.lookup_group_info = {'mode': 'dedicated' if self._lookup_group is not None else 'world',
+                                  'world_ranks': ranks, 'backend': backend}
+        storage = weight.untyped_storage().data_ptr()
+        visited, pending = set(), [self.optimizer]
+        while pending:
+            opt = pending.pop()
+            if opt is None or id(opt) in visited:
+                continue
+            visited.add(id(opt))
+            if type(opt).__name__ in ('HostEngramOptimizer', 'FSDPHostEngramOptimizerChain'):
+                raise RuntimeError('Frozen Engram cannot use a Host Engram optimizer')
+            for group in getattr(opt, 'param_groups', ()):
+                for parameter in group.get('params', ()):
+                    local = parameter.to_local() if isinstance(parameter, DTensor) else parameter
+                    if local is weight or (isinstance(local, torch.Tensor) and local.device.type == 'cpu'
+                                           and local.numel() and local.untyped_storage().data_ptr() == storage):
+                        raise RuntimeError('Frozen Engram buffer aliases an optimizer parameter')
+            pending.extend(getattr(opt, 'chained_optimizers', ()))
+            child = getattr(opt, 'optimizer', None)
+            if child is not opt:
+                pending.append(child)
+
+    def _sha256(self):
+        raw = self.weight.detach().reshape(-1).view(torch.uint8)
+        digest = hashlib.sha256()
+        for offset in range(0, raw.numel(), 64 * 1024 * 1024):
+            digest.update(memoryview(raw[offset:offset + 64 * 1024 * 1024].numpy()))
+        return digest.hexdigest()
+
+    def report(self):
+        self._validate()
+        end_sha256 = self._sha256()
+        if end_sha256 != self.start_sha256:
+            raise RuntimeError('Frozen Engram CPU owner bytes changed during training')
+        return {'name': self.name, 'device': str(self.weight.device), 'dtype': str(self.weight.dtype),
+                'shape': list(self.weight.shape), 'global_rows': [self.module.row_start, self.module.row_end],
+                'start_sha256': self.start_sha256, 'end_sha256': end_sha256,
+                'optimizer_alias_found': False, 'host_optimizer_found': False,
+                'lookup_group': self.lookup_group_info}
+
+
+def _synchronize_frozen_audit(error):
+    failures = [None] * dist.get_world_size()
+    dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
+    if any(failures):
+        raise RuntimeError(f'Frozen Engram audit failed across WORLD ranks: {failures}') from error
+
+
+def _synchronize_cpu_optimizer_audit(error):
+    failures = [None] * dist.get_world_size()
+    dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
+    if any(failures):
+        raise RuntimeError(f'CPU optimizer audit failed across WORLD ranks: {failures}') from error
+
+
+def _synchronize_checkpoint_callback(error, stage):
+    """Fail all ranks together before advancing a durable checkpoint callback."""
+    failures = [None] * dist.get_world_size()
+    dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
+    if any(failures):
+        raise RuntimeError(f'Checkpoint {stage} failed across WORLD ranks: {failures}') from error
+
+
+def _flash_router_record_world(callback, loader, iteration):
+    """Reject a failed router record on all ranks before committing data cursors.
+
+    The optimizer step has already happened. On failure the job must restart
+    from a previous complete checkpoint; this is not an optimizer rollback.
+    """
+    error = None
+    record = None
+    try:
+        record = callback._router_record(loader, iteration)
+    except Exception as exc:
+        error = exc
+    failures = [None] * dist.get_world_size()
+    dist.all_gather_object(failures, None if error is None else f'{type(error).__name__}: {error}')
+    if any(failures):
+        loader.abort()
+        raise RuntimeError(f'Flash-Next router audit failed across WORLD ranks: {failures}') from error
+    return record
+
+
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
                  auxiliary_reports=None, router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
-                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1):
+                 prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1,
+                 expect_frozen_engram: bool = False, expect_dedicated_frozen_lookup_group: bool = False,
+                 expect_cpu_shard_optimizer: bool = False, flash_mfu_interval: int = 0,
+                 expected_cpu_optimizer_bucket_bytes: int | None = None,
+                 expected_cpu_optimizer_pageable_master: bool = False,
+                 native_fault_diagnostics: bool = False,
+                 memory_diagnostic: bool = False):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
+        if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
+            raise ValueError('memory diagnostic callback cannot resume')
+        self.memory_diagnostic = memory_diagnostic
         self.telemetry = telemetry
+        if type(native_fault_diagnostics) is not bool:
+            raise ValueError('native fault diagnostics must be boolean')
+        self.native_fault_diagnostics = native_fault_diagnostics
         self._telemetry_step_started = None
+        if type(flash_mfu_interval) is not int or flash_mfu_interval < 0:
+            raise ValueError('Flash-Next MFU interval must be a nonnegative integer')
+        self.flash_mfu_interval = flash_mfu_interval
+        self._flash_mfu_audit = None
         self.text_only = text_only
         self.runtime = runtime
         self.out = out
@@ -158,6 +292,21 @@ class ActionTrainCallback(Callback):
         self._router_counts = {}
         self._observe_routers = False
         self._engram = None
+        if type(expect_cpu_shard_optimizer) is not bool:
+            raise ValueError('expected CPU shard optimizer must be boolean')
+        self.expect_cpu_shard_optimizer = expect_cpu_shard_optimizer
+        if expected_cpu_optimizer_bucket_bytes is not None and not expect_cpu_shard_optimizer:
+            raise ValueError('bounded optimizer audit requires a CPU shard optimizer')
+        self.expected_cpu_optimizer_bucket_bytes = expected_cpu_optimizer_bucket_bytes
+        self.expected_cpu_optimizer_pageable_master = expected_cpu_optimizer_pageable_master
+        self._cpu_optimizer_audit = None
+        self.expect_frozen_engram = expect_frozen_engram
+        if type(expect_dedicated_frozen_lookup_group) is not bool:
+            raise ValueError('expected dedicated frozen lookup group must be boolean')
+        if expect_dedicated_frozen_lookup_group and not expect_frozen_engram:
+            raise ValueError('dedicated frozen lookup group audit requires frozen Engram')
+        self.expect_dedicated_frozen_lookup_group = expect_dedicated_frozen_lookup_group
+        self._frozen_engram = None
         self._tp_rank = 0
         self._tp_size = 1
         self._cp_size = context_parallel_size
@@ -174,11 +323,34 @@ class ActionTrainCallback(Callback):
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
+    def _frozen_checkpoint_report_path(self, iteration):
+        name = f'dp_rank_{self.runtime.loader.dp_rank:05d}'
+        if self._tp_rank:
+            name += f'_tp_rank_{self._tp_rank:05d}'
+        return self.out / 'frozen_engram' / f'iter_{iteration:07d}' / f'{name}.json'
+
     def on_train_start(self, context):
+        if self.native_fault_diagnostics:
+            error = None
+            try:
+                from qwen_sft.train import _enable_native_fault_diagnostics
+
+                _enable_native_fault_diagnostics()
+            except Exception as exc:
+                error = exc
+            _synchronize_cpu_optimizer_audit(error)
         loader = self.runtime.loader
         buffer = getattr(self.runtime, "update_buffer", None)
         if buffer is not None and buffer.loader is not loader:
             raise RuntimeError("Update buffer and runtime refer to different loaders")
+        if self.flash_mfu_interval:
+            if buffer is None:
+                raise RuntimeError('Flash-Next MFU sampling requires the Flash-Next update buffer')
+            from .flash_next.mfu_runtime import FlashRuntimeAudit
+            self._flash_mfu_audit = FlashRuntimeAudit(
+                self.out, self.flash_mfu_interval, rank=dist.get_rank(), world_size=dist.get_world_size(),
+                dp_rank=loader.dp_rank, dp_size=loader.dp_size)
+            self.runtime.flash_mfu_audit = self._flash_mfu_audit
         expected = self.resume_iteration or 0
         state = buffer.save_state() if buffer is not None else loader.save_state()
         if context.train_state.iteration != expected or state["iteration"] != expected:
@@ -193,6 +365,8 @@ class ActionTrainCallback(Callback):
             # V1's adapter wraps the inner MegatronFSDP engine, whose .module
             # can still be a Float16Module. Observe the actual VL stage.
             model = unwrap_model(model.module)
+        if self._flash_mfu_audit is not None:
+            self._flash_mfu_audit.identify_qsa_modules(model)
         tp_group = getattr(getattr(model, "pg_collection", None), "tp", None)
         if self._cp_size > 1:
             self._cp_group = getattr(getattr(model, "pg_collection", None), "cp", None)
@@ -227,6 +401,65 @@ class ActionTrainCallback(Callback):
             "trainable": selected, "trainable_elements": sum(selected.values()),
             "frozen": frozen, "frozen_elements": sum(frozen.values()),
         }
+        if replay := getattr(model, '_qwen_sft_fresh_import_replay', None):
+            parameter_counts['fresh_import_replay'] = replay
+        frozen_owners = [(name, module) for name, module in model.named_modules()
+                         if getattr(module, '_frozen_host_engram_owner', None) is not None]
+        if self.expect_frozen_engram:
+            error = None
+            try:
+                if len(frozen_owners) != 1:
+                    raise RuntimeError('Frozen Engram owner count differs from the configured mode')
+                owner_name, owner_module = frozen_owners[0]
+                self._frozen_engram = _FrozenEngramAudit(f'{owner_name}.weight', owner_module, context.optimizer)
+                if (self.expect_dedicated_frozen_lookup_group
+                        and self._frozen_engram.lookup_group_info['mode'] != 'dedicated'):
+                    raise RuntimeError('Frozen Engram requires its dedicated lookup group')
+            except Exception as exc:
+                error = exc
+            _synchronize_frozen_audit(error)
+            if self.resume_iteration is not None:
+                error = None
+                try:
+                    report_path = self._frozen_checkpoint_report_path(self.resume_iteration)
+                    prior = json.loads(report_path.read_text())
+                    if (prior.get('end_sha256') != self._frozen_engram.start_sha256
+                            or prior.get('shape') != list(self._frozen_engram.weight.shape)
+                            or prior.get('global_rows') != [owner_module.row_start, owner_module.row_end]
+                            or prior.get('lookup_group') != self._frozen_engram.lookup_group_info):
+                        raise RuntimeError('Frozen Engram resume differs from its checkpoint audit')
+                except (OSError, ValueError, RuntimeError) as exc:
+                    error = exc
+                _synchronize_frozen_audit(error)
+            parameter_counts['frozen'][self._frozen_engram.name] = self._frozen_engram.weight.numel()
+            parameter_counts['frozen_elements'] += self._frozen_engram.weight.numel()
+            parameter_counts['frozen_engram'] = {
+                'name': self._frozen_engram.name, 'shape': list(self._frozen_engram.weight.shape),
+                'global_rows': [owner_module.row_start, owner_module.row_end],
+                'dtype': str(self._frozen_engram.weight.dtype), 'device': str(self._frozen_engram.weight.device),
+                'start_sha256': self._frozen_engram.start_sha256,
+                'lookup_group': self._frozen_engram.lookup_group_info,
+                'optimizer_alias_found': False, 'host_optimizer_found': False,
+            }
+        elif frozen_owners:
+            raise RuntimeError('Unexpected Frozen Engram owner in trainable mode')
+        if self.expect_cpu_shard_optimizer:
+            error = None
+            try:
+                from .flash_next.cpu_optimizer_audit import CPUOptimizerAudit
+
+                self._cpu_optimizer_audit = CPUOptimizerAudit(
+                    context.optimizer, expected_bucket_bytes=self.expected_cpu_optimizer_bucket_bytes,
+                    expected_pageable_master=self.expected_cpu_optimizer_pageable_master)
+                parameter_counts['cpu_optimizer'] = {
+                    'wrapper_class': 'CPUFullyShardedOptimizer',
+                    'optimizer_class': type(self._cpu_optimizer_audit.owners[0]).__name__,
+                    'optimizer_instances': len(self._cpu_optimizer_audit.owners),
+                    'local_shard_geometry': self._cpu_optimizer_audit.geometry,
+                }
+            except Exception as exc:
+                error = exc
+            _synchronize_cpu_optimizer_audit(error)
         if sharded := [param for _, param in model_params if isinstance(param, DTensor)]:
             parameter_counts["sharded_global_elements"] = sum(param.numel() for param in sharded)
             parameter_counts["sharded_local_elements"] = sum(param.to_local().numel() for param in sharded)
@@ -252,6 +485,19 @@ class ActionTrainCallback(Callback):
             "vision_merger": lambda name, p: p.requires_grad and name.startswith("vision_model.merger."),
             "frozen_vision": lambda name, p: not p.requires_grad and name.startswith("vision_model."),
         }
+        if buffer is not None:
+            # Flash-Next's auxiliary paths must be visible separately. These
+            # are bounded representative BF16 samples, not exhaustive proofs
+            # of logical-parameter or CPU optimizer-state updates.
+            probes.update({
+                "ple_non_table": lambda name, p: p.requires_grad and name.startswith("language_model.")
+                and ".per_layer_embedding." in name and ".ngram_embedding." not in name,
+                "qsa_indexer": lambda name, p: p.requires_grad and name.startswith("language_model.")
+                and ".self_attention.indexer." in name,
+                "mtp": lambda name, p: p.requires_grad and name.startswith("mtp."),
+                "mtp_qsa_indexer": lambda name, p: p.requires_grad and name.startswith("mtp.")
+                and ".self_attention.indexer." in name,
+            })
         probes["last_attention"] = probes["attention"]
         for group, select in probes.items():
             params = reversed(model_params) if group == "last_attention" else model_params
@@ -317,16 +563,20 @@ class ActionTrainCallback(Callback):
         experts = module.config.num_moe_experts
         if padding_mask is not None or not isinstance(routing_map, torch.Tensor) or routing_map.ndim != 2:
             raise RuntimeError("Router metrics require dispatch assignments for all physical positions")
+        layer = self._router_keys[module]
         if routing_map.dtype == torch.bool and routing_map.shape[1] == experts:
             counts = routing_map.sum(dim=0, dtype=torch.int64)
         elif routing_map.dtype in (torch.int32, torch.int64) and routing_map.shape[1] == module.topk:
             # Flex dispatch returns top-k expert IDs, with -1 for an omitted assignment.
             indices = routing_map.flatten().long()
             counts = torch.zeros(experts, dtype=torch.int64, device=indices.device)
-            counts.scatter_add_(0, indices.clamp_min(0), indices.ge(0).long())
+            if isinstance(layer, str):
+                in_range = indices.ge(0) & indices.lt(experts)
+                counts.scatter_add_(0, indices.clamp(0, experts - 1), in_range.long())
+            else:
+                counts.scatter_add_(0, indices.clamp_min(0), indices.ge(0).long())
         else:
             raise RuntimeError("Router metrics require a Boolean dispatch map or compact top-k expert IDs")
-        layer = self._router_keys[module]
         buffer = getattr(self.runtime, "update_buffer", None)
         if buffer is None:
             self._router_counts[layer].append((routing_map.shape[0], counts))
@@ -338,6 +588,20 @@ class ActionTrainCallback(Callback):
         physical, real = batch.input_ids.shape[1], batch.lengths.physical
         if routing_map.shape[0] != physical or not 0 <= real <= physical:
             raise RuntimeError(f"Router token geometry differs from staged batch for {layer}")
+        if routing_map.dtype == torch.bool:
+            per_row = routing_map.sum(dim=1, dtype=torch.int64)
+        else:
+            valid_ids = routing_map >= 0
+            if isinstance(layer, str):
+                valid_ids = valid_ids & (routing_map < experts)
+            per_row = valid_ids.sum(dim=1, dtype=torch.int64)
+        if isinstance(layer, str):
+            if routing_map.dtype == torch.bool:
+                invalid_rows = per_row.ne(module.topk)
+            else:
+                ordered = routing_map.sort(dim=1).values
+                invalid_rows = ((routing_map < 0) | (routing_map >= experts)).any(dim=1)
+                invalid_rows |= (ordered[:, 1:] == ordered[:, :-1]).any(dim=1)
         useful = torch.arange(physical, device=routing_map.device) < real
         if layer == "mtp.0":
             segments = batch.segment_lengths or (real, physical - real)
@@ -351,11 +615,13 @@ class ActionTrainCallback(Callback):
                 offset = end
             if offset != physical:
                 raise RuntimeError("Segments do not cover the physical sequence")
-        selected = routing_map[useful]
-        useful_assignments = (selected.sum(dtype=torch.int64) if selected.dtype == torch.bool
-                              else selected.ge(0).sum(dtype=torch.int64))
-        self._router_counts[layer].append((routing_map.shape[0], counts,
-                                           useful.sum(dtype=torch.int64), useful_assignments))
+        # Keep a fixed-size row vector; CUDA Boolean indexing would materialize
+        # a variable-size tensor and can introduce a device/host synchronization.
+        useful_assignments = torch.where(useful, per_row, 0).sum(dtype=torch.int64)
+        entry = (routing_map.shape[0], counts, useful.sum(dtype=torch.int64), useful_assignments)
+        if isinstance(layer, str):
+            entry += (invalid_rows.sum(dtype=torch.int64),)
+        self._router_counts[layer].append(entry)
 
     def _router_record(self, loader, iteration: int) -> dict:
         expected_lengths = [record.trace.get("physical_sequence_length", record.trace["sequence_length"])
@@ -385,13 +651,15 @@ class ActionTrainCallback(Callback):
             }
             if isinstance(layer, str):
                 microbatches = self._router_counts[layer]
-                useful_tokens, useful_assignments = torch.stack([
-                    torch.stack((item[2], item[3])) for item in microbatches
+                useful_tokens, useful_assignments, invalid_token_rows = torch.stack([
+                    torch.stack((item[2], item[3], item[4])) for item in microbatches
                 ]).sum(dim=0).cpu().tolist()
-                if actual != expected or useful_assignments != useful_tokens * topk:
+                if (actual != expected or useful_assignments != useful_tokens * topk
+                        or invalid_token_rows):
                     loader.abort()
-                    raise RuntimeError(f"Flash-Next router {layer} omitted expert assignments")
-                entry.update(useful_tokens=useful_tokens, useful_assignments=useful_assignments)
+                    raise RuntimeError(f"Flash-Next router {layer} omitted expert assignments or produced invalid per-token routing")
+                entry.update(useful_tokens=useful_tokens, useful_assignments=useful_assignments,
+                             invalid_token_rows=invalid_token_rows)
             layers.append(entry)
         return {
             "iteration": iteration, "rank": loader.dp_rank,
@@ -401,7 +669,16 @@ class ActionTrainCallback(Callback):
         }
 
     def on_train_step_start(self, context):
+        if self._flash_mfu_audit is not None:
+            self._flash_mfu_audit.begin(context.train_state.iteration + 1)
         self.learning_rate = max(float(group["lr"]) for group in context.optimizer.param_groups)
+        if self._cpu_optimizer_audit is not None:
+            error = None
+            try:
+                self._cpu_optimizer_audit.before_step()
+            except Exception as exc:
+                error = exc
+            _synchronize_cpu_optimizer_audit(error)
         if self.telemetry is not None and self.telemetry.enabled:
             self.telemetry.begin_step()
             self._telemetry_step_started = time.perf_counter()
@@ -423,6 +700,8 @@ class ActionTrainCallback(Callback):
             buffer.begin_update()
 
     def on_train_step_end(self, context):
+        if self._flash_mfu_audit is not None:
+            self._flash_mfu_audit.end()
         loader = self.runtime.loader
         if context.skipped_iter or not context.loss_dict or "lm loss" not in context.loss_dict:
             loader.abort()
@@ -434,6 +713,22 @@ class ActionTrainCallback(Callback):
             raise RuntimeError("Non-finite loss or gradient norm")
         # The pinned callback runs before Megatron increments its iteration counter.
         iteration = context.train_state.iteration + 1
+        if self._cpu_optimizer_audit is not None:
+            error = None
+            try:
+                audit = self._cpu_optimizer_audit.after_step()
+                audit.update(iteration=iteration, rank=dist.get_rank())
+                directory = self.out / 'cpu_optimizer_audit' / f'iter_{iteration:07d}'
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / f'rank_{dist.get_rank():05d}_{time.time_ns()}.json'
+                with path.open('x') as stream:
+                    json.dump(audit, stream, indent=2)
+                    stream.write('\n')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except Exception as exc:
+                error = exc
+            _synchronize_cpu_optimizer_audit(error)
         observations = {}
         for group, (name, parameter, previous) in self.param_probes.items():
             current = _sample_tensor(parameter)
@@ -514,15 +809,21 @@ class ActionTrainCallback(Callback):
                     raise RuntimeError("Invalid auxiliary loss report") from exc
                 report.update(mtp_loss_sum=values[0], mtp_loss_tokens=mtp_tokens,
                               qsa_loss_sums=values[1:], qsa_loss_queries=list(qsa_queries))
-        router_record = self._router_record(loader, iteration) if self._observe_routers else None
+        buffer = getattr(self.runtime, "update_buffer", None)
+        if self._observe_routers:
+            router_record = (_flash_router_record_world(self, loader, iteration) if buffer is not None
+                             else self._router_record(loader, iteration))
+        else:
+            router_record = None
         self._observe_routers = False
         self._router_counts.clear()
-        buffer = getattr(self.runtime, "update_buffer", None)
         if buffer is not None and (buffer.loader is not loader or buffer.global_counts is None
                                    or buffer.cursor != buffer.accumulation):
             loader.abort()
             raise RuntimeError("Cannot commit an incomplete staged update")
         records = loader.commit_update(iteration)
+        if self._flash_mfu_audit is not None:
+            self._flash_mfu_audit.commit(records, router_record)
         if buffer is not None:
             buffer.finish_update()
         telemetry_rows = []
@@ -551,6 +852,14 @@ class ActionTrainCallback(Callback):
                                 vision_forwards=self.vision_forwards, parameter_probes=observations,
                                 cuda_peak_allocated=torch.cuda.max_memory_allocated(),
                                 cuda_peak_reserved=torch.cuda.max_memory_reserved(), **compile_metrics)
+                if buffer is not None:
+                    # Real QSA, vision and MTP geometry is not yet captured by
+                    # the production loop. Never treat a native estimate as
+                    # acceptance evidence for this model.
+                    metadata['flash_mfu'] = {
+                        'status': 'INCOMPLETE',
+                        'reason': 'runtime QSA, vision, MTP and global step geometry not yet audited',
+                    }
                 if self.telemetry is not None and self.telemetry.enabled:
                     telemetry_rows.append(metadata)
                 stream.write(json.dumps(metadata, allow_nan=False) + "\n")
@@ -572,7 +881,8 @@ class ActionTrainCallback(Callback):
             replica = max(1, world // max(1, loader.dp_size))
             reduced = telemetry.reduce_stats([local_counts[key] for key in keys], replica)
             counts = {key: value for key, value in zip(keys, reduced, strict=True)}
-        flops, breakdown = telemetry.flop_breakdown(counts)
+        flash = getattr(self.runtime, "update_buffer", None) is not None
+        flops, breakdown = (0.0, {}) if flash else telemetry.flop_breakdown(counts)
         if telemetry.mfu_coefficients is not None:
             counts["vision_merge_tokens"] = counts.get("vision_patch_count", 0.0) // max(
                 1, int(telemetry.mfu_coefficients["merge_unit"])
@@ -612,7 +922,8 @@ class ActionTrainCallback(Callback):
             "consumed_samples": consumed_samples,
             "geometry": counts,
             "flop_breakdown": breakdown,
-            "mfu_coefficients": telemetry.mfu_coefficients,
+            "mfu_coefficients": None if flash else telemetry.mfu_coefficients,
+            "extra_metrics": {"mfu/incomplete": 1.0} if flash else None,
             "memory_current_allocated": memory_current_allocated,
             "memory_current_reserved": memory_current_reserved,
             "memory_free": memory_free,
@@ -621,33 +932,82 @@ class ActionTrainCallback(Callback):
 
     def on_log(self, context):
         if self.telemetry is not None:
+            # Native Megatron's generic estimate does not cover the observed
+            # Flash-Next QSA/MTP/vision workload. Other models keep it intact.
+            throughput = (None if getattr(self.runtime, "update_buffer", None) is not None
+                          else getattr(context, "throughput", None))
             self.telemetry.flush_step(context.elapsed_time_per_iteration,
-                                      megatron_tflops_per_gpu=getattr(context, "throughput", None))
+                                      megatron_tflops_per_gpu=throughput)
 
     def on_checkpoint_saved(self, context):
+        if self.memory_diagnostic:
+            raise RuntimeError('memory diagnostic forbids checkpoint completion')
         loader = self.runtime.loader
         buffer = getattr(self.runtime, "update_buffer", None)
         iteration = context.durable_iteration
-        state = buffer.save_state() if buffer is not None else loader.save_state()
-        if state["iteration"] != iteration:
-            raise RuntimeError("Durable model and committed loader iteration disagree")
-        with self.trace.open("rb") as stream:
-            os.fsync(stream.fileno())
-        if self.router_trace is not None:
-            with self.router_trace.open("rb") as stream:
+        error = None
+        try:
+            state = buffer.save_state() if buffer is not None else loader.save_state()
+            if state["iteration"] != iteration:
+                raise RuntimeError("Durable model and committed loader iteration disagree")
+            if self._frozen_engram is not None:
+                report = self._frozen_engram.report()
+                path = self._frozen_checkpoint_report_path(iteration)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_suffix('.tmp')
+                with temporary.open('w') as stream:
+                    json.dump(report, stream, indent=2)
+                    stream.write('\n')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+                directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            with self.trace.open("rb") as stream:
                 os.fsync(stream.fileno())
-        dist.barrier()
-        if dist.get_rank() == 0:
-            folder = f"iter_{iteration:07d}"
-            state_dir = self.out / "dataloader" / folder / "mp_rank_00"
-            model_dir = self.out / "checkpoints" / folder
-            rank_files = {rank: state_dir / f"train_dataloader_dprank{rank:03d}.pt"
-                          for rank in range(loader.dp_size)}
-            publish_completion(self.out, iteration, model_directory=model_dir,
-                               rank_states=rank_files, dp_size=loader.dp_size)
-        dist.barrier()
+            if self.router_trace is not None:
+                with self.router_trace.open("rb") as stream:
+                    os.fsync(stream.fileno())
+        except Exception as exc:
+            error = exc
+        _synchronize_checkpoint_callback(error, 'local preparation')
+
+        error = None
+        try:
+            if dist.get_rank() == 0:
+                folder = f"iter_{iteration:07d}"
+                state_dir = self.out / "dataloader" / folder / "mp_rank_00"
+                model_dir = self.out / "checkpoints" / folder
+                if buffer is not None:
+                    # Flash-Next uses fsdp_dtensor DCP. Native save completion
+                    # alone does not prove that metadata and every referenced
+                    # storage extent are visible on the shared filesystem.
+                    from .flash_next.checkpoint_metadata import audit_torch_dist_storage
+
+                    audit_torch_dist_storage(model_dir)
+                rank_files = {rank: state_dir / f"train_dataloader_dprank{rank:03d}.pt"
+                              for rank in range(loader.dp_size)}
+                publish_completion(self.out, iteration, model_directory=model_dir,
+                                   rank_states=rank_files, dp_size=loader.dp_size)
+        except Exception as exc:
+            error = exc
+        _synchronize_checkpoint_callback(error, 'completion publication')
 
     def on_train_end(self, context):
+        if self._frozen_engram is not None:
+            error = None
+            try:
+                report = self._frozen_engram.report()
+                name = f'frozen_engram_dp_rank_{self.runtime.loader.dp_rank:05d}'
+                if self._tp_rank:
+                    name += f'_tp_rank_{self._tp_rank:05d}'
+                (self.out / f'{name}.json').write_text(json.dumps(report, indent=2) + '\n')
+            except (OSError, ValueError, RuntimeError) as exc:
+                error = exc
+            _synchronize_frozen_audit(error)
         for hook in self._router_hooks:
             hook.remove()
         self._router_hooks.clear()
