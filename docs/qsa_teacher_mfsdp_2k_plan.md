@@ -45,3 +45,32 @@ Only launch on two idle, locked cards with sufficient host/GPU memory; preserve
 authoritative exits and complete logs. If any arm fails, diagnose and record;
 do not launch a new attempt without a reason. A successful exploratory test
 cannot override the earlier bitwise failure or enable training.
+
+## Partial run, 2026-12-30
+
+On master GPU 2/3, the A1 test-only baseline arm completed on both ranks with
+exit 0. Each rank recorded physical length 2048, valid length 1246 and segments
+701/545/802. Across 13 QSA modules and their activation replays, all 26 calls
+per rank passed the hard identity check for the actual pinned
+`_DENSE_QSA_SELECTION`, the dense implicit KL route and exactly one
+`TEDotProductAttention` dense-child invocation. All observed index Q, document
+index K and teacher Q/K tensors were BF16; matmul TF32 was enabled. Peak
+PyTorch allocated memory was 0.822 GiB per rank. This is a 48-layer small random
+proxy with reduced widths, not the full-size model, and it makes no claim about
+which CUDA kernel TE chose.
+
+At the request to prioritize the 16-GPU MFU run, A2 was stopped by a verified,
+targeted TERM to its own guard. Its two child exits were -15, the guard reported
+its process tree empty, and GPU 2/3 and all associated locks were verified free.
+There was **no completed A/A comparison, B arm or A/B numerical result**.
+The earlier strict bitwise gate failure still stands and production enablement
+remains prohibited.
+
+The executed code is `8f3143c`; source manifest SHA-256 was
+`0967ed4d1863dc651c65290a0d38f1b25805d638f6a08b896b9bb29cd92618b6`.
+Partial logs, the complete source bundle, guard state and hashes of A1's raw
+loss/gradient tensors are archived at
+`outputs/flash-next.bbCEKuZ4/runs/qsa-teacher-mfsdp-2k-partial-20261230.tar.gz`,
+SHA-256 `0776c39d24cf0952fb0b6c596250d108be29c179830898f7843d3b8503e0a4a9`.
+The raw tensor files themselves remain node-local under
+`/tmp/qsa-teacher-2k-mfsdp-audit-1230/a1/` and are excluded from that archive.
