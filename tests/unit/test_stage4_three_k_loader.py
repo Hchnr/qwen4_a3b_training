@@ -12,6 +12,10 @@ from test_stage4_three_k_binding import fixture
 from tools.flash_next_stage4_no_save_replay import NoSaveReplaySession
 from tools.flash_next_stage4_three_k_binding import bind_occurrences
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader,audit_binding,source_settings_for_3k_variant,_cache_observer
+from qwen_sft.megatron.flash_next.loss_step import FlashNextLossOutput,flash_next_loss
+from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
+from qwen_sft.sft.collate import TokenBatch
+from qwen_sft.sft.conversation import SequenceLengths
 
 
 class LoaderTest(unittest.TestCase):
@@ -75,6 +79,35 @@ class LoaderTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'private replay fetch or collation failed'):next(loader)
             self.assertTrue(base._closed)
             with self.assertRaises(RuntimeError):next(loader)
+
+    def test_same_synthetic_documents_loss_and_gradient_for_2k_and_3k(self):
+        captures,cert,proof=fixture();binding=bind_occurrences(captures,cert,proof);outcomes=[]
+        def retrieve(occurrence,*args):
+            number=occurrence['origin_rank']*100+occurrence['sample']['index']
+            ids=torch.arange(6).reshape(1,6)+number*10
+            return SimpleNamespace(batch=TokenBatch(ids,ids+1,torch.tensor([[0,0,1,1,1,1.]],dtype=torch.float32),
+                torch.ones((1,3)),torch.tensor([[1,2,2]]),SequenceLengths(2,4,1,6)))
+        for variant,ga in (('A_prime',4),('B',2)):
+            base=Base();settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False))
+            with patch('tools.flash_next_stage4_three_k_loader.validate_project_action58_binding'), \
+                 patch('tools.flash_next_stage4_real_data_audit.check_occurrence',side_effect=retrieve), \
+                 patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}), \
+                 patch('tools.flash_next_stage4_no_save_replay._validated_reduction_device',return_value=torch.device('cpu')):
+                loader=ThreeKNoSaveLoader(binding,variant=variant,base_loader=base,runtime=None,
+                    source_settings=settings,precompute_mrope=False,max_updates=1)
+                session=NoSaveReplaySession(loader);session.check_no_save_start(0,no_save=True)
+                counts=session.begin_update();weight=torch.tensor(.5,requires_grad=True);losses=[];seen=[]
+                for _ in range(ga):
+                    item=next(session);seen.extend(item.input_ids[0,:item.lengths.physical].tolist())
+                    local=batch_loss_counts(item);ce=weight*(item.input_ids.float()+1)/1000
+                    output=FlashNextLossOutput.create(ce,ce*.3,[weight*(q/100) for q in local.qsa],local.qsa)
+                    numerator,_,_=flash_next_loss(output,batch=item,global_counts=counts)
+                    numerator.backward();losses.append(float(numerator.detach()))
+                session.commit(optimizer_succeeded=True);session.close()
+                outcomes.append((seen,sum(losses),float(weight.grad),counts))
+        self.assertEqual(outcomes[0][0],outcomes[1][0]);self.assertEqual(outcomes[0][3],outcomes[1][3])
+        self.assertAlmostEqual(outcomes[0][1],outcomes[1][1],places=5)
+        self.assertAlmostEqual(outcomes[0][2],outcomes[1][2],places=5)
 
     def test_rehashed_tensor_mismatch_aborts(self):
         captures,cert,proof=fixture();binding=bind_occurrences(captures,cert,proof)
