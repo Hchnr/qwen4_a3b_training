@@ -86,13 +86,13 @@ def prepare_flash_next_fsdp_model(models, *, init, expected_world_size=None, exp
             raise ValueError('dedicated frozen lookup group must be boolean')
         if dedicated_frozen_lookup_group and not expected_frozen_engram:
             raise ValueError('dedicated frozen lookup group requires a frozen Engram table')
+        from .qsa_native import precast_teacher_enabled
+        qsa_precast_mode = precast_teacher_enabled()
     except Exception as exc:
         error = exc
     StreamedPLEQwen4Bridge._synchronize_preflight(error)
-    modes = [None] * dist.get_world_size()
-    dist.all_gather_object(modes, (expected_frozen_engram, dedicated_frozen_lookup_group))
-    if any(mode != modes[0] for mode in modes):
-        raise ValueError('Flash-Next frozen Engram or lookup group mode differs across WORLD ranks')
+    from .world_modes import verify_world_modes
+    verify_world_modes(dist, expected_frozen_engram, dedicated_frozen_lookup_group, qsa_precast_mode)
     if require_verified_import and init is not None:
         from .fresh_replay import replay_verified_fresh_init
 

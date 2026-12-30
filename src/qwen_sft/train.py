@@ -72,6 +72,10 @@ def _run_snapshot(settings, world_size: int) -> dict:
                'qwen_sft.megatron.flash_next.qsa_native', fromlist=['dense_implicit_enabled']
            ).dense_implicit_enabled()}
            if settings.model.is_flash_next and 'QWEN_FLASH_QSA_DENSE_IMPLICIT' in os.environ else {}),
+        **({"qsa_precast_teacher": __import__(
+               'qwen_sft.megatron.flash_next.qsa_native', fromlist=['precast_teacher_enabled']
+           ).precast_teacher_enabled()}
+           if settings.model.is_flash_next and 'QWEN_FLASH_QSA_PRECAST_TEACHER' in os.environ else {}),
         **({"frozen_engram_lookup_group": "dedicated_world"}
            if settings.model.is_flash_next and settings.model.freeze_ngram_embeddings else {}),
         **({"backend": "torch_fsdp2"} if settings.parallel.torch_fsdp2 else {}),
@@ -170,7 +174,9 @@ def main() -> None:
     if args.diagnostic_local_output and diagnostic is None:
         raise ValueError('local diagnostic output requires --memory-diagnostic')
     if settings.model.is_flash_next:
-        from qwen_sft.megatron.flash_next.qsa_native import dense_implicit_enabled
+        from qwen_sft.megatron.flash_next.qsa_native import dense_implicit_enabled, precast_teacher_enabled
+        if precast_teacher_enabled() and (diagnostic is None or not diagnostic.local_output or not dense_implicit_enabled()):
+            raise ValueError('QSA teacher precast requires implicit dense node-local no-save diagnostic')
         if dense_implicit_enabled() and (diagnostic is None or not diagnostic.local_output):
             raise ValueError('QSA implicit dense experiment requires node-local no-save diagnostic')
     if args.no_checkpoint and settings.train.cpu_optimizer_bucket_bytes is not None and diagnostic is None:
