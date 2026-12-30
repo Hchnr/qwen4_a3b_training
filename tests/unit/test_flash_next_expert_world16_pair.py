@@ -35,7 +35,7 @@ class LocalNode:
 def test_both_nodes_require_ready_and_exit_success(tmp_path):
     session='1'*32
     nodes=[LocalNode(i,tmp_path,session,'print("complete")\n') for i in range(2)]
-    result=pair.coordinate(nodes,session,'0'*64,'127.0.0.1',29501,startup=10,runtime=20,peer_grace=5)
+    result=pair.coordinate(nodes,session,'0'*64,'127.0.0.1',29501,startup=10,runtime=20,peer_grace=5,allow_cpu_test=True)
     assert result['success'] and result['node_ssh_exits']==[0,0]
     for node in nodes:
         assert Path(node.phase_dir,'READY').read_text()==session+'\n'
@@ -47,7 +47,15 @@ def test_one_node_failure_aborts_other_and_cannot_report_success(tmp_path):
     session='2'*32
     nodes=[LocalNode(0,tmp_path,session,'raise SystemExit(13)\n'),
            LocalNode(1,tmp_path,session,'import time\ntime.sleep(120)\n')]
-    result=pair.coordinate(nodes,session,'0'*64,'127.0.0.1',29501,startup=10,runtime=20,peer_grace=5)
+    result=pair.coordinate(nodes,session,'0'*64,'127.0.0.1',29501,startup=10,runtime=20,peer_grace=5,allow_cpu_test=True)
     assert not result['success'] and any('node failure' in x for x in result['incidents'])
     assert all(n.process.poll() is not None for n in nodes)
     assert any('peer/coordinator abort' in s for s in result['node_results'][1]['incidents'])
+
+
+def test_cpu_simulation_cannot_claim_production_phase_success(tmp_path):
+    session='3'*32
+    nodes=[LocalNode(i,tmp_path,session,'print("complete")\n') for i in range(2)]
+    result=pair.coordinate(nodes,session,'0'*64,'127.0.0.1',29501,startup=10,runtime=20,peer_grace=5)
+    assert not result['success'] and result['node_ssh_exits']==[0,0]
+    assert len([x for x in result['incidents'] if 'guard did not prove' in x])==2

@@ -118,7 +118,9 @@ def main():
                 lock=open(path,'a');locks.append(lock);fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             if a.phase=='placed':
                 prior=json.loads((bundle/f'node{a.node}_baseline'/'guard-result.json').read_text())
-                if prior.get('success') is not True or prior.get('cpu_test') is not False:
+                if (prior.get('success') is not True or prior.get('cpu_test') is not False
+                        or prior.get('node')!=a.node or prior.get('phase')!='baseline'
+                        or prior.get('proof_sha256')!=a.proof_sha256 or prior.get('trainer_exit_codes')!=[0]):
                     raise RuntimeError('local baseline not successful')
         with (phase_dir/'monitor.log').open('x') as log:
             monitor=subprocess.Popen([sys.executable,str(MONITOR),'--node',str(a.node),'--output',str(phase_dir/'memory.jsonl'),
@@ -221,7 +223,8 @@ def main():
         success=(codes==[0] and not incidents and rescue is not None and rescue['tree_empty_echild']
                  and rescue['observer_alive_before_stop'] and not rescue['errors'] and not rescue['rescued'])
         result={'success':bool(success),'trainer_exit_codes':codes,'incidents':incidents,'rescue':rescue,
-                'node':a.node,'phase':a.phase,'session':a.session,'cpu_test':a.cpu_test,
+                'node':a.node,'phase':a.phase,'session':a.session,'proof_sha256':a.proof_sha256,
+                'cpu_test':a.cpu_test,
                 'scope':'synthetic WORLD16 no checkpoint; GPU locks are cooperative'}
         (phase_dir/'guard-result.json').write_text(json.dumps(result,indent=2)+'\n')
         for lock in locks:lock.close()

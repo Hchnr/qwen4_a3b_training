@@ -60,7 +60,7 @@ class Node:
         if self.log:self.log.close()
 
 
-def coordinate(nodes,session,proof,address,port,*,startup=120,runtime=1200,peer_grace=45):
+def coordinate(nodes,session,proof,address,port,*,startup=120,runtime=1200,peer_grace=45,allow_cpu_test=False):
     incidents=[];interrupted=[];old={}
     for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
         old[sig]=signal.signal(sig,lambda signum,frame:interrupted.append(signum))
@@ -74,7 +74,9 @@ def coordinate(nodes,session,proof,address,port,*,startup=120,runtime=1200,peer_
             for node in nodes:
                 raw=node.read(f'{node.bundle}/node{node.index}_baseline/guard-result.json')
                 result=json.loads(raw) if raw else {}
-                if result.get('success') is not True or result.get('cpu_test') is not False:
+                if (result.get('success') is not True or result.get('cpu_test') is not False
+                        or result.get('proof_sha256')!=proof or result.get('node')!=node.index
+                        or result.get('phase')!='baseline' or result.get('trainer_exit_codes')!=[0]):
                     raise RuntimeError(f'node {node.index} baseline not verified')
         for node in nodes:
             node.start(proof,address,port);launched.append(node)
@@ -122,7 +124,14 @@ def coordinate(nodes,session,proof,address,port,*,startup=120,runtime=1200,peer_
             raw=node.read(f'{node.phase_dir}/guard-result.json');result=json.loads(raw) if raw else None
         except Exception as e:incidents.append(f'node {node.index} result unavailable: {e}');result=None
         results.append(result)
-        if not result or result.get('success') is not True or result.get('session')!=session:
+        rescue=result.get('rescue') if result else None
+        if (not result or result.get('success') is not True or result.get('session')!=session
+                or result.get('node')!=node.index or result.get('phase')!=node.phase
+                or result.get('proof_sha256')!=proof or result.get('trainer_exit_codes')!=[0]
+                or (result.get('cpu_test') is not False and not allow_cpu_test)
+                or not isinstance(rescue,dict) or rescue.get('tree_empty_echild') is not True
+                or rescue.get('observer_alive_before_stop') is not True
+                or rescue.get('errors') or rescue.get('rescued')):
             incidents.append(f'node {node.index} guard did not prove successful exit')
     success=(started and not incidents and len(launched)==2 and all(n.process.returncode==0 for n in nodes))
     return {'success':bool(success),'phase':nodes[0].phase,'session':session,

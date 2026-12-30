@@ -43,8 +43,10 @@ remote guard exits, no incidents, the local memory observer still alive before
 cleanup, and an empty adopted process tree. GPU locks are cooperative, not
 hardware reservations. The coordinator issues GO only after both READY files
 match one unique session; if one side fails it notifies the other to abort.
-Only locally simulated CPU processes have exercised this protocol so far;
-remote SSH, real NCCL behavior, resources, and GPU numerics remain unverified.
+Local CPU unit tests and two-node SSH CPU-only drills have exercised READY/GO,
+normal exit and one-node failure followed by peer abort. The public pair CLI
+rejects CPU-test guard results as successful GPU phase evidence. The drills
+do not establish real NCCL behavior, GPU resources, or numerical correctness.
 
 Preparation and execution once b07 and any other GPU job have completely
 exited:
