@@ -28,13 +28,15 @@ def _megatron_checkpoint(config, tp_group):
     return run
 
 
-def enable_flash_next_recompute(models, *, vision=True, mtp=True):
+def enable_flash_next_recompute(models, *, vision=True, mtp=True, eager_layer_indices=()):
     """Configure explicit per-layer replay while leaving all PLE layers eager.
 
     QSA layer checkpoint closures must explicitly return both hidden and KL.
     Only the MTP transformer layer is checkpointed, so the MTP fusion and final
     mixer remain eager in their owning FSDP unit. Vision keeps its native
     TransformerBlock checkpoint path and an independent copied configuration.
+    An optional single decoder layer may be left eager, independently of PLE.
+    Its full-size memory use has to be qualified before use on real hardware.
     """
     from megatron.core.transformer.transformer_layer import TransformerLayer
 
@@ -57,6 +59,12 @@ def enable_flash_next_recompute(models, *, vision=True, mtp=True):
     ple = tuple(i for i, layer in enumerate(layers) if getattr(layer, 'per_layer_embedding', None) is not None)
     if set(qsa) & set(ple):
         raise ValueError('Flash-Next QSA replay cannot include a PLE layer')
+    if (not isinstance(eager_layer_indices, (tuple, list))
+            or len(eager_layer_indices) > 1
+            or any(type(i) is not int or not 0 <= i < len(layers) or i in ple
+                   for i in eager_layer_indices)):
+        raise ValueError('single eager layer must be a non-PLE decoder index')
+    eager = tuple(eager_layer_indices)
     if mtp:
         mtp_decoder = model.mtp.decoder
         if (not mtp_decoder.qsa_auxiliary or len(mtp_decoder.layers) != 1
@@ -76,7 +84,7 @@ def enable_flash_next_recompute(models, *, vision=True, mtp=True):
     decoder_config.recompute_num_layers = 1
     decoder.config = decoder_config
     language.flash_non_recomputable_indices = ple
-    language.flash_checkpoint_indices = tuple(i for i in range(len(layers)) if i not in ple)
+    language.flash_checkpoint_indices = tuple(i for i in range(len(layers)) if i not in ple and i not in eager)
     language.flash_checkpoint_fn = checkpoint_fn
     if mtp:
         model.mtp.decoder.flash_checkpoint_fn = checkpoint_fn

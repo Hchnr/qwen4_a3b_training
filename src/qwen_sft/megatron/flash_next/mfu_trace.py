@@ -180,10 +180,12 @@ def workload_from_step(model, trace_rows, router_rows, audit_rows, *, iteration,
     executed = {name: Counter() for name in allnames}
     executed_heads = Counter()
     execution_missing = []
+    per_token_checked = len(routers) == world_size
     for rank in range(world_size):
         keys = [(rank, slot) for slot in range(start, start + gradient_accumulation)]
         if any(key not in geometry for key in keys):
             execution_missing.append(f'trace rank {rank} slots')
+            per_token_checked = False
             continue
         real = sum(geometry[key]['real'] for key in keys)
         physical = sum(geometry[key]['physical'] for key in keys)
@@ -288,6 +290,7 @@ def workload_from_step(model, trace_rows, router_rows, audit_rows, *, iteration,
         router = routers.get(rank)
         if router is None:
             execution_missing.append(f'router rank {rank}')
+            per_token_checked = False
             continue
         if _count(router, 'microbatches') != gradient_accumulation:
             raise ValueError('router microbatch count differs from step')
@@ -297,6 +300,7 @@ def workload_from_step(model, trace_rows, router_rows, audit_rows, *, iteration,
         if not isinstance(entries, list):
             missing.append(f'router rank {rank} layers')
             execution_missing.append(f'router rank {rank} layers')
+            per_token_checked = False
             continue
         observed = {}
         for item in entries:
@@ -310,13 +314,19 @@ def workload_from_step(model, trace_rows, router_rows, audit_rows, *, iteration,
             if entry is None:
                 missing.append(f'router rank {rank} {name}')
                 execution_missing.append(f'router rank {rank} {name}')
+                per_token_checked = False
                 continue
+            if 'invalid_token_rows' not in entry:
+                per_token_checked = False
+            elif _count(entry, 'invalid_token_rows') != 0:
+                raise ValueError(f'router {name} has invalid per-token output')
             tokens = expected_mtp if name == 'mtp.0' else real
             for field in ('useful_tokens', 'useful_assignments'):
                 if field not in entry:
                     missing.append(f'router rank {rank} {name} {field}')
             if 'useful_tokens' not in entry or 'useful_assignments' not in entry:
                 execution_missing.append(f'router rank {rank} {name} useful fields')
+                per_token_checked = False
                 continue
             expert_counts = entry.get('expert_counts')
             if (not isinstance(expert_counts, list) or len(expert_counts) != experts
@@ -332,7 +342,8 @@ def workload_from_step(model, trace_rows, router_rows, audit_rows, *, iteration,
             executed[name].update(tokens=_count(entry, 'tokens'), routed_assignments=_count(entry, 'actual_assignments'))
     summary = {'iteration': iteration, 'world_size': world_size, 'gradient_accumulation': gradient_accumulation,
                'trace_records': len(traces), 'nonpadding_tokens': sum(g['real'] for g in geometry.values()),
-               'physical_tokens': sum(g['physical'] for g in geometry.values()), 'vision': dict(vision_totals)}
+               'physical_tokens': sum(g['physical'] for g in geometry.values()), 'vision': dict(vision_totals),
+               'router_output_per_token_topk_verified': per_token_checked}
     missing = sorted(set(missing))
     if expected - set(traces):
         execution_missing.append('trace ranks or microbatch slots')

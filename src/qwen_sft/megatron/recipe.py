@@ -8,6 +8,12 @@ import torch
 from qwen_sft.assets import model_spec, verify_model_assets
 from qwen_sft.config import RunSettings
 
+# Fresh import replay compares all BF16 source bytes before wrapping; slow
+# shared storage can leave peers in a collective for much longer than the
+# upstream ten-minute default. Separate job and progress monitors still apply.
+FLASH_NEXT_DISTRIBUTED_TIMEOUT_MINUTES = 24 * 60
+FLASH_NEXT_DISTRIBUTED_TIMEOUT_SECONDS_AFTER_INIT = 6 * 60 * 60
+
 
 def freeze_unused_vision(models):
     for model in models:
@@ -365,7 +371,8 @@ def _configure_architecture(model, settings: RunSettings) -> None:
 def build_recipe(
     settings: RunSettings, out: Path, *, init: Path | None = None,
     resume_checkpoint: Path | None = None, resume_iteration: int | None = None,
-    stop_iteration: int | None = None,
+    stop_iteration: int | None = None, import_proof: Path | None = None,
+    validate_only: bool = False,
 ):
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.common.recipes.common import _pretrain_common
@@ -383,7 +390,26 @@ def build_recipe(
     model = AutoBridge.from_hf_pretrained(
         model_path, text_only=False, local_files_only=True, trust_remote_code=not dense,
     ).get_model_config()
-    _configure_architecture(model, settings)
+    if settings.model.is_flash_next:
+        from .flash_next.setup import prepare_flash_next_training_config
+
+        cfg.dist.distributed_timeout_minutes = FLASH_NEXT_DISTRIBUTED_TIMEOUT_MINUTES
+        cfg.dist.distributed_timeout_seconds_after_init = FLASH_NEXT_DISTRIBUTED_TIMEOUT_SECONDS_AFTER_INIT
+        if not settings.model.freeze_ngram_embeddings:
+            raise ValueError('Flash-Next production training currently requires the frozen Engram mode')
+        if not validate_only and init is not None and import_proof is None:
+            raise ValueError('Flash-Next fresh training requires an independent import proof')
+        if validate_only and (init is not None or resume_checkpoint is not None or import_proof is not None):
+            raise ValueError('validation-only setup cannot load a checkpoint')
+        model = prepare_flash_next_training_config(
+            model, settings, init=Path('/validation-only') if validate_only else init,
+            resume_checkpoint=resume_checkpoint, import_proof=import_proof,
+            dedicated_frozen_lookup_group=True,
+        )
+    else:
+        if import_proof is not None:
+            raise ValueError('import proof is only supported for Flash-Next')
+        _configure_architecture(model, settings)
     transformer = model.transformer
     cfg.model = model
     cfg.model.seq_length = settings.sft.sequence_length
@@ -494,6 +520,10 @@ def build_recipe(
     cfg.rerun_state_machine.rerun_mode = "disabled"
     cfg.logger.log_interval = 1
     cfg.logger.tensorboard_dir = None
+    if settings.model.is_flash_next:
+        # Megatron's generic model FLOP estimate omits Flash-Next components.
+        cfg.logger.log_throughput = False
+        cfg.logger.log_throughput_to_tensorboard = False
 
     checkpoint_dir = str(out / "checkpoints")
     cfg.checkpoint.save = checkpoint_dir
@@ -505,13 +535,14 @@ def build_recipe(
     cfg.checkpoint.load = str(resume_checkpoint) if resume_checkpoint is not None else None
     cfg.checkpoint.ckpt_step = resume_iteration
     if settings.parallel.megatron_fsdp or settings.parallel.torch_fsdp2:
-        from .fsdp import prepare_fsdp_model
+        if not settings.model.is_flash_next:
+            from .fsdp import prepare_fsdp_model
 
-        cfg.model.pre_wrap_hooks.append(partial(
-            prepare_fsdp_model, init=init, has_engram=not dense,
-            trainable_engram=settings.model.trainable == "all" and not dense,
-            host_engram=train.host_engram,
-        ))
+            cfg.model.pre_wrap_hooks.append(partial(
+                prepare_fsdp_model, init=init, has_engram=not dense,
+                trainable_engram=settings.model.trainable == "all" and not dense,
+                host_engram=train.host_engram,
+            ))
         transformer.perform_initialization = False
         cfg.optimizer.use_distributed_optimizer = False
         cfg.checkpoint.pretrained_checkpoint = None
@@ -529,6 +560,15 @@ def build_recipe(
             cfg.ddp.megatron_fsdp_main_params_dtype = torch.bfloat16
         cfg.ddp.megatron_fsdp_main_grads_dtype = torch.float32
         cfg.checkpoint.ckpt_format = "fsdp_dtensor"
+        if train.flash_streaming_dcp:
+            from megatron.training import checkpointing
+            from megatron.training.config.instantiate_utils import target_allowlist
+            from .flash_next.streaming_dcp import _validate_pinned
+
+            _validate_pinned(checkpointing)
+            manager = 'qwen_sft.megatron.flash_next.streaming_dcp.StreamingCheckpointManager'
+            target_allowlist.add_exact(manager)
+            cfg.checkpoint.custom_manager_class = manager
     if settings.parallel.torch_fsdp2:
         from megatron.core.distributed import TorchFullyShardedDataParallelConfig
 

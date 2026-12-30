@@ -6,10 +6,12 @@ separate required gate and the production recipe remains blocked.
 """
 
 from pathlib import Path
+import shutil
 
 from qwen_sft.assets import inspect_weights, verify_model_assets
 
 from .builder import build_flash_next_vl_model
+from .grouped_import import BoundedExpertStreamedPLEQwen4Bridge
 from .host_init import world_engram_cpu_initialization
 from .import_hf import import_hf_weights_checked
 from .ple_reader import PLEShardReader
@@ -57,6 +59,10 @@ def import_pinned_flash_next_model(settings, pg_collection, *, initial_checkpoin
         records = inspect_weights(source)
         if len(records) != 1658 or sum(key.startswith('mtp.') for key in records) != 31:
             raise ValueError('pinned HF tensor or MTP inventory differs from Flash-Next')
+        source_bytes = sum(record.size for record in records.values())
+        minimum_free = (source_bytes * 11 + 9) // 10
+        if shutil.disk_usage(checkpoint.parent).free < minimum_free:
+            raise ValueError('insufficient available filesystem capacity before model construction')
         return source, checkpoint, hashes, records
 
     source, checkpoint, hashes, records = _synchronized_stage(preflight)
@@ -85,7 +91,10 @@ def import_pinned_flash_next_model(settings, pg_collection, *, initial_checkpoin
             raise ValueError('imported model must have exactly one WORLD Engram')
         reader = PLEShardReader(source)
         embedding, = embeddings
-        return StreamedPLEQwen4Bridge(reader, embedding, embedding.weight, expected_group_size=16, mtp_root='mtp')
+        return BoundedExpertStreamedPLEQwen4Bridge(
+            reader, embedding, embedding.weight, expected_group_size=16, mtp_root='mtp',
+            max_expert_bytes=64 * 1024 * 1024,
+        )
 
     bridge = _synchronized_stage(prepare_bridge)
     report = import_hf_weights_checked(bridge, auto.hf_pretrained, [model], expected_world_size=16,
@@ -93,5 +102,6 @@ def import_pinned_flash_next_model(settings, pg_collection, *, initial_checkpoin
     report.update(hf_revision=settings.model.hf_revision, hf_source=str(source),
                   initial_checkpoint=str(checkpoint), verified_asset_hashes=hashes,
                   source_tensor_bytes=sum(record.size for record in records.values()),
+                  bounded_expert_import=True, bounded_vocab_chunk_bytes=8 * 1024 * 1024,
                   status='IMPORTED_UNPUBLISHED')
     return [model], report

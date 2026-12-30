@@ -1,0 +1,7 @@
+# Experimental multimodal SFT with only the hashed n-gram table frozen.
+# The rest of the model, including PLE projections, QSA and MTP, remains trainable.
+# This config does not bypass the production checkpoint/training guard.
+include = ["flash_next_16gpu_2k.toml"]
+
+[model]
+freeze_ngram_embeddings = true

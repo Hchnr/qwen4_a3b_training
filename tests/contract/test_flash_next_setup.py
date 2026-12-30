@@ -69,6 +69,18 @@ def test_resume_rebuilds_hooks_and_does_not_load_fresh_weights(base, settings):
     assert model.pre_wrap_hooks[-1].keywords['expected_world_size'] == 16
 
 
+def test_single_eager_hook_is_explicit_and_rebuilt_for_resume(base, settings):
+    selected = replace(settings, model=replace(settings.model, freeze_ngram_embeddings=True),
+                       train=replace(settings.train, flash_next_eager_layer=0))
+    for source in ({'init': Path('/example/imported')}, {'resume_checkpoint': Path('/example/resume')}):
+        model = prepare_flash_next_training_config(base, selected, **source)
+        hook = model.pre_wrap_hooks[1]
+        assert hook.func is enable_flash_next_recompute
+        assert hook.keywords == {'eager_layer_indices': (0,)}
+        assert model.pre_wrap_hooks[0].keywords['freeze_engram'] is True
+        assert 'pre_wrap_hooks' not in model.as_dict()
+
+
 def test_stable_mode_is_rebuilt_for_fresh_and_resumed_models(base, settings):
     enabled = replace(settings, train=replace(settings.train, stable_engram_reduction=True))
     for source in ({'init': Path('/example/imported')}, {'resume_checkpoint': Path('/example/resume')}):
@@ -78,6 +90,41 @@ def test_stable_mode_is_rebuilt_for_fresh_and_resumed_models(base, settings):
         assert model.pre_wrap_hooks[-1].keywords['expected_stable_engram_reduction'] is True
         # Checkpoint config deliberately omits runtime hooks, so setup rebuilds it.
         assert 'pre_wrap_hooks' not in model.as_dict()
+
+
+def test_frozen_owner_mode_is_rebuilt_for_fresh_and_resume(base, settings):
+    frozen = replace(settings, model=replace(settings.model, freeze_ngram_embeddings=True))
+    for source in ({'init': Path('/example/imported')}, {'resume_checkpoint': Path('/example/resume')}):
+        model = prepare_flash_next_training_config(base, frozen, **source)
+        assert model.pre_wrap_hooks[0].keywords['freeze_engram'] is True
+        assert model.pre_wrap_hooks[-1].keywords['expected_frozen_engram'] is True
+        assert model.pre_wrap_hooks[-1].keywords['require_verified_import'] is True
+
+
+def test_fresh_proof_is_passed_to_replay_but_never_silently_used_for_resume(base, settings):
+    frozen = replace(settings, model=replace(settings.model, freeze_ngram_embeddings=True))
+    proof = Path('/example/proof.json')
+    model = prepare_flash_next_training_config(base, frozen, init=Path('/example/imported'), import_proof=proof)
+    assert model.pre_wrap_hooks[-1].keywords['verified_import_proof'] == proof
+    assert model.pre_wrap_hooks[-1].keywords['verified_import_source'] == frozen.model.hf_path
+    with pytest.raises(ValueError, match='proof requires fresh'):
+        prepare_flash_next_training_config(base, frozen, resume_checkpoint='/example/resume', import_proof=proof)
+
+
+def test_dedicated_lookup_is_explicit_frozen_only_and_rebuilt_on_resume(base, settings):
+    frozen = replace(settings, model=replace(settings.model, freeze_ngram_embeddings=True))
+    for source in ({'init': Path('/example/imported')}, {'resume_checkpoint': Path('/example/resume')}):
+        model = prepare_flash_next_training_config(base, frozen, dedicated_frozen_lookup_group=True, **source)
+        assert model.pre_wrap_hooks[-1].keywords['dedicated_frozen_lookup_group'] is True
+        assert model.pre_wrap_hooks[-1].keywords['expected_frozen_engram'] is True
+        assert model.pre_wrap_hooks[-1].keywords['require_verified_import'] is True
+        assert 'pre_wrap_hooks' not in model.as_dict()
+    with pytest.raises(ValueError, match='requires a frozen'):
+        prepare_flash_next_training_config(base, settings, init='/example/imported',
+                                           dedicated_frozen_lookup_group=True)
+    with pytest.raises(ValueError, match='boolean'):
+        prepare_flash_next_training_config(base, frozen, init='/example/imported',
+                                           dedicated_frozen_lookup_group='true')
 
 
 @pytest.mark.parametrize('init,resume', [(None, None), ('a', 'b')])

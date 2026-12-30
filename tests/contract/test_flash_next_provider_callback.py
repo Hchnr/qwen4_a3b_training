@@ -137,6 +137,92 @@ def test_legacy_provider_remains_unbuffered(monkeypatch, gloo):
     dataset._runtime.close()
 
 
+def test_flash_callback_records_auxiliary_parameter_group_samples(monkeypatch, tmp_path, gloo):
+    import json
+
+    dataset, buffer = make_dataset(monkeypatch, ga=1)
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Module()
+    model.language_model.decoder = torch.nn.Module()
+    trunk = torch.nn.Module()
+    trunk.per_layer_embedding = torch.nn.Module()
+    trunk.per_layer_embedding.key_proj = torch.nn.Linear(2, 2, bias=False)
+    trunk.self_attention = torch.nn.Module()
+    trunk.self_attention.indexer = torch.nn.Module()
+    trunk.self_attention.indexer.index_qk_proj = torch.nn.Linear(2, 2, bias=False)
+    trunk.mlp = torch.nn.Module()
+    trunk.mlp.experts = torch.nn.Linear(2, 2, bias=False)
+    model.language_model.decoder.layers = torch.nn.ModuleList([trunk])
+    model.mtp = torch.nn.Module()
+    model.mtp.fusion = torch.nn.Linear(2, 2, bias=False)
+    model.mtp.decoder = torch.nn.Module()
+    mtp_layer = torch.nn.Module()
+    mtp_layer.self_attention = torch.nn.Module()
+    mtp_layer.self_attention.indexer = torch.nn.Module()
+    mtp_layer.self_attention.indexer.index_qk_proj = torch.nn.Linear(2, 2, bias=False)
+    model.mtp.decoder.layers = torch.nn.ModuleList([mtp_layer])
+    model.vision_model = torch.nn.Linear(2, 2, bias=False)
+    ctx = context()
+    ctx.model = [model]
+    cb = ActionTrainCallback(dataset._runtime, tmp_path, None)
+    cb.on_train_start(ctx)
+    expected = {'ple_non_table', 'qsa_indexer', 'mtp', 'mtp_qsa_indexer', 'vision', 'expert'}
+    assert expected <= cb.param_probes.keys()
+    assert '.per_layer_embedding.key_proj.' in cb.param_probes['ple_non_table'][0]
+    assert cb.param_probes['mtp_qsa_indexer'][0].startswith('mtp.')
+    cb.on_train_step_start(ctx)
+    next(buffer)
+    model.vision_model(torch.ones(1, 2))
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.add_(1)
+            parameter.grad = torch.ones_like(parameter)
+    cb.on_train_step_end(ctx)
+    row = json.loads(cb.trace.read_text())
+    assert row['flash_mfu']['status'] == 'INCOMPLETE'
+    for group in expected:
+        observation = row['parameter_probes'][group]
+        assert observation['changed_values'] == observation['sampled_values'] > 0
+        assert observation['grad_max_abs'] == 1
+    dataset._runtime.close()
+
+
+def test_flash_callback_suppresses_unverified_mfu_without_changing_legacy(monkeypatch, tmp_path, gloo):
+    class Telemetry:
+        enabled, rank, world_size = True, 1, 1
+        snapshot = {'settings': {'train': {}}}
+        mfu_coefficients = {'merge_unit': 1}
+        def local_counts(self, rows):
+            return {'tokens': 4., 'supervised_tokens': 2., 'physical_tokens': 5.}
+        def reduce_stats(self, values, replica):
+            return values
+        def flop_breakdown(self, counts):
+            return 12345., {'incorrect_generic_estimate': 12345.}
+        def end_step(self):
+            return {}
+        def record_step(self, iteration, *, metrics_inputs, phase_seconds):
+            self.recorded = metrics_inputs
+        def flush_step(self, elapsed_seconds, megatron_tflops_per_gpu):
+            self.logged_tflops = megatron_tflops_per_gpu
+
+    dataset, _ = make_dataset(monkeypatch, ga=1)
+    telemetry = Telemetry()
+    cb = ActionTrainCallback(dataset._runtime, tmp_path, None, telemetry=telemetry)
+    cb._record_telemetry(dataset._runtime.loader, 1, 1., 1., [])
+    assert telemetry.recorded['useful_flops'] == 0
+    assert telemetry.recorded['flop_breakdown'] == {}
+    assert telemetry.recorded['mfu_coefficients'] is None
+    assert telemetry.recorded['extra_metrics']['mfu/incomplete'] == 1
+    cb.on_log(SimpleNamespace(elapsed_time_per_iteration=1., throughput=123.))
+    assert telemetry.logged_tflops is None
+    dataset._runtime.close()
+
+    legacy = Telemetry()
+    cb = ActionTrainCallback(SimpleNamespace(update_buffer=None), tmp_path, None, telemetry=legacy)
+    cb.on_log(SimpleNamespace(elapsed_time_per_iteration=1., throughput=123.))
+    assert legacy.logged_tflops == 123.
+
+
 def _router_model(monkeypatch, *, trunk_layers=48):
     from megatron.core.transformer.moe import router
 
@@ -197,6 +283,7 @@ def test_flash_router_names_and_useful_counts_exclude_padding_and_mtp_tail(monke
         assert row['expert_counts'] == [15, 15, 0] and row['omitted_assignments'] == 0
         useful = 9 if row['layer'] == 'mtp.0' else 12
         assert row['useful_tokens'] == useful and row['useful_assignments'] == 2 * useful
+        assert row['invalid_token_rows'] == 0
     dataset._runtime.close()
 
 
@@ -207,6 +294,28 @@ def test_flash_router_registration_rejects_missing_layer(monkeypatch, tmp_path, 
     cb = ActionTrainCallback(dataset._runtime, tmp_path, None, router_metrics_interval=1)
     with pytest.raises(RuntimeError, match='all 48 trunk layers'):
         cb.on_train_start(ctx)
+    dataset._runtime.close()
+
+
+@pytest.mark.parametrize('dtype', [torch.int32, torch.int64])
+def test_flash_router_accepts_valid_compact_indices(monkeypatch, tmp_path, gloo, dtype):
+    import json
+
+    dataset, buffer = make_dataset(monkeypatch, ga=1)
+    model = _router_model(monkeypatch)
+    ctx = context()
+    ctx.model = [model]
+    cb = ActionTrainCallback(dataset._runtime, tmp_path, None, router_metrics_interval=1)
+    cb.on_train_start(ctx)
+    cb.on_train_step_start(ctx)
+    next(buffer)
+    indices = torch.tensor([[0, 2]] * 5, dtype=dtype)
+    for layer in model.language_model.decoder.layers:
+        layer.mlp.router(indices)
+    model.mtp.decoder.layers[0].mlp.router(indices)
+    cb.on_train_step_end(ctx)
+    rows = json.loads(cb.router_trace.read_text())['layers']
+    assert all(row['expert_counts'] == [5, 0, 5] and row['invalid_token_rows'] == 0 for row in rows)
     dataset._runtime.close()
 
 
@@ -228,6 +337,35 @@ def test_flash_router_rejects_dropped_assignment_without_committing(monkeypatch,
     with pytest.raises(RuntimeError, match='omitted expert assignments'):
         cb.on_train_step_end(ctx)
     assert dataset._runtime.loader.iteration == 0
+
+
+@pytest.mark.parametrize('kind', ['cancelled_boolean_errors', 'duplicate_expert', 'out_of_range_expert'])
+def test_flash_router_rejects_invalid_per_token_assignments(monkeypatch, tmp_path, gloo, kind):
+    dataset, buffer = make_dataset(monkeypatch, ga=1)
+    model = _router_model(monkeypatch)
+    ctx = context()
+    ctx.model = [model]
+    cb = ActionTrainCallback(dataset._runtime, tmp_path, None, router_metrics_interval=1)
+    cb.on_train_start(ctx)
+    cb.on_train_step_start(ctx)
+    next(buffer)
+    valid = torch.tensor([[True, True, False]] * 5)
+    for layer in model.language_model.decoder.layers:
+        layer.mlp.router(valid)
+    if kind == 'cancelled_boolean_errors':
+        # Both positions are real and not the MTP segment tail. The aggregate
+        # and useful assignment totals remain unchanged despite two bad rows.
+        bad = valid.clone()
+        bad[0] = torch.tensor([True, False, False])
+        bad[1] = torch.tensor([True, True, True])
+    else:
+        bad = torch.tensor([[0, 1]] * 5)
+        bad[0, 1] = 0 if kind == 'duplicate_expert' else 3
+    model.mtp.decoder.layers[0].mlp.router(bad)
+    with pytest.raises(RuntimeError, match='omitted expert assignments or produced invalid per-token routing'):
+        cb.on_train_step_end(ctx)
+    assert dataset._runtime.loader.iteration == 0
+    dataset._runtime.close()
 
 
 def test_auxiliary_reports_follow_staged_batches_and_enter_trace(monkeypatch, tmp_path, gloo):
@@ -282,3 +420,28 @@ def test_bad_auxiliary_report_cannot_commit(monkeypatch, tmp_path, gloo, invalid
     with pytest.raises(RuntimeError, match='Auxiliary|auxiliary'):
         cb.on_train_step_end(ctx)
     assert dataset._runtime.loader.iteration == 0
+
+
+def test_opt_in_runtime_audit_commits_only_finished_step(monkeypatch, tmp_path, gloo):
+    import json
+    from qwen_sft.megatron.flash_next.update_batch import batch_loss_counts
+
+    sync = []
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: sync.append(True))
+    dataset, buffer = make_dataset(monkeypatch, ga=1)
+    cb = ActionTrainCallback(dataset._runtime, tmp_path, None, flash_mfu_interval=1)
+    ctx = context()
+    cb.on_train_start(ctx)
+    cb.on_train_step_start(ctx)
+    batch = next(buffer)
+    counts = batch_loss_counts(batch)
+    output = SimpleNamespace(ce=torch.ones((1, 5)), mtp=torch.ones((1, 5)), qsa_queries=counts.qsa)
+    dataset._runtime.flash_mfu_audit.observe(batch, output)
+    cb.on_train_step_end(ctx)
+    paths = list((tmp_path / 'flash_mfu_runtime' / 'iter_0000001').glob('rank_*.json'))
+    assert len(paths) == 1 and sync == [True, True]
+    payload = json.loads(paths[0].read_text())
+    assert payload['status'] == 'INCOMPLETE' and payload['microbatches'][0]['nonpadding_tokens'] == 4
+    assert payload['microbatches'][0]['global_id'] == 0
+    assert dataset._runtime.loader.iteration == 1
+    dataset._runtime.close()

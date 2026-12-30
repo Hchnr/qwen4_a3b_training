@@ -1,0 +1,9 @@
+# Research-only DeepEP-v1 candidate for the existing 2K GA4 frozen-Engram run.
+# A discovered/importable deep_ep package is not evidence of CUDA correctness,
+# memory fit, distributed recovery, or faster training. Existing launchers do
+# not admit this file; first run EP8 numerical, routing, recompute, and restart
+# comparisons on an isolated allocation before creating a guarded launcher.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[train]
+moe_flex_dispatcher = "deepep"

@@ -15,7 +15,7 @@ import torch.distributed as dist
 
 
 @contextmanager
-def world_engram_cpu_initialization():
+def world_engram_cpu_initialization(*, defer_distributed_init=False):
     """Allocate the unique table's WORLD owner shard on CPU without filling it.
 
     All ranks must use the same WORLD partition. This is only for the explicit
@@ -25,11 +25,15 @@ def world_engram_cpu_initialization():
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
 
-    if not dist.is_initialized():
+    if type(defer_distributed_init) is not bool:
+        raise ValueError('defer_distributed_init must be boolean')
+    if not defer_distributed_init and not dist.is_initialized():
         raise ValueError('WORLD CPU Engram construction requires an initialized process group')
     construct = FrozenEPNgramEmbedding.__init__
 
     def construct_cpu(embedding, config, num_embeddings, embedding_dim, *, init_method, ep_group, expt_dp_group):
+        if not dist.is_initialized():
+            raise ValueError('WORLD CPU Engram construction requires an initialized process group')
         if config.params_dtype != torch.bfloat16 or config.perform_initialization:
             raise ValueError('WORLD CPU Engram import requires uninitialized BF16 weights')
         owner_group = parallel_state.get_tensor_model_parallel_group()

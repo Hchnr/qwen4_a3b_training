@@ -51,13 +51,42 @@ def test_validated_model_delegates_with_full_host_engram_contract(group, monkeyp
                                'trainable_engram': True, 'host_engram': True})]
 
 
-def test_production_fresh_import_is_blocked_until_verifier_exists(group, monkeypatch):
+def test_fresh_import_is_blocked_without_proof_and_source(group, monkeypatch):
     from qwen_sft.megatron import fsdp
 
     model, _ = make_model(group)
     monkeypatch.setattr(fsdp, 'prepare_fsdp_model', lambda *_a, **_kw: pytest.fail('load must not begin'))
-    with pytest.raises(RuntimeError, match='verification gate is not implemented'):
+    with pytest.raises(RuntimeError, match='requires proof and source'):
         prepare_flash_next_fsdp_model([model], init='unverified', require_verified_import=True)
+
+
+def test_verified_fresh_path_replays_before_wrapping_and_never_loads_twice(group, monkeypatch):
+    from qwen_sft.megatron import fsdp
+    from qwen_sft.megatron.flash_next import fresh_replay
+
+    model, embedding = make_model(group)
+    embedding.weight.requires_grad_(False)
+    embedding._qwen_sft_frozen_engram = True
+    calls = []
+    monkeypatch.setattr(fresh_replay, 'replay_verified_fresh_init',
+                        lambda models, **kw: calls.append(('replay', models, kw)) or models)
+    monkeypatch.setattr(fsdp, 'prepare_fsdp_model',
+                        lambda models, **kw: calls.append(('wrap', models, kw)) or models)
+    assert prepare_flash_next_fsdp_model([model], init='checkpoint', require_verified_import=True,
+                                         verified_import_proof='proof', verified_import_source='source',
+                                         expected_frozen_engram=True) == [model]
+    assert calls[0] == ('replay', [model], {'checkpoint': 'checkpoint', 'source': 'source', 'proof_path': 'proof'})
+    assert calls[1] == ('wrap', [model], {'init': None, 'has_engram': True, 'trainable_engram': False,
+                                          'host_engram': False, 'frozen_host_engram': True})
+    calls.clear()
+    def reject(*_args, **_kwargs):
+        raise ValueError('real replay mismatch')
+    monkeypatch.setattr(fresh_replay, 'replay_verified_fresh_init', reject)
+    with pytest.raises(ValueError, match='real replay mismatch'):
+        prepare_flash_next_fsdp_model([model], init='checkpoint', require_verified_import=True,
+                                       verified_import_proof='proof', verified_import_source='source',
+                                       expected_frozen_engram=True)
+    assert not calls and not hasattr(embedding, '_frozen_host_engram_owner')
 
 
 def test_verified_import_gate_does_not_block_native_resume(group, monkeypatch):
@@ -148,6 +177,25 @@ def run_distributed():
         with pytest.raises((RuntimeError, ValueError), match=message):
             prepare_flash_next_fsdp_model([clean], init=None, expected_stable_engram_reduction=False)
         assert not hasattr(clean_embedding, '_host_engram_owner')
+
+        # Opt-in group is created only after all ranks pass validation and
+        # leaves the WORLD ownership used by checkpointing unchanged.
+        from qwen_sft.megatron import fsdp
+        frozen, frozen_embedding = make_model(owner_groups[rank])
+        frozen_embedding.weight.requires_grad_(False)
+        frozen_embedding._qwen_sft_frozen_engram = True
+        original_prepare = fsdp.prepare_fsdp_model
+        calls = []
+        fsdp.prepare_fsdp_model = lambda models, **kwargs: calls.append(kwargs) or models
+        try:
+            result = prepare_flash_next_fsdp_model([frozen], init=None, expected_frozen_engram=True,
+                                                  dedicated_frozen_lookup_group=True)
+        finally:
+            fsdp.prepare_fsdp_model = original_prepare
+        assert result == [frozen] and calls[0]['frozen_host_engram'] is True
+        assert frozen_embedding.ep_group is dist.group.WORLD
+        assert frozen_embedding.sharding_group is dist.group.WORLD
+        assert dist.get_process_group_ranks(frozen_embedding._qwen_sft_frozen_lookup_group) == [0, 1]
     finally:
         dist.destroy_process_group()
 
