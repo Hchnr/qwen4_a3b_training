@@ -497,6 +497,55 @@ int main(int argc,char **argv) {
     def test_outer_sigwait_forwards_int_without_losing_cleanup(self):
         self._outer_sigwait_case(signal.SIGINT)
 
+    def test_proxy_forwards_before_slow_sender_snapshot(self):
+        hook = self.root / 'slow_hook.c'
+        hook.write_text(r"""#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <unistd.h>
+void signal_trace_test_after_first_stat(pid_t pid) {
+ (void)pid; static int once=0; if (once++) return;
+ const char *p=getenv("TEST_SLOW_MARKER"); if (!p) _exit(121);
+ int fd=open(p,O_WRONLY|O_CREAT|O_EXCL,0600); if(fd<0) _exit(122);
+ if(write(fd,"1",1)!=1) _exit(123);
+ close(fd); sleep(4);
+}
+""")
+        slow_proxy = self.root / 'slow-proxy'
+        subprocess.run([self.compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
+                        '-DSIGNAL_TRACE_TESTING', str(PROXY_SOURCE), str(hook), '-o', str(slow_proxy)],
+                       check=True, timeout=30)
+        target_script = self.root / 'signal_target.py'
+        ready_file = self.root / 'target.ready'; received = self.root / 'target.received'
+        target_script.write_text(
+            'import pathlib,signal,sys,time\n'
+            'def stop(*_):\n'
+            ' pathlib.Path(sys.argv[2]).write_text("received"); sys.exit(42)\n'
+            'signal.signal(signal.SIGTERM,stop)\n'
+            'pathlib.Path(sys.argv[1]).write_text("ready")\n'
+            'while True:time.sleep(.05)\n')
+        events_path = self.out / 'slow-events.jsonl'; hook_marker = self.root / 'hook.started'
+        log_fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        parent, child = socket.socketpair(); parent.settimeout(10)
+        env = dict(os.environ, QWEN_FLASH_SIGNAL_GUARD_PID=str(os.getpid()), TEST_SLOW_MARKER=str(hook_marker))
+        proc = subprocess.Popen([str(slow_proxy), str(child.fileno()), str(log_fd), '--',
+                                 sys.executable, str(target_script), str(ready_file), str(received)],
+                                env=env, pass_fds=(child.fileno(), log_fd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child.close(); os.close(log_fd)
+        try:
+            hello = parent.recv(64); self.assertRegex(hello.decode(), r'^PID [1-9][0-9]*\n$')
+            target = int(hello[4:-1]); parent.sendall(b'GO\n'); parent.close()
+            wait_file(ready_file, proc); os.kill(target, signal.SIGTERM)
+            wait_file(hook_marker, proc); wait_file(received, proc, seconds=2)
+            _, stderr = proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 42, stderr.decode(errors='replace'))
+            events = [json.loads(line) for line in events_path.read_text().splitlines()]
+            self.assertTrue(any(e.get('type') == 'signal' and e.get('signal') == signal.SIGTERM for e in events))
+        finally:
+            parent.close()
+            if proc.poll() is None:
+                proc.kill(); proc.wait(timeout=10)
+
     def test_nonleader_thread_signal_can_bypass_provenance(self):
         # This documents a real coverage limit, not successful sender capture.
         libc = ctypes.CDLL(None, use_errno=True)

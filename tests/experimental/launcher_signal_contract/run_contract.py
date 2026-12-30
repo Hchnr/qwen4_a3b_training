@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Two-rank launcher-leader + outer + torchrun signal contract; never an MFU test."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+SUPERVISION = ROOT / 'tools/experimental/diagnostic_supervision'
+WORKLOAD = ROOT / 'tests/experimental/signal_trace_contract/rank_workload.py'
+EXPECTED_PYTHON = '/share-mixed/project/eai_pwm/home/hcr/tmp/qwen35-bf16.PXjBhe/runtime-recovery-1741/venv/bin/python'
+
+
+def wait_path(path, process, timeout=120):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists(): return
+        if process.poll() is not None: raise RuntimeError(f'case exited {process.returncode} before {path.name}')
+        time.sleep(.05)
+    raise TimeoutError(path.name)
+
+
+def wait_locks_free(lockroot, devices):
+    import fcntl
+    held = []
+    try:
+        for prefix in ('qwen-selective-gpu', 'qwen-expert-retain-gpu'):
+            for i in devices:
+                fd = os.open(lockroot / f'{prefix}{i}.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                held.append(fd); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        for fd in held: os.close(fd)
+
+
+def run_case(out, runner, binary_sha, backend, lockroot, name):
+    case = out / name; case.mkdir(mode=0o700)
+    (case/'supervisor.ready').touch(mode=0o600)
+    cfg = {'local_world_size': 2, 'qsa_mode': '1', 'absolute_timeout_seconds': 120,
+           'module': 'rank_workload', 'module_args': [], 'torchrun_args': ['--standalone','--nnodes=1','--nproc-per-node=2'],
+           'signal_tracer_sha256': binary_sha}
+    (case/'config.json').write_text(json.dumps(cfg))
+    env = dict(os.environ, QWEN_FLASH_QSA_DENSE_IMPLICIT='1', QWEN_FLASH_TRACE_TORCHRUN_SIGNALS='1',
+               SIGNAL_CONTRACT_BACKEND=backend, SIGNAL_CONTRACT_OUT=str(case), SIGNAL_CONTRACT_HOLD='0',
+               CUDA_VISIBLE_DEVICES='0,1' if backend=='nccl' else '', PYTHONPATH=str(runner),
+               OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='1', CONTRACT_CASE=str(case),
+               CONTRACT_RUNNER=str(runner), CONTRACT_LOCKROOT=str(lockroot), CONTRACT_PARENT=str(os.getpid()),
+               CONTRACT_BACKEND=backend, CONTRACT_PYTHON=EXPECTED_PYTHON)
+    with (case/'driver.stdout').open('x') as stdout, (case/'driver.stderr').open('x') as stderr:
+        proc = subprocess.Popen([sys.executable, str(runner/'contract_supervisor.py'), str(case), str(runner),
+                                 str(lockroot), binary_sha], env=env, stdout=stdout, stderr=stderr)
+        try:
+            wait_path(case/'launcher-trace-ready-node0.json', proc)
+            wait_path(case/'preflight.ready', proc)
+            ready = json.loads((case/'launcher-trace-ready-node0.json').read_text())
+            shell = ready['shell_pid']; shell_start = ready['shell_start']
+            if int((case/'preflight.pid').read_text()) != shell: raise RuntimeError('preflight shell PID mismatch')
+            if name != 'proof_term':
+                (case/'proceed').touch(mode=0o600)
+                wait_path(case/'runtime.pid', proc)
+                if int((case/'runtime.pid').read_text()) != shell: raise RuntimeError('shell exec changed PID')
+                wait_path(case/'ready.json', proc)
+                for rank in range(2): wait_path(case/f'workload-rank-{rank}.json', proc)
+                inner = json.loads((case/'ready.json').read_text())
+                status = Path(f"/proc/{inner['agent']}/status").read_text()
+                if int(next(x.split()[1] for x in status.splitlines() if x.startswith('TracerPid:'))) != inner['tracer']:
+                    raise RuntimeError('torchrun tracer identity mismatch')
+            if name == 'normal':
+                (case/'workload-release').touch(mode=0o600)
+            else:
+                fd = os.pidfd_open(shell)
+                try:
+                    x = Path(f'/proc/{shell}/stat').read_text(); fields = x[x.rfind(')')+2:].split()
+                    if int(fields[19]) != shell_start: raise RuntimeError('shell identity changed')
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                finally: os.close(fd)
+            rc = proc.wait(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try: proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError('supervisor did not prove cleanup; locks remain held')
+    result = json.loads((case/'launcher-supervisor-result-node0.json').read_text())
+    if not result['tree_empty_echild'] or not result['locks_retained_until_echild'] or result['errors']:
+        raise RuntimeError(f'launcher supervisor did not prove cleanup: {result}')
+    if name == 'normal':
+        if rc != 0 or result['status'] != 'CLEAN_EXIT_ECHILD': raise RuntimeError('normal launcher case failed')
+    else:
+        if rc == 0 or result['status'] != 'INCOMPLETE': raise RuntimeError('signal case did not fail closed')
+        ev = [json.loads(x) for x in (case/'launcher-signal-events-node0.jsonl').read_text().splitlines()]
+        term = [x for x in ev if x.get('type')=='signal' and x.get('signal')==signal.SIGTERM]
+        if len(term)!=1 or term[0]['sender_pid']!=os.getpid(): raise RuntimeError('launcher sender mismatch')
+        if name == 'train_term':
+            outer = json.loads((case/'outer-signal-result.json').read_text())
+            if not outer['tree_empty_echild']: raise RuntimeError('outer ECHILD missing')
+            ev = [json.loads(x) for x in (case/'outer-signal-events.jsonl').read_text().splitlines()]
+            if not any(x.get('signal')==signal.SIGTERM and x.get('sender_pid')==shell and x.get('forwarded') for x in ev):
+                raise RuntimeError('launcher-to-outer signal propagation missing')
+    if name != 'proof_term':
+        rows = [json.loads((case/f'workload-rank-{r}.json').read_text()) for r in range(2)]
+        if any(x != {'rank':r,'world':2,'sum':3,'backend':backend,'tracer_pid':0} for r,x in enumerate(rows)):
+            raise RuntimeError('rank collective result or tracer identity mismatch')
+    wait_locks_free(lockroot,[0,1])
+    return result['status']
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--backend',choices=('gloo','nccl'),required=True);ap.add_argument('--out',type=Path,required=True);a=ap.parse_args()
+    if sys.executable != EXPECTED_PYTHON: raise ValueError('use exact pinned venv python')
+    if not a.out.is_absolute() or not a.out.is_relative_to('/tmp') or a.out.exists() or a.out.parent.resolve(strict=True)!=a.out.parent:
+        raise ValueError('out must be a new node-local directory')
+    a.out.mkdir(mode=0o700); runner=a.out/'runner'; runner.mkdir(mode=0o700)
+    for name in ('launcher_signal_supervisor.py','preheld_gpu_locks.py','outer_signal_observer.py','signal_wait_outer_guard.py',
+                 'runtime_guard.py','rank_gate.py','rank_parent_death.py','exec_guard.py','exec_agent.py'):
+        shutil.copyfile(SUPERVISION/name,runner/name)
+    shutil.copyfile(WORKLOAD,runner/'rank_workload.py')
+    binary=runner/'signal_trace_proxy'
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-O2',str(SUPERVISION/'signal_trace_proxy.c'),'-o',str(binary)],check=True,timeout=30)
+    digest=hashlib.sha256(binary.read_bytes()).hexdigest()
+    (runner/'contract_supervisor.py').write_text('''import os,sys\nfrom pathlib import Path\nfrom launcher_signal_supervisor import supervise\ncase,runner,locks=map(Path,sys.argv[1:4]);digest=sys.argv[4]\nraise SystemExit(supervise(base=case,node=0,proxy=runner/"signal_trace_proxy",proxy_sha256=digest,command=["bash",str(runner/"preflight.sh")],lock_root=locks,devices=range(2),expected_parent=int(os.environ["CONTRACT_PARENT"])))\n''')
+    (runner/'gate.py').write_text('''import os,subprocess\nfrom pathlib import Path\nfrom preheld_gpu_locks import verify\nverify(Path(os.environ["CONTRACT_LOCKROOT"]),range(2),[int(x) for x in os.environ["QWEN_FLASH_SUPERVISOR_LOCK_FDS"].split(",")])\nif os.environ["CONTRACT_BACKEND"]=="nccl":\n q=lambda x:subprocess.check_output(["nvidia-smi",x,"--format=csv,noheader,nounits"],text=True,timeout=10).splitlines()\n rows={int(a):(u,int(m),int(v)) for a,u,m,v in ([t.strip() for t in s.split(",")] for s in q("--query-gpu=index,uuid,memory.used,utilization.gpu"))}\n selected={rows[i][0] for i in (0,1)}\n if any(rows[i][1]>3 or rows[i][2]!=0 for i in (0,1)):raise SystemExit("selected GPU busy")\n if any(x.split(",")[0].strip() in selected for x in q("--query-compute-apps=gpu_uuid,pid") if x.strip()):raise SystemExit("selected GPU compute process")\n''')
+    (runner/'preflight.sh').write_text('''#!/usr/bin/env bash\nset -eu\n"$CONTRACT_PYTHON" "$CONTRACT_RUNNER/gate.py"\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/preflight.pid"\ntrap 'exit 143' TERM INT HUP\ntouch "$CONTRACT_CASE/preflight.ready"\nwhile [ ! -f "$CONTRACT_CASE/proceed" ]; do sleep .05; done\nexec bash "$CONTRACT_RUNNER/runtime.sh"\n''')
+    (runner/'runtime.sh').write_text('''#!/usr/bin/env bash\nset -u\nprintf '%s\\n' "$$" > "$CONTRACT_CASE/runtime.pid"\njob=\nfinish() { rc=$?; trap - EXIT TERM INT HUP; if [ -n "$job" ]; then kill -TERM "$job" 2>/dev/null || :; wait "$job" 2>/dev/null || :; fi; exit "$rc"; }\ntrap finish EXIT\ntrap 'exit 143' TERM INT HUP\nQWEN_FLASH_EXPECTED_LAUNCHER_PID=$$ "$CONTRACT_PYTHON" "$CONTRACT_RUNNER/signal_wait_outer_guard.py" "$CONTRACT_CASE" "$CONTRACT_CASE/config.json" > "$CONTRACT_CASE/outer.log" 2>&1 &\njob=$!\nwait "$job"; rc=$?; job=\nexit "$rc"\n''')
+    if a.backend=='gloo': lockroot=a.out/'locks';lockroot.mkdir(mode=0o700)
+    else: lockroot=Path('/tmp')
+    results={name:run_case(a.out,runner,digest,a.backend,lockroot,name) for name in ('proof_term','normal','train_term')}
+    summary={'status':'PASS','backend':a.backend,'binary_sha256':digest,'cases':results,
+             'scope':'two ranks tiny collective; no model or MFU', 'shell_scope':'leader only; no descendant tracing',
+             'supervisor_sigkill':'unknown; independently verify descendants and locks'}
+    (a.out/'summary.json').write_text(json.dumps(summary,indent=2)+'\n'); print(json.dumps(summary))
+
+
+if __name__=='__main__': main()

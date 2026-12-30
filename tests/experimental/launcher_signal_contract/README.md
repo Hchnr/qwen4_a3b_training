@@ -1,0 +1,9 @@
+# Launcher signal contract
+
+The diagnostic launcher supervisor acquires the two known cooperative GPU lock families and passes the same open file descriptions to a ptrace proxy and its shell leader. The shell validates the inherited file identities without unlocking them. The shell PID survives exec into the training launcher, so its existing child/parent contracts remain unchanged. The supervisor is a subreaper and retains its own locks until it observes ECHILD; a known memory observer is retained until other adopted children exit. If the observer identity is not yet available after node startup, the supervisor waits rather than guessing which child to stop.
+
+The proxy traces only the shell leader, not its descendants or other threads. It records original siginfo, immediately forwards the original signal, and only then takes the best-effort sender/ancestor snapshot and hashes the sender cmdline. A short-lived sender may be gone before sampling. Supervisor-directed signals are forwarded to the verified shell first and separately logged. Neither signal snapshots nor command digests prove identity or provenance; command lines and environments are never logged. Standard signals can coalesce and PID namespace translation can hide senders.
+
+SIGKILL of the supervisor itself cannot be caught. In that case descendant cleanup and lock retention are unknown; do not automatically reuse resources without independently verifying the process tree, GPU state, and locks. The CPU tests that kill the proxy or shell instead demonstrate cleanup by a surviving supervisor, not safety under supervisor SIGKILL.
+
+The Gloo/NCCL contract runs a preflight-stage TERM, a normal two-rank collective, and a training-stage TERM through the launcher, outer guard, and torchrun. It is a small correctness test, not an FSDP/model run or MFU measurement.

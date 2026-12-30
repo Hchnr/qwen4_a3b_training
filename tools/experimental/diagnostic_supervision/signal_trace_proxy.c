@@ -261,6 +261,7 @@ int main(int argc, char **argv) {
     sigemptyset(&unblocked);
     sigaddset(&unblocked, SIGTERM);
     sigaddset(&unblocked, SIGINT);
+    sigaddset(&unblocked, SIGHUP);
     if (sigprocmask(SIG_UNBLOCK, &unblocked, NULL) != 0 || signal(SIGCHLD, SIG_DFL) == SIG_ERR) return 125;
     target = fork();
     if (target < 0) { perror("fork tracee"); return 125; }
@@ -333,6 +334,10 @@ int main(int argc, char **argv) {
         if (info.si_signo != signo) { fprintf(stderr, "signal identity mismatch\n"); kill_reap(); return 125; }
         bool sender_known = (info.si_code == SI_USER || info.si_code == SI_QUEUE || info.si_code == SI_TKILL) && info.si_pid > 0;
         mono = clock_ns(CLOCK_MONOTONIC); wall = clock_ns(CLOCK_REALTIME);
+        /* Deliver first: a slow /proc read or fsync must not hold the tracee in signal-stop. */
+        if (ptrace(PTRACE_CONT, target, NULL, (void *)(long)signo) == -1) {
+            perror("forward signal"); kill_reap(); return 125;
+        }
         struct sender_snapshot snapshot = {.status="not_requested", .ns_status="not_requested"};
         struct term_context context = {.parent={.status="not_requested",.ns_status="not_available"},
             .grandparent={.status="not_requested",.ns_status="not_available"},.cmdline_status="not_requested"};
@@ -362,9 +367,6 @@ int main(int argc, char **argv) {
                   context.parent.ns_status, parent_ns, context.grandparent_pid, context.grandparent.status,
                   grandparent_comm, context.grandparent.stat.starttime, context.grandparent.ns_status, grandparent_ns)) {
             fprintf(stderr, "signal event log failed\n"); kill_reap(); return 125;
-        }
-        if (ptrace(PTRACE_CONT, target, NULL, (void *)(long)signo) == -1) {
-            perror("forward signal"); kill_reap(); return 125;
         }
     }
 }
