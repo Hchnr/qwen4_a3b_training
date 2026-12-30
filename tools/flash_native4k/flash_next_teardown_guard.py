@@ -1,4 +1,4 @@
-"""Bounded grace evidence for one node-local, no-save GA1 diagnostic.
+"""Bounded grace evidence for one node-local, no-save GA2 diagnostic.
 
 These markers only say the requested training entrypoint returned normally or
 raised SystemExit(0), and all local final trace rows match. They do not mean
@@ -6,6 +6,7 @@ that torchrun exited, CUDA teardown finished, or the run succeeded.
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -50,13 +51,23 @@ def check_trace(trace, rank, final_step):
     if type(final_step) is not int or not 1 <= final_step <= 128:
         raise ValueError('invalid final step')
     raw = _read_regular(Path(trace), 8 * 1024 * 1024)
-    rows = [json.loads(line) for line in raw.splitlines()]
-    if len(rows) != final_step:
-        raise ValueError('GA1 trace does not contain exactly one row per step')
-    for step, row in enumerate(rows, 1):
-        if (row.get('rank') != rank or row.get('iteration') != step or row.get('optimizer_step') != step
-                or row.get('global_id') != step - 1):
+    def bad_constant(value):
+        raise ValueError(f'nonfinite JSON constant: {value}')
+    rows = [json.loads(line,parse_constant=bad_constant) for line in raw.splitlines()]
+    if len(rows) != 2 * final_step:
+        raise ValueError('GA2 trace does not contain exactly two microbatches per step')
+    for index, row in enumerate(rows):
+        step = index // 2 + 1
+        if (not isinstance(row,dict) or any(type(row.get(key)) is not int for key in
+                ('rank','iteration','optimizer_step','global_id'))
+                or row.get('rank') != rank or row.get('iteration') != step or row.get('optimizer_step') != step
+                or row.get('global_id') != index):
             raise ValueError('rank, iteration, optimizer step or global ID differs')
+        loss=row.get('loss');norm=row.get('grad_norm')
+        if (isinstance(loss,bool) or not isinstance(loss,(int,float)) or not math.isfinite(loss)
+                or (norm is not None and (isinstance(norm,bool) or not isinstance(norm,(int,float))
+                                          or not math.isfinite(norm) or norm<0))):
+            raise ValueError('nonfinite or invalid loss/gradient norm')
     return hashlib.sha256(raw).hexdigest()
 
 
