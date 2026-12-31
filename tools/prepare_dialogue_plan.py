@@ -63,7 +63,11 @@ def _read_vqa_review(inputs, path):
     if (inputs.catalogs[1].digest != _VQA_MANIFEST
             or hashlib.sha256(raw).hexdigest() != _VQA_REVIEW):
         raise ValueError("VQA isolation review must match the pinned release and reviewed exclusions")
-    return {int(row): record["id"] for row, record in json.loads(raw).items()}
+    review = json.loads(raw)
+    excluded = {int(row): record["id"] for row, record in review.items() if record["excluded"] is not None}
+    if len(excluded) != 141:
+        raise ValueError("Unexpected number of excluded VQA dialogues in the pinned review")
+    return excluded
 
 
 def _range_exclusions(review, source, start, stop):
