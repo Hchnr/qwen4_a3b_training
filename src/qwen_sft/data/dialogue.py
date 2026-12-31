@@ -115,25 +115,6 @@ def _read_dialogue(row: dict, root: Path, expected_source: str | None):
     return messages, flags, [_local_file(root, path) for path in images], False
 
 
-def _vq_resize(width: int, height: int, budget: int) -> tuple[int, int]:
-    """Compute the Qwen vision-grid resize with Qwen's 32-pixel merge stride."""
-    if min(width, height) < 1 or max(width, height) > 200 * min(width, height):
-        raise ValueError('Invalid VQA source image aspect ratio')
-    w = max(32, round(width / 32) * 32)
-    h = max(32, round(height / 32) * 32)
-    if w * h > budget * 32**2:
-        scale = math.sqrt(width * height / (budget * 32**2))
-        w = max(32, math.floor(width / (32 * scale)) * 32)
-        h = max(32, math.floor(height / (32 * scale)) * 32)
-    elif w * h < 4 * 32**2:
-        scale = math.sqrt(4 * 32**2 / (width * height))
-        w = max(32, math.ceil(width * scale / 32) * 32)
-        h = max(32, math.ceil(height * scale / 32) * 32)
-    if w * h > budget * 32**2:
-        raise ValueError('VQA image cannot fit its token budget')
-    return w, h
-
-
 class DialogueEncoder:
     """Read and align one independently shifted Qwen3.8 dialogue at a time.
 
@@ -180,16 +161,26 @@ class DialogueEncoder:
         _, _, _, _, lengths, _ = self._prepare(row, Path(media_root), expected_source)
         return lengths
 
+    def _vqa_image_size(self, image_count: int) -> dict[str, int]:
+        budget = min(self.vision_token_budget, int(self.max_sequence_length * 0.8) // image_count)
+        if budget < 4:
+            raise ValueError('Too many VQA images for the sequence budget')
+        return {'shortest_edge': 4 * 32**2, 'longest_edge': budget * 32**2}
+
     def _prepare(self, row, media_root, source):
         messages, flags, images, action = _read_dialogue(row, media_root, source)
         if not action and images:
-            budget = min(self.vision_token_budget, int(self.max_sequence_length * 0.8) // len(images))
-            if budget < 4:
-                raise ValueError('Too many VQA images for the sequence budget')
+            from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+
+            size = self._vqa_image_size(len(images))
             specs = []
             for path in images:
                 with Image.open(path) as image:
-                    specs.append(_Image(path, *_vq_resize(*image.size, budget)))
+                    height, width = smart_resize(image.height, image.width, factor=32,
+                                                 min_pixels=size['shortest_edge'], max_pixels=size['longest_edge'])
+                if width * height > size['longest_edge']:
+                    raise ValueError('VQA image cannot fit its token budget')
+                specs.append(_Image(path, width, height))
             images = specs
         text = self.tokenizer.apply_chat_template(messages, chat_template=self.template, tokenize=False,
                                                   add_generation_prompt=False, enable_thinking=False)
@@ -251,7 +242,7 @@ class DialogueEncoder:
             result = []
             for ref in images:
                 with Image.open(ref.path) as image:
-                    result.append(image.convert('RGB').resize((ref.width, ref.height), Image.Resampling.BICUBIC))
+                    result.append(image.convert('RGB'))
             return result
         groups = defaultdict(list)
         for index, ref in enumerate(images):
@@ -298,7 +289,8 @@ class DialogueEncoder:
 
         text, ids, mask, refs, lengths, action = self._prepare(row, Path(media_root), expected_source)
         if refs:
-            out = self.processor(text=[text], images=self._load_images(refs, action), do_resize=False,
+            image_kwargs = {'do_resize': False} if action else {'do_resize': True, 'size': self._vqa_image_size(len(refs))}
+            out = self.processor(text=[text], images=self._load_images(refs, action), images_kwargs=image_kwargs,
                                  padding=False, truncation=False, return_tensors='pt')
             grid, pixels = out['image_grid_thw'], out['pixel_values']
             expected = [[1, ref.height // 16, ref.width // 16] for ref in refs]
