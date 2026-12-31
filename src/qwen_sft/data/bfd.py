@@ -45,7 +45,27 @@ def _check_digest(value):
         raise ValueError("BFD plan requires a lowercase SHA256 digest")
 
 
-def _mix(source_lengths, flags, counts, ratios, seed, epoch):
+def _validate_exclusions(source_sizes, excluded_rows):
+    if not isinstance(excluded_rows, list) or len(excluded_rows) != len(source_sizes):
+        raise ValueError("BFD exclusions must identify each source's audited rows")
+    for size, rows in zip(source_sizes, excluded_rows, strict=True):
+        if (not isinstance(rows, list) or len(rows) == size
+                or any(type(row) is not int or not 0 <= row < size for row in rows)
+                or any(left >= right for left, right in zip(rows, rows[1:]))):
+            raise ValueError("BFD exclusion coordinates must be ordered, unique and within the source")
+
+
+def _eligible_rows(source_sizes, excluded_rows):
+    _validate_exclusions(source_sizes, excluded_rows)
+    eligible = []
+    for size, rows in zip(source_sizes, excluded_rows, strict=True):
+        valid = np.ones(size, dtype=np.bool_)
+        valid[rows] = False
+        eligible.append(np.flatnonzero(valid))
+    return eligible
+
+
+def _mix(source_lengths, flags, counts, ratios, seed, epoch, eligible=None):
     """Choose each source without replacement until its current permutation ends."""
     cycles = counts[0] // ratios[0]
     period = np.repeat(np.arange(len(counts)), ratios)
@@ -56,9 +76,11 @@ def _mix(source_lengths, flags, counts, ratios, seed, epoch):
     for source, (lengths, image_flags) in enumerate(zip(source_lengths, flags, strict=True)):
         rng = np.random.default_rng(stable_seed("dialogue-source", seed, epoch, source))
         positions = np.flatnonzero(docs[:, 0] == source)
-        for start in range(0, len(positions), len(lengths)):
-            dest = positions[start:start + len(lengths)]
-            rows = rng.permutation(len(lengths))[:len(dest)]
+        pool = eligible[source] if eligible is not None else len(lengths)
+        size = len(lengths) if eligible is None else len(pool)
+        for start in range(0, len(positions), size):
+            dest = positions[start:start + size]
+            rows = rng.permutation(pool)[:len(dest)]
             docs[dest, 1] = rows
             docs[dest, 2] = lengths[rows]
             docs[dest, 3] = image_flags[rows]
@@ -152,13 +174,14 @@ def _pack_epoch(docs, dp_size, accumulation, budget, alignment, require_vision, 
 
 def write_bfd_plan(
     path, *, lengths, ratios, identity, dp_size, accumulation, budget, seed=42, epochs=1,
-    cycles=None, segment_alignment=1, image_flags=None, require_vision=True,
+    cycles=None, segment_alignment=1, image_flags=None, require_vision=True, excluded_rows=None,
 ):
     """Write a complete plan from token lengths measured by the training encoder.
 
     Supply arrays in the same source order as the provider. The first source
     determines the number of ratio cycles by default. An incomplete ratio cycle
     consumes the next source permutation rather than dropping a dialogue.
+    Audited exclusions retain their original coordinates and have zero lengths.
     """
     _validate_layout(dp_size, accumulation, budget, segment_alignment)
     if not isinstance(identity, Mapping) or not identity:
@@ -168,10 +191,16 @@ def write_bfd_plan(
     sources = tuple(np.asarray(source) for source in lengths)
     if not sources or len(sources) != len(ratios) or not _positive(*ratios):
         raise ValueError("Every source requires a positive ratio")
-    for source in sources:
-        if (source.ndim != 1 or not len(source) or source.dtype.kind not in ("i", "u")
-                or source.min() < 1 or source.max() > budget):
+    if any(source.ndim != 1 or not len(source) or source.dtype.kind not in ("i", "u") for source in sources):
+        raise ValueError("Each source requires a one-dimensional array of measured dialogue lengths")
+    eligible = (_eligible_rows([len(source) for source in sources], excluded_rows)
+                if excluded_rows is not None else None)
+    for index, source in enumerate(sources):
+        lengths = source if eligible is None else source[eligible[index]]
+        if lengths.min() < 1 or lengths.max() > budget:
             raise ValueError("Each source requires positive measured dialogue lengths within the pack budget")
+        if eligible is not None and np.any(source[excluded_rows[index]] != 0):
+            raise ValueError("Audited excluded rows must have zero length")
     if require_vision and image_flags is None:
         raise ValueError("Visual BFD requires the encoder's image-presence flag for every dialogue")
     if image_flags is None:
@@ -186,7 +215,8 @@ def write_bfd_plan(
     divisor = gcd(*ratios)
     ratio = tuple(weight // divisor for weight in ratios)
     if cycles is None:
-        cycles = (len(sources[0]) + ratio[0] - 1) // ratio[0]
+        first_count = len(sources[0]) if eligible is None else len(eligible[0])
+        cycles = (first_count + ratio[0] - 1) // ratio[0]
     if not _positive(cycles):
         raise ValueError("BFD cycles must be a positive integer")
     counts = tuple(cycles * weight for weight in ratio)
@@ -204,7 +234,7 @@ def write_bfd_plan(
         stride = sum(counts)
         try:
             for epoch in range(epochs):
-                docs = _mix(sources, flags, counts, ratio, seed, epoch)
+                docs = _mix(sources, flags, counts, ratio, seed, epoch, eligible)
                 packed, offsets = _pack_epoch(
                     docs, dp_size, accumulation, budget, segment_alignment, require_vision,
                     stable_seed("dialogue-bfd", seed, epoch),
@@ -232,6 +262,8 @@ def write_bfd_plan(
             "updates": sum(epoch_updates),
             "files": {name: sha256_file(root / f"{name}.npy") for name in ("dialogs", "offsets")},
         }
+        if excluded_rows is not None:
+            meta["excluded_rows"] = excluded_rows
         manifest = json.dumps(meta, sort_keys=True, allow_nan=False, indent=2) + "\n"
         (root / "plan.json").write_text(manifest)
         root.rename(path)
@@ -301,6 +333,9 @@ def open_bfd_plan(path, *, identity, dp_size, accumulation, budget, expected_sha
             or offsets[0] != 0 or offsets[-1] != len(docs) or np.any(offsets[1:] <= offsets[:-1])):
         raise ValueError("Invalid BFD dialogue array or nonempty pack boundaries")
     sizes = np.asarray(sizes, dtype=np.int64)
+    if "excluded_rows" in meta:
+        _validate_exclusions(sizes, meta["excluded_rows"])
+    excluded = meta.get("excluded_rows", [])
     counts = np.asarray(counts, dtype=np.int64)
     first_pack = 0
     for epoch_updates in epochs:
@@ -316,6 +351,9 @@ def open_bfd_plan(path, *, identity, dp_size, accumulation, budget, expected_sha
                     or np.any(lengths < 1) or np.any(lengths > budget)
                     or np.any((images < (0 if meta["require_vision"] else -1)) | (images > 1))):
                 raise ValueError("BFD row is outside its source or encoder limits")
+            if any(omitted and np.isin(indices[sources == source], omitted).any()
+                   for source, omitted in enumerate(excluded)):
+                raise ValueError("BFD schedules an audited excluded dialogue")
             starts = bounds[:-1] - bounds[0]
             pack_costs = np.add.reduceat(lengths + (-lengths % segment_alignment), starts)
             if np.any(pack_costs > budget):

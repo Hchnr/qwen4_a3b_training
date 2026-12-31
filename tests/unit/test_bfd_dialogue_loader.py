@@ -118,3 +118,16 @@ class DialogueBFDTest(TestCase):
             write_bfd_plan(path, lengths=self.lengths, ratios=[4, 1],
                            image_flags=[[False] * 16, [False] * 4], **self.layout)
         self.assertFalse(path.exists())
+
+    def test_audited_exclusions_preserve_source_coordinates_and_mix(self):
+        path = Path(self.tmp.name) / 'reviewed'
+        lengths = [self.lengths[0], [3, 0, 3, 3, 3]]
+        images = [self.images[0], [False] * 5]
+        with self.assertRaisesRegex(ValueError, 'positive measured dialogue lengths'):
+            write_bfd_plan(path, lengths=lengths, ratios=[4, 1], image_flags=images, **self.layout)
+        digest = write_bfd_plan(path, lengths=lengths, ratios=[4, 1], image_flags=images,
+                                excluded_rows=[[], [1]], **self.layout)
+        plan = open_bfd_plan(path, expected_sha256=digest, **self.layout)
+        self.assertEqual(plan.meta['source_lengths'], [16, 5])
+        self.assertEqual(plan.meta['counts_per_epoch'], [16, 4])
+        self.assertEqual(sorted(plan.docs[plan.docs[:, 0] == 1, 1]), [0, 2, 3, 4])
