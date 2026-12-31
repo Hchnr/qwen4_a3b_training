@@ -1,0 +1,12 @@
+include = ["qwen38_8gpu_torch_fsdp2.toml"]
+
+[data]
+mode = "weighted"
+fixed_sources = []
+
+[sft]
+pack_token_budget = 12288
+
+[train]
+global_batch_size = 64
+torch_fsdp2_dense_shard_size = 16

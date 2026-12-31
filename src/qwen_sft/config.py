@@ -236,6 +236,7 @@ class TrainingSettings:
     overlap_cpu_optimizer_d2h_h2d: bool = False
     torch_fsdp2_forward_reshard_size: int | None = None
     torch_fsdp2_hybrid_shard: bool = False
+    torch_fsdp2_dense_shard_size: int | None = None
     torch_fsdp2_retain_dense_layers: int = 0
     torch_fsdp2_accumulate_dense_layers: int = 0
     torch_fsdp2_accumulate_output_layer: bool = False
@@ -311,6 +312,8 @@ class RunSettings:
         settings = asdict(self)
         if self.data.dialogue is None:
             del settings["data"]["dialogue"]
+        if self.train.torch_fsdp2_dense_shard_size is None:
+            del settings["train"]["torch_fsdp2_dense_shard_size"]
         if self.data.fixed_pack_reference_dp is None:
             del settings["data"]["fixed_pack_reference_dp"]
         if self.data.pack_segment_alignment == 1:
@@ -574,6 +577,9 @@ class RunSettings:
         reshard_size = self.train.torch_fsdp2_forward_reshard_size
         if reshard_size is not None and dp_size % reshard_size:
             raise ValueError("Torch FSDP2 forward reshard size must divide ordinary DP size")
+        dense_shard = self.train.torch_fsdp2_dense_shard_size
+        if dense_shard is not None and dp_size % dense_shard:
+            raise ValueError("Dense FSDP2 shard size must divide ordinary DP size")
         return dp_size
 
     def validate(self) -> None:
@@ -1071,6 +1077,22 @@ class RunSettings:
             raise ValueError("torch_fsdp2_hybrid_shard must be a boolean")
         if train.torch_fsdp2_hybrid_shard and (not parallel.torch_fsdp2 or model.is_dense or reshard_size is not None):
             raise ValueError("Hybrid sharding requires Qwen4 Torch FSDP2 with the default forward reshard policy")
+        dense_shard = train.torch_fsdp2_dense_shard_size
+        if dense_shard is not None:
+            if type(dense_shard) is not int or dense_shard < 2:
+                raise ValueError("Dense FSDP2 shard size must be an integer of at least two")
+            if (not model.is_dense or not parallel.torch_fsdp2 or parallel.cp != 1
+                    or train.precision != "bf16" or train.fp8 is not None or train.optimizer_cpu_offload
+                    or reshard_size is not None or train.torch_fsdp2_keep_params):
+                raise ValueError("Dense HSDP requires DP-only BF16 Torch FSDP2, a GPU optimizer and default resharding")
+            if (train.dp_vocabulary_head or train.skip_masked_head_backward_unshard
+                    or train.defer_output_backward_prefetch or train.torch_fsdp2_forward_prefetch
+                    or train.torch_fsdp2_copy_engine_all_gather or train.torch_fsdp2_decoder_slab_all_gather
+                    or train.torch_fsdp2_single_weight_all_gather or train.torch_fsdp2_vision_stack
+                    or train.torch_fsdp2_accumulate_dense_layers or train.torch_fsdp2_accumulate_vision_layers
+                    or train.torch_fsdp2_accumulate_output_layer or train.vision_layer_cudagraphs
+                    or train.torch_fsdp2_bf16_adam_moments or train.torch_fsdp2_adam_master_remainders):
+                raise ValueError("Dense HSDP requires the native FSDP2 wrapper schedule and standard GPU AdamW state")
         dense = train.torch_fsdp2_retain_dense_layers
         if type(dense) is not int or not 0 <= dense <= 40 or (dense and not train.torch_fsdp2_hybrid_shard):
             raise ValueError("Dense residency requires hybrid FSDP2 and zero to 40 decoder layers")
