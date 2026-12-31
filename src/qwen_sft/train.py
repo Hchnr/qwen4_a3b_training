@@ -216,6 +216,8 @@ def main() -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
+    if settings.train.torch_fsdp2_dense_shard_size is not None:
+        minimum_world_size *= settings.train.torch_fsdp2_dense_shard_size
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
     if settings.data.dialogue is not None and settings.data.dialogue.plan is None and not args.validate_config:
