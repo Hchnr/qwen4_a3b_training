@@ -13,6 +13,7 @@ from .dialogue_catalog import DialogueCatalog
 from .loader import Fetched
 
 DIALOGUE_RATIOS = (4, 1)
+ENCODER_SOURCES = ("action", "vqa")
 
 
 class DialogueInputs:
@@ -74,11 +75,15 @@ class DialogueInputs:
 
     def measure(self, source: int, row: int):
         item = self.catalogs[source][row]
-        return self._encoder().measure(item, media_root=self.media_roots[source])
+        return self._encoder().measure(
+            item, media_root=self.media_roots[source], expected_source=ENCODER_SOURCES[source],
+        )
 
     def fetch(self, source: int, row: int):
         item = self.catalogs[source][row]
-        batch = self._encoder().encode(item, media_root=self.media_roots[source])
+        batch = self._encoder().encode(
+            item, media_root=self.media_roots[source], expected_source=ENCODER_SOURCES[source],
+        )
         key = hashlib.sha256(item["id"].encode()).hexdigest()
         return Fetched(batch, key, 0, _batch_trace(batch), token_count=batch.lengths.physical)
 
