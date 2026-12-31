@@ -6,16 +6,17 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import time
 
 
-def relay(stream, run, *, last_step, terminal_step, follow):
+def relay(stream, run, *, last_step, terminal_step, follow, finished=lambda: False):
     while last_step < terminal_step:
         position = stream.tell()
         line = stream.readline()
         if not line.endswith(b"\n"):
             stream.seek(position)
-            if not follow:
+            if not follow or finished():
                 break
             time.sleep(5)
             continue
@@ -44,11 +45,18 @@ def main():
     parser.add_argument("--once", action="store_true", help="Upload the existing rows and exit")
     parser.add_argument("--resume-id", help="Resume an existing online relay run")
     parser.add_argument("--after-step", type=int, default=0, help="Last step verified on that online run")
+    parser.add_argument("--credential-file", type=Path, help="Private file containing the SwanLab API key")
     args = parser.parse_args()
     if args.after_step < 0 or (args.after_step and not args.resume_id):
         parser.error("--after-step requires an existing --resume-id")
-    if not (key := os.environ.pop("SWANLAB_API_KEY", None)):
-        parser.error("Set SWANLAB_API_KEY in the process environment")
+    key = os.environ.pop("SWANLAB_API_KEY", None)
+    if args.credential_file is not None:
+        mode = args.credential_file.lstat().st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            parser.error("--credential-file must be a private, regular file")
+        key = args.credential_file.read_text().strip()
+    if not key:
+        parser.error("Set SWANLAB_API_KEY or provide --credential-file")
 
     os.environ["SWANLAB_API_HOST"] = "https://api.swanlab.cn"
     os.environ["SWANLAB_WEB_HOST"] = "https://swanlab.cn"
@@ -57,6 +65,14 @@ def main():
     training = args.training.resolve(strict=True)
     snapshot = json.loads((training / "run_config.json").read_text())
     final_step = snapshot["settings"]["train"]["train_iters"]
+    launch_path = training.parent / "launch.json"
+    node_count = len(json.loads(launch_path.read_text())["nodes"]) if launch_path.is_file() else 0
+
+    def finished():
+        return node_count > 0 and all(
+            (training.parent / f"node-{index}/exit").is_file() for index in range(node_count)
+        )
+
     directory = training / "swanlab-online"
     directory.mkdir(mode=0o700, exist_ok=True)
     with (directory / "relay.lock").open("a") as lock, (training / "telemetry/steps.jsonl").open("rb") as stream:
@@ -71,7 +87,8 @@ def main():
             settings=swanlab.Settings(interactive=False),
         ) as run:
             print(run.url, flush=True)
-            last = relay(stream, run, last_step=args.after_step, terminal_step=final_step, follow=not args.once)
+            last = relay(stream, run, last_step=args.after_step, terminal_step=final_step,
+                         follow=not args.once, finished=finished)
             print(f"SwanLab relay submitted through iteration {last}", flush=True)
 
 
