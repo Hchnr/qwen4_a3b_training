@@ -4,6 +4,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 from io import BytesIO
+from itertools import accumulate
 import json
 import multiprocessing
 import os
@@ -279,6 +280,7 @@ def build(inputs, index_root, shards, out, world_size, epochs, cycles, review=No
     plan = json.loads((out / "plan.json").read_text())
     return {
         "plan": str(out.resolve()), "plan_sha256": digest, "updates": plan["updates"],
+        "epoch_boundaries": list(accumulate(plan["epochs"])),
         "dp": dp, "cycles": cycles, "counts_per_epoch": plan["counts_per_epoch"],
     }
 
@@ -335,7 +337,8 @@ def main():
             else:
                 dp = settings.ordinary_dp_size(args.world_size)
                 verified = open_training_plan(settings, inputs, dp)
-                result = {"plan_sha256": verified.sha256, "updates": verified.updates, "ordinary_dp": dp}
+                result = {"plan_sha256": verified.sha256, "updates": verified.updates, "ordinary_dp": dp,
+                          "epoch_boundaries": list(accumulate(verified.meta["epochs"]))}
         finally:
             inputs.close()
     print(json.dumps(result, sort_keys=True))
