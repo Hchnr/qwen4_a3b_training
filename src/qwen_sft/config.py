@@ -139,6 +139,12 @@ class ParallelSettings:
     torch_fsdp2: bool = False
 
 
+DIALOGUE_OPTIMIZER_FIELDS = (
+    "vision_lr", "adam_beta1", "adam_beta2", "adam_eps", "weight_decay", "lr_decay_style",
+    "weight_decay_all_params",
+)
+
+
 @dataclass(frozen=True)
 class TrainingSettings:
     global_batch_size: int
@@ -152,6 +158,13 @@ class TrainingSettings:
     micro_batch_size: int = 1
     lr: float = 1e-5
     min_lr: float = 1e-6
+    vision_lr: float | None = None
+    adam_beta1: float | None = None
+    adam_beta2: float | None = None
+    adam_eps: float | None = None
+    weight_decay: float | None = None
+    lr_decay_style: str | None = None
+    weight_decay_all_params: bool = False
     clip_grad: float = 1.0
     async_save: bool = False
     strict_dataloader_state_load: bool = True
@@ -265,6 +278,9 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        if not self.weight_decay_all_params:
+            omit |= {"weight_decay_all_params"}
         if self.vision_recompute_group_size is None:
             omit |= {"vision_recompute_group_size"}
         if not self.vision_balance_spill_all_gather:
@@ -312,6 +328,11 @@ class RunSettings:
         settings = asdict(self)
         if self.data.dialogue is None:
             del settings["data"]["dialogue"]
+        for name in DIALOGUE_OPTIMIZER_FIELDS:
+            if getattr(self.train, name) is None:
+                del settings["train"][name]
+        if not self.train.weight_decay_all_params:
+            del settings["train"]["weight_decay_all_params"]
         if self.train.torch_fsdp2_dense_shard_size is None:
             del settings["train"]["torch_fsdp2_dense_shard_size"]
         if self.data.fixed_pack_reference_dp is None:
@@ -1326,6 +1347,26 @@ class RunSettings:
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+        if type(train.weight_decay_all_params) is not bool:
+            raise ValueError("weight_decay_all_params must be boolean")
+        if (train.weight_decay_all_params
+                or any(getattr(train, name) is not None for name in DIALOGUE_OPTIMIZER_FIELDS[:-1])):
+            if data.dialogue is None or not parallel.torch_fsdp2 or train.optimizer_cpu_offload:
+                raise ValueError("Dialogue optimizer overrides require the external Torch FSDP2 GPU recipe")
+            for name in ("vision_lr", "adam_beta1", "adam_beta2", "adam_eps", "weight_decay"):
+                value = getattr(train, name)
+                if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                    raise ValueError(f"Invalid dialogue {name}")
+            if train.vision_lr is not None and not 0 < train.vision_lr < train.lr:
+                raise ValueError("Dialogue vision_lr must be positive and below the language lr")
+            if any(beta is not None and not 0 <= beta < 1 for beta in (train.adam_beta1, train.adam_beta2)):
+                raise ValueError("AdamW betas must be between zero (inclusive) and one")
+            if (train.adam_eps is not None and train.adam_eps <= 0
+                    or train.weight_decay is not None and train.weight_decay < 0
+                    or train.weight_decay_all_params and train.weight_decay is None):
+                raise ValueError("Invalid dialogue AdamW epsilon or weight decay")
+            if train.lr_decay_style not in (None, "linear", "cosine"):
+                raise ValueError("Dialogue LR style must be linear or cosine")
         if type(train.router_metrics_interval) is not int or train.router_metrics_interval < 0:
             raise ValueError("router_metrics_interval must be a nonnegative integer")
 

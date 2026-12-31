@@ -517,6 +517,10 @@ def build_recipe(
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
     cfg.scheduler.lr_decay_iters = train.train_iters
+    if settings.data.dialogue is not None:
+        from .dialogue_optimizer import configure_dialogue_optimizer
+
+        configure_dialogue_optimizer(cfg.optimizer, cfg.scheduler, train)
     cfg.rerun_state_machine.rerun_mode = "disabled"
     cfg.logger.log_interval = 1
     cfg.logger.tensorboard_dir = None
