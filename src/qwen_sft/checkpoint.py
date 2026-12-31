@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -207,6 +208,97 @@ def load_completion(run: Path, iteration: int | None = None, *, expected_dp_size
     if len(set(rank_states.values())) != dp_size:
         raise ValueError("completion marker refers to reused loader state files")
     return Completion(iteration, directory, rank_states)
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def prune_checkpoints(
+    run: Path, iteration: int, *, keep_last: int, keep_every: int | None = None,
+) -> tuple[int, ...]:
+    """Retire older complete checkpoints after the writer commits a newer one."""
+    if type(keep_last) is not int or keep_last < 1 or (
+        keep_every is not None and (type(keep_every) is not int or keep_every < 1)
+    ):
+        raise ValueError("invalid checkpoint retention policy")
+    root = Path(run).resolve(strict=True)
+    markers = root / "completed"
+    staging = markers / ".pruning"
+    model_root, loader_root, resume_root = root / "checkpoints", root / "dataloader", root / ".resume"
+    for directory in (model_root, loader_root, resume_root, markers, staging):
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"unsafe checkpoint retention directory: {directory}")
+
+    current = load_completion(root, iteration)
+    current_model = model_root / f"iter_{iteration:07d}"
+    tracker = model_root / "latest_checkpointed_iteration.txt"
+    if current.model_directory != current_model or tracker.is_symlink() or (
+        tracker.read_text(encoding="utf-8").strip() != str(iteration)
+    ):
+        raise ValueError("checkpoint retention requires the native tracker to name the new completion")
+    latest_state = model_root / "latest_train_state.pt"
+    if latest_state.exists() or latest_state.is_symlink():
+        tracked = _inventory_entry(root, latest_state, require_hash=True)
+        committed = _inventory_entry(root, current_model / "train_state.pt", require_hash=True)
+        if tracked["sha256"] != committed["sha256"]:
+            raise ValueError("checkpoint retention requires the latest native train state to match the completion")
+
+    def marked_iterations(directory: Path) -> dict[int, Path]:
+        found = {}
+        for path in directory.glob("iteration-*.json"):
+            match = _MARKER.fullmatch(path.name)
+            if match is None:
+                continue
+            step = int(match[1])
+            if step < 1 or path.name != f"iteration-{step:07d}.json" or path.is_symlink() or not path.is_file():
+                raise ValueError(f"unsafe checkpoint retention marker: {path}")
+            found[step] = path
+        return found
+
+    completed = marked_iterations(markers)
+    pending = marked_iterations(staging)
+    if max(completed) != iteration or completed.keys() & pending.keys():
+        raise ValueError("conflicting checkpoint retention state")
+    regular = sorted(step for step in completed if keep_every is None or step % keep_every)
+    retiring = regular[:-keep_last]
+    for step, marker in sorted(pending.items()) + [(step, completed[step]) for step in retiring]:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if step >= iteration or (keep_every is not None and step % keep_every == 0) or (
+            not isinstance(data, dict) or data.get("schema") != 1 or data.get("iteration") != step
+            or data.get("model_directory") != f"checkpoints/iter_{step:07d}"
+        ):
+            raise ValueError(f"invalid checkpoint retirement marker: {marker}")
+        name = f"iter_{step:07d}"
+        if any((directory / name).is_symlink() for directory in (model_root, loader_root, resume_root)):
+            raise ValueError(f"checkpoint retention refuses linked iteration directories: {name}")
+
+    if retiring:
+        staging.mkdir(exist_ok=True)
+        for step in retiring:
+            marker = completed[step]
+            pending[step] = staging / marker.name
+            marker.rename(pending[step])
+    if pending:
+        # Make a checkpoint invisible to resume before deleting any of its files.
+        # The staged marker lets the next save finish an interrupted removal.
+        _sync_directory(staging)
+        _sync_directory(markers)
+    for step, marker in sorted(pending.items()):
+        name = f"iter_{step:07d}"
+        for directory in (model_root, loader_root, resume_root):
+            path = directory / name
+            if path.exists():
+                shutil.rmtree(path)
+            if directory.is_dir():
+                _sync_directory(directory)
+        marker.unlink()
+        _sync_directory(staging)
+    return tuple(sorted(pending))
 
 
 def prepare_resume_checkpoint(run: Path, completion: Completion) -> Path:
