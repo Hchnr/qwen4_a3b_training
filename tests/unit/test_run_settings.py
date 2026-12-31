@@ -11,6 +11,24 @@ from qwen_sft.config import load_run_settings
 RUN_CONFIGS = Path(__file__).resolve().parents[2] / "configs" / "run"
 
 
+def test_checkpoint_retention_config_is_opt_in_and_matches_save_cadence(tmp_path):
+    path = RUN_CONFIGS / "qwen38_56gpu_dialogue_v15.toml"
+    base = load_run_settings(path)
+    assert "checkpoint_keep_last" not in base.snapshot_dict()["train"]
+    assert "checkpoint_keep_every" not in base.snapshot_dict()["train"]
+    policy = tmp_path / "policy.toml"
+    policy.write_text(
+        f'include = [{json.dumps(str(path))}]\n[train]\n'
+        'save_interval = 100\ncheckpoint_keep_last = 3\ncheckpoint_keep_every = 1000\n',
+    )
+    settings = load_run_settings(policy)
+    assert settings.train.checkpoint_keep_last == 3
+    assert settings.train.checkpoint_keep_every == 1000
+    assert settings.train.save_interval == 100
+    with pytest.raises(ValueError, match="multiple of save_interval"):
+        replace(settings, train=replace(settings.train, checkpoint_keep_every=999)).validate()
+
+
 def test_qwen35_compact_pack_padding_preset_and_scope():
     stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance"
     base = load_run_settings(RUN_CONFIGS / f"{stem}_validate24.toml")
@@ -267,6 +285,8 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["ddp_overlap_communication"]
     del legacy_params["train"]["vision_flash_attention"]
     del legacy_params["train"]["vision_fa3"]
+    del legacy_params["train"]["flash_attention_version"]
+    del legacy_params["train"]["checkpoint_keep_last"], legacy_params["train"]["checkpoint_keep_every"]
     del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]

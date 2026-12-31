@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 from contextlib import nullcontext
 from functools import partial
@@ -70,6 +71,32 @@ def _run_snapshot(settings, world_size: int) -> dict:
     }
 
 
+def _validate_resume_snapshot(saved, current, from_code_sha=None, to_code_sha=None):
+    if from_code_sha is None and to_code_sha is None:
+        if saved != current:
+            raise ValueError("Run settings, topology, code or packages differ from the original run")
+        return
+    if (saved.get("code_sha256") != from_code_sha or current.get("code_sha256") != to_code_sha
+            or current.get("settings", {}).get("data", {}).get("dialogue") is None
+            or current.get("backend") != "torch_fsdp2"):
+        raise ValueError("Checkpoint policy migration requires the approved source digests and dialogue FSDP2")
+    policy_fields = {"save_interval", "checkpoint_keep_last", "checkpoint_keep_every"}
+    if not policy_fields <= current["settings"]["train"].keys():
+        raise ValueError("Checkpoint policy migration requires an explicit interval and retention policy")
+
+    def replay_contract(snapshot):
+        settings = snapshot["settings"]
+        return {
+            **{key: value for key, value in snapshot.items()
+               if key not in {"settings", "code_sha256", "config_sha256"}},
+            "settings": {**settings, "train": {key: value for key, value in settings["train"].items()
+                                                if key not in policy_fields}},
+        }
+
+    if replay_contract(saved) != replay_contract(current):
+        raise ValueError("Checkpoint policy migration cannot change the training replay contract")
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -78,6 +105,8 @@ def parse_args(argv=None):
     source.add_argument("--init", type=Path, help="Bridge-imported and checked VL weights")
     source.add_argument("--resume", type=Path, help="Resume this run from its latest completed iteration")
     source.add_argument("--validate-config", action="store_true", help="Check the pinned native recipe without CUDA")
+    parser.add_argument("--resume-checkpoint-policy-from-code-sha", help="Approved original source SHA-256")
+    parser.add_argument("--resume-checkpoint-policy-to-code-sha", help="Approved replacement source SHA-256")
     parser.add_argument("--import-proof", type=Path, help="Independent Flash-Next fresh-import proof")
     parser.add_argument("--native-fault-diagnostics", action="store_true",
                         help="Preload TileLang and install Python fault diagnostics")
@@ -91,6 +120,12 @@ def parse_args(argv=None):
     parser.add_argument("--diagnostic-local-output", action="store_true",
                         help="Use independently created node-local /tmp output for a no-save diagnostic")
     args = parser.parse_args(argv)
+    policy_digests = (args.resume_checkpoint_policy_from_code_sha, args.resume_checkpoint_policy_to_code_sha)
+    if any(value is not None for value in policy_digests) and (
+        args.resume is None or any(value is None or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                                   for value in policy_digests)
+    ):
+        parser.error("Checkpoint policy migration requires --resume and both lowercase SHA-256 digests")
     if args.import_proof is not None and args.init is None:
         parser.error("--import-proof requires --init")
     if args.validate_world_size is not None:
@@ -277,8 +312,10 @@ def main() -> None:
         resume_checkpoint = None
         snapshot_path = out / "run_config.json"
         if args.resume:
-            if snapshot != json.loads(snapshot_path.read_text()):
-                raise ValueError("Run settings, topology, code or packages differ from the original run")
+            _validate_resume_snapshot(
+                json.loads(snapshot_path.read_text()), snapshot, args.resume_checkpoint_policy_from_code_sha,
+                args.resume_checkpoint_policy_to_code_sha,
+            )
             completion = load_completion(out, expected_dp_size=settings.ordinary_dp_size(world_size))
             iteration = completion.iteration
             if iteration >= settings.train.train_iters or (stop is not None and stop <= iteration):
@@ -310,6 +347,9 @@ def main() -> None:
         if rank == 0:
             target = out / (f"native_config_resume_{iteration}.json" if iteration else "native_config.json")
             target.write_text(json.dumps(cfg.to_dict(), indent=2, default=str) + "\n")
+            if args.resume_checkpoint_policy_from_code_sha is not None:
+                target = out / f"run_config_resume_{iteration}.json"
+                target.write_text(json.dumps(snapshot, indent=2) + "\n")
         compiler_boundaries = nullcontext()
         if settings.train.compile:
             from qwen_sft.megatron.compile import megatron_compiler_boundaries
@@ -402,6 +442,8 @@ def main() -> None:
                 expected_cpu_optimizer_overlap_transfers=settings.train.cpu_optimizer_overlap_transfers,
                 native_fault_diagnostics=args.native_fault_diagnostics,
                 memory_diagnostic=diagnostic is not None,
+                checkpoint_keep_last=settings.train.checkpoint_keep_last,
+                checkpoint_keep_every=settings.train.checkpoint_keep_every,
                 flash_mfu_interval=(int(os.environ.get('QWEN_FLASH_MFU_INTERVAL', '0'))
                                     if settings.model.is_flash_next else 0),
             )
