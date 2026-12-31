@@ -207,6 +207,7 @@ def run(args):
         'hf_source': args.hf_source, 'ga': 2, 'qsa_mode': args.qsa_mode,
         'qsa_precast_mode': 0, 'nonce':args.nonce, 'omp_threads': args.omp_threads,
         'phase_trace':bool(args.phase_trace),
+        'token_dp_prewarm':bool(getattr(args,'prewarm_token_dp',False)),
         'fla_tilelang': os.environ.get('FLA_TILELANG'), 'environment': details.get('environment'),
         'steps': args.steps, 'session': args.session}
     return {'status': 'FAIL' if failures else 'PASS', 'training_authorization': False,

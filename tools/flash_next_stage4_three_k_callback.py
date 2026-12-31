@@ -114,6 +114,14 @@ class ThreeKResearchBridge(_ResearchBridge):
     def __init__(self,session,callback,callback_module,observer,research):
         super().__init__(session,callback,callback_module)
         self._qsa_observer,self._qsa_research=observer,research
+    def start(self,callback,context):
+        value=super().start(callback,context)
+        mode=os.environ.get('QWEN_THREE_K_TOKEN_DP_PREWARM','0')
+        if mode not in ('0','1'):raise ValueError('token DP prewarm mode rejected')
+        if mode=='1':
+            from tools.flash_next_stage4_token_dp_prewarm import prewarm_token_dp
+            prewarm_token_dp(callback)
+        return value
     def begin_step(self,callback,context):
         result=super().begin_step(callback,context)
         checked=_CheckedObserver(self._qsa_observer,self._qsa_research,context)

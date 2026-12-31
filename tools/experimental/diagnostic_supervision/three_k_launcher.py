@@ -51,6 +51,10 @@ def _launch(args):
         QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
         QWEN_THREE_K_STEPS=str(args.steps), QWEN_THREE_K_NONCE=args.nonce,
         QWEN_THREE_K_OMP_THREADS=str(args.omp_threads), QWEN_THREE_K_PRIVATE_RUN=str(run))
+    if getattr(args,'prewarm_token_dp',False):
+        env['QWEN_THREE_K_TOKEN_DP_PREWARM']='1'
+    elif 'QWEN_THREE_K_TOKEN_DP_PREWARM' in env:
+        raise ValueError('incompatible inherited token DP prewarm environment')
     if args.phase_trace:
         env.update(QWEN_THREE_K_PHASE_TRACE='1',QWEN_THREE_K_NCCL_TIMEOUT_SECONDS='900',
             TORCH_NCCL_TRACE_BUFFER_SIZE='4096',TORCH_NCCL_DUMP_ON_TIMEOUT='1',
@@ -107,6 +111,7 @@ def main():
     p.add_argument('--precast-mode', type=int, choices=(0,), required=True)
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--phase-trace',action='store_true')
+    p.add_argument('--prewarm-token-dp',action='store_true')
     p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     p.add_argument('--rendezvous-port', type=int, required=True)
     return launch(p.parse_args())
