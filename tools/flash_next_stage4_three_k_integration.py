@@ -129,10 +129,19 @@ class ThreeKIntegration:
                     raise ValueError('research placement digest changed')
                 document=json.loads(raw)
                 from megatron.core import parallel_state
+                from megatron.core import dist_checkpointing
                 from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+                from megatron.training import checkpointing
+                from qwen_sft.megatron.flash_next.memory_diagnostic import _no_checkpoint
                 from tools.experimental.flash_next_static_owner_ep8 import ResearchNoSaveGuard,install_static_owner
+                for module,name in ((self.training,'load_checkpoint'),(checkpointing,'load_checkpoint'),
+                                    (self.dcp,'load'),(self.dcp,'load_state_dict'),(dist_checkpointing,'load')):
+                    if not callable(getattr(module,name,None)):
+                        raise ValueError('research checkpoint load guard unavailable')
+                    self._stack.enter_context(patch.object(module,name,_no_checkpoint))
                 guard=ResearchNoSaveGuard(callback=self.callback,training=self.training,dcp=self.dcp,
-                                          callbacks_module=self.callbacks_module)
+                    callbacks_module=self.callbacks_module,checkpointing=checkpointing,
+                    dist_checkpointing=dist_checkpointing)
                 guard.require_active()
                 ep=parallel_state.get_expert_model_parallel_group()
                 edp=parallel_state.get_expert_data_parallel_group()

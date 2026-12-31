@@ -28,8 +28,9 @@ class StaticOwnerInstallation:
 
 class ResearchNoSaveGuard:
     """Bind this adapter to the active 3K no-save scope, not checkpoints."""
-    def __init__(self, *, callback, training, dcp, callbacks_module):
+    def __init__(self, *, callback, training, dcp, callbacks_module, checkpointing, dist_checkpointing):
         self.callback, self.training, self.dcp, self.callbacks_module = callback, training, dcp, callbacks_module
+        self.checkpointing, self.dist_checkpointing = checkpointing, dist_checkpointing
 
     def require_active(self):
         from qwen_sft.megatron.flash_next.memory_diagnostic import _no_checkpoint
@@ -37,7 +38,9 @@ class ResearchNoSaveGuard:
         targets = ((self.training, 'save_checkpoint'), (self.training, 'save_checkpoint_and_time'),
                    (self.training, 'save_grads'), (self.training, 'save_activations'),
                    (self.training, 'save_tokens_per_expert'), (self.training, 'save_dgrads'),
-                   (self.dcp, 'save'), (self.dcp, 'save_state_dict'),
+                   (self.training, 'load_checkpoint'), (self.checkpointing, 'load_checkpoint'),
+                   (self.dcp, 'save'), (self.dcp, 'save_state_dict'), (self.dcp, 'load'),
+                   (self.dcp, 'load_state_dict'), (self.dist_checkpointing, 'load'),
                    (self.callbacks_module, 'publish_completion'))
         if (bridge is None or not bridge.active
                 or any(getattr(module, name, None) is not _no_checkpoint for module, name in targets)):

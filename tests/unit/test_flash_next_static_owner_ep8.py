@@ -13,11 +13,15 @@ from tools.experimental import flash_next_static_owner_ep8 as adapter
 class TransferPlanTest(unittest.TestCase):
     def test_no_save_guard_rejects_inactive_or_unpatched_scope(self):
         training = SimpleNamespace(**{name: _no_checkpoint for name in ('save_checkpoint',
-            'save_checkpoint_and_time', 'save_grads', 'save_activations', 'save_tokens_per_expert', 'save_dgrads')})
+            'save_checkpoint_and_time', 'save_grads', 'save_activations', 'save_tokens_per_expert', 'save_dgrads',
+            'load_checkpoint')})
         callback = SimpleNamespace(_no_save_research_bridge=SimpleNamespace(active=True))
         guard = adapter.ResearchNoSaveGuard(callback=callback, training=training,
-            dcp=SimpleNamespace(save=_no_checkpoint, save_state_dict=_no_checkpoint),
-            callbacks_module=SimpleNamespace(publish_completion=_no_checkpoint))
+            dcp=SimpleNamespace(save=_no_checkpoint, save_state_dict=_no_checkpoint,
+                                load=_no_checkpoint, load_state_dict=_no_checkpoint),
+            callbacks_module=SimpleNamespace(publish_completion=_no_checkpoint),
+            checkpointing=SimpleNamespace(load_checkpoint=_no_checkpoint),
+            dist_checkpointing=SimpleNamespace(load=_no_checkpoint))
         guard.require_active()
         callback._no_save_research_bridge.active = False
         with self.assertRaisesRegex(RuntimeError, 'not active'):

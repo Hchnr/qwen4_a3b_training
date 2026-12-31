@@ -61,11 +61,15 @@ def make_model(ep, ep_rank):
 
 def fake_guard():
     training = SimpleNamespace(**{name: _no_checkpoint for name in ('save_checkpoint',
-        'save_checkpoint_and_time', 'save_grads', 'save_activations', 'save_tokens_per_expert', 'save_dgrads')})
+        'save_checkpoint_and_time', 'save_grads', 'save_activations', 'save_tokens_per_expert', 'save_dgrads',
+        'load_checkpoint')})
     callback = SimpleNamespace(_no_save_research_bridge=SimpleNamespace(active=True))
     return adapter.ResearchNoSaveGuard(callback=callback, training=training,
-        dcp=SimpleNamespace(save=_no_checkpoint, save_state_dict=_no_checkpoint),
-        callbacks_module=SimpleNamespace(publish_completion=_no_checkpoint))
+        dcp=SimpleNamespace(save=_no_checkpoint, save_state_dict=_no_checkpoint,
+                            load=_no_checkpoint, load_state_dict=_no_checkpoint),
+        callbacks_module=SimpleNamespace(publish_completion=_no_checkpoint),
+        checkpointing=SimpleNamespace(load_checkpoint=_no_checkpoint),
+        dist_checkpointing=SimpleNamespace(load=_no_checkpoint))
 
 
 def worker(rank, rendezvous):
