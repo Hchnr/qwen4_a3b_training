@@ -347,6 +347,7 @@ def main() -> None:
                                                zero_weight_decay=settings.model.is_flash_next)
         telemetry = TrainingTelemetry(out, snapshot, model=settings.model, rank=rank)
         transfer = None
+        completed = False
         try:
             host_vision_grid = settings.data.host_vision_grid or settings.train.vision_balance
             if settings.data.fixed_device_inputs:
@@ -493,11 +494,14 @@ def main() -> None:
                 vision_rope, language_rope,
             ):
                 pretrain(cfg, forward_step, callbacks=callbacks)
+            completed = True
         finally:
-            if transfer is not None:
-                print(f"[rank{rank}] Fixed input transfer hits={transfer.hits} uploads={transfer.uploads} bypasses={transfer.bypasses}", flush=True)
-            telemetry.close()
-            runtime.close()
+            try:
+                if transfer is not None:
+                    print(f"[rank{rank}] Fixed input transfer hits={transfer.hits} uploads={transfer.uploads} bypasses={transfer.bypasses}", flush=True)
+                telemetry.close(state="success" if completed else "crashed")
+            finally:
+                runtime.close()
 
 
 if __name__ == "__main__":
