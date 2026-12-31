@@ -10,7 +10,8 @@ import itertools
 
 PHASES=frozenset(('rank','collective','prewrap_start','groups_ready','source_settings','source_loader',
                   'entry_preflight','entry_binding','entry_plan_ids','entry_loader','entry_model',
-                  'entry_observer','entry_identity','entry_bound','entry_callback','provider'))
+                  'entry_observer','entry_identity','entry_bound','entry_callback','provider',
+                  'expert_owner_preflight','expert_owner_start','expert_owner_done'))
 FILES=frozenset(('flash_next_stage4_three_k_rank.py','flash_next_stage4_three_k_integration.py',
                  'flash_next_stage4_three_k_entry.py','flash_next_stage4_three_k_provider.py',
                  'flash_next_stage4_three_k_node_transport.py','flash_next_stage4_three_k_loader.py',
@@ -19,6 +20,7 @@ FILES=frozenset(('flash_next_stage4_three_k_rank.py','flash_next_stage4_three_k_
                  'flash_next_stage4_certificate_match.py','flash_next_stage4_three_k_fresh_solver.py',
                  'flash_next_stage4_no_save_replay.py','three_k_qsa_model_observer.py',
                  'three_k_qsa_admission.py','provider.py','action58.py','memory_diagnostic.py',
+                 'flash_next_static_owner_ep8.py','expert_placement_reference.py',
                  'train.py','fsdp.py','pre_wrap.py','setup.py'))
 CLASSES=(RuntimeError,ValueError,TypeError,KeyError,AttributeError,ImportError,OSError,
          TimeoutError,MemoryError,AssertionError,IndexError,ZeroDivisionError)

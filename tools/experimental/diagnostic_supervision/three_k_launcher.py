@@ -55,6 +55,13 @@ def _launch(args):
         env['QWEN_THREE_K_TOKEN_DP_PREWARM']='1'
     elif 'QWEN_THREE_K_TOKEN_DP_PREWARM' in env:
         raise ValueError('incompatible inherited token DP prewarm environment')
+    placement=getattr(args,'expert_placement',None)
+    if placement is not None:
+        env['QWEN_THREE_K_EXPERT_PLACEMENT']=placement
+        env['QWEN_THREE_K_EXPERT_PLACEMENT_SHA256']=args.expert_placement_sha256
+    elif ('QWEN_THREE_K_EXPERT_PLACEMENT' in env
+          or 'QWEN_THREE_K_EXPERT_PLACEMENT_SHA256' in env):
+        raise ValueError('incompatible inherited expert placement environment')
     if args.phase_trace:
         env.update(QWEN_THREE_K_PHASE_TRACE='1',QWEN_THREE_K_NCCL_TIMEOUT_SECONDS='900',
             TORCH_NCCL_TRACE_BUFFER_SIZE='4096',TORCH_NCCL_DUMP_ON_TIMEOUT='1',
@@ -112,6 +119,8 @@ def main():
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--phase-trace',action='store_true')
     p.add_argument('--prewarm-token-dp',action='store_true')
+    p.add_argument('--expert-placement')
+    p.add_argument('--expert-placement-sha256')
     p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     p.add_argument('--rendezvous-port', type=int, required=True)
     return launch(p.parse_args())

@@ -78,6 +78,8 @@ class _CheckedObserver:
         if (type(models) not in (list,tuple) or len(models)!=1 or not isinstance(models[0],torch.nn.Module)
                 or not any(module is self.observer._model for module in models[0].modules())):
             raise ValueError('wrapped model does not retain observed model')
+        if os.environ.get('QWEN_THREE_K_EXPERT_PLACEMENT') is not None:
+            self.observer._model._static_owner_ep8_binding.require_active()
         observed=self.observer.observe()
         if (observed.packed_shortcut is not False or observed.implicit_dense!=self.research.qsa_dense_implicit
                 or observed.physical_tokens!=self.research.physical):

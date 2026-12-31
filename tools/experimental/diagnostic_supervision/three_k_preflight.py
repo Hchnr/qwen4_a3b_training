@@ -201,6 +201,23 @@ def run(args):
     # Check GPU and cgroup last, after potentially slow proof/data reads.
     check('resources', resources)
 
+    placement=getattr(args,'expert_placement',None)
+    placement_expected=getattr(args,'expert_placement_sha256',None)
+    placement_actual=None
+    if placement is not None or placement_expected is not None:
+        def check_placement():
+            if placement is None or placement_expected is None:
+                raise ValueError('placement requires path and SHA')
+            path=Path(placement)
+            if (not path.is_absolute() or path.is_symlink() or path.resolve(strict=True)!=path
+                    or not path.is_file() or path.stat().st_size>4*1024*1024):
+                raise ValueError('placement path rejected')
+            actual=sha(path)
+            if actual!=placement_expected:
+                raise ValueError('placement SHA differs')
+            return actual
+        check('expert_placement',check_placement)
+        placement_actual=details.get('expert_placement')
     identity = {'mode': '3k_single_arm_no_save_v1', 'local_run': str(run_root),
         'source_sha256': args.source_sha256, 'baseline_sha256': args.baseline_sha256,
         'proof_sha256': args.proof_sha256, 'checkpoint': str(args.init),
@@ -208,6 +225,7 @@ def run(args):
         'qsa_precast_mode': 0, 'nonce':args.nonce, 'omp_threads': args.omp_threads,
         'phase_trace':bool(args.phase_trace),
         'token_dp_prewarm':bool(getattr(args,'prewarm_token_dp',False)),
+        'expert_placement_sha256':placement_actual,
         'fla_tilelang': os.environ.get('FLA_TILELANG'), 'environment': details.get('environment'),
         'steps': args.steps, 'session': args.session}
     return {'status': 'FAIL' if failures else 'PASS', 'training_authorization': False,
@@ -227,6 +245,8 @@ def main():
     p.add_argument('--precast-mode', type=int, choices=(0,), required=True)
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--phase-trace',action='store_true')
+    p.add_argument('--expert-placement')
+    p.add_argument('--expert-placement-sha256')
     p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     args = p.parse_args()
     report = run(args)

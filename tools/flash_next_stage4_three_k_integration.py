@@ -9,6 +9,9 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
+import json
+import os
+import hashlib
 import torch
 import torch.distributed as dist
 from tools.flash_next_stage4_real_data_audit import _readonly_metadata
@@ -111,6 +114,40 @@ class ThreeKIntegration:
             verify_private_evidence=self.verify_private_evidence,callback_factory=lambda _:self.callback,
             diagnostic=self.diagnostic,config=self.config,training=self.training,dcp=self.dcp,
             callbacks_module=self.callbacks_module,on_progress=self.on_progress,prewrap_model=models[0]))
+        owner_path=os.environ.get('QWEN_THREE_K_EXPERT_PLACEMENT')
+        if owner_path is not None:
+            # This hook runs after verified initial load and before FSDP/optimizer;
+            # the surrounding no-save scope remains active through training.
+            document=None;failed=False
+            try:
+                path=Path(owner_path)
+                if (not path.is_absolute() or path.is_symlink() or path.resolve(strict=True)!=path
+                        or not path.is_file() or path.stat().st_size>4*1024*1024):
+                    raise ValueError('research placement path rejected')
+                raw=path.read_bytes()
+                if hashlib.sha256(raw).hexdigest()!=os.environ.get('QWEN_THREE_K_EXPERT_PLACEMENT_SHA256'):
+                    raise ValueError('research placement digest changed')
+                document=json.loads(raw)
+                from megatron.core import parallel_state
+                from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
+                from tools.experimental.flash_next_static_owner_ep8 import ResearchNoSaveGuard,install_static_owner
+                guard=ResearchNoSaveGuard(callback=self.callback,training=self.training,dcp=self.dcp,
+                                          callbacks_module=self.callbacks_module)
+                guard.require_active()
+                ep=parallel_state.get_expert_model_parallel_group()
+                edp=parallel_state.get_expert_data_parallel_group()
+            except Exception as exc:
+                emit('expert_owner_preflight',exc);failed=True
+            if not _world_vote(failed) or failed:
+                raise RuntimeError('expert owner preflight rejected')
+            emit('expert_owner_start')
+            install_static_owner(models[0],document,ep_group=ep,edp_group=edp,
+                dispatcher_type=MoEAlltoAllTokenDispatcher,checkpoint_guard=guard,
+                no_save=True,fresh_no_optimizer=True)
+            if device.type=='cuda':
+                torch.cuda.synchronize(device)
+                torch.cuda.empty_cache()
+            emit('expert_owner_done')
         self._ready=True
         return models
 
