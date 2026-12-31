@@ -275,6 +275,7 @@ class TrainingSettings:
     qsa_kl_weight: float = 0.0
     qsa_query_chunk: int = 64
     stable_engram_reduction: bool = False
+    lr_decay_iters: int | None = None
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -282,7 +283,7 @@ class TrainingSettings:
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
-        for key in ("checkpoint_keep_last", "checkpoint_keep_every"):
+        for key in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
             if getattr(self, key) is None:
                 omit |= {key}
         if not self.weight_decay_all_params:
@@ -332,7 +333,7 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
-        for name in ("checkpoint_keep_last", "checkpoint_keep_every"):
+        for name in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
             if getattr(self.train, name) is None:
                 del settings["train"][name]
         if self.data.dialogue is None:
@@ -1365,6 +1366,10 @@ class RunSettings:
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+        if train.lr_decay_iters is not None and (
+            type(train.lr_decay_iters) is not int or not train.warmup_iters < train.lr_decay_iters <= train.train_iters
+        ):
+            raise ValueError("lr_decay_iters must be an integer after warmup and within the training horizon")
         if train.checkpoint_keep_last is not None and (
             type(train.checkpoint_keep_last) is not int or train.checkpoint_keep_last < 1
         ):

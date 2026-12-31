@@ -7,9 +7,10 @@ import json
 import os
 import re
 import subprocess
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from functools import partial
 from importlib import metadata
+from itertools import accumulate
 from math import lcm
 from pathlib import Path
 
@@ -173,6 +174,15 @@ def _diagnostic_head_recompute(settings, diagnostic, environ, ce_chunk_rows):
 def main() -> None:
     args = parse_args()
     settings = load_run_settings(args.config)
+    dialogue = settings.data.dialogue
+    epoch_boundaries = ()
+    if dialogue is not None and dialogue.plan is not None:
+        from qwen_sft.data.bfd import read_bfd_plan_manifest
+
+        plan, _ = read_bfd_plan_manifest(dialogue.plan, expected_sha256=dialogue.plan_sha256)
+        if plan["updates"] != settings.train.train_iters:
+            raise ValueError("Set train_iters to the verified dialogue plan's full update count")
+        epoch_boundaries = tuple(accumulate(plan["epochs"]))
     if args.native_fault_diagnostics and not settings.model.is_flash_next:
         raise ValueError('native fault diagnostics are restricted to Flash-Next')
     out = args.out.resolve()
@@ -180,6 +190,7 @@ def main() -> None:
     if stop is not None and not 1 <= stop <= settings.train.train_iters:
         raise ValueError("Requested stop iteration is outside the fixed training horizon")
     if (args.stop_after_save is not None and args.stop_after_save != settings.train.train_iters
+            and args.stop_after_save not in epoch_boundaries
             and args.stop_after_save % settings.train.save_interval):
         raise ValueError("--stop-after-save must select a scheduled save iteration")
     if args.resume and args.resume.resolve(strict=True) != out:
@@ -293,6 +304,7 @@ def main() -> None:
         cfg.validate()
         print(json.dumps({
             **snapshot, "megatron_checkout": str(checkout),
+            **({"dialogue_epoch_boundaries": epoch_boundaries} if epoch_boundaries else {}),
             "model_builder": cfg.model.get_builder_cls().__name__,
             "model_config": type(cfg.model).__name__, "native_config": cfg.to_dict(),
         }, indent=2, default=str))
@@ -535,16 +547,25 @@ def main() -> None:
                 from qwen_sft.megatron.dialogue_optimizer import dialogue_optimizer_groups
 
                 dialogue_optimizer = dialogue_optimizer_groups(settings.train)
+            epoch_checkpoints = nullcontext()
+            if cfg.checkpoint.save and len(epoch_boundaries) > 1:
+                from qwen_sft.megatron.epoch_checkpoints import epoch_boundary_checkpoints
+
+                # The pinned trainer saves the final state even off interval.
+                epoch_checkpoints = epoch_boundary_checkpoints(epoch_boundaries[:-1])
             vision_attention_backend = nullcontext()
             if settings.train.flash_attention_version is not None:
                 from qwen_sft.megatron.recipe import inherit_vision_attention_backend
 
                 vision_attention_backend = inherit_vision_attention_backend()
-            with (
-                compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
-                gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
-                vision_rope, language_rope, dialogue_optimizer, vision_attention_backend,
-            ):
+            with ExitStack() as stack:
+                for context in (
+                    compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
+                    gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm,
+                    terminal_cache, vision_rope, language_rope, dialogue_optimizer, epoch_checkpoints,
+                    vision_attention_backend,
+                ):
+                    stack.enter_context(context)
                 pretrain(cfg, forward_step, callbacks=callbacks)
             completed = True
         finally:

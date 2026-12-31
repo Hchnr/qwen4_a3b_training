@@ -29,6 +29,18 @@ def test_checkpoint_retention_config_is_opt_in_and_matches_save_cadence(tmp_path
         replace(settings, train=replace(settings.train, checkpoint_keep_every=999)).validate()
 
 
+def test_learning_rate_decay_horizon_can_end_before_training():
+    base = load_run_settings(RUN_CONFIGS / "qwen38_56gpu_dialogue_v15.toml")
+    assert "lr_decay_iters" not in base.snapshot_dict()["train"]
+    settings = replace(base, train=replace(base.train, train_iters=2140, lr_decay_iters=1070))
+    settings.validate()
+    assert settings.snapshot_dict()["train"]["lr_decay_iters"] == 1070
+    assert settings.fingerprint != replace(settings, train=replace(settings.train, lr_decay_iters=None)).fingerprint
+    for invalid in (settings.train.warmup_iters, 2141, True):
+        with pytest.raises(ValueError, match="lr_decay_iters"):
+            replace(settings, train=replace(settings.train, lr_decay_iters=invalid)).validate()
+
+
 def test_qwen35_compact_pack_padding_preset_and_scope():
     stem = "qwen35_bf16_16128_g32_balance_fixed_masked_norm_core24_te_gdn_pack_balance"
     base = load_run_settings(RUN_CONFIGS / f"{stem}_validate24.toml")
@@ -287,6 +299,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["vision_fa3"]
     del legacy_params["train"]["flash_attention_version"]
     del legacy_params["train"]["checkpoint_keep_last"], legacy_params["train"]["checkpoint_keep_every"]
+    del legacy_params["train"]["lr_decay_iters"]
     del legacy_params["train"]["vision_balance"], legacy_params["train"]["cache_mlp_fc2_replay"]
     del legacy_params["train"]["te_fused_cross_entropy"]
     del legacy_params["train"]["overlap_cpu_optimizer_d2h_h2d"]
