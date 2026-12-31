@@ -108,13 +108,13 @@ def _check_dense_hsdp(rank, path):
             reference_optimizer = torch.optim.AdamW(serial.parameters(), lr=0.01, foreach=False)
             sharded, optim = make_sharded()
             train_one(sharded, optim, 0, serial, reference_optimizer)
-            params, moments = get_state_dict(sharded, optim)
+            params, moments = get_state_dict(sharded.module, optim)
             dcp.save({"model": params, "optimizer": moments}, checkpoint_id=path / "checkpoint")
             resumed, resumed_optim = make_sharded()
-            params, moments = get_state_dict(resumed, resumed_optim)
+            params, moments = get_state_dict(resumed.module, resumed_optim)
             payload = {"model": params, "optimizer": moments}
             dcp.load(payload, checkpoint_id=path / "checkpoint")
-            set_state_dict(resumed, resumed_optim, model_state_dict=params, optim_state_dict=moments)
+            set_state_dict(resumed.module, resumed_optim, model_state_dict=params, optim_state_dict=moments)
             train_one(resumed, resumed_optim, 1, serial, reference_optimizer)
     finally:
         dist.destroy_process_group()
