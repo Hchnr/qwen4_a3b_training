@@ -26,7 +26,7 @@ python tools/prepare_dialogue_plan.py build --config "$CFG" --index "$DATA_WORK/
 
 ## 启动与验收
 
-准备本框架 Qwen3.8-27B 的 Bridge 初始权重。按 8 台每台 8 卡计算，每相邻两台组成一个 16 卡 shard 组，四组组成 replica 维度。节点排列需符合实际高速网络。普通 DP 是 64，MBS 1、GBS 384、GA 6。GPU AdamW、BF16。40,000 是对齐交接数据的固定包长，仍需实测 27B 峰值显存。
+准备本框架 Qwen3.8-27B 的 Bridge 初始权重。按 8 台每台 8 卡计算，每相邻两台组成一个 16 卡 shard 组，四组组成 replica 维度。节点排列需符合实际高速网络。普通 DP 是 64，MBS 1、GBS 384、GA 6。BF16，GPU fused AdamW。语言和视觉峰值学习率为 2e-5 和 2e-6，预热 100 步，余弦降至各自峰值的 10%。40,000 是对齐交接数据的固定包长，仍需实测 27B 峰值显存。
 
 ```bash
 export QWEN_SFT_TELEMETRY=1
