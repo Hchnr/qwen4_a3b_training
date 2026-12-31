@@ -197,6 +197,7 @@ class TrainingSettings:
     vision_balance_spill_all_gather: bool = False
     vision_flash_attention: bool = False
     vision_fa3: bool = False
+    flash_attention_version: int | None = None
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
@@ -434,6 +435,8 @@ class RunSettings:
             del settings["train"]["vision_flash_attention"]
         if not self.train.vision_fa3:
             del settings["train"]["vision_fa3"]
+        if self.train.flash_attention_version is None:
+            del settings["train"]["flash_attention_version"]
         if not self.train.vision_balance:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
@@ -707,6 +710,13 @@ class RunSettings:
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("vision_flash_attention requires BF16 VL FSDP2 with eager vision metadata and TP=PP=CP=1")
+        flash_attention_version = train.flash_attention_version
+        if flash_attention_version is not None and (
+            type(flash_attention_version) is not int or flash_attention_version != 2
+            or not model.is_dense or train.precision != "bf16" or train.fp8 is not None
+            or not train.vision_flash_attention or not sft.packing or data.pack_segment_alignment != 1
+        ):
+            raise ValueError("FlashAttention 2 requires BF16 dense packed VL with vision FlashAttention and no inter-segment padding")
         if type(data.host_vision_frame_offsets) is not bool or (data.host_vision_frame_offsets and not (
             data.host_vision_grid and data.fetch_cache
         )):

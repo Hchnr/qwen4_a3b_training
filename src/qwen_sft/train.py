@@ -493,10 +493,15 @@ def main() -> None:
                 from qwen_sft.megatron.dialogue_optimizer import dialogue_optimizer_groups
 
                 dialogue_optimizer = dialogue_optimizer_groups(settings.train)
+            vision_attention_backend = nullcontext()
+            if settings.train.flash_attention_version is not None:
+                from qwen_sft.megatron.recipe import inherit_vision_attention_backend
+
+                vision_attention_backend = inherit_vision_attention_backend()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
                 gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
-                vision_rope, language_rope, dialogue_optimizer,
+                vision_rope, language_rope, dialogue_optimizer, vision_attention_backend,
             ):
                 pretrain(cfg, forward_step, callbacks=callbacks)
             completed = True
