@@ -6,7 +6,7 @@ import pickle
 import unittest
 from unittest.mock import patch
 from test_stage4_three_k_callback import make_loader
-from tools.flash_next_stage4_three_k_evidence import ThreeKRuntimeEvidence,_runtime_facts
+from tools.flash_next_stage4_three_k_evidence import ThreeKRuntimeEvidence,_runtime_facts,_digest
 from tools.flash_next_stage4_three_k_launch_binding import _local,plan_identity
 
 class EvidenceTest(unittest.TestCase):
@@ -18,6 +18,13 @@ class EvidenceTest(unittest.TestCase):
                  patch('torch.get_num_threads',return_value=8):
                 facts=_runtime_facts(source)
                 self.assertEqual((facts['omp_threads'],facts['torch_threads']),(8,8))
+                self.assertEqual(facts['token_reclaim'],'0')
+                with patch.dict('os.environ',{'QWEN_THREE_K_TOKEN_RECLAIM':'1'}):
+                    enabled=_runtime_facts(source)
+                self.assertEqual(enabled['token_reclaim'],'1')
+                self.assertNotEqual(_digest(facts),_digest(enabled))
+                with patch.dict('os.environ',{'QWEN_THREE_K_TOKEN_RECLAIM':'invalid'}):
+                    with self.assertRaisesRegex(ValueError,'token reclaim identity'):_runtime_facts(source)
             with patch.dict('os.environ',{'QWEN_THREE_K_OMP_THREADS':'8','OMP_NUM_THREADS':'8'},clear=True), \
                  patch('torch.get_num_threads',return_value=2):
                 with self.assertRaisesRegex(ValueError,'thread identity'):_runtime_facts(source)

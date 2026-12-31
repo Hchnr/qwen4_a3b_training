@@ -40,7 +40,7 @@ class ThreeKLauncherTest(unittest.TestCase):
             args = SimpleNamespace(run=run, node=0, precast_mode=0, qsa_mode=0,
                 rendezvous_port=24000, token_file='token', master_host='master',
                 init='/checkpoint', proof='/proof', nonce='b' * 64, omp_threads=8,phase_trace=True,steps=1,
-                prewarm_token_dp=True)
+                prewarm_token_dp=True,token_reclaim=True)
             with patch.dict('os.environ', {}, clear=True):
                 self.assertEqual(module.launch(args), 0)
             self.assertEqual(preflight.run.call_count, 2)
@@ -54,6 +54,7 @@ class ThreeKLauncherTest(unittest.TestCase):
             self.assertEqual(env['QWEN_THREE_K_OMP_THREADS'], '8')
             self.assertEqual(env['QWEN_THREE_K_PHASE_TRACE'],'1')
             self.assertEqual(env['QWEN_THREE_K_TOKEN_DP_PREWARM'],'1')
+            self.assertEqual(env['QWEN_THREE_K_TOKEN_RECLAIM'],'1')
             self.assertEqual(env['QWEN_THREE_K_NCCL_TIMEOUT_SECONDS'],'900')
             self.assertEqual(env['TORCH_NCCL_TRACE_BUFFER_SIZE'],'4096')
             self.assertEqual(env['TORCH_NCCL_DUMP_ON_TIMEOUT'],'1')

@@ -64,6 +64,8 @@ def _runtime_facts(source_settings):
     phase=os.environ.get('QWEN_THREE_K_PHASE_TRACE','0')
     prewarm=os.environ.get('QWEN_THREE_K_TOKEN_DP_PREWARM','0')
     if prewarm not in ('0','1'):raise ValueError('token DP prewarm identity rejected')
+    reclaim=os.environ.get('QWEN_THREE_K_TOKEN_RECLAIM','0')
+    if reclaim not in ('0','1'):raise ValueError('token reclaim identity rejected')
     timeout=os.environ.get('QWEN_THREE_K_NCCL_TIMEOUT_SECONDS')
     if phase not in ('0','1') or (phase=='1' and timeout!='900') or (phase=='0' and timeout is not None):
         raise ValueError('research phase identity rejected')
@@ -76,7 +78,8 @@ def _runtime_facts(source_settings):
             'platform':platform.machine(),'cuda':torch.version.cuda,'gpu':gpu,'backend':dist.get_backend(),
             'megatron_revision':MEGATRON_REVISION,'qwen_env':env,
             'omp_threads':int(expected_threads),'torch_threads':torch.get_num_threads(),
-            'phase_trace':phase,'phase_timeout_seconds':timeout,'token_dp_prewarm':prewarm}
+            'phase_trace':phase,'phase_timeout_seconds':timeout,'token_dp_prewarm':prewarm,
+            'token_reclaim':reclaim}
 
 
 def _digest(value):

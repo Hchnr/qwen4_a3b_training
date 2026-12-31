@@ -10,6 +10,7 @@ import torch.multiprocessing as mp
 from test_stage4_three_k_binding import fixture
 from tools.flash_next_stage4_three_k_binding import bind_occurrences,bind_fresh_occurrences
 from tools.flash_next_stage4_three_k_launch_binding import _CLOCK,_SCHEME,_local,_coordinate,_coordinate_plan_ids,plan_identity,SameDataLedger,ThreeKResearchBinding
+from tools.flash_next_stage4_three_k_evidence import _digest
 
 
 def bindings():
@@ -59,6 +60,12 @@ def gloo_worker(rank,path):
                         node_identity=('a' if rank==0 else 'b')*64,world_size=2,local_world_size=1)
         except RuntimeError:pass
         else:raise AssertionError('rank error must reject on both ranks')
+        m=manifest('B',ids)
+        m['runtime_identity']=_digest({'token_reclaim':'1' if rank else '0'})
+        try:_coordinate(m,copy.deepcopy(m),lambda *_:True,bs[rank],local_rank=0,
+                        node_identity=('a' if rank==0 else 'b')*64,world_size=2,local_world_size=1)
+        except RuntimeError:pass
+        else:raise AssertionError('different reclaim mode must reject on both ranks')
     finally:dist.destroy_process_group()
 
 

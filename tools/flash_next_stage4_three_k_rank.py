@@ -49,6 +49,9 @@ class RankRunner:
                 training=training,dcp=dcp,callbacks_module=callbacks_module,on_progress=lambda *_:None)
             phase=os.environ.get('QWEN_THREE_K_PHASE_TRACE','0')
             if phase not in ('0','1'):raise RuntimeError('research phase mode rejected')
+            reclaim=os.environ.get('QWEN_THREE_K_TOKEN_RECLAIM','0')
+            if reclaim not in ('0','1') or (reclaim=='1' and self.variant!='B'):
+                raise RuntimeError('token reclaim mode rejected')
             with ExitStack() as stack:
                 if phase=='1':
                     import megatron.core.pipeline_parallel.schedules as schedules
@@ -59,6 +62,11 @@ class RankRunner:
                     config.dist.distributed_timeout_minutes=15
                     config.dist.distributed_timeout_seconds_after_init=900
                     stack.enter_context(trace_session(diagnostic.output,int(os.environ['RANK']),schedules,dist))
+                if reclaim=='1':
+                    import torch
+                    from tools.flash_next_stage4_token_reclaim import token_reclaim_scope
+                    stack.enter_context(token_reclaim_scope(training,diagnostic=diagnostic,variant=self.variant,
+                        steps=self.steps,torch_api=torch,rank=int(os.environ['RANK'])))
                 stack.enter_context(adapter)
                 result=original(config,forward_step,callbacks=callbacks)
             self.completed=True
