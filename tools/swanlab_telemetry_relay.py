@@ -1,4 +1,7 @@
-"""Relay committed training telemetry to a SwanLab Online run."""
+"""Relay committed telemetry using the attempt name and global optimizer steps.
+
+The attempt's launch.json can supply resume_from_step as the checkpoint cursor.
+"""
 
 import argparse
 import fcntl
@@ -60,13 +63,19 @@ def main():
 
     os.environ["SWANLAB_API_HOST"] = "https://api.swanlab.cn"
     os.environ["SWANLAB_WEB_HOST"] = "https://swanlab.cn"
+    os.environ.pop("SWANLAB_RUN_ID", None)
     import swanlab
 
     training = args.training.resolve(strict=True)
     snapshot = json.loads((training / "run_config.json").read_text())
     final_step = snapshot["settings"]["train"]["train_iters"]
     launch_path = training.parent / "launch.json"
-    node_count = len(json.loads(launch_path.read_text())["nodes"]) if launch_path.is_file() else 0
+    launch = json.loads(launch_path.read_text()) if launch_path.is_file() else {}
+    node_count = len(launch.get("nodes", ()))
+    checkpoint_step = launch.get("resume_from_step", 0)
+    if type(checkpoint_step) is not int or not 0 <= checkpoint_step <= final_step:
+        parser.error("launch.json resume_from_step must be an integer in the training step range")
+    last_step = max(checkpoint_step, args.after_step)
 
     def finished():
         return node_count > 0 and all(
@@ -83,11 +92,11 @@ def main():
         with swanlab.init(
             mode="online", workspace=args.workspace, project=args.project,
             name=training.parent.name, log_dir=str(directory),
-            id=args.resume_id, resume="must" if args.resume_id else None,
+            id=args.resume_id, resume="must" if args.resume_id else "never",
             settings=swanlab.Settings(interactive=False),
         ) as run:
             print(run.url, flush=True)
-            last = relay(stream, run, last_step=args.after_step, terminal_step=final_step,
+            last = relay(stream, run, last_step=last_step, terminal_step=final_step,
                          follow=not args.once, finished=finished)
             print(f"SwanLab relay submitted through iteration {last}", flush=True)
 
