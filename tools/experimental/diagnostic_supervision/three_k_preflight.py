@@ -74,6 +74,9 @@ def run(args):
     if (args.precast_mode != 0 or args.omp_threads not in (2,8) or not 1<=args.steps<=60 or not isinstance(args.nonce,str) or len(args.nonce)!=64
             or any(c not in '0123456789abcdef' for c in args.nonce)):
         raise ValueError('3K experiment identity rejected')
+    packed = bool(getattr(args, 'packed_shortcut', False))
+    if packed and args.qsa_mode != 1:
+        raise ValueError('packed shortcut requires implicit dense mode')
     if type(args.precast_mode) is not int or args.precast_mode not in (0, 1):
         raise ValueError('explicit QSA precast mode required')
     precast = parse_mode(str(args.precast_mode), qsa_mode=str(args.qsa_mode))
@@ -110,6 +113,8 @@ def run(args):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONDONTWRITEBYTECODE='1', PYTHONOPTIMIZE='0',
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
                    QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
+                   QWEN_FLASH_QSA_PACKED_SHORTCUT='1' if packed else '0',
+                   QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
                    **{PRECAST_ENV: precast},
                    PYTHONPATH=f'{run_root}/src:{run_root}:/tmp/qwen4-kickoff-megatron',
                    HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
@@ -190,6 +195,8 @@ def run(args):
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', FLASH_FINAL_RUN=str(run_root),
                    FLASH_INITIAL_CHECKPOINT=str(init), FLASH_IMPORT_PROOF=str(path), FLASH_DIAGNOSTIC_STEPS=str(args.steps),
                    QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
+                   QWEN_FLASH_QSA_PACKED_SHORTCUT='1' if packed else '0',
+                   QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
                    **{PRECAST_ENV: precast},
                    PYTHONPATH=f'{run_root}/src:{run_root}:/tmp/qwen4-kickoff-megatron',
                    HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1')
@@ -206,6 +213,7 @@ def run(args):
         'proof_sha256': args.proof_sha256, 'checkpoint': str(args.init),
         'hf_source': args.hf_source, 'ga': 2, 'qsa_mode': args.qsa_mode,
         'qsa_precast_mode': 0, 'nonce':args.nonce, 'omp_threads': args.omp_threads,
+        'qsa_packed_shortcut': packed,
         'phase_trace':bool(args.phase_trace),
         'token_dp_prewarm':bool(getattr(args,'prewarm_token_dp',False)),
         'fla_tilelang': os.environ.get('FLA_TILELANG'), 'environment': details.get('environment'),
@@ -227,6 +235,7 @@ def main():
     p.add_argument('--precast-mode', type=int, choices=(0,), required=True)
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--phase-trace',action='store_true')
+    p.add_argument('--packed-shortcut',action='store_true')
     p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     args = p.parse_args()
     report = run(args)

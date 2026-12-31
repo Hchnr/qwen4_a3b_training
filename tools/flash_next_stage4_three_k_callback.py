@@ -51,7 +51,10 @@ def _validate(callback,session,research,comparison_check,observer,diagnostic,con
     expected_source=source_settings_for_3k_variant(settings,loader.variant)
     if (expected_source!=loader._source_settings or research.rank!=loader.dp_rank or research.variant!=loader.variant
             or research.physical!=loader.physical or research.steps!=loader._max_updates
-            or research.qsa_mode!='native_unmodified' or type(research.qsa_dense_implicit) is not bool
+            or research.qsa_mode not in ('native_unmodified','packed_shortcut')
+            or research.qsa_mode!=('packed_shortcut' if os.environ.get('QWEN_FLASH_QSA_PACKED_SHORTCUT','0')=='1' else 'native_unmodified')
+            or os.environ.get('QWEN_FLASH_QSA_PACKED_SHORTCUT','0') not in ('0','1')
+            or type(research.qsa_dense_implicit) is not bool
             or os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0') not in ('0','1')
             or research.qsa_dense_implicit!=(os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')=='1')
             or research.node_plan_id!=plan_identity(loader._binding,loader.dp_rank//8)
@@ -79,7 +82,8 @@ class _CheckedObserver:
                 or not any(module is self.observer._model for module in models[0].modules())):
             raise ValueError('wrapped model does not retain observed model')
         observed=self.observer.observe()
-        if (observed.packed_shortcut is not False or observed.implicit_dense!=self.research.qsa_dense_implicit
+        if (observed.packed_shortcut != (self.research.qsa_mode=='packed_shortcut')
+                or observed.implicit_dense!=self.research.qsa_dense_implicit
                 or observed.physical_tokens!=self.research.physical):
             raise ValueError('live QSA mode differs from research identity')
         return observed

@@ -121,12 +121,15 @@ def _local(manifest,observed,verify_private_evidence,binding,rank,local_rank,nod
         'world_size':16,'data_parallel':16,'tensor_parallel':1,'pipeline_parallel':1,'context_parallel':1,
         'expert_tensor_parallel':1,'fsdp_version':2,'no_save':True,'resume':False,
         'data_kind':'private_fixed_whole_samples','router_sample_interval':1,'mfu_sample_interval':1,
-        'timing_definition':_CLOCK,'repeat_first_update':True,'qsa_mode':'native_unmodified',
+        'timing_definition':_CLOCK,'repeat_first_update':True,
         'qsa_force_sparse':False,'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13}
     if any(type(manifest[k]) is not type(v) or manifest[k]!=v for k,v in fixed.items()):raise ValueError('identity rejected')
     implicit=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')
+    packed=os.environ.get('QWEN_FLASH_QSA_PACKED_SHORTCUT','0')
     if (implicit not in ('0','1') or type(manifest['qsa_dense_implicit']) is not bool
             or manifest['qsa_dense_implicit']!=(implicit=='1')
+            or packed not in ('0','1') or (packed=='1' and (implicit!='1' or variant!='B'))
+            or manifest['qsa_mode']!=('packed_shortcut' if packed=='1' else 'native_unmodified')
             or manifest['comparison_scope'] not in ('paired','single_arm')
             or (manifest['comparison_scope']=='single_arm' and variant!='B')
             or type(manifest['steps']) is not int or not 1<=manifest['steps']<=60
@@ -224,7 +227,9 @@ def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,c
         raise ValueError('runtime identity rejected')
     p,t=settings.parallel,settings.train
     implicit=os.environ.get('QWEN_FLASH_QSA_DENSE_IMPLICIT','0')
-    if implicit not in ('0','1'):raise ValueError('runtime identity rejected')
+    packed=os.environ.get('QWEN_FLASH_QSA_PACKED_SHORTCUT','0')
+    if implicit not in ('0','1') or packed not in ('0','1') or (packed=='1' and (implicit!='1' or loader.variant!='B')):
+        raise ValueError('runtime identity rejected')
     source_identity=hashlib.sha256(_canonical(loader._base._fingerprints)).hexdigest()
     return {'scheme':_SCHEME,'variant':loader.variant,'physical_seqlen':loader.physical,
         'micro_batch_size':t.micro_batch_size,'grad_accumulation':loader.grad_accumulation,
@@ -236,5 +241,6 @@ def manifest_from_runtime(settings,loader,node_plan_ids,*,steps,model_identity,c
         'timing_definition':_CLOCK,'source_identity':source_identity,'model_identity':model_identity,
         'code_identity':code_identity,'runtime_identity':runtime_identity,'run_identity':run_identity,
         'node_plan_ids':list(node_plan_ids),'steps':steps,'repeat_first_update':True,
-        'qsa_mode':'native_unmodified','qsa_force_sparse':False,'qsa_dense_implicit':implicit=='1',
+        'qsa_mode':'packed_shortcut' if packed=='1' else 'native_unmodified',
+        'qsa_force_sparse':False,'qsa_dense_implicit':implicit=='1',
         'qsa_compress_ratio':4,'qsa_budget_tokens':2048,'qsa_layers':13,'comparison_scope':comparison_scope}

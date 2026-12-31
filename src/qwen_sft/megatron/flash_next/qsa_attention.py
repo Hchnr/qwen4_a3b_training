@@ -13,6 +13,7 @@ from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
 )
 
 from .qsa_native import qsa_core_with_aux
+from .qsa_packed_shortcut import all_blocks_selected
 from .phase_diagnostics import mark
 
 
@@ -47,7 +48,13 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
         raise ValueError('Flash-Next QSA requires a packed THD batch and mRoPE')
     number=getattr(attention,'layer_number',None)
     phase_layer=48 if mtp else number-1 if type(number) is int and 1<=number<=48 else None
-    if attention._can_skip_indexer(hidden_states, packed_seq_params):
+    shape_dense = attention._can_skip_indexer(hidden_states, packed_seq_params)
+    shortcut_enabled = getattr(attention, '_flash_qsa_packed_shortcut', False)
+    packed_dense = (not shape_dense and shortcut_enabled and all_blocks_selected(
+        packed_seq_params, segment_lengths, attention.indexer, config))
+    if shortcut_enabled and not (shape_dense or packed_dense):
+        raise RuntimeError('packed QSA shortcut proof failed after WORLD staging')
+    if shape_dense or packed_dense:
         mark('qsa.indexer.skip',layer=phase_layer)
         selection=_DENSE_QSA_SELECTION
     else:

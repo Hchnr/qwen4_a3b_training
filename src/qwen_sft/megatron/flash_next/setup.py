@@ -50,7 +50,18 @@ def prepare_flash_next_training_config(base, settings, *, init=None, resume_chec
     _validate_flash_next_architecture(base)
     if base.pre_wrap_hooks or base.post_wrap_hooks:
         raise ValueError('Flash-Next setup requires an unmodified HF-derived model config')
-    model = flash_next_config_from_hf(base, query_chunk=settings.train.qsa_query_chunk)
+    from .qsa_packed_shortcut import packed_shortcut_enabled
+    packed_shortcut = packed_shortcut_enabled()
+    if packed_shortcut:
+        import os
+        from .qsa_native import dense_implicit_enabled
+        if (settings.sft.sequence_length != 3072 or settings.gradient_accumulation(dp) != 2
+                or init is None or not settings.model.freeze_ngram_embeddings
+                or not dense_implicit_enabled() or os.environ.get('QWEN_THREE_K_VARIANT') != 'B'
+                or os.environ.get('QWEN_THREE_K_COMPARISON') != 'single_arm'):
+            raise ValueError('packed QSA shortcut requires 3K GA2 fresh frozen-table implicit-dense research')
+    model = flash_next_config_from_hf(base, query_chunk=settings.train.qsa_query_chunk,
+                                      packed_shortcut=packed_shortcut)
     t = model.transformer
     model.seq_length = settings.sft.sequence_length
     model.init_model_with_meta_device = False

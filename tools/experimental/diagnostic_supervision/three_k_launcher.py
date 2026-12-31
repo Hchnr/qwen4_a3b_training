@@ -22,6 +22,8 @@ def _launch(args):
         raise ValueError('local run must be an absolute unaliased /tmp path')
     if args.precast_mode != 0:
         raise ValueError('3K standalone mode requires precast disabled')
+    if getattr(args, 'packed_shortcut', False) and args.qsa_mode != 1:
+        raise ValueError('packed shortcut requires implicit dense mode')
     if not 1024 <= args.rendezvous_port <= 65530:
         raise ValueError('invalid port range')
     key = admission.load_token(args.token_file)
@@ -47,6 +49,7 @@ def _launch(args):
         raise RuntimeError('test injection environment forbidden for diagnostic launch')
     env = dict(os.environ, PYTHONOPTIMIZE='0',
         QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
+        QWEN_FLASH_QSA_PACKED_SHORTCUT='1' if getattr(args, 'packed_shortcut', False) else '0',
         QWEN_FLASH_QSA_PRECAST_TEACHER='0', QWEN_FLASH_MFU_INTERVAL='1',
         QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
         QWEN_THREE_K_STEPS=str(args.steps), QWEN_THREE_K_NONCE=args.nonce,
@@ -112,6 +115,7 @@ def main():
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--phase-trace',action='store_true')
     p.add_argument('--prewarm-token-dp',action='store_true')
+    p.add_argument('--packed-shortcut',action='store_true')
     p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     p.add_argument('--rendezvous-port', type=int, required=True)
     return launch(p.parse_args())
