@@ -102,7 +102,7 @@ def check_identity(identity):
                 'cuda_headers_sha256', 'cc_sha256'):
         if not isinstance(identity[key], str) or not HEX.fullmatch(identity[key]):
             raise ValueError(f'invalid identity {key}')
-    if (identity['version'] != 'owner-mfsdp-ep8-v1' or identity['arm'] != 'AAB'
+    if (identity['version'] != 'owner-mfsdp-ep8-v1' or identity['arm'] != 'AABB'
             or type(identity['world_size']) is not int or identity['world_size'] != 16
             or type(identity['local_world_size']) is not int or identity['local_world_size'] != 8
             or identity['no_checkpoint'] is not True or identity['synthetic_only'] is not True
@@ -328,10 +328,11 @@ def connect_peer(node, address, port, timeout=60):
 
 
 def mapping_hash(arm):
-    if arm != 'AAB':
+    if arm != 'AABB':
         raise ValueError('invalid synthetic contract arm')
     payload = {'schema': 'single-moe-ep8-owner-v1', 'identity': list(range(512)),
-               'candidate': [owner + 8 * slot for owner in range(8) for slot in range(64)]}
+               'candidate': [owner + 8 * slot for owner in range(8) for slot in range(64)],
+               'zero_split': [(7 - owner) * 64 + slot for owner in range(8) for slot in range(64)]}
     return hashlib.sha256(canonical(payload)).hexdigest()
 
 
@@ -474,7 +475,7 @@ def validate_local_reports(node, identity, out):
         if (report.get('status') != 'PASS' or report.get('rank') != rank
                 or report.get('world_size') != 16 or report.get('ep') != 8 or report.get('edp') != 2
                 or report.get('routed_experts') != 512 or report.get('topk') != 10
-                or report.get('arms') != ['A1','A2','B']
+                or report.get('arms') != ['A1','A2','B_interleaved','B_zero_split']
                 or report.get('mapping_sha256') != identity['mapping_sha256']):
             raise ValueError('local rank report identity mismatch')
         reports.append({'rank': rank, 'sha256': file_hash(path)})

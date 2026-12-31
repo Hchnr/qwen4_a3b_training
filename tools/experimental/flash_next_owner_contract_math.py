@@ -8,9 +8,13 @@ def synthetic_mapping():
     return tuple(owner + 8 * slot for owner in range(8) for slot in range(64))
 
 
+def synthetic_zero_split_mapping():
+    return tuple((7 - owner) * 64 + slot for owner in range(8) for slot in range(64))
+
+
 def synthetic_mapping_sha256():
     payload = {'schema': 'single-moe-ep8-owner-v1', 'identity': list(range(512)),
-               'candidate': list(synthetic_mapping())}
+               'candidate': list(synthetic_mapping()), 'zero_split': list(synthetic_zero_split_mapping())}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 

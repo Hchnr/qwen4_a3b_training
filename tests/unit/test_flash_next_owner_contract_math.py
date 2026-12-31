@@ -2,10 +2,22 @@ import unittest
 
 import torch
 
-from tools.experimental.flash_next_owner_contract_math import close_enough, logical_grad_match
+from qwen_sft.megatron.flash_next.expert_placement_reference import ExpertPlacement
+from tools.experimental import flash_next_static_owner_ep8 as adapter
+from tools.experimental.flash_next_owner_contract_math import (close_enough, logical_grad_match,
+                                                                 synthetic_zero_split_mapping)
 
 
 class OwnerContractMathTest(unittest.TestCase):
+    def test_zero_split_fixture_really_has_seven_empty_peers(self):
+        placement = ExpertPlacement(synthetic_zero_split_mapping(), 8)
+        for rank in range(8):
+            sends, receives = adapter._transfer_plan(placement, rank)
+            self.assertEqual([len(group) for group in sends],
+                             [64 if peer == 7-rank else 0 for peer in range(8)])
+            self.assertEqual([len(group) for group in receives],
+                             [64 if peer == 7-rank else 0 for peer in range(8)])
+
     def test_bounds_and_nonfinite(self):
         x = torch.tensor([1.0, 2.0, 3.0])
         self.assertTrue(close_enough(x, x + 0.001))

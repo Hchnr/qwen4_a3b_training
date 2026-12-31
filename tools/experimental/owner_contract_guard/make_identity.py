@@ -31,11 +31,11 @@ def prepare(args):
     versions = re.findall(r'\bV[0-9]+\.[0-9]+\.[0-9]+\b', output)
     if len(versions) != 1:
         raise ValueError('unrecognized ptxas version')
-    identity = {'version':'owner-mfsdp-ep8-v1', 'session':args.session, 'arm':'AAB',
+    identity = {'version':'owner-mfsdp-ep8-v1', 'session':args.session, 'arm':'AABB',
         'source_sha256':guard.tree_hash(root, guard.SOURCE_FILES, guard.SOURCE_TREES),
         'config_sha256':guard.file_hash(config), 'python_sha256':guard.file_hash(python),
         'megatron_sha256':guard.tree_hash(megatron, (), ('megatron',)),
-        'runtime_sha256':'0'*64, 'mapping_sha256':guard.mapping_hash('AAB'),
+        'runtime_sha256':'0'*64, 'mapping_sha256':guard.mapping_hash('AABB'),
         'ptxas_path':str(ptxas), 'ptxas_sha256':guard.file_hash(ptxas), 'ptxas_version':versions[0],
         'cuda_include_path':str(cuda_include), 'cuda_headers_sha256':guard.compute_cuda_headers_digest(cuda_include, cc),
         'cc_path':str(cc), 'cc_sha256':guard.file_hash(cc), 'master_addr':args.master_addr,

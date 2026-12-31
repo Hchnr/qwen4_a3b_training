@@ -17,7 +17,7 @@ from tools.experimental.flash_next_owner_contract_math import synthetic_mapping_
 
 
 def identity():
-    return {'version': 'owner-mfsdp-ep8-v1', 'session': '1' * 64, 'arm': 'AAB',
+    return {'version': 'owner-mfsdp-ep8-v1', 'session': '1' * 64, 'arm': 'AABB',
         'source_sha256': '2' * 64, 'config_sha256': '3' * 64, 'python_sha256': '4' * 64,
         'megatron_sha256': '5' * 64, 'runtime_sha256': '6' * 64, 'mapping_sha256': synthetic_mapping_sha256(),
         'ptxas_path': '/tmp/ptxas', 'ptxas_sha256': '8' * 64, 'ptxas_version': 'V13.2.78',
@@ -31,7 +31,7 @@ class OwnerGuardTest(unittest.TestCase):
     def test_identity_and_mapping_are_bound(self):
         value = identity()
         self.assertEqual(guard.check_identity(value), value)
-        self.assertEqual(guard.mapping_hash('AAB'), synthetic_mapping_sha256())
+        self.assertEqual(guard.mapping_hash('AABB'), synthetic_mapping_sha256())
         for key, wrong in (('world_size', 4), ('local_world_size', 2), ('arm', 'B'), ('no_checkpoint', False)):
             with self.assertRaises(ValueError):
                 guard.check_identity({**value, key: wrong})
@@ -148,7 +148,8 @@ class OwnerGuardTest(unittest.TestCase):
             path = Path(directory)
             for rank in range(8, 16):
                 report = {'rank': rank, 'status': 'PASS', 'world_size': 16, 'ep': 8, 'edp': 2,
-                          'routed_experts': 512, 'topk': 10, 'arms': ['A1', 'A2', 'B'],
+                          'routed_experts': 512, 'topk': 10,
+                          'arms': ['A1', 'A2', 'B_interleaved', 'B_zero_split'],
                           'mapping_sha256': synthetic_mapping_sha256()}
                 (path / f'rank-{rank:05d}.json').write_text(json.dumps(report))
             self.assertEqual(len(guard.validate_local_reports(1, identity(), path)), 8)

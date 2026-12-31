@@ -3,7 +3,7 @@
 Run only with an external two-node GPU guard. This code is not a trainer, does
 not use user data or checkpoints and cannot report throughput or MFU. It tests
 actual Megatron routing, native all-to-all, grouped experts and FSDP forward/
-backward. It does not validate an optimizer, all 49 layers, checkpointing, or
+backward using A1/A2 and two nontrivial placements. It does not validate an optimizer, all 49 layers, checkpointing, or
 the full Action58 model. The 16-card launcher must supply a fresh process.
 """
 import hashlib
@@ -35,7 +35,7 @@ from qwen_sft.megatron.flash_next.expert_placement_reference import ExpertPlacem
 from qwen_sft.megatron.flash_next.memory_diagnostic import _no_checkpoint
 from tools.experimental import flash_next_static_owner_ep8 as owner
 from tools.experimental.flash_next_owner_contract_math import (close_enough, logical_grad_match,
-                                                               synthetic_mapping, synthetic_mapping_sha256)
+    synthetic_mapping, synthetic_zero_split_mapping, synthetic_mapping_sha256)
 
 
 def make_config():
@@ -95,6 +95,10 @@ def agree(ok, device):
         raise RuntimeError('WORLD synthetic contract mismatch')
 
 
+def phase(rank, arm, name):
+    print(json.dumps({'rank': rank, 'arm': arm, 'phase': name}, sort_keys=True), flush=True)
+
+
 def complete(tensor, expected_shape):
     if tensor is None:
         raise RuntimeError('expert gradient missing')
@@ -149,12 +153,13 @@ def run():
             raise RuntimeError('unexpected EP8/EDP2 topology')
         cfg = make_config()
         builder = get_moe_module_spec(use_te=True, num_experts=512, moe_grouped_gemm=True)
-        arms = [builder(config=cfg, layer_number=1, pg_collection=pg).to(device) for _ in range(3)]
+        arms = [builder(config=cfg, layer_number=1, pg_collection=pg).to(device) for _ in range(4)]
         if any(not isinstance(moe.experts, TEGroupedMLP)
                or type(moe.token_dispatcher) is not MoEAlltoAllTokenDispatcher for moe in arms):
             raise RuntimeError('real TE grouped / all-to-all path unavailable')
         initialize(arms[0], ep_rank, device)
-        copy_parameters(arms[0], arms[1]); copy_parameters(arms[0], arms[2])
+        for candidate in arms[1:]:
+            copy_parameters(arms[0], candidate)
         for moe in arms:
             owner._check_config(moe, MoEAlltoAllTokenDispatcher)
         shapes = [tuple(params[0].shape) for params in owner._weights(arms[0])]
@@ -163,12 +168,17 @@ def run():
             raise RuntimeError('router parameters missing')
         identity = tuple(range(512))
         order = synthetic_mapping()
-        placement = ExpertPlacement(order, 8)
+        zero_split_order = synthetic_zero_split_mapping()
         guard = fake_no_save_guard()
-        owner._precheck_edp_replicas([arms[2]], pg.expt_dp)
-        for params in owner._weights(arms[2]):
-            owner._redistribute(params, placement, pg.ep, pg.expt_dp, ep_rank)
-        owner._wrap_dispatch(arms[2], placement, MoEAlltoAllTokenDispatcher, guard)
+        for arm, candidate, mapping in (('B_interleaved', arms[2], order),
+                                         ('B_zero_split', arms[3], zero_split_order)):
+            placement = ExpertPlacement(mapping, 8)
+            phase(rank, arm, 'owner_preflight')
+            owner._precheck_edp_replicas([candidate], pg.expt_dp)
+            for params in owner._weights(candidate):
+                owner._redistribute(params, placement, pg.ep, pg.expt_dp, ep_rank)
+            owner._wrap_dispatch(candidate, placement, MoEAlltoAllTokenDispatcher, guard)
+            phase(rank, arm, 'owner_installed')
         ddp = DistributedDataParallelConfig(use_megatron_fsdp=True, megatron_fsdp_version=2,
             data_parallel_sharding_strategy='optim_grads_params',
             expert_data_parallel_sharding_strategy='optim_grads_params',
@@ -180,7 +190,7 @@ def run():
         input_value = torch.randn((128, 1, 64), dtype=torch.bfloat16, device=device, generator=generator)
         output_gradient = torch.randn((128, 1, 64), dtype=torch.float32, device=device, generator=generator)
         captures = []
-        for moe, wrapper in zip(arms, wrappers, strict=True):
+        for arm, moe, wrapper in zip(('A1','A2','B_interleaved','B_zero_split'), arms, wrappers, strict=True):
             captures.append({})
             slot = captures[-1]
             def remember(_module, _args, output, result=slot):
@@ -188,11 +198,14 @@ def run():
                 result['probs'], result['routing'] = probs.detach().clone(), routing.detach().clone()
             handle = moe.router.register_forward_hook(remember)
             value = input_value.detach().clone().requires_grad_(True)
+            phase(rank, arm, 'forward_start')
             output, bias = wrapper(value)
             if bias is not None:
                 raise RuntimeError('unexpected expert output bias')
             (output.float() * output_gradient).sum().backward()
+            phase(rank, arm, 'backward_done')
             finalize_model_grads([wrapper], num_tokens=None, pg_collection=pg)
+            phase(rank, arm, 'finalize_done')
             handle.remove()
             slot['output'], slot['input_grad'] = output.detach().clone(), value.grad.detach().clone()
             router_parameters = dict(moe.router.named_parameters())
@@ -202,7 +215,7 @@ def run():
                                     for name, shape in router_shapes.items()}
             slot['experts'] = logical_expert_grads(moe, shapes, pg.ep)
             agree(bool((slot['routing'].sum(dim=1) == 10).all()), device)
-        for index, mapping in ((1, identity), (2, order)):
+        for index, mapping in ((1, identity), (2, order), (3, zero_split_order)):
             reference, observed = captures[0], captures[index]
             agree(torch.equal(reference['routing'], observed['routing'])
                   and close_enough(reference['probs'], observed['probs'])
@@ -213,7 +226,8 @@ def run():
                   and logical_grad_match(reference['experts'], observed['experts'], mapping, ep_rank), device)
         dist.barrier()
         report = {'rank': rank, 'status': 'PASS', 'world_size': 16, 'ep': 8, 'edp': 2,
-                  'routed_experts': 512, 'topk': 10, 'arms': ['A1', 'A2', 'B'],
+                  'routed_experts': 512, 'topk': 10,
+                  'arms': ['A1', 'A2', 'B_interleaved', 'B_zero_split'],
                   'mapping_sha256': synthetic_mapping_sha256(),
                   'scope': 'synthetic single MoE layer TE/MFSDP forward/backward only; no optimizer or MFU'}
         fd = os.open(out / f'rank-{rank:05d}.json',

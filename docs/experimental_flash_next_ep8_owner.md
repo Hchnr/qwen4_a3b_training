@@ -28,7 +28,8 @@ NCCL, MFSDP, a real optimizer, or model output.
 `tools/experimental/flash_next_owner_mfsdp_contract.py` is an unrun compact GPU
 contract: two nodes, 16 ranks, EP8/EDP2, one synthetic MoE layer with 512
 experts, real Top-10, real TE grouped experts, native all-to-all and real
-Megatron FSDP v2. It compares A1/A2/B routing, probability, output, input/router
+Megatron FSDP v2. It compares A1/A2 and two nontrivial layouts (including zero
+split all-to-all) for routing, probability, output, input/router
 gradients and all reconstructible logical expert gradients with fixed thresholds
 (atol 0.003, rtol 0.02 and relative L2 0.01); route masks must be exactly equal.
 Missing/ambiguous FSDP shards reject the result. It uses no real data and tests
