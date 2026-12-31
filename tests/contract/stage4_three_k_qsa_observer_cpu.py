@@ -96,8 +96,12 @@ def main():
         model.mtp.decoder.layers[0].self_attention._flash_qsa_packed_shortcut = True
         model.model_config.qsa_packed_shortcut = True
         model.language_model.flash_qsa_packed_shortcut = True
-        # Current source lacks the shortcut; toggling attributes cannot install it.
-        rejected(lambda: ThreeKQSAModelObserver(model, loader))
+        # The packed shortcut is now installed. A fresh observer must see all
+        # thirteen consistent flags and reject a post-construction mode change.
+        packed_observer = ThreeKQSAModelObserver(model, loader)
+        assert packed_observer.observe().packed_shortcut is True
+        model.mtp.decoder.layers[0].self_attention._flash_qsa_packed_shortcut = False
+        rejected(packed_observer.observe)
     print('PASS real QSA class structural proxy: A-prime/B, drift, wrapper, 13 layers, implicit env')
     print('No real full model, FSDP wrapping, runtime dispatch, or MFU tested.')
 
