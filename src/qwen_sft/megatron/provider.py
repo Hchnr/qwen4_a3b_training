@@ -39,6 +39,10 @@ def action58_provider(sample_counts, dataset: Action58DatasetConfig, *, native_c
         from qwen_sft.data.tulu import build_text_loader
 
         return build_text_loader(dataset.settings, dataset._runtime, group), None, None
+    if dataset.settings.data.dialogue is not None:
+        from qwen_sft.data.dialogue_training import build_dialogue_loader
+
+        return build_dialogue_loader(dataset.settings, dataset._runtime, group), None, None
     loader = build_action58_loader(dataset.settings, dataset._runtime, dp_group=group)
     if dataset.settings.data.balance_fixed_packs:
         from megatron.core import parallel_state

@@ -11,6 +11,19 @@ from qwen_sft.assets import MODEL_SPECS, PINNED_MODEL_HASHES
 
 
 @dataclass(frozen=True)
+class DialogueDataSettings:
+    action_root: str
+    action_manifest_sha256: str
+    vqa_root: str
+    vqa_media_root: str
+    vqa_manifest: str
+    vqa_manifest_sha256: str
+    # Offline indexing may begin before publication of the immutable pack plan.
+    plan: str | None = None
+    plan_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class DataSettings:
     manifest_toml: str
     expected_sources: int
@@ -39,6 +52,7 @@ class DataSettings:
     text_path: str | None = None
     text_sha256: str | None = None
     flash_context_mode: str = "native"
+    dialogue: DialogueDataSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -295,6 +309,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if self.data.dialogue is None:
+            del settings["data"]["dialogue"]
         if self.data.fixed_pack_reference_dp is None:
             del settings["data"]["fixed_pack_reference_dp"]
         if self.data.pack_segment_alignment == 1:
@@ -609,6 +625,27 @@ class RunSettings:
                 raise ValueError("Invalid strict Flash-Next training configuration")
             if data.flash_context_mode == "single_4096" and (sft.max_sequence_length != 4096 or sft.sequence_length != 4096):
                 raise ValueError("single_4096 requires a 4096-token sample and pack")
+        if dialogue := data.dialogue:
+            if (not model.is_qwen38 or model.text_only or data.mode != "weighted" or data.fixed_sources
+                    or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
+                    or not parallel.torch_fsdp2 or train.micro_batch_size != 1
+                    or train.precision != "bf16" or train.fp8 is not None
+                    or not sft.packing or not sft.fixed_length_padding or not sft.pack_token_budget
+                    or sft.max_sequence_length > sft.pack_token_budget):
+                raise ValueError("External dialogue requires Qwen3.8 BF16 TP1 Torch FSDP2 and fixed packing")
+            paths = (dialogue.action_root, dialogue.vqa_root, dialogue.vqa_media_root, dialogue.vqa_manifest)
+            if any(not isinstance(path, str) or not Path(path).is_absolute() for path in paths):
+                raise ValueError("External dialogue roots and manifests must use absolute paths")
+            if (dialogue.plan is None) != (dialogue.plan_sha256 is None) or (
+                dialogue.plan is not None and (not isinstance(dialogue.plan, str) or not Path(dialogue.plan).is_absolute())
+            ):
+                raise ValueError("Set both the absolute dialogue plan directory and its SHA-256")
+            hashes = [dialogue.action_manifest_sha256, dialogue.vqa_manifest_sha256]
+            if dialogue.plan_sha256 is not None:
+                hashes.append(dialogue.plan_sha256)
+            if any(not isinstance(value, str) or len(value) != 64
+                   or any(c not in "0123456789abcdef" for c in value) for value in hashes):
+                raise ValueError("External dialogue manifests and plan require lowercase SHA-256 pins")
         if data.mode not in {"weighted", "fixed", "coverage"} or data.camera_policy != "causal_first":
             raise ValueError("Unsupported source mode or camera policy")
         if (data.mode == "fixed") != bool(data.fixed_sources):
@@ -1292,6 +1329,14 @@ def load_run_settings(path: Path | str) -> RunSettings:
         raise ValueError(f"Expected TOML sections {sorted(expected)}")
     data = sections["data"]
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
+    if "dialogue" in data:
+        data["dialogue"] = DialogueDataSettings(**data["dialogue"])
+        # Dialogue releases use their own pinned Parquet manifests.
+        for key, value in (
+            ("manifest_toml", ""), ("expected_sources", 2), ("expected_ratio_sum", 5),
+            ("manifest_sha256", ""), ("ordered_pairs_sha256", ""),
+        ):
+            data.setdefault(key, value)
     train = sections["train"]
     for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions",
                 "gdn_core_recompute_positions", "attention_core_recompute_positions"):
