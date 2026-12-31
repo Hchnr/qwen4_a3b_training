@@ -34,7 +34,8 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from qwen_sft.megatron.flash_next.expert_placement_reference import ExpertPlacement
 from qwen_sft.megatron.flash_next.memory_diagnostic import _no_checkpoint
 from tools.experimental import flash_next_static_owner_ep8 as owner
-from tools.experimental.flash_next_owner_contract_math import close_enough, logical_grad_match
+from tools.experimental.flash_next_owner_contract_math import (close_enough, logical_grad_match,
+                                                               synthetic_mapping, synthetic_mapping_sha256)
 
 
 def make_config():
@@ -116,6 +117,13 @@ def logical_expert_grads(moe, shapes, ep_group):
 def run():
     if os.environ.get('OWNER_SINGLE_LAYER_SYNTHETIC_ONLY') != '1':
         raise ValueError('explicit synthetic-only contract required')
+    config_path = Path(os.environ['OWNER_SINGLE_LAYER_CONFIG'])
+    config_bytes = config_path.read_bytes()
+    if (hashlib.sha256(config_bytes).hexdigest() != os.environ['OWNER_SINGLE_LAYER_CONFIG_SHA256']
+            or json.loads(config_bytes) != {'version': 'owner-single-layer-v1', 'world': 16, 'ep': 8,
+                                            'edp': 2, 'experts': 512, 'topk': 10, 'sequence': 128}
+            or synthetic_mapping_sha256() != os.environ['OWNER_SINGLE_LAYER_MAPPING_SHA256']):
+        raise ValueError('synthetic contract identity rejected')
     out = Path(os.environ['OWNER_SINGLE_LAYER_OUTPUT'])
     if (not out.is_absolute() or not out.is_relative_to('/tmp') or out.is_symlink()
             or out.resolve(strict=True) != out or not out.is_dir()
@@ -154,7 +162,7 @@ def run():
         if not router_shapes:
             raise RuntimeError('router parameters missing')
         identity = tuple(range(512))
-        order = tuple(owner_id + 8 * slot for owner_id in range(8) for slot in range(64))
+        order = synthetic_mapping()
         placement = ExpertPlacement(order, 8)
         guard = fake_no_save_guard()
         owner._precheck_edp_replicas([arms[2]], pg.expt_dp)
@@ -206,6 +214,7 @@ def run():
         dist.barrier()
         report = {'rank': rank, 'status': 'PASS', 'world_size': 16, 'ep': 8, 'edp': 2,
                   'routed_experts': 512, 'topk': 10, 'arms': ['A1', 'A2', 'B'],
+                  'mapping_sha256': synthetic_mapping_sha256(),
                   'scope': 'synthetic single MoE layer TE/MFSDP forward/backward only; no optimizer or MFU'}
         fd = os.open(out / f'rank-{rank:05d}.json',
                      os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
