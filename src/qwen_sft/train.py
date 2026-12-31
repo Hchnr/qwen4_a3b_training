@@ -488,10 +488,15 @@ def main() -> None:
                 from qwen_sft.megatron.recompute import qwen35_grouped_replay
 
                 grouped_replay = qwen35_grouped_replay()
+            dialogue_optimizer = nullcontext()
+            if settings.data.dialogue is not None:
+                from qwen_sft.megatron.dialogue_optimizer import dialogue_optimizer_groups
+
+                dialogue_optimizer = dialogue_optimizer_groups(settings.train)
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
                 gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
-                vision_rope, language_rope,
+                vision_rope, language_rope, dialogue_optimizer,
             ):
                 pretrain(cfg, forward_step, callbacks=callbacks)
             completed = True
