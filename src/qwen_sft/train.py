@@ -218,6 +218,8 @@ def main() -> None:
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    if settings.data.dialogue is not None and settings.data.dialogue.plan is None and not args.validate_config:
+        raise ValueError("Publish and pin the external dialogue pack plan before starting the model")
     snapshot = _run_snapshot(settings, world_size)
     if args.native_fault_diagnostics:
         snapshot['native_fault_diagnostics'] = True
