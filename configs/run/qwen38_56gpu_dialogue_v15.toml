@@ -1,0 +1,7 @@
+include = ["qwen38_64gpu_dialogue_v15.toml"]
+
+[train]
+# Seven nodes with eight GPUs each. Shard within a node and replicate
+# across nodes. Match the handoff batch size: 56 data ranks × GA7.
+torch_fsdp2_dense_shard_size = 8
+global_batch_size = 392
