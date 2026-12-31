@@ -56,3 +56,24 @@ and requests NCCL flight-recorder dumps under the private attempt directory.
 Collect both explicitly; the legacy training-tree manifest does not cover the
 phase sibling. Host collective exits can be asynchronous and do not establish
 device completion. This instrumented diagnostic is not an MFU measurement.
+
+`--token-reclaim` is a separate, default-off 3K B no-save experiment. It pins
+the Megatron finalizer source and inserts synchronization and `empty_cache()`
+immediately before the existing token all-reduce, which keeps the original
+group, token divisor and gradient scaling. It does not require CE64. Mode is
+bound in both-node admission and the per-rank runtime identity. A missing or
+failed boundary makes the attempt incomplete; this switch does not guarantee
+that the 3K workload fits.
+
+Each rank writes a 0600 JSONL file to the private output parent's
+`research_token_reclaim/`, a sibling of `training/`; collect it separately
+from the legacy training-tree manifest. Records contain allocator and device
+memory before and after reclaim, synchronization, cache-release and all-reduce
+time, and boundary elapsed time through each per-step record write. A final
+trailer includes those complete per-step elapsed values; its own publication
+and return bookkeeping are explicitly outside the boundary measurement. The
+normal research-bridge wall clock includes the per-step boundary, record write
+and bookkeeping, so MFU must use that wall clock without subtracting overhead.
+The boundary elapsed includes the original collective; it is not a standalone
+estimate of incremental overhead. The implementation has only CPU contracts
+on this 3K branch and has not been validated as a complete 16-GPU run.
