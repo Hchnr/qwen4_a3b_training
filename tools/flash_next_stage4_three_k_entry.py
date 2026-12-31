@@ -52,6 +52,7 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
     if not dist.is_initialized() or dist.get_world_size()!=16:
         raise RuntimeError('research WORLD unavailable')
     base=runtime.loader;old_buffer=runtime.update_buffer;session=None;loader=None
+    body_finished=False
     try:
         def preflight():
             if (type(steps) is not int or not 1<=steps<=60 or type(ledger) is not SameDataLedger
@@ -91,6 +92,7 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
         with three_k_callback_scope(callback,session,research,comparison_check=ledger,observer=observer,diagnostic=diagnostic,
                 config=config,callbacks=[callback],training=training,dcp=dcp,callbacks_module=callbacks_module) as bridge:
             yield callback,session,bridge
+        body_finished=True
     except Exception:
         raise RuntimeError('research entry failed; no retry or recovery') from None
     finally:
@@ -103,7 +105,11 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
             runtime.loader=base;runtime.update_buffer=old_buffer
             runtime.close()
         except Exception:cleanup_failed=True
-        try:accepted=_world_vote(cleanup_failed)
-        except Exception:accepted=False
-        if cleanup_failed or not accepted:
-            raise RuntimeError('research entry cleanup rejected on WORLD') from None
+        # If a rank is already unwinding a training/collective failure, a new
+        # WORLD operation can match a different collective on surviving ranks.
+        # Leave peer termination to the external process-group supervisor.
+        if body_finished:
+            try:accepted=_world_vote(cleanup_failed)
+            except Exception:accepted=False
+            if cleanup_failed or not accepted:
+                raise RuntimeError('research entry cleanup rejected on WORLD') from None

@@ -1,14 +1,19 @@
 """Synthetic composition/cleanup tests; not a trainer or GPU launch."""
 from contextlib import contextmanager
+from pathlib import Path
+import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from tools.flash_next_stage4_three_k_entry import three_k_research_entry
 from tools.flash_next_stage4_three_k_launch_binding import SameDataLedger
 
 class EntryTest(unittest.TestCase):
-    def execute(self,*,bad_manifest=False,bad_init=False):
-        actions=[];base=SimpleNamespace(abort=lambda:actions.append('base_abort'))
+    def execute(self,*,bad_manifest=False,bad_init=False,bad_body=False):
+        actions=[];votes=[];base=SimpleNamespace(abort=lambda:actions.append('base_abort'))
         runtime=SimpleNamespace(loader=base,update_buffer=None,close=lambda:actions.append('close'))
         settings=object();source=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False));binding=object();callback=object();loader=object()
         session=SimpleNamespace(buffer=SimpleNamespace(device='cpu'),abort=lambda:actions.append('session_abort'))
@@ -28,7 +33,7 @@ class EntryTest(unittest.TestCase):
         with patch('torch.distributed.is_initialized',return_value=True), \
              patch('torch.distributed.get_world_size',return_value=16), \
              patch('torch.distributed.get_rank',return_value=0), \
-             patch('tools.flash_next_stage4_three_k_entry._world_vote',side_effect=lambda failed:not failed), \
+             patch('tools.flash_next_stage4_three_k_entry._world_vote',side_effect=lambda failed:votes.append(failed) or not failed), \
              patch('tools.flash_next_stage4_three_k_entry.source_settings_for_3k_variant',return_value=source), \
              patch('tools.flash_next_stage4_three_k_entry.prepare_three_k_binding',return_value=binding), \
              patch('tools.flash_next_stage4_three_k_entry.coordinate_three_k_plan_ids',return_value=ids), \
@@ -46,14 +51,44 @@ class EntryTest(unittest.TestCase):
                     config=SimpleNamespace(data=SimpleNamespace(dataset=SimpleNamespace(settings=settings))),
                     training=None,dcp=None,callbacks_module=None,on_progress=lambda *a:None,prewrap_model=object()) as values:
                     self.assertEqual(values,(callback,session,'bridge'))
-            if bad_manifest or bad_init:
+                    actions.append(('votes_before_exit',len(votes)))
+                    if bad_body:
+                        votes_at_error=len(votes)
+                        try:raise ValueError('private training exception')
+                        finally:actions.append(('votes_at_error',votes_at_error))
+            if bad_manifest or bad_init or bad_body:
                 with self.assertRaisesRegex(RuntimeError,'research entry failed'):run()
             else:run()
         self.assertIn('close',actions)
         self.assertIs(runtime.loader,base)
         self.assertIsNone(runtime.update_buffer)
         self.assertIn('base_abort' if bad_init else 'session_abort',actions)
+        if bad_body:
+            self.assertEqual(len(votes),next(value[1] for value in actions if isinstance(value,tuple) and value[0]=='votes_at_error'))
+        elif not bad_init and not bad_manifest:
+            self.assertEqual(len(votes),1+next(value[1] for value in actions if isinstance(value,tuple) and value[0]=='votes_before_exit'))
     def test_success_and_fail_closed_phases(self):
-        self.execute();self.execute(bad_manifest=True);self.execute(bad_init=True)
+        self.execute();self.execute(bad_manifest=True);self.execute(bad_init=True);self.execute(bad_body=True)
+
+    def test_gloo_failure_exits_without_peer_cleanup_vote(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+            mp.spawn(_gloo_failure_worker,args=(temp,),nprocs=2,join=True)
+
+
+def _gloo_failure_worker(rank,temp):
+    dist.init_process_group('gloo',init_method='file://'+str(Path(temp)/'init'),rank=rank,world_size=2)
+    try:
+        dist.barrier()
+        done=Path(temp)/'rank0-done'
+        if rank == 0:
+            EntryTest().execute(bad_body=True)
+            done.touch()
+        else:
+            deadline=time.monotonic()+8
+            while not done.exists() and time.monotonic()<deadline:time.sleep(.02)
+            if not done.exists():raise RuntimeError('failing peer did not finish local cleanup')
+            EntryTest().execute(bad_body=True)
+    finally:
+        dist.destroy_process_group()
 
 if __name__=='__main__':unittest.main()
