@@ -45,6 +45,10 @@ python -m qwen_sft.train --config configs/run/qwen38_8gpu_tp4.toml \
 
 默认模型目录写在 `model.hf_path`，对应 Hugging Face 版本 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`。在其他挂载点运行时，将 `hf_path` 和快速开始中的 `MODEL` 指向同一份权重。`data.manifest_toml` 和 `data.episode_cache` 指向 58 源清单和缓存，训练会校验清单字节、样本来源顺序和采样权重。 [模型配置](../configs/model/qwen3_8_27b_vl.toml) · [数据配置](../configs/data/58src.toml) · [数据检查](validation.md)
 
+## 外部 ActionTrace 和 Reasoning VQA
+
+[64 卡对话训练接入](qwen3.8-dialogue.md) 从外部已发布数据读取 ActionTrace 和 Reasoning VQA，按对话数 80:20 混合，生成可恢复的固定长度 BFD 排包。
+
 ## 八卡训练配方
 
 以下为仓库预设的每包 token 预算。长包性能和显存边界使用单独的测试配置。
