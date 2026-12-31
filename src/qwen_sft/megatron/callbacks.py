@@ -880,6 +880,10 @@ class ActionTrainCallback(Callback):
         telemetry = self.telemetry
         if counts is None:
             local_counts = telemetry.local_counts(rows) or {}
+            if telemetry.snapshot.get("settings", {}).get("data", {}).get("dialogue") is not None:
+                dialogues = [sample for row in rows for sample in row.get("samples", [row])]
+                local_counts["action_dialogues"] = float(sum(sample["source"] == 0 for sample in dialogues))
+                local_counts["reasoning_vqa_dialogues"] = float(sum(sample["source"] == 1 for sample in dialogues))
             keys = sorted(local_counts)
             try:
                 world = dist.get_world_size()
@@ -913,6 +917,15 @@ class ActionTrainCallback(Callback):
         consumed_samples = (iteration * global_batch_size
                             if isinstance(global_batch_size, int) and not isinstance(global_batch_size, bool)
                             else None)
+        extra_metrics = {"mfu/incomplete": 1.0} if flash else {}
+        if "action_dialogues" in counts:
+            action = counts["action_dialogues"]
+            vqa = counts["reasoning_vqa_dialogues"]
+            extra_metrics.update({
+                "data_mix/action_dialogues": action,
+                "data_mix/reasoning_vqa_dialogues": vqa,
+                "data_mix/reasoning_vqa_fraction": vqa / max(1, action + vqa),
+            })
         telemetry.record_step(iteration, metrics_inputs={
             "loss": loss,
             "grad_norm": grad_norm,
@@ -930,7 +943,7 @@ class ActionTrainCallback(Callback):
             "geometry": counts,
             "flop_breakdown": breakdown,
             "mfu_coefficients": None if flash else telemetry.mfu_coefficients,
-            "extra_metrics": {"mfu/incomplete": 1.0} if flash else None,
+            "extra_metrics": extra_metrics,
             "memory_current_allocated": memory_current_allocated,
             "memory_current_reserved": memory_current_reserved,
             "memory_free": memory_free,

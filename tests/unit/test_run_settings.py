@@ -240,7 +240,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["attention_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
-    del legacy_params["data"]["flash_context_mode"]
+    del legacy_params["data"]["flash_context_mode"], legacy_params["data"]["dialogue"]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]
     del legacy_params["train"]["stable_engram_reduction"]
