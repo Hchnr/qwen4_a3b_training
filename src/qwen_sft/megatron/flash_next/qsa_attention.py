@@ -78,7 +78,9 @@ def qsa_attention_forward(attention, hidden_states, attention_mask, rotary_pos_e
                                 rotary_pos_emb=rotary_pos_emb, query=query, key=key, value=value,
                                 attention_mask=attention_mask, packed_seq_params=packed_seq_params,
                                 segment_lengths=segment_lengths, valid_lengths=valid_lengths,
-                                attn_mask_type=attention.attn_mask_type, mtp=mtp, query_chunk=query_chunk)
+                                attn_mask_type=attention.attn_mask_type, mtp=mtp, query_chunk=query_chunk,
+                                phase_layer=phase_layer)
+    mark('qsa.core.exit',layer=phase_layer)
     context = result.attention_output.reshape(result.attention_output.shape[0], 1, -1)
     if gate is not None:
         context = attention._apply_output_gate(context, gate)
@@ -98,7 +100,6 @@ class FlashNextQSAAttention(QwenSparseSelfAttention):
             raise ValueError('Flash-Next QSA requires explicit document boundaries')
         result = qsa_attention_forward(self, hidden_states, attention_mask, rotary_pos_emb,
                                        packed_seq_params, segment_lengths, valid_lengths=valid_lengths,
-                                mtp=mtp, query_chunk=query_chunk,phase_layer=phase_layer)
-    mark('qsa.core.exit',layer=phase_layer)
+                                       mtp=mtp, query_chunk=query_chunk)
         # Keep the module output visible to FSDP/autograd's tensor traversal.
         return result.output, result.bias, result.kl_sum
