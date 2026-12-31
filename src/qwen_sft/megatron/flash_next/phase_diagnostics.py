@@ -12,6 +12,8 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
+import sys
 import threading
 import time
 
@@ -39,11 +41,14 @@ class PhaseSink:
         self.fd=os.open(directory/f'rank_{rank:05d}.jsonl',os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
         self.rank=rank;self.max_events=max_events;self.count=0;self.lock=threading.Lock()
 
-    def emit(self,event,*,layer=None,group=None,asynchronous=None):
+    def emit(self,event,*,layer=None,group=None,asynchronous=None,caller=None,tensor_bytes=None,dtype=None):
         if (not isinstance(event,str) or event not in _EVENTS or
                 (layer is not None and (type(layer) is not int or not 0<=layer<=48)) or
                 (group is not None and (type(group) is not tuple or any(type(x) is not int or not 0<=x<16 for x in group))) or
-                (asynchronous is not None and type(asynchronous) is not bool)):
+                (asynchronous is not None and type(asynchronous) is not bool) or
+                (caller is not None and (not isinstance(caller,str) or not re.fullmatch(r'[A-Za-z0-9_.<>-]{1,100}:[A-Za-z0-9_.<>-]{1,100}:[0-9]{1,7}',caller))) or
+                (tensor_bytes is not None and (type(tensor_bytes) is not int or tensor_bytes<0)) or
+                (dtype is not None and (not isinstance(dtype,str) or not re.fullmatch(r'torch\.[A-Za-z0-9_]{1,32}',dtype)))):
             raise ValueError('phase trace event rejected')
         with self.lock:
             if self.count>=self.max_events:raise RuntimeError('phase trace event limit')
@@ -53,6 +58,9 @@ class PhaseSink:
                    'layer':layer if layer is not None else _layer.get()}
             if group is not None:value['group_ranks']=group
             if asynchronous is not None:value['async_op']=asynchronous
+            if caller is not None:value['caller']=caller
+            if tensor_bytes is not None:value['tensor_bytes']=tensor_bytes
+            if dtype is not None:value['dtype']=dtype
             data=(json.dumps(value,separators=(',',':'))+'\n').encode()
             if os.write(self.fd,data)!=len(data):raise RuntimeError('phase trace short write')
 
@@ -107,12 +115,30 @@ def _wrap_collective(fn,name,dist):
                 members=(list(range(dist.get_world_size())) if pg is None else dist.get_process_group_ranks(pg))
                 if len(members)<=16 and all(type(x) is int and 0<=x<16 for x in members):group=tuple(members)
         except Exception:pass
-        _sink.emit(f'collective.{name}.enter',group=group,asynchronous=asynchronous)
+        caller=None;tensor_bytes=None;dtype=None
+        try:
+            frame=sys._getframe(1);code=frame.f_code
+            candidate=f'{Path(code.co_filename).name}:{code.co_name}:{frame.f_lineno}'
+            if re.fullmatch(r'[A-Za-z0-9_.<>-]{1,100}:[A-Za-z0-9_.<>-]{1,100}:[0-9]{1,7}',candidate):caller=candidate
+            import torch
+            tensor=args[0] if args else kwargs.get('tensor')
+            if isinstance(tensor,torch.Tensor):
+                tensor_bytes=tensor.numel()*tensor.element_size();dtype=str(tensor.dtype)
+        except Exception:pass
+        details={'group':group,'asynchronous':asynchronous,'caller':caller,'tensor_bytes':tensor_bytes,'dtype':dtype}
+        _sink.emit(f'collective.{name}.enter',**details)
         try:result=fn(*args,**kwargs)
-        except BaseException:
-            _sink.emit(f'collective.{name}.error',group=group,asynchronous=asynchronous);raise
+        except BaseException as exc:
+            # Upstream sometimes catches collective failures and continues to a
+            # second vote. Preserve the original exception before it is lost.
+            try:
+                from tools.flash_next_stage4_safe_diagnostics import write_private_traceback
+                write_private_traceback(exc,'collective')
+            except Exception:
+                print('private collective traceback unavailable',file=sys.stderr,flush=True)
+            _sink.emit(f'collective.{name}.error',**details);raise
         else:
-            _sink.emit(f'collective.{name}.exit',group=group,asynchronous=asynchronous);return result
+            _sink.emit(f'collective.{name}.exit',**details);return result
     return wrapped
 
 

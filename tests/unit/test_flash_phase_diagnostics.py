@@ -1,8 +1,11 @@
 import json
 from pathlib import Path
 import tempfile
+import os
+import stat
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -26,6 +29,26 @@ def _gloo_worker(rank,path,init):
 
 
 class PhaseDiagnosticsTest(unittest.TestCase):
+    def test_caught_collective_error_keeps_private_trace_and_metadata(self):
+        class ErrorDist(FakeDist):
+            def all_reduce(self,value,group=None,async_op=False):
+                raise RuntimeError('PRIVATE_COLLECTIVE_ERROR')
+        fake=ErrorDist();schedule=SimpleNamespace(forward_step=lambda:None,backward_step=lambda:None)
+        with tempfile.TemporaryDirectory(dir='/tmp') as temp:
+            with patch.dict(os.environ,{'RANK':'0','QWEN_THREE_K_PRIVATE_RUN':temp}):
+                with trace_session(Path(temp)/'training',0,schedule,fake):
+                    with self.assertRaises(RuntimeError):fake.all_reduce(torch.ones(4,dtype=torch.float32))
+            rows=[json.loads(x) for x in (Path(temp)/'research_phase/rank_00000.jsonl').read_text().splitlines()]
+            self.assertEqual([row['event'] for row in rows],['collective.all_reduce.enter','collective.all_reduce.error'])
+            self.assertEqual(rows[0]['tensor_bytes'],16)
+            self.assertEqual(rows[0]['dtype'],'torch.float32')
+            self.assertIn('test_flash_phase_diagnostics.py:',rows[0]['caller'])
+            self.assertNotIn('PRIVATE_COLLECTIVE_ERROR',json.dumps(rows))
+            logs=list((Path(temp)/'private-tracebacks').glob('*.txt'))
+            self.assertEqual(len(logs),1)
+            self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode),0o600)
+            self.assertIn('PRIVATE_COLLECTIVE_ERROR',logs[0].read_text())
+
     def test_real_gloo_collective_keeps_result_and_records_group(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as temp:
             mp.spawn(_gloo_worker,args=(temp,str(Path(temp)/'gloo-init')),nprocs=2,join=True)

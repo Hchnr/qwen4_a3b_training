@@ -8,7 +8,7 @@ import stat
 import traceback
 import itertools
 
-PHASES=frozenset(('rank','prewrap_start','groups_ready','source_settings','source_loader',
+PHASES=frozenset(('rank','collective','prewrap_start','groups_ready','source_settings','source_loader',
                   'entry_preflight','entry_binding','entry_plan_ids','entry_loader','entry_model',
                   'entry_observer','entry_identity','entry_bound','entry_callback','provider'))
 FILES=frozenset(('flash_next_stage4_three_k_rank.py','flash_next_stage4_three_k_integration.py',
