@@ -37,6 +37,11 @@ class ThreeKRankBarrierTest(unittest.TestCase):
                 identity['ga'] = 2; path.write_text(json.dumps(report))
                 module.main()
                 self.assertEqual(admission.run.call_args.args[3]['identity']['ga'], 2)
+                identity['ga']=4;path.write_text(json.dumps(report))
+                (activity/'rank-admission').rmdir()
+                with patch.dict(os.environ, {'QWEN_THREE_K_GA':'4'}):
+                    module.main()
+                self.assertEqual(admission.run.call_args.args[3]['identity']['ga'], 4)
 
 
 if __name__ == '__main__': unittest.main()

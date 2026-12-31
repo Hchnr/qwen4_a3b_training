@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tools.flash_next_stage4_three_k_guard_config import CONFIG, MODULE, build
+from tools.flash_next_stage4_three_k_guard_config import CONFIG, CONFIG_GA4, MODULE, build
 
 
 class ThreeKGuardConfigTest(unittest.TestCase):
@@ -16,7 +16,7 @@ class ThreeKGuardConfigTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.run = self.root / 'run'
-        files = {CONFIG: b'config', 'src/qwen_sft/__init__.py': b'',
+        files = {CONFIG: b'config', CONFIG_GA4: b'config4', 'src/qwen_sft/__init__.py': b'',
                  'tools/flash_next_stage4_three_k_rank.py': b'pass\n'}
         for name, data in files.items():
             path = self.run / name
@@ -46,6 +46,13 @@ class ThreeKGuardConfigTest(unittest.TestCase):
         self.assertIn('--diagnostic-local-output', result['module_args'])
         self.assertEqual(result, json.loads((self.root / 'guard.json').read_text()))
         self.assertEqual((self.root / 'guard.json').stat().st_mode & 0o777, 0o600)
+
+    def test_ga4_requires_matching_config_and_snapshot(self):
+        with patch.dict(os.environ, self.env | {'QWEN_THREE_K_GA':'4'}, clear=True):
+            with self.assertRaises(ValueError):self.generate()
+            result=build(self.root/'guard.json','0','master','24000',self.run,
+                         self.run/CONFIG_GA4,self.root/'training','60',self.checkpoint,self.proof)
+        self.assertIn(str(self.run/CONFIG_GA4),result['module_args'])
 
     def test_source_tamper_and_unlisted_python_fail_closed(self):
         for mode in ('tampered', 'unlisted'):

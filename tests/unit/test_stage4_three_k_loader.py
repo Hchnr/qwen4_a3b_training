@@ -54,7 +54,45 @@ class LoaderTest(unittest.TestCase):
         a=load_run_settings('configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml')
         b=replace(a,sft=replace(a.sft,pack_token_budget=3072),train=replace(a.train,global_batch_size=32))
         self.assertEqual(source_settings_for_3k_variant(a,'A_prime'),source_settings_for_3k_variant(b,'B'))
+        b4=replace(b,train=replace(b.train,global_batch_size=64))
+        self.assertEqual(source_settings_for_3k_variant(a,'A_prime'),source_settings_for_3k_variant(b4,'B'))
         with self.assertRaises(ValueError):source_settings_for_3k_variant(a,'B')
+
+    def test_ga4_repeats_two_3k_packs_and_normalizes_loss(self):
+        captures,cert,proof=fixture();binding=bind_occurrences(captures,cert,proof);outcomes=[]
+        def retrieve(occurrence,*args):
+            number=occurrence['origin_rank']*100+occurrence['sample']['index']
+            ids=torch.arange(6).reshape(1,6)+number*10
+            return SimpleNamespace(batch=TokenBatch(ids,ids+1,torch.tensor([[0,0,1,1,1,1.]],dtype=torch.float32),
+                torch.ones((1,3)),torch.tensor([[1,2,2]]),SequenceLengths(2,4,1,6)))
+        for ga in (2,4):
+            base=Base();settings=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False));seen=[]
+            with patch('tools.flash_next_stage4_three_k_loader.validate_project_action58_binding'), \
+                 patch('tools.flash_next_stage4_real_data_audit.check_occurrence',side_effect=retrieve), \
+                 patch('qwen_sft.data.action58._batch_trace',return_value={'sequence_length':400}), \
+                 patch('tools.flash_next_stage4_no_save_replay._validated_reduction_device',return_value=torch.device('cpu')):
+                loader=ThreeKNoSaveLoader(binding,variant='B',base_loader=base,runtime=None,
+                    source_settings=settings,precompute_mrope=False,max_updates=1,accumulation=ga)
+                session=NoSaveReplaySession(loader);session.check_no_save_start(0,no_save=True)
+                counts=session.begin_update();weight=torch.tensor(.5,requires_grad=True);losses=[]
+                for _ in range(ga):
+                    item=next(session);seen.append(item.input_ids.clone());local=batch_loss_counts(item)
+                    ce=weight*(item.input_ids.float()+1)/1000
+                    output=FlashNextLossOutput.create(ce,ce*.3,[weight*(q/100) for q in local.qsa],local.qsa)
+                    numerator,_,_=flash_next_loss(output,batch=item,global_counts=counts)
+                    numerator.backward();losses.append(float(numerator.detach()))
+                cost=loader.staging_metrics()
+                session.commit(optimizer_succeeded=True);session.close()
+                # Native Megatron divides the accumulated numerator/gradient
+                # by the global supervised-token count at gradient finalize.
+                outcomes.append((seen,sum(losses)/counts.ce,float(weight.grad)/counts.ce,counts,cost['fetch_calls']))
+        b,b4=outcomes
+        self.assertEqual(len(b4[0]),4)
+        for index in range(4):self.assertTrue(torch.equal(b4[0][index],b[0][index%2]))
+        self.assertEqual(b4[3].ce,2*b[3].ce);self.assertEqual(b4[3].mtp,2*b[3].mtp)
+        self.assertEqual(b4[3].qsa,tuple(2*x for x in b[3].qsa))
+        self.assertEqual(b4[4],2*b[4])
+        self.assertAlmostEqual(b4[1],b[1],places=5);self.assertAlmostEqual(b4[2],b[2],places=5)
 
     def test_repeated_same_source_and_update_ce_mtp_qsa(self):
         captures,cert,proof=fixture(); binding=bind_occurrences(captures,cert,proof)

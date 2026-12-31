@@ -38,7 +38,7 @@ def _encode(observed, *, allow_aprime=False):
             observed.physical_tokens, observed.accumulation, observed.tp, observed.cp)
     if any(type(value) is not int for value in ints):
         raise ValueError('QSA geometry must be integral')
-    allowed = ((4, 2048, 3072, 2, 1, 1),)
+    allowed = ((4, 2048, 3072, 2, 1, 1), (4, 2048, 3072, 4, 1, 1))
     if allow_aprime:
         allowed += ((4, 2048, 2048, 4, 1, 1),)
     if ints not in allowed or observed.force_sparse:
@@ -92,14 +92,14 @@ def agree_model_state_world16(observed, *, group, device):
     return _agree_world16(observed, group=group, device=device, allow_aprime=True)
 
 
-def check_staged_batches(batches):
-    """Check exactly two actual 3072-position CPU packs, including padding.
+def check_staged_batches(batches, *, accumulation=2):
+    """Check GA2 or GA4 actual 3072-position CPU packs, including padding.
 
     Returns only loss counts. These counts validate the structure, not sample
     identity, real offset tensors, optimizer semantics, or numerical equality.
     """
-    if type(batches) not in (tuple, list) or len(batches) != 2:
-        raise ValueError('3K GA2 requires exactly two staged batches')
+    if type(accumulation) is not int or accumulation not in (2,4) or type(batches) not in (tuple, list) or len(batches) != accumulation:
+        raise ValueError('3K requires the configured staged batches')
     result = []
     for batch in batches:
         if batch.input_ids.shape != (1, 3072):
@@ -118,7 +118,7 @@ def check_staged_batches(batches):
     return tuple(result)
 
 
-def agree_staged_batches(batches, *, group, device):
+def agree_staged_batches(batches, *, group, device, accumulation=2):
     """Collectively reject any rank's invalid GA2 before model forward.
 
     Every rank must call in the same order after staging and before any rank
@@ -138,7 +138,7 @@ def agree_staged_batches(batches, *, group, device):
     else:
         raise ValueError('unsupported WORLD backend')
     try:
-        counts, failed = check_staged_batches(batches), 0
+        counts, failed = check_staged_batches(batches, accumulation=accumulation), 0
     except Exception:
         counts, failed = None, 1
     vote = torch.tensor([failed], dtype=torch.int64, device=device)
@@ -162,8 +162,8 @@ def preflight_no_save_update(session, observed, *, device):
             buffer, loader = session.buffer, session.loader
             ready = (not session._closed and session.dp_group is group
                      and buffer.loader is loader and buffer.global_counts is not None
-                     and buffer.cursor == 0 and buffer.accumulation == 2
-                     and loader.grad_accumulation == 2
+                     and buffer.cursor == 0 and buffer.accumulation in (2,4)
+                     and loader.grad_accumulation == buffer.accumulation == observed.accumulation
                      and loader.dp_size == 16 and loader.dp_rank == dist.get_rank()
                      and loader.variant == 'B' and loader.physical == 3072)
             if not ready:
@@ -171,7 +171,7 @@ def preflight_no_save_update(session, observed, *, device):
             batches = buffer.batches
         except Exception:
             batches = None
-        return agree_staged_batches(batches, group=group, device=device)
+        return agree_staged_batches(batches, group=group, device=device, accumulation=observed.accumulation)
     except Exception:
         session.abort()
         raise

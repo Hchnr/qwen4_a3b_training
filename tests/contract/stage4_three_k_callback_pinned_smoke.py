@@ -22,10 +22,10 @@ from stage4_three_k_qsa_observer_cpu import make as make_qsa_model
 import qwen_sft.megatron.callbacks as native_callbacks
 
 
-def run(variant):
+def run(variant, accumulation=None):
     with TemporaryDirectory() as temp:
         reader,_,old_session,fixture,_,context=make(temp)
-        loader,session,_=make_loader(variant,max_updates=2)
+        loader,session,_=make_loader(variant,max_updates=2,accumulation=accumulation)
         fixture.runtime.loader=loader;fixture.runtime.update_buffer=session.buffer
         callback=ActionTrainCallback(fixture.runtime,Path(temp),None,loss_reports=[],auxiliary_reports=[],
                                      memory_diagnostic=True,flash_mfu_interval=1)
@@ -40,7 +40,7 @@ def run(variant):
             assert checked.observe().physical_tokens==loader.physical
         def update_gate(current,checked,*,device):
             model_gate(current,checked,device=device)
-            check_staged_batches(current.buffer.batches)
+            check_staged_batches(current.buffer.batches,accumulation=loader.grad_accumulation)
         with patch('torch.distributed.get_rank',return_value=0), \
              patch('torch.distributed.get_world_size',return_value=1), \
              patch('torch.cuda.synchronize',return_value=None), \
@@ -72,7 +72,7 @@ def run(variant):
 
 def main():
     os.environ['QWEN_FLASH_QSA_DENSE_IMPLICIT']='0';qsa_native._DENSE_MODE=None
-    run('A_prime');run('B')
-    print(json.dumps({'status':'PASS','scope':'pinned native callback synthetic 2K/GA4 and 3K/GA2 CPU lifecycle'}))
+    run('A_prime');run('B');run('B',accumulation=4)
+    print(json.dumps({'status':'PASS','scope':'pinned native callback synthetic 2K/GA4 and 3K/GA2/GA4 CPU lifecycle'}))
 
 if __name__=='__main__':main()

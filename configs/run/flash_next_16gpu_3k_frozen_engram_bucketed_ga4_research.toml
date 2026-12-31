@@ -1,0 +1,9 @@
+# No-save throughput research: repeat each rank's two original 3K packs twice
+# inside each update. GBS64 contains duplicate observations, not 64 unique packs.
+include = ["flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml"]
+
+[sft]
+pack_token_budget = 3072
+
+[train]
+global_batch_size = 64

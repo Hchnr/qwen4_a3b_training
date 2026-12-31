@@ -61,6 +61,13 @@ class ThreeKLauncherTest(unittest.TestCase):
             self.assertNotIn('QWEN_FLASH_MFU_WINDOW', env)
             self.assertNotIn('QWEN_THREE_K_RECEIPT_FD', env)
             self.assertEqual(command[-1], '1')
+        with tempfile.TemporaryDirectory(prefix='three-k-launch-ga4-test-', dir='/tmp') as run:
+            args.run=run;args.ga=4
+            with patch.dict('os.environ', {}, clear=True):
+                self.assertEqual(module.launch(args),0)
+            command,env,*_=reaper.run_guarded.call_args.args
+            self.assertIn('configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga4_research.toml',command)
+            self.assertEqual(env['QWEN_THREE_K_GA'],'4')
 
     def test_preflight_failure_never_starts_guard(self):
         path = Path(__file__).resolve().parents[2] / 'tools/experimental/diagnostic_supervision/three_k_launcher.py'

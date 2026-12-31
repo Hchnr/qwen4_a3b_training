@@ -39,10 +39,12 @@ def source_settings_for_3k_variant(settings,variant):
     if type(settings) is not RunSettings or variant not in ('A_prime','B'):
         raise ValueError('invalid research settings')
     settings.validate()
-    physical,ga=(2048,4) if variant=='A_prime' else (3072,2)
+    physical=2048 if variant=='A_prime' else 3072
+    ga=4 if variant=='A_prime' else settings.train.global_batch_size//16
     if (settings.sft.sequence_length!=physical or settings.sft.max_sequence_length!=2048
             or not settings.sft.packing or not settings.sft.fixed_length_padding
-            or settings.train.micro_batch_size!=1 or settings.train.global_batch_size!=16*ga):
+            or settings.train.micro_batch_size!=1 or ga not in ((4,) if variant=='A_prime' else (2,4))
+            or settings.train.global_batch_size!=16*ga):
         raise ValueError('invalid research geometry')
     source=replace(settings,sft=replace(settings.sft,pack_token_budget=2048),
                    train=replace(settings.train,global_batch_size=64))
@@ -82,7 +84,7 @@ def audit_binding(binding,node):
 
 class ThreeKNoSaveLoader:
     """Replay one freshly captured node update, with 1–60 explicit repeats."""
-    def __init__(self,binding,*,variant,base_loader,runtime,source_settings,precompute_mrope,max_updates):
+    def __init__(self,binding,*,variant,base_loader,runtime,source_settings,precompute_mrope,max_updates,accumulation=None):
         from qwen_sft.data.schedule import EpisodeSharder
         validate_project_action58_binding(base_loader,runtime,source_settings)
         rank=base_loader.dp_rank
@@ -91,9 +93,12 @@ class ThreeKNoSaveLoader:
                 or type(max_updates) is not int or not 1<=max_updates<=60
                 or base_loader._started or base_loader._closed or base_loader.pending):
             raise ValueError('private replay configuration rejected')
+        ga = (4 if variant=='A_prime' else 2) if accumulation is None else accumulation
+        if type(ga) is not int or ga not in ((4,) if variant=='A_prime' else (2,4)):
+            raise ValueError('private replay accumulation rejected')
         samples=audit_binding(binding,rank//8)
         self.dp_rank,self.dp_size,self.variant=rank,16,variant
-        self.physical,self.grad_accumulation=(2048,4) if variant=='A_prime' else (3072,2)
+        self.physical,self.grad_accumulation=(2048 if variant=='A_prime' else 3072),ga
         self._repetitions=10;self._max_updates=max_updates
         self._binding,self._samples,self._base=binding,samples,base_loader
         self._source_settings=source_settings
@@ -103,7 +108,10 @@ class ThreeKNoSaveLoader:
             total_streams=16*base_loader._workers[key]) for key,sharder in base_loader._sharders.items()}
         self._iteration,self._pending,self._closed=0,[],False
         self._staging=None;self._staging_done=None
-        self._expected_fetches=sum(len(p) for p in binding.aprime[rank%8])
+        # GA4 B repeats the exact two original 3K packs within each update.
+        # This is a throughput experiment with duplicated observations, not an
+        # update over twice as many independent examples.
+        self._expected_fetches=sum(len(p) for p in binding.aprime[rank%8]) * (ga//2 if variant=='B' else 1)
 
     @property
     def pending(self):return tuple(self._pending)
@@ -128,7 +136,7 @@ class ThreeKNoSaveLoader:
                     'staging_started_ns':staging_started}
                 self._staging_done=None
             packs=(self._binding.aprime if self.variant=='A_prime' else self._binding.b)[self.dp_rank%8]
-            ids=packs[len(self._pending)]
+            ids=packs[len(self._pending)%len(packs)]
             batches=[]
             for key in ids:
                 sample=self._samples[key]

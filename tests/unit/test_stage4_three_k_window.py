@@ -30,6 +30,11 @@ class ThreeKWindowTest(unittest.TestCase):
             self.assertEqual(result['effective_tokens'],200)
             self.assertAlmostEqual(result['seconds'],.000032)
             self.assertFalse(result['acceptance_ready'])
+            with patch('tools.flash_next_stage4_three_k_window.workload_from_step',return_value=complete) as work:
+                ga4=analyze({}, {}, steps, first=10,last=11,peak=989.,ga=4)
+                self.assertEqual(ga4['gradient_accumulation'],4)
+                self.assertEqual(work.call_args.kwargs['gradient_accumulation'],4)
+                with self.assertRaises(ValueError):analyze({}, {}, steps, first=10,last=11,peak=989.,ga=8)
             complete['status']='INCOMPLETE'
             with self.assertRaises(ValueError):analyze({}, {}, steps, first=10,last=11,peak=989.)
 

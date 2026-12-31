@@ -42,6 +42,14 @@ def run_rank(rank, port):
         base = ThreeKQSAObserved()
         for mode in (base, replace(base, packed_shortcut=True, implicit_dense=True)):
             assert agree_world16(mode, group=dist.group.WORLD, device='cpu') == mode
+        ga4 = replace(base, accumulation=4)
+        assert agree_world16(ga4, group=dist.group.WORLD, device='cpu') == ga4
+        try:
+            agree_world16(base if rank == 15 else ga4, group=dist.group.WORLD, device='cpu')
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('mixed GA2/GA4 must fail on every rank')
         a_prime = replace(base, physical_tokens=2048, accumulation=4)
         assert agree_model_state_world16(a_prime, group=dist.group.WORLD, device='cpu') == a_prime
         try:
@@ -87,6 +95,8 @@ def run_rank(rank, port):
         assert len(check_staged_batches(good)) == 2
         counts = agree_staged_batches(good, group=dist.group.WORLD, device='cpu')
         assert len(counts) == 2 and len(counts[0].qsa) == 13
+        counts4 = agree_staged_batches(good * 2, group=dist.group.WORLD, device='cpu', accumulation=4)
+        assert len(counts4) == 4 and counts4[:2] == counts4[2:]
 
         class Loader:
             def __init__(self, items):

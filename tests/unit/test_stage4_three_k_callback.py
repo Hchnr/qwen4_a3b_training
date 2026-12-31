@@ -21,12 +21,13 @@ from tools.flash_next_stage4_three_k_launch_binding import ThreeKResearchBinding
 from tools.flash_next_stage4_three_k_loader import ThreeKNoSaveLoader
 
 
-def make_loader(variant,max_updates=1):
+def make_loader(variant,max_updates=1,accumulation=None):
     captures,cert,proof=fixture();binding=bind_occurrences(captures,cert,proof);base=Base()
     settings=load_run_settings('configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml')
     with patch('tools.flash_next_stage4_three_k_loader.validate_project_action58_binding'):
         loader=ThreeKNoSaveLoader(binding,variant=variant,base_loader=base,runtime=None,source_settings=settings,
-                                   precompute_mrope=settings.data.precompute_mrope,max_updates=max_updates)
+                                   precompute_mrope=settings.data.precompute_mrope,max_updates=max_updates,
+                                   accumulation=accumulation)
     with patch('tools.flash_next_stage4_no_save_replay._validated_reduction_device',return_value=torch.device('cpu')):
         session=NoSaveReplaySession(loader)
     return loader,session,settings

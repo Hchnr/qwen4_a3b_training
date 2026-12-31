@@ -20,9 +20,11 @@ def check(*, run, init, proof, steps=60):
 
     run, init, proof = map(Path, (run, init, proof))
     if type(steps) is not int or not 1<=steps<=60:raise ValueError('diagnostic steps rejected')
-    cfg = load_run_settings(run / 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml')
+    ga = int(os.environ.get('FLASH_THREE_K_GA','2'))
+    if ga not in (2,4):raise ValueError('research accumulation rejected')
+    cfg = load_run_settings(run / f'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga{ga}_research.toml')
     source_settings_for_3k_variant(cfg, 'B')
-    if (cfg.train.train_iters != 60 or cfg.gradient_accumulation(16) != 2
+    if (cfg.train.train_iters != 60 or cfg.gradient_accumulation(16) != ga
             or cfg.train.precision != 'bf16' or cfg.train.fp8 is not None or cfg.train.fp8_param
             or cfg.parallel.ep != 8 or cfg.train.cpu_optimizer_bucket_bytes != 3221225472
             or cfg.train.cpu_optimizer_pageable_master or cfg.train.flash_streaming_dcp):

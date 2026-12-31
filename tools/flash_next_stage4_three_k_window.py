@@ -34,9 +34,10 @@ def _clock(records, iteration):
     return world[0]/1e9
 
 
-def analyze(model,shapes,steps,*,first,last,peak):
+def analyze(model,shapes,steps,*,first,last,peak,ga=2):
     if (type(first) is not int or type(last) is not int or not 1<=first<=last<=60
             or type(peak) not in (float,int) or not math.isfinite(peak) or peak<=0
+            or type(ga) is not int or ga not in (2,4)
             or [s.get('iteration') for s in steps]!=list(range(first,last+1))):
         raise ValueError('window rejected')
     total_flops=0;tokens=0;seconds=0;per_step=[]
@@ -44,7 +45,7 @@ def analyze(model,shapes,steps,*,first,last,peak):
         it=step['iteration'];dt=_clock(step['clocks'],it)
         audits=runtime_to_trace_audits(step['runtime'],iteration=it,world_size=16)
         workload=workload_from_step(model,step['traces'],step['routers'],audits,
-                                    iteration=it,world_size=16,gradient_accumulation=2)
+                                    iteration=it,world_size=16,gradient_accumulation=ga)
         if workload['status']!='COMPLETE':raise ValueError('useful work incomplete')
         calc=estimate(model,shapes,workload['work'],world_size=16,peak_bf16_tflops=peak,
                       seconds=dt,engram_trainable=False)
@@ -55,7 +56,7 @@ def analyze(model,shapes,steps,*,first,last,peak):
         per_step.append({'iteration':it,'seconds':dt,'effective_tokens':count})
     return {'status':'DIAGNOSTIC_ESTIMATE_NOT_ACCEPTANCE','window':[first,last],
             'effective_tokens':tokens,'seconds':seconds,'effective_tokens_per_second':tokens/seconds,
-            'dominant_flops':total_flops,'peak_bf16_tflops_per_gpu':peak,
+            'dominant_flops':total_flops,'peak_bf16_tflops_per_gpu':peak,'gradient_accumulation':ga,
             'dominant_mfu_percent':100*total_flops/(16*peak*1e12*seconds),
             'per_step':per_step,'acceptance_ready':False,
             'limitations':['dominant-operation FLOP estimate; incomplete model and kernel count',
@@ -63,7 +64,9 @@ def analyze(model,shapes,steps,*,first,last,peak):
               'excludes final boundary write/vote and end-of-run cleanup',
               'sampled CUDA synchronization does not independently verify all asynchronous work',
               'source/model/run evidence and final node exit must be independently authenticated',
-              'one verified logical update is repeated, not distinct training batches']}
+              'one verified logical update is repeated, not distinct training batches',
+              'GA4 repeats the original two 3K packs twice inside each update' if ga==4 else
+              'GA2 uses the original two 3K packs per update']}
 
 
 def _read_json(path):
@@ -106,11 +109,12 @@ if __name__=='__main__':
     p.add_argument('--model-config',required=True);p.add_argument('--model-sha256',required=True)
     p.add_argument('--weight-shapes',required=True);p.add_argument('--shapes-sha256',required=True)
     p.add_argument('--first',type=int,default=10);p.add_argument('--last',type=int,default=59)
+    p.add_argument('--ga',type=int,choices=(2,4),default=2)
     p.add_argument('--peak-bf16-tflops',type=float,required=True)
     a=p.parse_args()
     try:
         result=analyze(_pinned(a.model_config,a.model_sha256),_pinned(a.weight_shapes,a.shapes_sha256),
-            load_steps(a.node_training,a.first,a.last),first=a.first,last=a.last,peak=a.peak_bf16_tflops)
+            load_steps(a.node_training,a.first,a.last),first=a.first,last=a.last,peak=a.peak_bf16_tflops,ga=a.ga)
         print(json.dumps(result,sort_keys=True,allow_nan=False))
     except Exception:
         print(json.dumps({'status':'INCOMPLETE','reason':'required evidence or analysis check failed'}))

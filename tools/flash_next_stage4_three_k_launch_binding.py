@@ -115,7 +115,10 @@ def _local(manifest,observed,verify_private_evidence,binding,rank,local_rank,nod
         raise ValueError('identity rejected')
     variant=manifest['variant']
     if variant not in ('A_prime','B'):raise ValueError('identity rejected')
-    physical,ga=(2048,4) if variant=='A_prime' else (3072,2)
+    ga=4 if variant=='A_prime' else manifest['grad_accumulation']
+    if type(ga) is not int or ga not in ((4,) if variant=='A_prime' else (2,4)):
+        raise ValueError('identity rejected')
+    physical=2048 if variant=='A_prime' else 3072
     fixed={'scheme':_SCHEME,'physical_seqlen':physical,'micro_batch_size':1,'grad_accumulation':ga,
         'global_batch_size':16*ga,'precision':'bf16','fp8':False,'expert_topk':10,'expert_parallel':8,
         'world_size':16,'data_parallel':16,'tensor_parallel':1,'pipeline_parallel':1,'context_parallel':1,
@@ -129,6 +132,7 @@ def _local(manifest,observed,verify_private_evidence,binding,rank,local_rank,nod
             or manifest['qsa_dense_implicit']!=(implicit=='1')
             or manifest['comparison_scope'] not in ('paired','single_arm')
             or (manifest['comparison_scope']=='single_arm' and variant!='B')
+            or (variant=='B' and ga==4 and manifest['comparison_scope']!='single_arm')
             or type(manifest['steps']) is not int or not 1<=manifest['steps']<=60
             or any(type(manifest[k]) is not str or _HEX.fullmatch(manifest[k]) is None for k in _IDS)
             or type(manifest['node_plan_ids']) is not list or len(manifest['node_plan_ids'])!=2

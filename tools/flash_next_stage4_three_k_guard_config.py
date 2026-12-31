@@ -16,10 +16,11 @@ import tempfile
 from tools.experimental.diagnostic_supervision import make_guard_config as base
 
 CONFIG = 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml'
+CONFIG_GA4 = 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga4_research.toml'
 MODULE = 'tools.flash_next_stage4_three_k_rank'
 
 
-def _verify_snapshot(run):
+def _verify_snapshot(run, ga=2):
     manifest = run / 'source.sha256'
     entries = {}
     for line in manifest.read_text().splitlines():
@@ -31,7 +32,9 @@ def _verify_snapshot(run):
         if p.is_absolute() or '..' in p.parts or name in entries:
             raise ValueError('source manifest rejected')
         entries[name] = match.group(1)
-    paths = [CONFIG]
+    if ga not in (2,4):
+        raise ValueError('3K accumulation rejected')
+    paths = [CONFIG if ga == 2 else CONFIG_GA4]
     for prefix in ('src/qwen_sft', 'tools'):
         directory = run / prefix
         if not directory.is_dir() or directory.is_symlink():
@@ -48,8 +51,12 @@ def _verify_snapshot(run):
 
 def build(dest, node, master, port, run, config, out, steps, checkpoint, proof):
     run = Path(run)
+    ga = os.environ.get('QWEN_THREE_K_GA', '2')
+    if ga not in ('2','4'):
+        raise ValueError('3K accumulation rejected')
+    selected = CONFIG if ga == '2' else CONFIG_GA4
     if (not run.is_absolute() or run.resolve(strict=True) != run or not run.is_relative_to('/tmp')
-            or Path(config) != run / CONFIG):
+            or Path(config) != run / selected):
         raise ValueError('3K snapshot/config rejected')
     if (os.environ.get('QWEN_THREE_K_VARIANT') != 'B'
             or os.environ.get('QWEN_THREE_K_COMPARISON') != 'single_arm'
@@ -62,7 +69,7 @@ def build(dest, node, master, port, run, config, out, steps, checkpoint, proof):
                                               'QWEN_FLASH_MFU_SESSION'))
             or not 1 <= int(steps) <= 60):
         raise ValueError('3K single-arm environment rejected')
-    _verify_snapshot(run)
+    _verify_snapshot(run, int(ga))
     dest = Path(dest)
     if not dest.is_absolute() or not dest.is_relative_to('/tmp') or dest.exists():
         raise ValueError('new local guard config required')

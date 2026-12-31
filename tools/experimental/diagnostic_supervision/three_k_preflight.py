@@ -71,7 +71,8 @@ def command(args, *, cwd=None, env=None, timeout=300):
 
 def run(args):
     # All nodes must agree on this single-arm experiment identity.
-    if (args.precast_mode != 0 or args.omp_threads not in (2,8) or not 1<=args.steps<=60 or not isinstance(args.nonce,str) or len(args.nonce)!=64
+    ga=getattr(args,'ga',2)
+    if (type(ga) is not int or ga not in (2,4) or args.precast_mode != 0 or args.omp_threads not in (2,8) or not 1<=args.steps<=60 or not isinstance(args.nonce,str) or len(args.nonce)!=64
             or any(c not in '0123456789abcdef' for c in args.nonce)):
         raise ValueError('3K experiment identity rejected')
     if type(args.precast_mode) is not int or args.precast_mode not in (0, 1):
@@ -100,7 +101,7 @@ def run(args):
             raise ValueError('run source manifest differs from pinned digest')
         command(['sha256sum', '-c', 'source.sha256'], cwd=run_root)
         from tools.flash_next_stage4_three_k_guard_config import _verify_snapshot
-        _verify_snapshot(run_root)
+        _verify_snapshot(run_root, ga)
         return {'manifest_sha256': args.source_sha256}
     check('source', sources)
 
@@ -188,7 +189,7 @@ def run(args):
             raise ValueError('proof checkpoint or HF source path differs')
         env = dict(os.environ, CUDA_VISIBLE_DEVICES='', PYTHONDONTWRITEBYTECODE='1', PYTHONOPTIMIZE='0',
                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', FLASH_FINAL_RUN=str(run_root),
-                   FLASH_INITIAL_CHECKPOINT=str(init), FLASH_IMPORT_PROOF=str(path), FLASH_DIAGNOSTIC_STEPS=str(args.steps),
+                   FLASH_INITIAL_CHECKPOINT=str(init), FLASH_IMPORT_PROOF=str(path), FLASH_DIAGNOSTIC_STEPS=str(args.steps), FLASH_THREE_K_GA=str(ga),
                    QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
                    **{PRECAST_ENV: precast},
                    PYTHONPATH=f'{run_root}/src:{run_root}:/tmp/qwen4-kickoff-megatron',
@@ -204,7 +205,7 @@ def run(args):
     identity = {'mode': '3k_single_arm_no_save_v1', 'local_run': str(run_root),
         'source_sha256': args.source_sha256, 'baseline_sha256': args.baseline_sha256,
         'proof_sha256': args.proof_sha256, 'checkpoint': str(args.init),
-        'hf_source': args.hf_source, 'ga': 2, 'qsa_mode': args.qsa_mode,
+        'hf_source': args.hf_source, 'ga': ga, 'qsa_mode': args.qsa_mode,
         'qsa_precast_mode': 0, 'nonce':args.nonce, 'omp_threads': args.omp_threads,
         'phase_trace':bool(args.phase_trace),
         'token_dp_prewarm':bool(getattr(args,'prewarm_token_dp',False)),

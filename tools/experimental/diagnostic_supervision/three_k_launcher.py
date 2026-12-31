@@ -17,6 +17,9 @@ import three_k_gpu_locks
 
 
 def _launch(args):
+    ga = getattr(args, 'ga', 2)
+    if type(ga) is not int or ga not in (2,4):
+        raise ValueError('invalid 3K accumulation')
     run = Path(args.run).resolve(strict=True)
     if not run.is_relative_to('/tmp') or run != Path(args.run):
         raise ValueError('local run must be an absolute unaliased /tmp path')
@@ -48,7 +51,7 @@ def _launch(args):
     env = dict(os.environ, PYTHONOPTIMIZE='0',
         QWEN_FLASH_QSA_DENSE_IMPLICIT=str(args.qsa_mode),
         QWEN_FLASH_QSA_PRECAST_TEACHER='0', QWEN_FLASH_MFU_INTERVAL='1',
-        QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm',
+        QWEN_THREE_K_VARIANT='B', QWEN_THREE_K_COMPARISON='single_arm', QWEN_THREE_K_GA=str(ga),
         QWEN_THREE_K_STEPS=str(args.steps), QWEN_THREE_K_NONCE=args.nonce,
         QWEN_THREE_K_OMP_THREADS=str(args.omp_threads), QWEN_THREE_K_PRIVATE_RUN=str(run))
     if getattr(args,'prewarm_token_dp',False):
@@ -65,7 +68,7 @@ def _launch(args):
         raise ValueError('incompatible inherited phase environment')
     for forbidden in ('QWEN_FLASH_DIAGNOSTIC_OMP_THREADS','QWEN_FLASH_MFU_WINDOW','QWEN_FLASH_MFU_SESSION','QWEN_THREE_K_RECEIPT_FD'):
         if forbidden in env:raise ValueError('incompatible inherited research environment')
-    config = 'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml'
+    config = f'configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga{ga}_research.toml'
     token = key.hex()
     command = ['bash', str(run/'train_node.sh'), str(run), str(args.node), 'diagnostic',
                str(args.rendezvous_port), args.init, args.proof, config, token, str(args.steps)]
@@ -112,6 +115,7 @@ def main():
     p.add_argument('--omp-threads', type=int, choices=(2,8), required=True)
     p.add_argument('--phase-trace',action='store_true')
     p.add_argument('--prewarm-token-dp',action='store_true')
+    p.add_argument('--ga',type=int,choices=(2,4),default=2)
     p.add_argument('--steps',type=int,choices=range(1,61),default=60)
     p.add_argument('--rendezvous-port', type=int, required=True)
     return launch(p.parse_args())

@@ -63,6 +63,17 @@ def gloo_worker(rank,path):
 
 
 class LaunchTest(unittest.TestCase):
+    def test_ga4_identity_is_bound_and_cannot_claim_paired(self):
+        first,second=bindings();ids=[plan_identity(first,0),plan_identity(second,1)]
+        m=manifest('B',ids);m.update(grad_accumulation=4,global_batch_size=64,comparison_scope='single_arm')
+        a,*_=_local(m,copy.deepcopy(m),lambda *_:True,first,0,0,'a'*64,16,8)
+        baseline=manifest('B',ids);baseline['comparison_scope']='single_arm'
+        b,*_=_local(baseline,copy.deepcopy(baseline),lambda *_:True,first,0,0,'a'*64,16,8)
+        self.assertNotEqual(a,b)
+        m['comparison_scope']='paired'
+        with self.assertRaises(ValueError):_local(m,copy.deepcopy(m),lambda *_:True,first,0,0,'a'*64,16,8)
+        m.update(comparison_scope='single_arm',global_batch_size=32)
+        with self.assertRaises(ValueError):_local(m,copy.deepcopy(m),lambda *_:True,first,0,0,'a'*64,16,8)
     def test_single_arm_does_not_forge_paired_reference(self):
         ledger=SameDataLedger(single_arm=True)
         b=ThreeKResearchBinding(0,'a'*64,'b'*64,'B',3072,60,'c'*64,comparison_scope='single_arm')

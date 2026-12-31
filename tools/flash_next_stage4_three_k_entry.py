@@ -68,7 +68,8 @@ def three_k_research_entry(*,runtime,source_settings,train_settings,variant,node
         def initialize():
             nonlocal loader,session
             loader=ThreeKNoSaveLoader(binding,variant=variant,base_loader=base,runtime=runtime,
-                source_settings=source_settings,precompute_mrope=source_settings.data.precompute_mrope,max_updates=steps)
+                source_settings=source_settings,precompute_mrope=source_settings.data.precompute_mrope,max_updates=steps,
+                accumulation=train_settings.gradient_accumulation(16))
             session=NoSaveReplaySession(loader,dp_group=dp_group,reduction_device=reduction_device)
             runtime.loader=loader;runtime.update_buffer=session.buffer
             return callback_factory(runtime)

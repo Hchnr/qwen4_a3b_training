@@ -50,6 +50,17 @@ Node-local trace records include per-document lengths and image-grid geometry
 needed by the MFU tool; they contain no source IDs, text, labels or pixel data.
 Keep the node output private and report only aggregated results.
 
+Optional `--ga 4` changes the 3K standalone arm to GBS64. For this bounded
+experiment each rank re-fetches and verifies its original two 3K packs in the
+order 0, 1, 0, 1 on every update. Thus the optimizer sees duplicated samples,
+not 64 unique packs; this changes the global batch and update schedule. CE,
+MTP and all QSA counts include every occurrence, and the usual global token
+normalization remains in effect. This arm is single-arm only and must not be
+represented as a paired A-prime comparison. `--ga 2` remains the default.
+The collector must be run with the matching `--ga 4`, using this arm's own
+rank traces, runtime audits, routers and wall clocks. No GA4 GPU result is
+implied by the adapter or by the earlier GA2 60-step run.
+
 The separate `--steps 1 --phase-trace` diagnostic logs host-side phase events
 under the private output parent `research_phase/` (a sibling of `training/`),
 and requests NCCL flight-recorder dumps under the private attempt directory.

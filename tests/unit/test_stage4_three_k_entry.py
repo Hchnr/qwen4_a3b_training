@@ -15,7 +15,7 @@ class EntryTest(unittest.TestCase):
     def execute(self,*,bad_manifest=False,bad_init=False,bad_body=False):
         actions=[];votes=[];base=SimpleNamespace(abort=lambda:actions.append('base_abort'))
         runtime=SimpleNamespace(loader=base,update_buffer=None,close=lambda:actions.append('close'))
-        settings=object();source=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False));binding=object();callback=object();loader=object()
+        settings=SimpleNamespace(gradient_accumulation=lambda world: 2 if world==16 else 0);source=SimpleNamespace(data=SimpleNamespace(precompute_mrope=False));binding=object();callback=object();loader=object()
         session=SimpleNamespace(buffer=SimpleNamespace(device='cpu'),abort=lambda:actions.append('session_abort'))
         ids=('a'*64,'b'*64)
         def manifest_factory(got):

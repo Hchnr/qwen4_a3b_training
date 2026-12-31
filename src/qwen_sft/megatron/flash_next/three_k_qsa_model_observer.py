@@ -86,10 +86,10 @@ class ThreeKQSAModelObserver:
                         or index_config.context_parallel_size != 1
                         or core_config.qsa_force_sparse is not False):
                     raise ValueError('QSA indexer, trainability or topology drift')
-            expected = {'A_prime': (2048, 4), 'B': (3072, 2)}.get(loader.variant)
+            expected = {'A_prime': ((2048, 4),), 'B': ((3072, 2), (3072, 4))}.get(loader.variant)
             if (expected is None or type(loader.physical) is not int
                     or type(loader.grad_accumulation) is not int
-                    or (loader.physical, loader.grad_accumulation) != expected
+                    or (loader.physical, loader.grad_accumulation) not in expected
                     or type(loader.dp_size) is not int or loader.dp_size != 16
                     or type(model_config.seq_length) is not int
                     or model_config.seq_length != loader.physical):

@@ -14,7 +14,9 @@ case "/$config_relative/" in *'/../'*|*'/./'*) echo 'unsafe config path' >&2; ex
 case "$node:$stage" in 0:fresh|1:fresh|0:resume|1:resume|0:diagnostic|1:diagnostic) ;; *) exit 2 ;; esac
 diagnostic_config=0
 diagnostic_ga=0
-if [ "$stage" != diagnostic ] || [ "$config_relative" != configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml ] \
+research_ga=${QWEN_THREE_K_GA:-2}
+if [[ "$research_ga" != 2 && "$research_ga" != 4 ]]; then echo 'invalid research GA' >&2; exit 2; fi
+if [ "$stage" != diagnostic ] || [ "$config_relative" != "configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga${research_ga}_research.toml" ] \
    || [ "${QWEN_THREE_K_VARIANT:-}" != B ] || [ "${QWEN_THREE_K_COMPARISON:-}" != single_arm ] \
    || [ "${QWEN_THREE_K_STEPS:-}" != "$diagnostic_steps" ] || [[ ! "${QWEN_THREE_K_NONCE:-}" =~ ^[0-9a-f]{64}$ ]] \
    || [ "${QWEN_FLASH_QSA_PRECAST_TEACHER:-}" != 0 ] \
@@ -23,6 +25,7 @@ if [ "$stage" != diagnostic ] || [ "$config_relative" != configs/run/flash_next_
 fi
 case "$config_relative" in
     configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga2_research.toml) diagnostic_config=1; diagnostic_ga=2 ;;
+    configs/run/flash_next_16gpu_3k_frozen_engram_bucketed_ga4_research.toml) diagnostic_config=1; diagnostic_ga=4 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_diagnostic.toml) diagnostic_config=1; diagnostic_ga=1 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga2_diagnostic.toml) diagnostic_config=1; diagnostic_ga=2 ;;
     configs/run/flash_next_16gpu_2k_frozen_engram_bucketed_ga4_diagnostic.toml) diagnostic_config=1; diagnostic_ga=4 ;;
@@ -132,7 +135,7 @@ fi
 # The fresh 3K provider performs its own node-local data/identity admission
 # before the first batch.  Independent two-node resource/proof admission is
 # still mandatory before this shell and is not supplied by this script.
-/usr/bin/python3 -c 'import sys; sys.path.insert(0,sys.argv[1]); from tools.flash_next_stage4_three_k_guard_config import _verify_snapshot; from pathlib import Path; _verify_snapshot(Path(sys.argv[1]))' "$run" || { echo '3K snapshot rejected' >&2; exit 2; }
+/usr/bin/python3 -c 'import sys; sys.path.insert(0,sys.argv[1]); from tools.flash_next_stage4_three_k_guard_config import _verify_snapshot; from pathlib import Path; _verify_snapshot(Path(sys.argv[1]), int(sys.argv[2]))' "$run" "$research_ga" || { echo '3K snapshot rejected' >&2; exit 2; }
 train_output="$run/training"
 if [ "$stage" = diagnostic ]; then train_output="$run/training-diagnostic"; fi
 if [ "$stage" = fresh ] || [ "$stage" = diagnostic ]; then
