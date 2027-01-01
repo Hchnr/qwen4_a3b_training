@@ -5,7 +5,7 @@ from pathlib import Path
 import hashlib
 import threading
 
-from qwen_sft.assets import sha256_file
+from qwen_sft.assets import QWEN4_HF_REVISION, sha256_file
 from qwen_sft.sft.collate import collate_microbatch
 
 from .action58 import _batch_trace
@@ -33,8 +33,19 @@ class DialogueInputs:
         self.catalogs = (action, vqa)
         self.media_roots = (action.root, Path(data.vqa_media_root).resolve(strict=True))
         self.template = template
+        encoder_sha256 = sha256_file(Path(dialogue.__file__))
+        self._encoder_class = dialogue.DialogueEncoder
+        if settings.model.hf_revision == QWEN4_HF_REVISION:
+            from . import dialogue_qwen4
+
+            self._encoder_class = dialogue_qwen4.Qwen4DialogueEncoder
+            qwen4_sha256 = sha256_file(Path(dialogue_qwen4.__file__))
+            encoder_sha256 = hashlib.sha256(bytes.fromhex(encoder_sha256 + qwen4_sha256)).hexdigest()
         versions = {}
-        for package in ("transformers", "tokenizers", "torch", "Pillow", "pyarrow", "av", "Jinja2"):
+        packages = ("transformers", "tokenizers", "torch", "Pillow", "pyarrow", "av", "Jinja2")
+        if settings.model.hf_revision == QWEN4_HF_REVISION:
+            packages += ("tiktoken",)
+        for package in packages:
             try:
                 versions[package] = metadata.version(package)
             except metadata.PackageNotFoundError:
@@ -50,7 +61,7 @@ class DialogueInputs:
             ],
             "model_revision": settings.model.hf_revision,
             "template_sha256": template_sha256,
-            "encoder_sha256": sha256_file(Path(dialogue.__file__)),
+            "encoder_sha256": encoder_sha256,
             "versions": versions,
             "maximum_dialogue_tokens": sft.max_sequence_length,
             "maximum_vqa_image_tokens": sft.vision_token_budget,
@@ -60,12 +71,10 @@ class DialogueInputs:
         self._lock = threading.Lock()
 
     def _encoder(self):
-        from .dialogue import DialogueEncoder
-
         if not hasattr(self._local, "encoder"):
             with self._lock:
                 sft, model = self.settings.sft, self.settings.model
-                encoder = DialogueEncoder.from_pretrained(
+                encoder = self._encoder_class.from_pretrained(
                     model.hf_path, revision=model.hf_revision, template=self.template,
                     max_sequence_length=sft.max_sequence_length, vision_token_budget=sft.vision_token_budget,
                 )
@@ -118,7 +127,7 @@ def open_training_plan(settings, inputs, dp_size):
 
     data = settings.data.dialogue
     if data is None or data.plan is None:
-        raise ValueError("Publish and pin a 27B dialogue packing plan before training")
+        raise ValueError("Publish and pin a model-specific dialogue packing plan before training")
     plan = open_bfd_plan(
         Path(data.plan), identity=inputs.identity, dp_size=dp_size,
         accumulation=settings.gradient_accumulation(dp_size), budget=settings.sft.sequence_length,

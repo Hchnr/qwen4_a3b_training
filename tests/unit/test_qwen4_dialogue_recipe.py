@@ -1,0 +1,125 @@
+import json
+from dataclasses import replace
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from qwen_sft.config import load_run_settings
+from qwen_sft.data.bfd import open_bfd_plan
+from tools import prepare_dialogue_plan
+
+
+RUN_CONFIG = Path(__file__).resolve().parents[2] / "configs/run/qwen4_128gpu_dialogue_v121.toml"
+
+
+def test_qwen4_dialogue_preset_maps_full_gpu_sft_to_128_ranks():
+    settings = load_run_settings(RUN_CONFIG)
+    assert settings.model.is_qwen4 and settings.model.trainable == "all"
+    assert settings.model.ple_embedding_sharding == "world"
+    assert settings.parallel.torch_fsdp2 and settings.train.torch_fsdp2_hybrid_shard
+    assert settings.parallel.ep == 8
+    assert settings.ordinary_dp_size(128) == 128
+    assert settings.gradient_accumulation(128) == 7
+    assert settings.sft.sequence_length == 40000
+    assert settings.sft.max_sequence_length == 32768
+    assert settings.train.save_interval == 50
+    assert settings.train.checkpoint_keep_last == 3
+    assert settings.train.checkpoint_keep_every == 1000
+    assert settings.data.dialogue.plan is None
+    assert settings.train.lr == 2e-5 and settings.train.min_lr == 2e-7
+    assert settings.train.lr_decay_style == "cosine" and settings.train.vision_lr == 2e-6
+    assert settings.train.warmup_iters == 100
+    with pytest.raises(ValueError, match="at least two full EP8 nodes"):
+        settings.ordinary_dp_size(8)
+
+    with pytest.raises(ValueError, match="Qwen4 dialogue requires EP8"):
+        replace(settings, parallel=replace(settings.parallel, ep=1)).validate()
+    with pytest.raises(ValueError, match="Qwen4 dialogue requires EP8"):
+        replace(settings, train=replace(settings.train, torch_fsdp2_hybrid_shard=False)).validate()
+
+
+def test_qwen4_length_index_only_quarantines_measured_overlength(tmp_path):
+    from qwen_sft.data.dialogue_qwen4 import DialogueTooLong
+
+    settings = load_run_settings(RUN_CONFIG)
+
+    def measure(source, row):
+        if row == 1:
+            raise DialogueTooLong(33001, 32768)
+        if row == 2:
+            raise OSError("media missing")
+        return SimpleNamespace(physical=1040, answer=512, image=20)
+
+    inputs = SimpleNamespace(settings=settings, catalogs=[range(2)], identity={"fixture": 1}, measure=measure)
+    for _ in range(2):
+        report = prepare_dialogue_plan.index(inputs, tmp_path, 0, 1)
+        assert report["sources"][0]["overlength"] == 1
+    with np.load(next(tmp_path.glob("*.npz"))) as shard:
+        assert shard["lengths"].tolist() == [1040, 33001]
+    with pytest.raises(ValueError, match="source 0, row 2: media missing"):
+        prepare_dialogue_plan._measure_rows(inputs, 0, 0, 3, {})
+    with pytest.raises(ValueError, match="index Qwen4 afresh"):
+        prepare_dialogue_plan._measure_action_reference(inputs, 0, 1, tmp_path)
+    with pytest.raises(ValueError, match="scan Qwen4 lengths afresh"):
+        prepare_dialogue_plan._read_vqa_review(inputs, tmp_path)
+
+
+def test_qwen4_rejects_27b_plan_before_megatron_or_output_creation(tmp_path, monkeypatch):
+    from qwen_sft import train
+    from qwen_sft.assets import QWEN38_HF_REVISION
+
+    settings = load_run_settings(RUN_CONFIG)
+    manifest = json.dumps({
+        "schema": "qwen-sft-external-bfd-v1", "epochs": [101], "updates": 101,
+        "identity": {"model_revision": QWEN38_HF_REVISION},
+    }).encode()
+    (tmp_path / "plan.json").write_bytes(manifest)
+    dialogue = replace(settings.data.dialogue, plan=str(tmp_path), plan_sha256=hashlib.sha256(manifest).hexdigest())
+    settings = replace(settings, data=replace(settings.data, dialogue=dialogue))
+    monkeypatch.setattr(train, "load_run_settings", lambda _: settings)
+    monkeypatch.setattr("sys.argv", ["train", "--config", str(RUN_CONFIG), "--init", str(tmp_path),
+                                     "--out", str(tmp_path / "run")])
+    with pytest.raises(ValueError, match="measured with its own processor"):
+        train.main()
+    assert not (tmp_path / "run").exists()
+
+
+def test_qwen4_plan_preserves_lengths_and_requires_explicit_overlength_exclusion(tmp_path):
+    template = tmp_path / "indexing.toml"
+    template.write_text(
+        f"include = [{json.dumps(str(RUN_CONFIG))}]\n[train]\nglobal_batch_size = 16\nwarmup_iters = 1\n"
+    )
+    settings = load_run_settings(template)
+    source_lengths = ([40001] + [22000] * 64, [22000] * 16)
+    inputs = SimpleNamespace(
+        settings=settings, identity={"model_revision": settings.model.hf_revision}, catalogs=source_lengths,
+    )
+    index = tmp_path / "index"
+    index.mkdir()
+    for source, values in enumerate(source_lengths):
+        filename, start, stop = prepare_dialogue_plan._part(index, len(values), source, 0, 1)
+        np.savez(filename, lengths=np.asarray(values, dtype=np.int32), has_image=np.ones(len(values), dtype=np.bool_),
+                 metadata=json.dumps({"identity": inputs.identity, "start": start, "stop": stop}))
+
+    plan_path = tmp_path / "plan"
+    with pytest.raises(ValueError, match="explicitly select --exclude-overlength"):
+        prepare_dialogue_plan.build(inputs, index, 1, plan_path, 16, 2, None)
+    assert not plan_path.exists()
+    result = prepare_dialogue_plan.build(inputs, index, 1, plan_path, 16, 2, None, exclude_overlength=True)
+    assert result["overlength_exclusions"] == [1, 0]
+    assert result["epoch_boundaries"] == [5, 10]
+    assert result["counts_per_epoch"] == [64, 16]
+    plan = open_bfd_plan(plan_path, identity=inputs.identity, dp_size=16, accumulation=1, budget=40000,
+                         expected_sha256=result["plan_sha256"])
+    assert plan.meta["excluded_rows"] == [[0], []]
+    assert np.all(plan.docs[plan.docs[:, 0] == 0, 1] != 0)
+    output = tmp_path / "train.toml"
+    prepare_dialogue_plan.write_training_config(template, settings, result, output)
+    generated = load_run_settings(output)
+    assert generated.data.dialogue.plan == str(plan_path)
+    assert generated.data.dialogue.plan_sha256 == plan.sha256
+    assert generated.train.train_iters == 10
+    assert generated.train.lr_decay_iters == 5

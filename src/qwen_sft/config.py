@@ -107,6 +107,11 @@ class ModelSettings:
         return bool(spec and spec.key == "qwen38")
 
     @property
+    def is_qwen4(self) -> bool:
+        spec = self.spec
+        return bool(spec and spec.key == "qwen4")
+
+    @property
     def is_qwen35(self) -> bool:
         spec = self.spec
         return bool(spec and spec.key == "qwen35")
@@ -600,6 +605,8 @@ class RunSettings:
             raise ValueError("World size must be a positive multiple of both TP×PP×CP and ETP×EP×PP")
         if self.model.is_flash_next and world_size != 16:
             raise ValueError("Flash-Next production configuration requires 16 ranks")
+        if self.model.is_qwen4 and self.data.dialogue is not None and world_size <= expert_grid:
+            raise ValueError("Qwen4 dialogue HSDP requires at least two full EP8 nodes")
         if (not self.model.is_dense and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
@@ -665,13 +672,24 @@ class RunSettings:
             if data.flash_context_mode == "single_4096" and (sft.max_sequence_length != 4096 or sft.sequence_length != 4096):
                 raise ValueError("single_4096 requires a 4096-token sample and pack")
         if dialogue := data.dialogue:
-            if (not model.is_qwen38 or model.text_only or data.mode != "weighted" or data.fixed_sources
-                    or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
+            if (not (model.is_qwen38 or model.is_qwen4)
+                    or model.text_only or data.mode != "weighted" or data.fixed_sources
+                    or (parallel.tp, parallel.pp, parallel.cp, parallel.etp) != (1, 1, 1, 1)
                     or not parallel.torch_fsdp2 or train.micro_batch_size != 1
-                    or train.precision != "bf16" or train.fp8 is not None
+                    or train.precision != "bf16" or train.fp8 is not None or train.fp8_param
                     or not sft.packing or not sft.fixed_length_padding or not sft.pack_token_budget
                     or sft.max_sequence_length > sft.pack_token_budget):
-                raise ValueError("External dialogue requires Qwen3.8 BF16 TP1 Torch FSDP2 and fixed packing")
+                raise ValueError("External dialogue requires Qwen3.8-27B or Qwen4-35B-A3B, "
+                                 "BF16 TP1 Torch FSDP2 and fixed packing")
+            if model.is_qwen38 and parallel.ep != 1:
+                raise ValueError("Qwen3.8-27B dialogue requires EP1")
+            if model.is_qwen4 and (
+                parallel.ep != 8 or not train.torch_fsdp2_hybrid_shard or model.ple_embedding_sharding != "world"
+                or model.trainable != "all" or train.optimizer_cpu_offload or train.host_engram
+            ):
+                raise ValueError("Qwen4 dialogue requires EP8, Torch FSDP2 HSDP, WORLD Engram and full GPU SFT")
+            if model.is_qwen4 and (train.torch_fsdp2_bf16_adam_moments or train.torch_fsdp2_adam_master_remainders):
+                raise ValueError("Qwen4 dialogue checkpoints require standard GPU AdamW states")
             paths = (dialogue.action_root, dialogue.vqa_root, dialogue.vqa_media_root, dialogue.vqa_manifest)
             if any(not isinstance(path, str) or not Path(path).is_absolute() for path in paths):
                 raise ValueError("External dialogue roots and manifests must use absolute paths")
