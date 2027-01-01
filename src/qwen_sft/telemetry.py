@@ -22,7 +22,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from qwen_sft.assets import DENSE_HF_REVISIONS, inspect_weights, verify_model_assets
+from qwen_sft.assets import DENSE_HF_REVISIONS, QWEN4_HF_REVISION, inspect_weights, verify_model_assets
 
 DEFAULT_PEAK_BF16_TFLOPS = 989.4
 
@@ -560,6 +560,12 @@ class TrainingTelemetry:
         self._swanlab = None
         self._writer = None
         self._flop_counter = flop_counter
+        settings = self.snapshot.get("settings", {})
+        self._qwen4_dialogue_mfu_incomplete = (
+            flop_counter is None
+            and settings.get("model", {}).get("hf_revision") == QWEN4_HF_REVISION
+            and settings.get("data", {}).get("dialogue") is not None
+        )
         self._pending: dict | None = None
         self._local_path = self.out / "telemetry" / "steps.jsonl"
         if not self.enabled:
@@ -661,7 +667,14 @@ class TrainingTelemetry:
         inputs = dict(pending["inputs"])
         elapsed = elapsed_seconds if elapsed_seconds is not None else inputs.get("elapsed_seconds")
         inputs.pop("elapsed_seconds", None)
-        if megatron_tflops_per_gpu is not None:
+        if self._qwen4_dialogue_mfu_incomplete:
+            # Native TFLOP estimates do not account for long packed sparse QSA.
+            # Keep measured timings and data counts without substituting generic MFU.
+            inputs.update(
+                useful_flops=0.0, flop_breakdown=None, mfu_coefficients=None, megatron_tflops_per_gpu=None,
+                extra_metrics={**(inputs.get("extra_metrics") or {}), "mfu/incomplete": 1.0},
+            )
+        elif megatron_tflops_per_gpu is not None:
             inputs["megatron_tflops_per_gpu"] = megatron_tflops_per_gpu
         try:
             metrics = step_metrics(elapsed_seconds=elapsed, **inputs)

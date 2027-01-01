@@ -4,6 +4,7 @@ import types
 
 import pytest
 
+from qwen_sft.assets import QWEN4_HF_REVISION
 from qwen_sft.megatron.telemetry import _timed, megatron_phase_timing
 from qwen_sft.telemetry import (
     PhaseRecorder,
@@ -291,6 +292,48 @@ def test_training_telemetry_writes_local_jsonl_and_swanlab(tmp_path, monkeypatch
     logs = [call for call in fake.calls if call[0] == "log"]
     assert len(logs) == 1 and logs[0][2] == 1 and logs[0][1]["loss"] == 1.25
     assert any(call[0] == "finish" for call in fake.calls)
+
+
+@pytest.mark.parametrize("dialogue", [True, False])
+def test_qwen4_dialogue_telemetry_omits_unaudited_mfu(tmp_path, monkeypatch, dialogue):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("SWANLAB_MODE", "online")
+    fake = _FakeSwanLab()
+    snapshot = {"world_size": 16, "settings": {
+        "model": {"hf_revision": QWEN4_HF_REVISION},
+        "data": {"dialogue": {"plan": "/dialogue-plan"} if dialogue else None},
+    }}
+    telemetry = TrainingTelemetry(tmp_path, snapshot, swanlab_module=fake)
+    rows = [{
+        "sequence_length": 4000, "padding_tokens": 96, "supervised_tokens": 400,
+        "samples": [{"sequence_length": 3000, "grid": [[2, 4, 4]]}, {"sequence_length": 1000}],
+    }]
+    counts = telemetry.local_counts(rows)
+    telemetry.record_step(1, metrics_inputs={
+        "loss": 0.9, "grad_norm": 0.25, "learning_rate": 2e-5,
+        "elapsed_seconds": 2.0, "physical_tokens": counts["physical_tokens"],
+        "nonpadding_tokens": counts["nonpadding_tokens"], "supervised_tokens": counts["supervised_tokens"],
+        "geometry": counts, "extra_metrics": {"data_mix/reasoning_vqa_fraction": 0.5},
+    }, phase_seconds={"forward_backward": 1.5})
+    telemetry.flush_step(megatron_tflops_per_gpu=150.0)
+    telemetry.close()
+
+    row = json.loads((tmp_path / "telemetry" / "steps.jsonl").read_text())
+    assert row["train/loss"] == 0.9
+    assert row["train/grad_norm"] == 0.25
+    assert row["throughput/nonpadding_tokens_per_second"] == 2000
+    assert row["throughput/supervised_tokens_per_second"] == 200
+    assert row["mfu/count/vision_patch_count"] == 32
+    assert row["data_mix/reasoning_vqa_fraction"] == 0.5
+    assert row["phase/forward_backward_seconds"] == 1.5
+    assert "mfu/useful_mfu_percent" not in row
+    if dialogue:
+        assert row["mfu/incomplete"] == 1
+        assert "mfu/model_tflops_per_gpu" not in row and "mfu/model_percent" not in row
+    else:
+        assert "mfu/incomplete" not in row
+        assert row["mfu/model_tflops_per_gpu"] == 150
+    assert next(call[1] for call in fake.calls if call[0] == "log")["train/loss"] == 0.9
 
 
 def test_nonzero_rank_does_not_write_or_upload(tmp_path, monkeypatch):
