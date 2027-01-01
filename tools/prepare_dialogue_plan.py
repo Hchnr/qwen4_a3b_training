@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, replace
 import hashlib
 from io import BytesIO
 from itertools import accumulate
@@ -68,6 +69,8 @@ def _read_part(path, start, stop, identity, rejected):
 def _read_vqa_review(inputs, path):
     if path is None:
         return {}
+    if not inputs.settings.model.is_qwen38:
+        raise ValueError("The pinned VQA reviews apply to the Qwen3.8 tokenizer; scan Qwen4 lengths afresh")
     raw = path.read_bytes()
     pinned = _VQA_REVIEWS.get(inputs.catalogs[1].digest)
     if pinned is None or hashlib.sha256(raw).hexdigest() != pinned[0]:
@@ -85,6 +88,8 @@ def _range_exclusions(review, source, start, stop):
 
 
 def _measure_rows(inputs, source, start, stop, excluded):
+    from qwen_sft.data.dialogue_qwen4 import DialogueTooLong
+
     lengths = np.zeros(stop - start, dtype=np.int32)
     has_image = np.zeros(stop - start, dtype=np.bool_)
     for local, row in enumerate(range(start, stop)):
@@ -96,6 +101,11 @@ def _measure_rows(inputs, source, start, stop, excluded):
             length = inputs.measure(source, row)
             if not (0 < length.physical <= inputs.settings.sft.max_sequence_length and length.answer > 0):
                 raise ValueError("Invalid measured length or supervision")
+        except DialogueTooLong as exc:
+            # Keep the measured length. The planner requires a separate decision
+            # before leaving any over-budget dialogue out of the training mix.
+            lengths[local] = exc.length
+            continue
         except Exception as exc:
             raise ValueError(f"Dialogue length scan failed at source {source}, row {row}: {exc}") from exc
         lengths[local] = length.physical
@@ -129,6 +139,8 @@ def _measure_range(inputs, source, start, stop, excluded, workers):
 
 def _measure_action_reference(inputs, start, stop, release_tokenizer):
     """Use the exact published Action lengths after validating row order and tokenizer compatibility."""
+    if not inputs.settings.model.is_qwen38:
+        raise ValueError("The published Action lengths require the audited Qwen3.8 tokenizer; index Qwen4 afresh")
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
@@ -231,7 +243,7 @@ def index(inputs, root, shard, shards, only_source=None, action_release_tokenize
         path, start, stop = _part(root, len(catalog), source, shard, shards)
         rejected = _range_exclusions(excluded, source, start, stop)
         if path.exists():
-            _read_part(path, start, stop, inputs.identity, rejected)
+            lengths, _ = _read_part(path, start, stop, inputs.identity, rejected)
         else:
             if source == 0 and action_release_tokenizer is not None:
                 lengths, has_image = _measure_action_reference(inputs, start, stop, action_release_tokenizer)
@@ -251,38 +263,72 @@ def index(inputs, root, shard, shards, only_source=None, action_release_tokenize
                         raise ValueError("Duplicate length indexes disagree")
             finally:
                 tmp.unlink(missing_ok=True)
-        summary.append({"source": source, "first": start, "rows": stop - start, "excluded": len(rejected)})
+        report = {"source": source, "first": start, "rows": stop - start, "excluded": len(rejected)}
+        if inputs.settings.model.is_qwen4:
+            report["overlength"] = int(np.count_nonzero(lengths > inputs.settings.sft.max_sequence_length))
+        summary.append(report)
     return {"shard": shard, "shards": shards, "sources": summary}
 
 
-def build(inputs, index_root, shards, out, world_size, epochs, cycles, review=None):
+def build(inputs, index_root, shards, out, world_size, epochs, cycles, review=None, *, exclude_overlength=False):
     from qwen_sft.data.bfd import write_bfd_plan
     from qwen_sft.data.dialogue_training import DIALOGUE_RATIOS
 
-    lengths, images = [], []
+    lengths, images, excluded_rows, overlength_counts = [], [], [], []
     excluded = _read_vqa_review(inputs, review)
+    settings = inputs.settings
+    if exclude_overlength and not settings.model.is_qwen4:
+        raise ValueError("Measured overlength exclusions apply only to freshly indexed Qwen4 dialogue")
+    cap = settings.sft.max_sequence_length
     for source, catalog in enumerate(inputs.catalogs):
         columns = [
             _read_part(path, start, stop, inputs.identity, _range_exclusions(excluded, source, start, stop))
             for path, start, stop in (_part(index_root, len(catalog), source, i, shards) for i in range(shards))
         ]
-        lengths.append(np.concatenate([column[0] for column in columns]))
-        images.append(np.concatenate([column[1] for column in columns]))
-    settings = inputs.settings
+        source_lengths = np.concatenate([column[0] for column in columns])
+        source_images = np.concatenate([column[1] for column in columns])
+        overlength = source_lengths > cap
+        if overlength.any() and not exclude_overlength:
+            raise ValueError(f"{int(overlength.sum())} dialogues at source {source} exceed the {cap} token "
+                             "limit; review the length index and explicitly select --exclude-overlength")
+        overlength_counts.append(int(overlength.sum()))
+        source_lengths[overlength] = 0
+        source_images[overlength] = False
+        excluded_rows.append(np.flatnonzero(source_lengths == 0).tolist())
+        lengths.append(source_lengths)
+        images.append(source_images)
     dp = settings.ordinary_dp_size(world_size)
     digest = write_bfd_plan(
         out, lengths=lengths, image_flags=images, ratios=DIALOGUE_RATIOS,
         identity=inputs.identity, dp_size=dp, accumulation=settings.gradient_accumulation(dp),
         budget=settings.sft.sequence_length, segment_alignment=settings.data.pack_segment_alignment,
         seed=settings.data.seed, epochs=epochs, cycles=cycles, require_vision=True,
-        excluded_rows=[[], sorted(excluded)] if excluded else None,
+        excluded_rows=excluded_rows if any(excluded_rows) else None,
     )
     plan = json.loads((out / "plan.json").read_text())
     return {
         "plan": str(out.resolve()), "plan_sha256": digest, "updates": plan["updates"],
         "epoch_boundaries": list(accumulate(plan["epochs"])),
         "dp": dp, "cycles": cycles, "counts_per_epoch": plan["counts_per_epoch"],
+        "overlength_exclusions": overlength_counts,
     }
+
+
+def write_training_config(template, settings, result, output):
+    dialogue = replace(settings.data.dialogue, plan=result["plan"], plan_sha256=result["plan_sha256"])
+    train = replace(
+        settings.train, train_iters=result["updates"],
+        lr_decay_iters=settings.train.lr_decay_iters or result["epoch_boundaries"][0],
+    )
+    replace(settings, data=replace(settings.data, dialogue=dialogue), train=train).validate()
+    data_table = "\n".join(f"{key} = {json.dumps(value)}" for key, value in asdict(dialogue).items())
+    text = (f"include = [{json.dumps(str(template.resolve(strict=True)))}]\n\n"
+            f"[data.dialogue]\n{data_table}\n\n"
+            f"[train]\ntrain_iters = {train.train_iters}\nlr_decay_iters = {train.lr_decay_iters}\n")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(text)
+    return str(output.resolve())
 
 
 def main():
@@ -307,9 +353,13 @@ def main():
     plan.add_argument("--out", required=True, type=Path)
     plan.add_argument("--shards", type=int, default=1)
     plan.add_argument("--world-size", type=int, required=True)
-    plan.add_argument("--epochs", type=int, default=3)
+    plan.add_argument("--epochs", type=int, help="Defaults to one epoch for Qwen4 and three for Qwen3.8")
     plan.add_argument("--cycles", type=int)
     plan.add_argument("--vqa-exclusions", type=Path)
+    plan.add_argument("--exclude-overlength", action="store_true",
+                      help="For Qwen4, explicitly exclude measured over-budget rows without truncating them")
+    plan.add_argument("--write-config", type=Path,
+                      help="Write a new TOML with the plan SHA, total steps and first-epoch LR horizon")
     check = commands.add_parser("check")
     check.add_argument("--config", required=True, type=Path)
     check.add_argument("--world-size", type=int, required=True)
@@ -332,8 +382,12 @@ def main():
             elif args.command == "build":
                 if args.shards < 1:
                     parser.error("shards must be positive")
+                epochs = args.epochs if args.epochs is not None else (1 if settings.model.is_qwen4 else 3)
                 result = build(inputs, args.index, args.shards, args.out, args.world_size,
-                               args.epochs, args.cycles, args.vqa_exclusions)
+                               epochs, args.cycles, args.vqa_exclusions,
+                               exclude_overlength=args.exclude_overlength)
+                if args.write_config is not None:
+                    result["config"] = write_training_config(args.config, settings, result, args.write_config)
             else:
                 dp = settings.ordinary_dp_size(args.world_size)
                 verified = open_training_plan(settings, inputs, dp)

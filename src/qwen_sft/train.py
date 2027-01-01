@@ -180,6 +180,8 @@ def main() -> None:
         from qwen_sft.data.bfd import read_bfd_plan_manifest
 
         plan, _ = read_bfd_plan_manifest(dialogue.plan, expected_sha256=dialogue.plan_sha256)
+        if settings.model.is_qwen4 and plan.get("identity", {}).get("model_revision") != settings.model.hf_revision:
+            raise ValueError("Qwen4 dialogue training requires a plan measured with its own processor")
         if plan["updates"] != settings.train.train_iters:
             raise ValueError("Set train_iters to the verified dialogue plan's full update count")
         epoch_boundaries = tuple(accumulate(plan["epochs"]))
@@ -262,6 +264,8 @@ def main() -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
+    if dialogue is not None and settings.model.is_qwen4:
+        minimum_world_size *= 2  # Hybrid sharding requires at least two EP8 nodes.
     if settings.train.torch_fsdp2_dense_shard_size is not None:
         minimum_world_size *= settings.train.torch_fsdp2_dense_shard_size
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
