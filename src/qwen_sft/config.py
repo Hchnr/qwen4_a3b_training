@@ -151,6 +151,8 @@ class TrainingSettings:
     train_iters: int
     warmup_iters: int = 10
     save_interval: int = 20
+    checkpoint_keep_last: int | None = None
+    checkpoint_keep_every: int | None = None
     precision: str = "bf16"
     fp8: str | None = None
     fp8_recipe: str = "blockwise"
@@ -273,6 +275,7 @@ class TrainingSettings:
     qsa_kl_weight: float = 0.0
     qsa_query_chunk: int = 64
     stable_engram_reduction: bool = False
+    lr_decay_iters: int | None = None
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -280,6 +283,9 @@ class TrainingSettings:
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        for key in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
+            if getattr(self, key) is None:
+                omit |= {key}
         if not self.weight_decay_all_params:
             omit |= {"weight_decay_all_params"}
         if self.vision_recompute_group_size is None:
@@ -327,6 +333,9 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        for name in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
+            if getattr(self.train, name) is None:
+                del settings["train"][name]
         if self.data.dialogue is None:
             del settings["data"]["dialogue"]
         for name in DIALOGUE_OPTIMIZER_FIELDS:
@@ -1357,6 +1366,19 @@ class RunSettings:
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+        if train.lr_decay_iters is not None and (
+            type(train.lr_decay_iters) is not int or not train.warmup_iters < train.lr_decay_iters <= train.train_iters
+        ):
+            raise ValueError("lr_decay_iters must be an integer after warmup and within the training horizon")
+        if train.checkpoint_keep_last is not None and (
+            type(train.checkpoint_keep_last) is not int or train.checkpoint_keep_last < 1
+        ):
+            raise ValueError("checkpoint_keep_last must be a positive integer")
+        if train.checkpoint_keep_every is not None and (
+            train.checkpoint_keep_last is None or type(train.checkpoint_keep_every) is not int
+            or train.checkpoint_keep_every < train.save_interval or train.checkpoint_keep_every % train.save_interval
+        ):
+            raise ValueError("checkpoint_keep_every requires checkpoint_keep_last and a multiple of save_interval")
         if type(train.weight_decay_all_params) is not bool:
             raise ValueError("weight_decay_all_params must be boolean")
         if (train.weight_decay_all_params

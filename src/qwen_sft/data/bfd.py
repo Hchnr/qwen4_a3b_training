@@ -286,18 +286,29 @@ class BFDPlan:
         return self.docs[self.offsets[pos]:self.offsets[pos + 1]]
 
 
-def open_bfd_plan(path, *, identity, dp_size, accumulation, budget, expected_sha256, segment_alignment=1):
-    """Check a caller-pinned plan, including every row boundary and padded pack cost."""
-    _validate_layout(dp_size, accumulation, budget, segment_alignment)
+def read_bfd_plan_manifest(path, *, expected_sha256):
+    """Read the authenticated epoch schedule without opening the packed rows."""
     _check_digest(expected_sha256)
-    root = Path(path)
-    raw = (root / "plan.json").read_bytes()
+    raw = (Path(path) / "plan.json").read_bytes()
     digest = sha256(raw).hexdigest()
     if digest != expected_sha256:
         raise ValueError("BFD plan.json SHA256 differs from the pinned plan")
     meta = json.loads(raw)
-    if not isinstance(meta, dict) or any(meta.get(key) != value for key, value in {
-        "schema": _SCHEMA,
+    if not isinstance(meta, dict) or meta.get("schema") != _SCHEMA:
+        raise ValueError("Invalid BFD plan schema")
+    epochs = meta.get("epochs")
+    if (not isinstance(epochs, list) or not epochs or not _positive(*epochs)
+            or not _positive(meta.get("updates")) or sum(epochs) != meta["updates"]):
+        raise ValueError("Invalid BFD epoch counts")
+    return meta, digest
+
+
+def open_bfd_plan(path, *, identity, dp_size, accumulation, budget, expected_sha256, segment_alignment=1):
+    """Check a caller-pinned plan, including every row boundary and padded pack cost."""
+    _validate_layout(dp_size, accumulation, budget, segment_alignment)
+    root = Path(path)
+    meta, digest = read_bfd_plan_manifest(root, expected_sha256=expected_sha256)
+    if any(meta.get(key) != value for key, value in {
         "identity": _json_copy(dict(identity)),
         "dp_size": dp_size,
         "accumulation": accumulation,
@@ -305,17 +316,17 @@ def open_bfd_plan(path, *, identity, dp_size, accumulation, budget, expected_sha
         "segment_alignment": segment_alignment,
     }.items()):
         raise ValueError("BFD plan does not match the release, encoder, topology or budget")
-    if not _positive(meta.get("updates")) or type(meta.get("require_vision")) is not bool:
-        raise ValueError("Invalid BFD plan update count or vision policy")
+    if type(meta.get("require_vision")) is not bool:
+        raise ValueError("Invalid BFD plan vision policy")
     sizes = meta.get("source_lengths")
     counts = meta.get("counts_per_epoch")
     ratios = meta.get("ratios")
     epochs = meta.get("epochs")
-    if (not all(isinstance(values, list) and values and _positive(*values) for values in (sizes, counts, ratios, epochs))
-            or len(sizes) != len(counts) or len(sizes) != len(ratios) or sum(epochs) != meta["updates"]
+    if (not all(isinstance(values, list) and values and _positive(*values) for values in (sizes, counts, ratios))
+            or len(sizes) != len(counts) or len(sizes) != len(ratios)
             or any(count % ratio or count // ratio != counts[0] // ratios[0]
                    for count, ratio in zip(counts, ratios, strict=True))):
-        raise ValueError("Invalid BFD source or epoch counts")
+        raise ValueError("Invalid BFD source counts")
 
     def load(name):
         file = root / f"{name}.npy"

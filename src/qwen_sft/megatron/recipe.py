@@ -537,7 +537,7 @@ def build_recipe(
     cfg.ddp.overlap_grad_reduce = train.ddp_overlap_communication
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
-    cfg.scheduler.lr_decay_iters = train.train_iters
+    cfg.scheduler.lr_decay_iters = train.lr_decay_iters or train.train_iters
     if settings.data.dialogue is not None:
         from .dialogue_optimizer import configure_dialogue_optimizer
 

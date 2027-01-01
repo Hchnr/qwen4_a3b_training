@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -16,7 +17,10 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
-from qwen_sft.checkpoint import publish_completion, truncate_trace
+from qwen_sft.checkpoint import prune_checkpoints, publish_completion, truncate_trace
+
+
+logger = logging.getLogger(__name__)
 
 
 def _sample_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -261,11 +265,14 @@ class ActionTrainCallback(Callback):
                  expected_cpu_optimizer_pageable_master: bool = False,
                  expected_cpu_optimizer_overlap_transfers: bool = False,
                  native_fault_diagnostics: bool = False,
-                 memory_diagnostic: bool = False):
+                 memory_diagnostic: bool = False, checkpoint_keep_last: int | None = None,
+                 checkpoint_keep_every: int | None = None):
         self.prewarm_fsdp2_scalar_collectives = prewarm_fsdp2_scalar_collectives
         if type(memory_diagnostic) is not bool or (memory_diagnostic and resume_iteration is not None):
             raise ValueError('memory diagnostic callback cannot resume')
         self.memory_diagnostic = memory_diagnostic
+        self.checkpoint_keep_last = checkpoint_keep_last
+        self.checkpoint_keep_every = checkpoint_keep_every
         self.telemetry = telemetry
         if type(native_fault_diagnostics) is not bool:
             raise ValueError('native fault diagnostics must be boolean')
@@ -1012,6 +1019,16 @@ class ActionTrainCallback(Callback):
                               for rank in range(loader.dp_size)}
                 publish_completion(self.out, iteration, model_directory=model_dir,
                                    rank_states=rank_files, dp_size=loader.dp_size)
+                if self.checkpoint_keep_last is not None:
+                    try:
+                        retired = prune_checkpoints(
+                            self.out, iteration, keep_last=self.checkpoint_keep_last,
+                            keep_every=self.checkpoint_keep_every,
+                        )
+                        if retired:
+                            logger.info("Retired checkpoints %s after saving iteration %d", retired, iteration)
+                    except (OSError, ValueError) as exc:
+                        logger.warning("Checkpoint retention deferred after saving iteration %d: %s", iteration, exc)
         except Exception as exc:
             error = exc
         _synchronize_checkpoint_callback(error, 'completion publication')

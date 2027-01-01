@@ -4,6 +4,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ProcessPoolExecutor
 import hashlib
 from io import BytesIO
+from itertools import accumulate
 import json
 import multiprocessing
 import os
@@ -16,11 +17,19 @@ from qwen_sft.config import load_run_settings
 from qwen_sft.data.dialogue_catalog import build_vqa_manifest, read_pinned_json
 
 
-_ACTION_MANIFEST = "dd8e83c418e00fa90f17ae29d619d6c7bb635a1022ab3fb6424f4006412ff1c5"
-_ACTION_LENGTHS = "566bd85a51bb3bc703c67e3ad0b40b96858b8f04aa103ec90cac2a3129fa7765"
+_ACTION_REFERENCES = {
+    "dd8e83c418e00fa90f17ae29d619d6c7bb635a1022ab3fb6424f4006412ff1c5":
+        "566bd85a51bb3bc703c67e3ad0b40b96858b8f04aa103ec90cac2a3129fa7765",
+    "cfd0ef372d5257941642ce00863b64e2980231df6c163d168f22bc7a7ce500bd":
+        "00b5dd3a2acfcdb797b118539c1bed1bfb1256d827fa387f6dfc48479ba1dc6a",
+}
 _ACTION_TEMPLATE = "cbad793417178000a8145de58db885ecf45a8f8380393dbbf24373b52f046ddc"
-_VQA_REVIEW = "44d1b60dfaadda033a0d35016664d15e294b2e30f6323269adf3bb07a869910c"
-_VQA_MANIFEST = "a34d32fbad39d208ea54f6fd13d74fc6b65e7f638952f09dc47fbbc6ab7af0d6"
+_VQA_REVIEWS = {
+    "a34d32fbad39d208ea54f6fd13d74fc6b65e7f638952f09dc47fbbc6ab7af0d6":
+        ("44d1b60dfaadda033a0d35016664d15e294b2e30f6323269adf3bb07a869910c", 141),
+    "527598319c0a664caeac68856e75285bfa7ebdb193367f59b1aa54fef9809c82":
+        ("c72b1e240f924c9d4433620f7ebfabdbd4e30a2df06c2fb971d27f66494678ae", 55),
+}
 _AUDIO_TOKENS = (
     "<|audio_start|>", "<|audio_end|>", "<tts_pad>", "<tts_text_bos>",
     "<tts_text_eod>", "<tts_text_bos_single>", "<|audio_pad|>",
@@ -60,12 +69,12 @@ def _read_vqa_review(inputs, path):
     if path is None:
         return {}
     raw = path.read_bytes()
-    if (inputs.catalogs[1].digest != _VQA_MANIFEST
-            or hashlib.sha256(raw).hexdigest() != _VQA_REVIEW):
+    pinned = _VQA_REVIEWS.get(inputs.catalogs[1].digest)
+    if pinned is None or hashlib.sha256(raw).hexdigest() != pinned[0]:
         raise ValueError("VQA isolation review must match the pinned release and reviewed exclusions")
     review = json.loads(raw)
     excluded = {int(row): record["id"] for row, record in review.items() if record["excluded"] is not None}
-    if len(excluded) != 141:
+    if len(excluded) != pinned[1]:
         raise ValueError("Unexpected number of excluded VQA dialogues in the pinned review")
     return excluded
 
@@ -128,9 +137,10 @@ def _measure_action_reference(inputs, start, stop, release_tokenizer):
     from qwen_sft.data.dialogue_catalog import _shard_path
 
     catalog = inputs.catalogs[0]
-    if catalog.digest != _ACTION_MANIFEST or inputs.identity["template_sha256"] != _ACTION_TEMPLATE:
-        raise ValueError("The Action length reference applies only to the pinned v1.1 release and template")
-    manifest, _ = read_pinned_json(catalog.root / "manifest.json", _ACTION_MANIFEST)
+    expected_length_sha256 = _ACTION_REFERENCES.get(catalog.digest)
+    if expected_length_sha256 is None or inputs.identity["template_sha256"] != _ACTION_TEMPLATE:
+        raise ValueError("The Action length reference applies only to an audited release and template")
+    manifest, _ = read_pinned_json(catalog.root / "manifest.json", catalog.digest)
     old_raw = release_tokenizer.read_bytes()
     model = inputs.settings.model
     current_raw = (Path(model.hf_path) / "tokenizer.json").read_bytes()
@@ -145,7 +155,7 @@ def _measure_action_reference(inputs, start, stop, release_tokenizer):
             or any(token["normalized"] for token in extra)):
         raise ValueError("Training tokenizer differs beyond the audited literal Audio and TTS tokens")
     ref = (catalog.root / "reference/action.npy").read_bytes()
-    if hashlib.sha256(ref).hexdigest() != _ACTION_LENGTHS:
+    if hashlib.sha256(ref).hexdigest() != expected_length_sha256:
         raise ValueError("Action length reference checksum differs from the pinned release")
     reference = np.load(BytesIO(ref), allow_pickle=False)
     if (reference.dtype != np.int32 or reference.shape != (len(catalog), 3)
@@ -270,6 +280,7 @@ def build(inputs, index_root, shards, out, world_size, epochs, cycles, review=No
     plan = json.loads((out / "plan.json").read_text())
     return {
         "plan": str(out.resolve()), "plan_sha256": digest, "updates": plan["updates"],
+        "epoch_boundaries": list(accumulate(plan["epochs"])),
         "dp": dp, "cycles": cycles, "counts_per_epoch": plan["counts_per_epoch"],
     }
 
@@ -287,7 +298,7 @@ def main():
     scan.add_argument("--shards", type=int, default=1)
     scan.add_argument("--source", type=int, choices=(0, 1))
     scan.add_argument("--action-release-tokenizer", type=Path,
-                      help="Reuse the audited v1.1 reference with its original tokenizer.json")
+                      help="Reuse an audited Action length reference with its original tokenizer.json")
     scan.add_argument("--vqa-exclusions", type=Path, help="Pinned review of unreadable or over-budget VQA rows")
     scan.add_argument("--workers", type=int, default=1)
     plan = commands.add_parser("build")
@@ -326,7 +337,8 @@ def main():
             else:
                 dp = settings.ordinary_dp_size(args.world_size)
                 verified = open_training_plan(settings, inputs, dp)
-                result = {"plan_sha256": verified.sha256, "updates": verified.updates, "ordinary_dp": dp}
+                result = {"plan_sha256": verified.sha256, "updates": verified.updates, "ordinary_dp": dp,
+                          "epoch_boundaries": list(accumulate(verified.meta["epochs"]))}
         finally:
             inputs.close()
     print(json.dumps(result, sort_keys=True))
