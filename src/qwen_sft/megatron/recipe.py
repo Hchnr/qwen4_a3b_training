@@ -613,6 +613,8 @@ def build_recipe(
         cfg.checkpoint.ckpt_format = "torch_dcp"
         if not dense:
             cfg = configure_qwen4_torch_fsdp2_config(cfg)
+        if settings.model.is_qwen4 and settings.data.dialogue is not None:
+            cfg.checkpoint.save_rng_state_per_dp_rank = True
     if train.compile:
         from .compile import compile_model
 
