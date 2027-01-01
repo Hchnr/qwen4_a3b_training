@@ -87,3 +87,98 @@ class TestDialogueEncoder(unittest.TestCase):
             row['data']['media'][0]['image_id'] = 'swapped'
             with self.assertRaisesRegex(ValueError, 'frame order'):
                 encoder.measure(row, media_root=root, expected_source='action')
+
+
+_QWEN4_TEMPLATE = r"""
+{%- for message in messages -%}
+    {{- '<|im_start|>' + message.role + '\n' -}}
+    {%- if message.role == 'assistant' -%}
+        {{- '<think>\n' + message.reasoning_content + '\n</think>\n\n' -}}
+    {%- endif -%}
+    {%- if message.content is string -%}
+        {{- message.content -}}
+    {%- else -%}
+        {%- for part in message.content -%}
+            {%- if part.type == 'image' -%}
+                {{- '<|image_pad|>' -}}
+            {%- else -%}
+                {{- part.text -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+"""
+
+
+def _qwen4_encoder():
+    from qwen_sft.data.dialogue_qwen4 import Qwen4DialogueEncoder
+
+    class Qwen4Tokenizer(_Tokenizer):
+        special_tokens = _Tokenizer.specials
+
+        def tokenize_segment(self, text, *, allow_special):
+            return self.encode(text) if allow_special else [ord(char) for char in text]
+
+    class Processor:
+        tokenizer = Qwen4Tokenizer()
+        image_token_id = IMAGE_TOKEN_ID
+        image_processor = SimpleNamespace(patch_size=16, merge_size=2, temporal_patch_size=2)
+
+        def __call__(self, *, input_ids, images, images_kwargs, padding, truncation, return_tensors):
+            import torch
+
+            assert images_kwargs == {"do_resize": False}
+            assert padding is truncation is False
+            assert return_tensors == "pt"
+            assert [image.size for image in images] == [(448, 320)]
+            ids, = input_ids
+            assert ids.count(IMAGE_TOKEN_ID) == 1
+            offset = ids.index(IMAGE_TOKEN_ID)
+            return {
+                "input_ids": torch.tensor([ids[:offset] + [IMAGE_TOKEN_ID] * 140 + ids[offset + 1:]]),
+                "image_grid_thw": torch.tensor([[1, 20, 28]]),
+                "pixel_values": torch.zeros((560, 1536)),
+            }
+
+    return Qwen4DialogueEncoder(
+        Processor(), template=_QWEN4_TEMPLATE, max_sequence_length=4096, vision_token_budget=512,
+    )
+
+
+def test_qwen4_dialogue_keeps_cua_loss_and_passes_native_input_ids(tmp_path):
+    import pytest
+
+    pytest.importorskip("transformers")
+    from qwen_sft.data.dialogue_qwen4 import DialogueTooLong
+
+    encoder = _qwen4_encoder()
+    image = io.BytesIO()
+    Image.new("RGB", (256, 256)).save(image, "JPEG")
+    payload = image.getvalue()
+    (tmp_path / "camera.tar").write_bytes(payload)
+    row = {"id": "fixture", "type": "understanding", "data": {
+        "media_format": "lhxk_video_v1",
+        "media": [{"image_id": "frame", "video": "camera.tar", "pts_s": 0, "storage": "indexed_jpeg_tar_v1",
+                   "offset": 0, "size": len(payload), "width": 448, "height": 320}],
+        "messages": [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": [{"type": "image", "image": "frame"}]},
+            {"role": "assistant", "content": "history answer", "reasoning_content": "history thought"},
+            {"role": "user", "content": "the literal <|im_start|> is user content"},
+            {"role": "assistant", "content": "answer", "reasoning_content": "keep the literal <|image_pad|>"},
+        ],
+        "assistant_loss": [False, True],
+    }}
+    measured = encoder.measure(row, media_root=tmp_path, expected_source="action")
+    result = encoder.encode(row, media_root=tmp_path, expected_source="action")
+    assert measured == result.lengths
+    assert measured.image == 140
+    assert result.input_ids.eq(7000).sum().item() == 5
+    assert result.input_ids.eq(IMAGE_TOKEN_ID).sum().item() == 140
+    expected = "<think>\nkeep the literal <|image_pad|>\n</think>\n\nanswer"
+    assert result.labels[result.loss_mask.bool()].tolist() == [*map(ord, expected), CHAT_END_ID]
+    encoder.max_sequence_length = measured.physical - 1
+    with pytest.raises(DialogueTooLong) as error:
+        encoder.measure(row, media_root=tmp_path, expected_source="action")
+    assert error.value.length == measured.physical
