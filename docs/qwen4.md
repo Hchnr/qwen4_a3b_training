@@ -77,6 +77,32 @@ python tools/audit_training_run.py --run "$OUT/weighted8" --out "$OUT/weighted-a
 
 将 `train.router_metrics_interval` 设为正整数可按更新间隔记录专家负载。每个 DP rank 在 `router_metrics/dp_rank_*.jsonl` 写入实际分发映射的逐层专家计数、预期分配数与遗漏数。每条记录覆盖该次更新的全部 GA 微批，默认值 `0` 关闭采集。
 
+## ActionTrace 与 Reasoning VQA 多模态对话
+
+`configs/run/qwen4_128gpu_dialogue_v121.toml` 是 **离线索引模板**。目标拓扑是 16 个八卡节点，普通参数按节点内 8 卡分片、节点间 16 份复制，专家用节点内 EP8 和跨节点 EDP16，Engram 按 WORLD 分行。每个 rank 消费不同的包，128 × MBS 1 × GA 7 = GBS 896。每包补齐到 40,000 个位置，单条对话上限 32,768。BFD 按对话出现次数混合 80% ActionTrace 和 20% VQA。
+
+索引和训练使用同一套 Python 包和源码。Qwen4 使用原生分词器、图像处理器和数据发布版的全轮次模板。不要复用其他模型的长度表、排除列表或训练断点。下面的命令只校验配置和生成数据计划。为 `DATA_WORK` 指定一个新的绝对路径，`SHARD` 分别取 0 到 127，`WORKERS` 指定每个分片的 CPU 并发数。
+
+```bash
+CFG=configs/run/qwen4_128gpu_dialogue_v121.toml
+# 若模板中指定的 vqa_manifest 尚不存在，先从同一个 parquet 目录重建
+VQA=/share-mixed/project/baiyu/datasets/annotation/understanding/releases/reasoning-vqa-think-v1-actiontrace-v1.2/parquet
+CATALOG="$PWD/outputs/qwen4-dialogue-v121/vqa-catalog.json"
+test -f "$CATALOG" || python tools/prepare_dialogue_plan.py catalog-vqa --root "$VQA" --out "$CATALOG"
+python -m qwen_sft.train --config "$CFG" --validate-config --validate-world-size 128 --out "$DATA_WORK/validation"
+python tools/prepare_dialogue_plan.py index --config "$CFG" --out "$DATA_WORK/lengths" \
+  --shard "$SHARD" --shards 128 --workers "$WORKERS"
+
+# 等全部分片就绪后执行一次
+python tools/prepare_dialogue_plan.py build --config "$CFG" --index "$DATA_WORK/lengths" \
+  --shards 128 --world-size 128 --epochs 1 --out "$DATA_WORK/plan" --write-config "$DATA_WORK/train.toml"
+python tools/prepare_dialogue_plan.py check --config "$DATA_WORK/train.toml" --world-size 128
+```
+
+遇到超长样本时，索引保留实测长度，构建默认中止。核对后可给 `build` 增加 `--exclude-overlength`，将排除的原始行号写入计划。无截断和静默跳过。生成的 `train.toml` 固定计划摘要、总更新步数和首轮学习率衰减终点。指定多个 epoch 时，首轮之后使用最低学习率。
+
+首次训练使用上文验证过的 Qwen4 Bridge 权重和全新输出目录。断点为同步 Torch DCP，恢复时固定原拓扑、配置、代码、依赖与输出路径。长对话使用原生稀疏 QSA 的 FlexAttention 路径。40K 图文训练的显存峰值、跨节点恢复和有效 MFU 需单独验证。
+
 ## 全参八卡配置
 
 [DDP + EP8 配置](../configs/run/full_sft8.toml) 将 AdamW 的 FP32 主权重和状态放在 CPU，语言与视觉 block 在反向时逐层重计算。每个微批打包两条独立问答，补齐到 4,096 个位置，并启用 Inductor 编译。关闭 `sft.fixed_length_padding` 可保留变长 packing。
