@@ -11,6 +11,19 @@ from qwen_sft.assets import MODEL_SPECS, PINNED_MODEL_HASHES
 
 
 @dataclass(frozen=True)
+class DialogueDataSettings:
+    action_root: str
+    action_manifest_sha256: str
+    vqa_root: str
+    vqa_media_root: str
+    vqa_manifest: str
+    vqa_manifest_sha256: str
+    # Offline indexing may begin before publication of the immutable pack plan.
+    plan: str | None = None
+    plan_sha256: str | None = None
+
+
+@dataclass(frozen=True)
 class DataSettings:
     manifest_toml: str
     expected_sources: int
@@ -39,6 +52,7 @@ class DataSettings:
     text_path: str | None = None
     text_sha256: str | None = None
     flash_context_mode: str = "native"
+    dialogue: DialogueDataSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +139,12 @@ class ParallelSettings:
     torch_fsdp2: bool = False
 
 
+DIALOGUE_OPTIMIZER_FIELDS = (
+    "vision_lr", "adam_beta1", "adam_beta2", "adam_eps", "weight_decay", "lr_decay_style",
+    "weight_decay_all_params",
+)
+
+
 @dataclass(frozen=True)
 class TrainingSettings:
     global_batch_size: int
@@ -138,6 +158,13 @@ class TrainingSettings:
     micro_batch_size: int = 1
     lr: float = 1e-5
     min_lr: float = 1e-6
+    vision_lr: float | None = None
+    adam_beta1: float | None = None
+    adam_beta2: float | None = None
+    adam_eps: float | None = None
+    weight_decay: float | None = None
+    lr_decay_style: str | None = None
+    weight_decay_all_params: bool = False
     clip_grad: float = 1.0
     async_save: bool = False
     strict_dataloader_state_load: bool = True
@@ -170,6 +197,7 @@ class TrainingSettings:
     vision_balance_spill_all_gather: bool = False
     vision_flash_attention: bool = False
     vision_fa3: bool = False
+    flash_attention_version: int | None = None
     cache_mlp_fc2_replay: bool = False
     cut_cross_entropy: bool = False
     head_ce_chunk_rows: int = 0
@@ -222,6 +250,7 @@ class TrainingSettings:
     overlap_cpu_optimizer_d2h_h2d: bool = False
     torch_fsdp2_forward_reshard_size: int | None = None
     torch_fsdp2_hybrid_shard: bool = False
+    torch_fsdp2_dense_shard_size: int | None = None
     torch_fsdp2_retain_dense_layers: int = 0
     torch_fsdp2_accumulate_dense_layers: int = 0
     torch_fsdp2_accumulate_output_layer: bool = False
@@ -250,6 +279,9 @@ class TrainingSettings:
         from megatron.training.config.utils import serialize_dataclass
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
+        omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        if not self.weight_decay_all_params:
+            omit |= {"weight_decay_all_params"}
         if self.vision_recompute_group_size is None:
             omit |= {"vision_recompute_group_size"}
         if not self.vision_balance_spill_all_gather:
@@ -295,6 +327,15 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if self.data.dialogue is None:
+            del settings["data"]["dialogue"]
+        for name in DIALOGUE_OPTIMIZER_FIELDS:
+            if getattr(self.train, name) is None:
+                del settings["train"][name]
+        if not self.train.weight_decay_all_params:
+            del settings["train"]["weight_decay_all_params"]
+        if self.train.torch_fsdp2_dense_shard_size is None:
+            del settings["train"]["torch_fsdp2_dense_shard_size"]
         if self.data.fixed_pack_reference_dp is None:
             del settings["data"]["fixed_pack_reference_dp"]
         if self.data.pack_segment_alignment == 1:
@@ -394,6 +435,8 @@ class RunSettings:
             del settings["train"]["vision_flash_attention"]
         if not self.train.vision_fa3:
             del settings["train"]["vision_fa3"]
+        if self.train.flash_attention_version is None:
+            del settings["train"]["flash_attention_version"]
         if not self.train.vision_balance:
             del settings["train"]["vision_balance"]
         if not self.train.cache_mlp_fc2_replay:
@@ -558,6 +601,9 @@ class RunSettings:
         reshard_size = self.train.torch_fsdp2_forward_reshard_size
         if reshard_size is not None and dp_size % reshard_size:
             raise ValueError("Torch FSDP2 forward reshard size must divide ordinary DP size")
+        dense_shard = self.train.torch_fsdp2_dense_shard_size
+        if dense_shard is not None and dp_size % dense_shard:
+            raise ValueError("Dense FSDP2 shard size must divide ordinary DP size")
         return dp_size
 
     def validate(self) -> None:
@@ -609,6 +655,27 @@ class RunSettings:
                 raise ValueError("Invalid strict Flash-Next training configuration")
             if data.flash_context_mode == "single_4096" and (sft.max_sequence_length != 4096 or sft.sequence_length != 4096):
                 raise ValueError("single_4096 requires a 4096-token sample and pack")
+        if dialogue := data.dialogue:
+            if (not model.is_qwen38 or model.text_only or data.mode != "weighted" or data.fixed_sources
+                    or (parallel.tp, parallel.pp, parallel.cp, parallel.ep, parallel.etp) != (1, 1, 1, 1, 1)
+                    or not parallel.torch_fsdp2 or train.micro_batch_size != 1
+                    or train.precision != "bf16" or train.fp8 is not None
+                    or not sft.packing or not sft.fixed_length_padding or not sft.pack_token_budget
+                    or sft.max_sequence_length > sft.pack_token_budget):
+                raise ValueError("External dialogue requires Qwen3.8 BF16 TP1 Torch FSDP2 and fixed packing")
+            paths = (dialogue.action_root, dialogue.vqa_root, dialogue.vqa_media_root, dialogue.vqa_manifest)
+            if any(not isinstance(path, str) or not Path(path).is_absolute() for path in paths):
+                raise ValueError("External dialogue roots and manifests must use absolute paths")
+            if (dialogue.plan is None) != (dialogue.plan_sha256 is None) or (
+                dialogue.plan is not None and (not isinstance(dialogue.plan, str) or not Path(dialogue.plan).is_absolute())
+            ):
+                raise ValueError("Set both the absolute dialogue plan directory and its SHA-256")
+            hashes = [dialogue.action_manifest_sha256, dialogue.vqa_manifest_sha256]
+            if dialogue.plan_sha256 is not None:
+                hashes.append(dialogue.plan_sha256)
+            if any(not isinstance(value, str) or len(value) != 64
+                   or any(c not in "0123456789abcdef" for c in value) for value in hashes):
+                raise ValueError("External dialogue manifests and plan require lowercase SHA-256 pins")
         if data.mode not in {"weighted", "fixed", "coverage"} or data.camera_policy != "causal_first":
             raise ValueError("Unsupported source mode or camera policy")
         if (data.mode == "fixed") != bool(data.fixed_sources):
@@ -643,6 +710,13 @@ class RunSettings:
             or (parallel.tp, parallel.pp, parallel.cp) != (1, 1, 1)
         ):
             raise ValueError("vision_flash_attention requires BF16 VL FSDP2 with eager vision metadata and TP=PP=CP=1")
+        flash_attention_version = train.flash_attention_version
+        if flash_attention_version is not None and (
+            type(flash_attention_version) is not int or flash_attention_version != 2
+            or not model.is_dense or train.precision != "bf16" or train.fp8 is not None
+            or not train.vision_flash_attention or not sft.packing or data.pack_segment_alignment != 1
+        ):
+            raise ValueError("FlashAttention 2 requires BF16 dense packed VL with vision FlashAttention and no inter-segment padding")
         if type(data.host_vision_frame_offsets) is not bool or (data.host_vision_frame_offsets and not (
             data.host_vision_grid and data.fetch_cache
         )):
@@ -1034,6 +1108,22 @@ class RunSettings:
             raise ValueError("torch_fsdp2_hybrid_shard must be a boolean")
         if train.torch_fsdp2_hybrid_shard and (not parallel.torch_fsdp2 or model.is_dense or reshard_size is not None):
             raise ValueError("Hybrid sharding requires Qwen4 Torch FSDP2 with the default forward reshard policy")
+        dense_shard = train.torch_fsdp2_dense_shard_size
+        if dense_shard is not None:
+            if type(dense_shard) is not int or dense_shard < 2:
+                raise ValueError("Dense FSDP2 shard size must be an integer of at least two")
+            if (not model.is_dense or not parallel.torch_fsdp2 or parallel.cp != 1
+                    or train.precision != "bf16" or train.fp8 is not None or train.optimizer_cpu_offload
+                    or reshard_size is not None or train.torch_fsdp2_keep_params):
+                raise ValueError("Dense HSDP requires DP-only BF16 Torch FSDP2, a GPU optimizer and default resharding")
+            if (train.dp_vocabulary_head or train.skip_masked_head_backward_unshard
+                    or train.defer_output_backward_prefetch or train.torch_fsdp2_forward_prefetch
+                    or train.torch_fsdp2_copy_engine_all_gather or train.torch_fsdp2_decoder_slab_all_gather
+                    or train.torch_fsdp2_single_weight_all_gather or train.torch_fsdp2_vision_stack
+                    or train.torch_fsdp2_accumulate_dense_layers or train.torch_fsdp2_accumulate_vision_layers
+                    or train.torch_fsdp2_accumulate_output_layer or train.vision_layer_cudagraphs
+                    or train.torch_fsdp2_bf16_adam_moments or train.torch_fsdp2_adam_master_remainders):
+                raise ValueError("Dense HSDP requires the native FSDP2 wrapper schedule and standard GPU AdamW state")
         dense = train.torch_fsdp2_retain_dense_layers
         if type(dense) is not int or not 0 <= dense <= 40 or (dense and not train.torch_fsdp2_hybrid_shard):
             raise ValueError("Dense residency requires hybrid FSDP2 and zero to 40 decoder layers")
@@ -1267,6 +1357,26 @@ class RunSettings:
         if (not 0 <= train.warmup_iters < train.train_iters or train.save_interval < 1
                 or not 0 < train.min_lr <= train.lr or train.clip_grad <= 0):
             raise ValueError("Invalid training horizon, save interval or optimizer configuration")
+        if type(train.weight_decay_all_params) is not bool:
+            raise ValueError("weight_decay_all_params must be boolean")
+        if (train.weight_decay_all_params
+                or any(getattr(train, name) is not None for name in DIALOGUE_OPTIMIZER_FIELDS[:-1])):
+            if data.dialogue is None or not parallel.torch_fsdp2 or train.optimizer_cpu_offload:
+                raise ValueError("Dialogue optimizer overrides require the external Torch FSDP2 GPU recipe")
+            for name in ("vision_lr", "adam_beta1", "adam_beta2", "adam_eps", "weight_decay"):
+                value = getattr(train, name)
+                if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                    raise ValueError(f"Invalid dialogue {name}")
+            if train.vision_lr is not None and not 0 < train.vision_lr < train.lr:
+                raise ValueError("Dialogue vision_lr must be positive and below the language lr")
+            if any(beta is not None and not 0 <= beta < 1 for beta in (train.adam_beta1, train.adam_beta2)):
+                raise ValueError("AdamW betas must be between zero (inclusive) and one")
+            if (train.adam_eps is not None and train.adam_eps <= 0
+                    or train.weight_decay is not None and train.weight_decay < 0
+                    or train.weight_decay_all_params and train.weight_decay is None):
+                raise ValueError("Invalid dialogue AdamW epsilon or weight decay")
+            if train.lr_decay_style not in (None, "linear", "cosine"):
+                raise ValueError("Dialogue LR style must be linear or cosine")
         if type(train.router_metrics_interval) is not int or train.router_metrics_interval < 0:
             raise ValueError("router_metrics_interval must be a nonnegative integer")
 
@@ -1292,6 +1402,14 @@ def load_run_settings(path: Path | str) -> RunSettings:
         raise ValueError(f"Expected TOML sections {sorted(expected)}")
     data = sections["data"]
     data["fixed_sources"] = tuple(data.get("fixed_sources", ()))
+    if "dialogue" in data:
+        data["dialogue"] = DialogueDataSettings(**data["dialogue"])
+        # Dialogue releases use their own pinned Parquet manifests.
+        for key, value in (
+            ("manifest_toml", ""), ("expected_sources", 2), ("expected_ratio_sum", 5),
+            ("manifest_sha256", ""), ("ordered_pairs_sha256", ""),
+        ):
+            data.setdefault(key, value)
     train = sections["train"]
     for key in ("decoder_retain_mlp_positions", "decoder_retain_mixer_positions", "gdn_input_replay_positions",
                 "gdn_core_recompute_positions", "attention_core_recompute_positions"):

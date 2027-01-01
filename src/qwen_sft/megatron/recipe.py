@@ -2,6 +2,7 @@
 
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -13,6 +14,21 @@ from qwen_sft.config import RunSettings
 # upstream ten-minute default. Separate job and progress monitors still apply.
 FLASH_NEXT_DISTRIBUTED_TIMEOUT_MINUTES = 24 * 60
 FLASH_NEXT_DISTRIBUTED_TIMEOUT_SECONDS_AFTER_INIT = 6 * 60 * 60
+
+
+def inherit_vision_attention_backend():
+    """Keep Bridge's separate vision config compatible with the process-wide TE flags."""
+    from megatron.bridge.models.qwen.qwen3.modeling import model as qwen3_model
+
+    original = qwen3_model.get_vision_model_config
+
+    def vision_config(hf_config, megatron_config=None):
+        config = original(hf_config, megatron_config)
+        config.attention_backend = megatron_config.attention_backend
+        config.flash_attention_version = megatron_config.flash_attention_version
+        return config
+
+    return patch.object(qwen3_model, "get_vision_model_config", vision_config)
 
 
 def freeze_unused_vision(models):
@@ -118,6 +134,11 @@ def _configure_architecture(model, settings: RunSettings) -> None:
         model.freeze_language_model = False
         model.freeze_vision_model = False
         model.freeze_vision_projection = False
+        if settings.train.flash_attention_version is not None:
+            from megatron.core.transformer.enums import AttnBackend
+
+            transformer.attention_backend = AttnBackend.flash
+            transformer.flash_attention_version = settings.train.flash_attention_version
         if settings.train.vision_dp_when_cp:
             transformer.vision_dp_when_cp = True
         if settings.train.activation_recompute:
@@ -517,6 +538,10 @@ def build_recipe(
     cfg.ddp.average_in_collective = False
     cfg.scheduler.lr_warmup_iters = train.warmup_iters
     cfg.scheduler.lr_decay_iters = train.train_iters
+    if settings.data.dialogue is not None:
+        from .dialogue_optimizer import configure_dialogue_optimizer
+
+        configure_dialogue_optimizer(cfg.optimizer, cfg.scheduler, train)
     cfg.rerun_state_machine.rerun_mode = "disabled"
     cfg.logger.log_interval = 1
     cfg.logger.tensorboard_dir = None

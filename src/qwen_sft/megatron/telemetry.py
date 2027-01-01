@@ -73,6 +73,7 @@ class _MegatronPhaseTiming:
         self._patch_class_method("qwen_sft.megatron.fsdp_optimizer", "CPUShardAdamW",
                                  "step", self._time_cpu_shard_step)
         self._patch_class_method("qwen_sft.data.loader", "TransactionalLoader", "__next__", "dataloader_next")
+        self._patch_class_method("qwen_sft.data.bfd", "BFDLoader", "__next__", "dataloader_next")
         self._patch_class_method("qwen_sft.megatron.batch_broadcast", "TensorParallelBatchIterator",
                                  "__next__", "tp_batch_delivery")
         self._patch_module("qwen_sft.megatron.provider", "check_tensor_parallel_batch", "tp_batch_check")

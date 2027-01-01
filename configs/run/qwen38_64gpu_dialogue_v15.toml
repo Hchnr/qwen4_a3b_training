@@ -1,0 +1,46 @@
+include = ["../model/qwen3_8_27b_vl.toml"]
+
+[data]
+mode = "weighted"
+physical_workers = 4
+prefetch_limit = 2
+pack_segment_alignment = 4
+
+# Offline indexing uses this same settings file. For training, add the
+# published plan and its SHA-256 to this table, and set train_iters to updates.
+[data.dialogue]
+action_root = "/share-mixed/project/baiyu/datasets/annotation/understanding/releases/dialogue-r5-v15-actiontrace-cot-video-v1.1"
+action_manifest_sha256 = "dd8e83c418e00fa90f17ae29d619d6c7bb635a1022ab3fb6424f4006412ff1c5"
+vqa_root = "/share-mixed/project/liyue/data/vlm/general_embodied_500k/think_v1/temporary_20261229_1656/parquet"
+vqa_media_root = "/share-mixed/project/liyue/data/vlm/general_embodied_500k/think_v1/temporary_20261229_1656/by_category"
+vqa_manifest = "/share-mixed/project/eai_pwm/home/hcr/tmp/qwen38-dialogue-v15-v1.1/vqa.json"
+vqa_manifest_sha256 = "a34d32fbad39d208ea54f6fd13d74fc6b65e7f638952f09dc47fbbc6ab7af0d6"
+
+[sft]
+packing = true
+fixed_length_padding = true
+max_sequence_length = 32768
+pack_token_budget = 40000
+vision_token_budget = 512
+
+[parallel]
+torch_fsdp2 = true
+
+[train]
+torch_fsdp2_dense_shard_size = 16
+global_batch_size = 384
+train_iters = 1000
+warmup_iters = 100
+save_interval = 300
+activation_recompute = true
+optimizer_cpu_offload = false
+lr = 0.00002
+min_lr = 0.000002
+vision_lr = 0.000002
+adam_beta1 = 0.9
+adam_beta2 = 0.95
+adam_eps = 0.00000001
+weight_decay = 0.1
+weight_decay_all_params = true
+lr_decay_style = "cosine"
+masked_head_chunk_rows = 1024

@@ -7,6 +7,8 @@ from functools import partial
 from inspect import signature
 import os
 from pathlib import Path
+import socket
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -126,6 +128,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 accumulate_expert_gradients=settings.train.torch_fsdp2_accumulate_expert_gradients,
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
             ))
+            stack.enter_context(_torch_fsdp2_global_shard_norm())
+        elif settings.train.torch_fsdp2_dense_shard_size is not None:
+            stack.enter_context(_torch_fsdp2_dense_hsdp(settings.train.torch_fsdp2_dense_shard_size))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         elif settings.parallel.torch_fsdp2 and (
             settings.train.torch_fsdp2_forward_prefetch or settings.train.torch_fsdp2_accumulate_dense_layers
@@ -269,6 +274,59 @@ def _torch_fsdp2_node_mesh(parallel_state):
     ]:
         raise ValueError("Hybrid FSDP2 requires node-local EP and matching cross-node expert DP groups")
     return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
+
+
+def _dense_hsdp_mesh_shape(placements, shard_size):
+    """Check that rank-ordered shards contain whole, contiguous torchrun nodes."""
+    world = len(placements)
+    local_size = placements[0][2]
+    if (not local_size.isdecimal() or int(local_size) < 1 or world % shard_size
+            or shard_size % int(local_size) or any(r[2] != local_size for r in placements)):
+        raise ValueError("Dense HSDP requires equal torchrun node sizes dividing the shard size and WORLD")
+    local_size = int(local_size)
+    hosts = set()
+    for offset in range(0, world, local_size):
+        node = placements[offset:offset + local_size]
+        hostname = node[0][0]
+        if hostname in hosts or any(row[:2] != (hostname, str(index)) for index, row in enumerate(node)):
+            raise ValueError("Dense HSDP requires contiguous nodes in global-rank order and unique node hostnames")
+        hosts.add(hostname)
+    return world // shard_size, shard_size
+
+
+@contextmanager
+def _torch_fsdp2_dense_hsdp(shard_size, *, device_type="cuda"):
+    from megatron.core import parallel_state
+    from megatron.core.distributed import torch_fully_sharded_data_parallel as native
+    from torch.distributed.device_mesh import init_device_mesh
+
+    init = native.TorchFullyShardedDataParallel.__init__
+    mesh = None
+
+    def init_with_dense_mesh(wrapper, config, ddp_config, module, *args, **kwargs):
+        nonlocal mesh
+        dist = torch.distributed
+        call = signature(init).bind(wrapper, config, ddp_config, module, *args, **kwargs)
+        group = call.arguments.get("process_group")
+        if group is None:
+            group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+        if dist.get_process_group_ranks(group) != list(range(dist.get_world_size())):
+            raise RuntimeError("Dense HSDP requires ordinary DP to cover WORLD")
+        if mesh is None:
+            placements = [None] * dist.get_world_size()
+            rank_placement = (socket.gethostname(), os.environ.get("LOCAL_RANK", ""),
+                              os.environ.get("LOCAL_WORLD_SIZE", ""))
+            dist.all_gather_object(placements, rank_placement)
+            shape = _dense_hsdp_mesh_shape(placements, shard_size)
+            mesh = init_device_mesh(device_type, shape, mesh_dim_names=("replicate", "shard"))
+        # Keep native module selection, parameter attributes and prefetch ordering.
+        # The wrapper and its fully_shard() calls must see the same two-dimensional mesh.
+        with patch.object(native, "DeviceMesh", SimpleNamespace(from_group=lambda *_: mesh)):
+            init(*call.args, **call.kwargs)
+        _torch_fsdp2_delay_global_reduce(module)
+
+    with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_dense_mesh):
+        yield
 
 
 def _torch_fsdp2_delay_global_reduce(module, *, hybrid_shard=True, resident_units=()):

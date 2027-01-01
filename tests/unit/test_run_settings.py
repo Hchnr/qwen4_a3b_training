@@ -233,13 +233,17 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["vision_dp_when_cp"]
     del legacy_params["train"]["packed_gdn_cuda_conv"], legacy_params["train"]["fused_language_absolute_rope"]
     del legacy_params["train"]["torch_fsdp2_copy_engine_all_gather"]
+    del legacy_params["train"]["torch_fsdp2_dense_shard_size"]
     del legacy_params["train"]["torch_fsdp2_decoder_slab_all_gather"]
     del legacy_params["train"]["torch_fsdp2_single_weight_all_gather"]
     del legacy_params["train"]["gdn_core_recompute_positions"]
     del legacy_params["train"]["attention_core_recompute_positions"]
     del legacy_params["train"]["reuse_terminal_mixer_output"], legacy_params["train"]["gdn_input_replay_positions"]
     del legacy_params["train"]["dynamo_recompile_limit"], legacy_params["train"]["decoder_retain_mixer_positions"]
-    del legacy_params["data"]["flash_context_mode"]
+    del legacy_params["data"]["flash_context_mode"], legacy_params["data"]["dialogue"]
+    for key in ("vision_lr", "adam_beta1", "adam_beta2", "adam_eps", "weight_decay",
+                "lr_decay_style", "weight_decay_all_params"):
+        del legacy_params["train"][key]
     for key in ("mtp_loss_weight", "qsa_kl_weight", "qsa_query_chunk"):
         del legacy_params["train"][key]
     del legacy_params["train"]["stable_engram_reduction"]
@@ -1235,3 +1239,18 @@ def test_checkpoint_only_native_gated_attention_between_its_projections():
         with pytest.raises(ValueError, match="attention_core_recompute_positions|gdn_core_recompute_positions"):
             replace(candidate, train=replace(candidate.train, **updates)).validate()
     replace(candidate, train=replace(candidate.train, fused_language_absolute_rope=True)).validate()
+
+
+def test_qwen38_dense_hsdp_64_uses_world_dp_and_persists_the_shard_size():
+    preset = load_run_settings(RUN_CONFIGS / "qwen38_64gpu_hsdp_12k.toml")
+    dp = preset.ordinary_dp_size(64)
+    assert dp == preset.train.global_batch_size == 64
+    assert preset.gradient_accumulation(dp) == 1
+    assert preset.snapshot_dict()["train"]["torch_fsdp2_dense_shard_size"] == 16
+    one_dimensional = replace(preset, train=replace(preset.train, torch_fsdp2_dense_shard_size=None))
+    assert "torch_fsdp2_dense_shard_size" not in one_dimensional.snapshot_dict()["train"]
+    assert preset.fingerprint != one_dimensional.fingerprint
+    with pytest.raises(ValueError, match="shard size must divide ordinary DP size"):
+        preset.ordinary_dp_size(56)
+    with pytest.raises(ValueError, match="native FSDP2 wrapper schedule"):
+        replace(preset, train=replace(preset.train, torch_fsdp2_accumulate_vision_layers=True)).validate()

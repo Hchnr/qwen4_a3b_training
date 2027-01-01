@@ -216,8 +216,12 @@ def main() -> None:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
+    if settings.train.torch_fsdp2_dense_shard_size is not None:
+        minimum_world_size *= settings.train.torch_fsdp2_dense_shard_size
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
+    if settings.data.dialogue is not None and settings.data.dialogue.plan is None and not args.validate_config:
+        raise ValueError("Publish and pin the external dialogue pack plan before starting the model")
     snapshot = _run_snapshot(settings, world_size)
     if args.native_fault_diagnostics:
         snapshot['native_fault_diagnostics'] = True
@@ -343,6 +347,7 @@ def main() -> None:
                                                zero_weight_decay=settings.model.is_flash_next)
         telemetry = TrainingTelemetry(out, snapshot, model=settings.model, rank=rank)
         transfer = None
+        completed = False
         try:
             host_vision_grid = settings.data.host_vision_grid or settings.train.vision_balance
             if settings.data.fixed_device_inputs:
@@ -483,17 +488,30 @@ def main() -> None:
                 from qwen_sft.megatron.recompute import qwen35_grouped_replay
 
                 grouped_replay = qwen35_grouped_replay()
+            dialogue_optimizer = nullcontext()
+            if settings.data.dialogue is not None:
+                from qwen_sft.megatron.dialogue_optimizer import dialogue_optimizer_groups
+
+                dialogue_optimizer = dialogue_optimizer_groups(settings.train)
+            vision_attention_backend = nullcontext()
+            if settings.train.flash_attention_version is not None:
+                from qwen_sft.megatron.recipe import inherit_vision_attention_backend
+
+                vision_attention_backend = inherit_vision_attention_backend()
             with (
                 compiler_boundaries, hyper_connections, optimizer_boundaries, host_engram, replay,
                 gdn, state, gdn_conv, handle, phase_timing, grouped_replay, projection_cache, ffn_norm, terminal_cache,
-                vision_rope, language_rope,
+                vision_rope, language_rope, dialogue_optimizer, vision_attention_backend,
             ):
                 pretrain(cfg, forward_step, callbacks=callbacks)
+            completed = True
         finally:
-            if transfer is not None:
-                print(f"[rank{rank}] Fixed input transfer hits={transfer.hits} uploads={transfer.uploads} bypasses={transfer.bypasses}", flush=True)
-            telemetry.close()
-            runtime.close()
+            try:
+                if transfer is not None:
+                    print(f"[rank{rank}] Fixed input transfer hits={transfer.hits} uploads={transfer.uploads} bypasses={transfer.bypasses}", flush=True)
+                telemetry.close(state="success" if completed else "crashed")
+            finally:
+                runtime.close()
 
 
 if __name__ == "__main__":
