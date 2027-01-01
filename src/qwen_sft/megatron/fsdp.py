@@ -76,8 +76,19 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
         diagnostic.validate_runtime(config, callbacks)
     torch_fsdp2_qwen4 = settings.parallel.torch_fsdp2 and not settings.model.is_dense
     _validate_decoder_slab_checkpoint(settings.train.torch_fsdp2_decoder_slab_all_gather, config.checkpoint)
-    if torch_fsdp2_qwen4 and (config.checkpoint.save or config.checkpoint.load):
+    qwen4_dialogue_checkpoint = (
+        torch_fsdp2_qwen4 and settings.model.is_qwen4 and settings.data.dialogue is not None
+        and (config.checkpoint.save or config.checkpoint.load)
+    )
+    if torch_fsdp2_qwen4 and (config.checkpoint.save or config.checkpoint.load) and not qwen4_dialogue_checkpoint:
         raise ValueError("Qwen4 Torch FSDP2 benchmarking requires fresh initialization and --no-checkpoint")
+    if qwen4_dialogue_checkpoint and (
+        config.checkpoint.ckpt_format != "torch_dcp" or config.checkpoint.async_save
+        or not config.checkpoint.save_optim or not config.checkpoint.save_rng
+        or not config.checkpoint.save_rng_state_per_dp_rank
+        or (config.checkpoint.load and (not config.checkpoint.load_optim or not config.checkpoint.load_rng))
+    ):
+        raise ValueError("Qwen4 dialogue requires synchronous torch DCP with optimizer and per-rank RNG state")
     cpu_owners = settings.train.optimizer_cpu_offload
     if cpu_owners and not config.checkpoint.strict_fsdp_dtensor_load:
         raise ValueError("Rank-local CPU AdamW shards require strict native FSDP checkpoint loading")
@@ -113,6 +124,10 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             if config.checkpoint.ckpt_format == "torch_dcp":
                 stack.enter_context(patch.object(dcp, "load_state_dict",
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
+        if qwen4_dialogue_checkpoint:
+            from .fsdp2_moe_checkpoint import qwen4_fsdp2_checkpoint
+
+            stack.enter_context(qwen4_fsdp2_checkpoint())
         stack.enter_context(cpu_optimizer)
         if settings.train.torch_fsdp2_bf16_adam_moments or settings.train.torch_fsdp2_adam_master_remainders:
             stack.enter_context(_torch_fsdp2_adam_storage(
