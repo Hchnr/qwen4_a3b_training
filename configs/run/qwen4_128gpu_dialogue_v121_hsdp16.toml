@@ -1,0 +1,10 @@
+include = ["qwen4_128gpu_dialogue_v121.toml"]
+
+[sft]
+# Keep the dialogue limit at 32768. Allow room to pair long text-only rows
+# with a real image row in the same fixed-size pack.
+pack_token_budget = 33792
+
+[train]
+torch_fsdp2_dense_shard_size = 16
+fused_expert_activation = true

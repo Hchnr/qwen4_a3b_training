@@ -1,0 +1,7 @@
+include = ["qwen4_128gpu_dialogue_v121.toml"]
+
+[train]
+# Shard ordinary weights over all ranks. Keep node-local EP8 and the original
+# four-layer decoder checkpoint groups from the base dialogue recipe.
+torch_fsdp2_hybrid_shard = false
+fused_expert_activation = true

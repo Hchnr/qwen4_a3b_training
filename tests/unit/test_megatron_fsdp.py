@@ -213,7 +213,215 @@ def test_world_engram_uses_independent_row_owners(tmp_path):
     torch.multiprocessing.spawn(_check_world_engram_constructor, args=((tmp_path / "gloo").as_uri(),), nprocs=2)
 
 
-@pytest.mark.parametrize("accumulation", [8, 16])
+@pytest.mark.parametrize(("hybrid", "size"), [(False, 16), (True, 4), (True, 64)])
+def test_qwen4_cross_node_shards_require_supported_hsdp(hybrid, size):
+    pytest.importorskip("torch")
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_expert_meshes
+
+    with pytest.raises(ValueError, match="HSDP with shard size 16 or 32"):
+        with _torch_fsdp2_expert_meshes(hybrid_shard=hybrid, retain_expert_layers=0, dense_shard_size=size):
+            pytest.fail("invalid mesh reached the training wrapper")
+
+
+def test_qwen4_forward_prefetch_schedules_do_not_overwrite_one_another():
+    pytest.importorskip("torch")
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_expert_meshes
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        with _torch_fsdp2_expert_meshes(
+            hybrid_shard=True, retain_expert_layers=0, forward_prefetch=True, expert_prefetch=True,
+        ):
+            pytest.fail("conflicting prefetch policies reached the training wrapper")
+
+
+@pytest.mark.parametrize(("method", "size", "starts"), [
+    ("uniform", 4, {0, 4, 8}),
+    ("uniform", 1, set(range(9))),
+    ("block", 2, {0, 1, 2}),
+    (None, None, {0}),
+])
+def test_qwen4_expert_prefetch_order_stays_within_replay_groups(method, size, starts):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    pytest.importorskip("torch")
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_prefetch_qwen4_experts
+
+    config = SimpleNamespace(recompute_granularity="full" if method else None,
+                             recompute_method=method, recompute_num_layers=size)
+    layers = [Mock() for _ in range(9)]
+    _torch_fsdp2_prefetch_qwen4_experts(SimpleNamespace(config=config, layers=layers))
+    for i, layer in enumerate(layers):
+        if i in starts:
+            layer.set_modules_to_forward_prefetch.assert_called_once_with([layer.mlp.experts])
+        else:
+            layer.set_modules_to_forward_prefetch.assert_not_called()
+        prefetch = layer.mlp.experts.set_modules_to_forward_prefetch
+        if i + 1 == len(layers) or i + 1 in starts:
+            prefetch.assert_not_called()
+        else:
+            prefetch.assert_called_once_with([layers[i + 1], layers[i + 1].mlp.experts])
+
+
+def test_qwen4_expert_prefetch_cpu_fsdp_replay_preserves_gradients():
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    from torch import distributed as dist, nn
+    from torch.distributed.fsdp import fully_shard
+    from torch.utils.checkpoint import checkpoint
+
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_prefetch_qwen4_experts
+
+    if not dist.is_gloo_available() or dist.is_initialized():
+        pytest.skip("Requires an isolated CPU process group")
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = nn.Linear(8, 8)
+            self.mlp = nn.Module()
+            self.mlp.experts = nn.Linear(8, 8)
+
+        def forward(self, x):
+            return self.mlp.experts(self.dense(x))
+
+    class Decoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(recompute_granularity="full", recompute_method="uniform",
+                                          recompute_num_layers=2)
+            self.layers = nn.ModuleList(Layer() for _ in range(5))
+
+        def forward(self, x):
+            for start in range(0, len(self.layers), 2):
+                def group(x, start=start):
+                    for layer in self.layers[start:start + 2]:
+                        x = layer(x)
+                    return x
+
+                x = checkpoint(group, x, use_reentrant=True)
+            return x
+
+    dist.init_process_group("gloo", world_size=1, rank=0, store=dist.HashStore())
+    try:
+        mesh = dist.DeviceMesh("cpu", [0])
+        reference = Decoder()
+        model = deepcopy(reference)
+        for layer in model.layers:
+            fully_shard(layer.mlp.experts, mesh=mesh)
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        _torch_fsdp2_prefetch_qwen4_experts(model)
+        for _ in range(2):
+            x = torch.randn(4, 8, requires_grad=True)
+            expected = reference(x.detach().clone().requires_grad_())
+            actual = model(x)
+            torch.testing.assert_close(actual, expected)
+            expected.sum().backward()
+            actual.sum().backward()
+            for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+                torch.testing.assert_close(param.grad.to_local(), ref.grad)
+            for layer in model.layers:
+                for owner in (layer, layer.mlp.experts):
+                    for group in owner._get_fsdp_state()._fsdp_param_groups:
+                        assert group._all_gather_result is None
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(("hybrid", "size"), [(False, None), (True, None), (True, 16), (True, 32)])
+def test_qwen4_dense_shards_preserve_expert_and_engram_owners(monkeypatch, hybrid, size):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    torch = pytest.importorskip("torch")
+    from qwen_sft.megatron import fsdp
+
+    rank = 13
+    world = list(range(128))
+    ep, edp, tp = world[8:16], world[5::8], [rank]
+    state = SimpleNamespace(
+        get_data_parallel_group=lambda **kw: world,
+        get_expert_model_parallel_group=lambda: ep,
+        get_expert_data_parallel_group=lambda: edp,
+        get_tensor_model_parallel_group=lambda: tp,
+    )
+    placements = [(f"node-{i // 8}", str(i % 8), "8") for i in world]
+    monkeypatch.setenv("LOCAL_RANK", str(rank % 8))
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setattr(fsdp, "socket", SimpleNamespace(gethostname=lambda: "node-1"))
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: len(world))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: group)
+
+    def gather(result, local):
+        assert local == placements[rank]
+        result[:] = placements
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    build = Mock(return_value=object())
+    monkeypatch.setattr(torch.distributed.device_mesh, "init_device_mesh", build)
+    meshes = SimpleNamespace(from_group=lambda group, device, *args, **kwargs: group)
+    monkeypatch.setattr(fsdp, "DeviceMesh", meshes)
+    delay = Mock()
+    monkeypatch.setattr(fsdp, "_torch_fsdp2_delay_global_reduce", delay)
+
+    class Expert(torch.nn.Identity):
+        pass
+
+    class Engram(torch.nn.Identity):
+        pass
+
+    class Wrapper:
+        def __init__(self, config, ddp_config, module, process_group=None):
+            self.device_mesh = native.DeviceMesh.from_group(process_group, "cuda")
+            native.fully_shard(module, mesh=self.device_mesh)
+
+    def shard(module, *, mesh, reshard_after_forward=True):
+        module.sharding = (mesh, reshard_after_forward)
+
+    native = SimpleNamespace(TorchFullyShardedDataParallel=Wrapper, fully_shard=shard, DeviceMesh=meshes)
+    modules = {
+        "megatron.core": SimpleNamespace(parallel_state=state),
+        "megatron.core.distributed": SimpleNamespace(torch_fully_sharded_data_parallel=native),
+        "megatron.core.transformer.moe.experts": SimpleNamespace(TEGroupedMLP=Expert),
+        "megatron.core.utils": SimpleNamespace(unwrap_model=lambda model: model),
+        "megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding":
+            SimpleNamespace(FrozenEPNgramEmbedding=Engram),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    with fsdp._torch_fsdp2_expert_meshes(hybrid_shard=hybrid, retain_expert_layers=0, dense_shard_size=size):
+        for _ in range(2):
+            model = torch.nn.Sequential(Expert(), Engram())
+            wrapper = Wrapper(None, None, model, process_group=world)
+            assert model[0].sharding == (edp, True)
+            assert model[1].sharding == (tp, False)
+            dense = build.return_value if size else ([edp, ep] if hybrid else world)
+            assert model.sharding == (dense, True)
+            if size:
+                assert wrapper.device_mesh is dense
+            if hybrid:
+                delay.assert_called_once_with(model, hybrid_shard=True, resident_units=())
+                delay.reset_mock()
+            else:
+                delay.assert_not_called()
+        if size:
+            build.assert_called_once_with("cuda", (128 // size, size), mesh_dim_names=("replicate", "shard"))
+            with pytest.raises(RuntimeError, match="ordinary DP to cover WORLD"):
+                Wrapper(None, None, torch.nn.Identity(), process_group=ep)
+            state.get_expert_model_parallel_group = lambda: world[:8]
+            with pytest.raises(ValueError, match="node-local EP"):
+                Wrapper(None, None, torch.nn.Identity(), process_group=world)
+        else:
+            build.assert_not_called()
+
+
+@pytest.mark.parametrize("accumulation", [7, 8, 16])
 def test_hybrid_fsdp2_syncs_on_last_accumulated_microbatch(monkeypatch, accumulation):
     torch = pytest.importorskip("torch")
     calculator = pytest.importorskip("megatron.core.num_microbatches_calculator")

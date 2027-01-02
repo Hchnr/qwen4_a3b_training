@@ -34,9 +34,16 @@ def _can_skip_action58_indexer(self, hidden_states, packed_seq_params=None):
     return QwenSparseSelfAttention._can_skip_indexer(self, hidden_states, packed)
 
 
-def enable_action58_packed_qsa(models):
+def enable_action58_packed_qsa(models, *, static=False):
     for model in models:
         for module in model.modules():
             if type(module) is QwenSparseSelfAttention:
                 module._can_skip_indexer = MethodType(_can_skip_action58_indexer, module)
+                if static:
+                    from .static_qsa import fast_flex
+
+                    attention = module.core_attention
+                    if attention.sparse_backend != "flex":
+                        raise ValueError("static_packed_qsa requires the FlexAttention backend")
+                    attention._flex_forward = MethodType(fast_flex, attention)
     return models

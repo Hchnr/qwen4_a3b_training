@@ -271,6 +271,7 @@ class TrainingSettings:
     torch_fsdp2_decoder_slab_all_gather: bool = False
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_forward_prefetch: bool = False
+    torch_fsdp2_expert_prefetch: bool = False
     defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
     torch_fsdp2_vision_units: bool = True
@@ -281,6 +282,9 @@ class TrainingSettings:
     qsa_query_chunk: int = 64
     stable_engram_reduction: bool = False
     lr_decay_iters: int | None = None
+    loss_weighting: str = "token"
+    static_packed_qsa: bool = False
+    balance_dialogue_packs: bool = False
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -288,6 +292,14 @@ class TrainingSettings:
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        if not self.torch_fsdp2_expert_prefetch:
+            omit |= {"torch_fsdp2_expert_prefetch"}
+        if not self.static_packed_qsa:
+            omit |= {"static_packed_qsa"}
+        if not self.balance_dialogue_packs:
+            omit |= {"balance_dialogue_packs"}
+        if self.loss_weighting == "token":
+            omit |= {"loss_weighting"}
         for key in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
             if getattr(self, key) is None:
                 omit |= {key}
@@ -338,6 +350,15 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if not self.train.torch_fsdp2_expert_prefetch:
+            del settings["train"]["torch_fsdp2_expert_prefetch"]
+        if not self.train.static_packed_qsa:
+            del settings["train"]["static_packed_qsa"]
+        if not self.train.balance_dialogue_packs:
+            del settings["train"]["balance_dialogue_packs"]
+        if self.train.loss_weighting == "token":
+            # Preserve the fingerprints of all existing token-normalized runs.
+            del settings["train"]["loss_weighting"]
         for name in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
             if getattr(self.train, name) is None:
                 del settings["train"][name]
@@ -606,7 +627,7 @@ class RunSettings:
         if self.model.is_flash_next and world_size != 16:
             raise ValueError("Flash-Next production configuration requires 16 ranks")
         if self.model.is_qwen4 and self.data.dialogue is not None and world_size <= expert_grid:
-            raise ValueError("Qwen4 dialogue HSDP requires at least two full EP8 nodes")
+            raise ValueError("Qwen4 dialogue requires at least two full EP8 nodes")
         if (not self.model.is_dense and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
@@ -624,6 +645,24 @@ class RunSettings:
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if type(train.static_packed_qsa) is not bool or train.static_packed_qsa and not (
+            model.is_qwen4 and sft.packing and sft.fixed_length_padding and sft.sequence_length % 128 == 0
+            and train.precision == "bf16" and train.fp8 is None and parallel.cp == 1
+        ):
+            raise ValueError("static_packed_qsa requires BF16 Qwen4 with fixed 128-aligned packs and CP1")
+        if type(train.balance_dialogue_packs) is not bool or train.balance_dialogue_packs and not (
+            model.is_qwen4 and data.dialogue is not None and train.loss_weighting == "sqrt"
+            and data.dialogue.plan_sha256 == "2fdbde16c633a12e51b795da60cf045025fffd6a97208150340e8ae94ec629ad"
+            and train.global_batch_size == 896 and sft.sequence_length == 33792 and train.train_iters == 3801
+        ):
+            raise ValueError("Pack balancing requires the pinned Qwen4 3-epoch dialogue schedule with sqrt loss")
+        if train.loss_weighting not in ("token", "sqrt"):
+            raise ValueError("loss_weighting must be token or sqrt")
+        if train.loss_weighting == "sqrt" and not (
+            model.is_qwen4 and data.dialogue is not None and parallel.torch_fsdp2
+            and not data.fixed_device_inputs and not train.vision_balance
+        ):
+            raise ValueError("sqrt loss requires packed Qwen4 dialogue with CPU batch masks and native FSDP2")
         if type(train.flash_streaming_dcp) is not bool:
             raise ValueError('flash_streaming_dcp must be boolean')
         if train.flash_streaming_dcp and not (model.is_flash_next and parallel.megatron_fsdp
@@ -684,10 +723,12 @@ class RunSettings:
             if model.is_qwen38 and parallel.ep != 1:
                 raise ValueError("Qwen3.8-27B dialogue requires EP1")
             if model.is_qwen4 and (
-                parallel.ep != 8 or not train.torch_fsdp2_hybrid_shard or model.ple_embedding_sharding != "world"
+                parallel.ep != 8 or model.ple_embedding_sharding != "world"
                 or model.trainable != "all" or train.optimizer_cpu_offload or train.host_engram
             ):
-                raise ValueError("Qwen4 dialogue requires EP8, Torch FSDP2 HSDP, WORLD Engram and full GPU SFT")
+                raise ValueError("Qwen4 dialogue requires EP8, Torch FSDP2, WORLD Engram and full GPU SFT")
+            if model.is_qwen4 and train.torch_fsdp2_forward_reshard_size is not None:
+                raise ValueError("Qwen4 dialogue requires the default forward reshard policy")
             if model.is_qwen4 and (train.torch_fsdp2_bf16_adam_moments or train.torch_fsdp2_adam_master_remainders):
                 raise ValueError("Qwen4 dialogue checkpoints require standard GPU AdamW states")
             paths = (dialogue.action_root, dialogue.vqa_root, dialogue.vqa_media_root, dialogue.vqa_manifest)
@@ -1139,7 +1180,11 @@ class RunSettings:
         if dense_shard is not None:
             if type(dense_shard) is not int or dense_shard < 2:
                 raise ValueError("Dense FSDP2 shard size must be an integer of at least two")
-            if (not model.is_dense or not parallel.torch_fsdp2 or parallel.cp != 1
+            if model.is_qwen4 and not (
+                data.dialogue is not None and train.torch_fsdp2_hybrid_shard and dense_shard in (16, 32)
+            ):
+                raise ValueError("Qwen4 dense shard size requires dialogue HSDP and whole EP8 nodes (16 or 32 GPUs)")
+            if (not (model.is_dense or model.is_qwen4) or not parallel.torch_fsdp2 or parallel.cp != 1
                     or train.precision != "bf16" or train.fp8 is not None or train.optimizer_cpu_offload
                     or reshard_size is not None or train.torch_fsdp2_keep_params):
                 raise ValueError("Dense HSDP requires DP-only BF16 Torch FSDP2, a GPU optimizer and default resharding")
@@ -1198,6 +1243,12 @@ class RunSettings:
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and not parallel.torch_fsdp2):
             raise ValueError("Decoder forward prefetch requires Torch FSDP2")
+        expert_prefetch = train.torch_fsdp2_expert_prefetch
+        if type(expert_prefetch) is not bool or (expert_prefetch and (
+            not model.is_qwen4 or not parallel.torch_fsdp2 or not train.torch_fsdp2_hybrid_shard
+            or train.fp8 is not None or train.precision != "bf16" or forward_prefetch
+        )):
+            raise ValueError("Expert prefetch requires Qwen4 BF16 Torch FSDP2 HSDP without dense-only prefetch")
         defer_output = train.defer_output_backward_prefetch
         if type(defer_output) is not bool or (defer_output and (
             not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None

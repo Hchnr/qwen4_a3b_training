@@ -258,6 +258,9 @@ def test_fsdp2_master_remainders_can_keep_fp32_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["loss_weighting"]
+    del legacy_params["train"]["static_packed_qsa"]
+    del legacy_params["train"]["balance_dialogue_packs"]
     del legacy_params["train"]["vision_layer_cudagraphs"]
     del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["vision_dp_when_cp"]
@@ -314,6 +317,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     del legacy_params["train"]["torch_fsdp2_bf16_adam_moments"]
     del legacy_params["train"]["torch_fsdp2_adam_master_remainders"]
     del legacy_params["train"]["torch_fsdp2_forward_prefetch"], legacy_params["train"]["defer_output_backward_prefetch"]
+    del legacy_params["train"]["torch_fsdp2_expert_prefetch"]
     del legacy_params["train"]["prewarm_fsdp2_scalar_collectives"]
     del legacy_params["train"]["torch_fsdp2_engram_count_prefetch"]
     del legacy_params["train"]["optimizer_offload_fraction"]
@@ -726,6 +730,32 @@ def test_qwen4_shared_expert_overlap_preserves_baseline_identity():
     assert overlap.fingerprint != baseline.fingerprint
     with pytest.raises(ValueError, match="Shared-expert overlap requires Qwen4 expert parallelism"):
         replace(overlap, parallel=replace(overlap.parallel, ep=1)).validate()
+
+
+def test_pack_balancing_requires_the_pinned_qwen4_schedule():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_128gpu_dialogue_balanced_3ep.toml")
+    assert "balance_dialogue_packs" not in base.snapshot_dict()["train"]
+    enabled = replace(base, train=replace(base.train, balance_dialogue_packs=True))
+    enabled.validate()
+    assert enabled.fingerprint != base.fingerprint
+    changed = replace(base.data.dialogue, plan_sha256="0" * 64)
+    with pytest.raises(ValueError, match="Pack balancing"):
+        replace(enabled, data=replace(base.data, dialogue=changed)).validate()
+    with pytest.raises(ValueError, match="Pack balancing"):
+        replace(enabled, train=replace(enabled.train, loss_weighting="token")).validate()
+
+
+def test_qwen4_expert_prefetch_is_opt_in():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_128gpu_dialogue_balanced_3ep.toml")
+    assert "torch_fsdp2_expert_prefetch" not in base.snapshot_dict()["train"]
+    enabled = replace(base, train=replace(base.train, torch_fsdp2_expert_prefetch=True))
+    enabled.validate()
+    assert enabled.fingerprint != base.fingerprint
+    with pytest.raises(ValueError, match="Expert prefetch"):
+        replace(base, train=replace(base.train, torch_fsdp2_expert_prefetch=1)).validate()
+    dense = load_run_settings(RUN_CONFIGS / "qwen38_56gpu_dialogue_v15.toml")
+    with pytest.raises(ValueError, match="Expert prefetch"):
+        replace(dense, train=replace(dense.train, torch_fsdp2_expert_prefetch=True)).validate()
 
 
 def test_qwen4_torch_fsdp2_requires_compiled_gpu_training():

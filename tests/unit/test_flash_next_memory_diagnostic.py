@@ -218,7 +218,7 @@ def test_cli_mocked_native_call_keeps_diagnostic_separate(tmp_path, monkeypatch)
     monkeypatch.setattr(progress.dist, 'is_initialized', lambda: True)
     monkeypatch.setattr(progress.dist, 'get_rank', lambda: 0)
     monkeypatch.setattr(telemetry, 'TrainingTelemetry', lambda *a, **k: SimpleNamespace(
-        enabled=False, close=lambda: None))
+        enabled=False, close=lambda *, state: None))
     observed = []
     def fake_pretrain(actual, forward_step, *, callbacks):
         actual.data.dataset._runtime._memory_diagnostic.validate_runtime(actual, callbacks)

@@ -14,9 +14,34 @@ from qwen_sft.telemetry import (
     dense_flop_breakdown,
     dense_geometry,
     dense_useful_flops,
+    sqrt_loss_metrics,
     step_metrics,
     telemetry_enabled,
+    validate_sqrt_loss_report,
 )
+
+
+def test_sqrt_loss_checks_each_packed_dialogue_and_the_reduced_update():
+    validate_sqrt_loss_report([100, 400, 1600], 2100, 210., 70.)
+    # The loss values 1, 2 and 4 have total weights 10, 20 and 40.
+    metrics = sqrt_loss_metrics(3., numerator=210., denominator=70., token_sum=7300., supervised_tokens=2100)
+    assert metrics["train/token_loss"] == pytest.approx(7300 / 2100)
+    assert metrics["train/weighted_loss_sum"] == 210.
+    assert metrics["train/loss_weight_sum"] == 70.
+    with pytest.raises(ValueError, match="Global sqrt loss"):
+        sqrt_loss_metrics(7300 / 2100, numerator=210., denominator=70., token_sum=7300., supervised_tokens=2100)
+
+
+@pytest.mark.parametrize("counts,tokens,numerator,denominator", [
+    ([100, 400, 1600], 2100, 210., 2100 ** 0.5),  # one pack is not one sample
+    ([2, 3], 5, 3., 3.),  # truncated weight sum
+    ([100, 400], 499, 1., 30.),
+    ([100], 100, float("nan"), 10.),
+    ([], 0, 0., 0.),
+])
+def test_sqrt_loss_rejects_invalid_packs(counts, tokens, numerator, denominator):
+    with pytest.raises(ValueError, match="Invalid sqrt loss"):
+        validate_sqrt_loss_report(counts, tokens, numerator, denominator)
 
 
 class _FakeSwanLab:

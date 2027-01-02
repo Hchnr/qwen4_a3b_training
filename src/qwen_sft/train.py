@@ -265,8 +265,9 @@ def main() -> None:
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
     if dialogue is not None and settings.model.is_qwen4:
-        minimum_world_size *= 2  # Hybrid sharding requires at least two EP8 nodes.
-    if settings.train.torch_fsdp2_dense_shard_size is not None:
+        # EP8 lies inside each ordinary shard group, not alongside it.
+        minimum_world_size = max(minimum_world_size * 2, settings.train.torch_fsdp2_dense_shard_size or 0)
+    elif settings.train.torch_fsdp2_dense_shard_size is not None:
         minimum_world_size *= settings.train.torch_fsdp2_dense_shard_size
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))
@@ -413,6 +414,7 @@ def main() -> None:
                     host_vision_grid=host_vision_grid, slots=settings.data.fixed_device_input_slots,
                 )
             loss_reports = []
+            weighted_loss_reports = [] if settings.train.loss_weighting == "sqrt" else None
             auxiliary_reports = [] if settings.model.is_flash_next else None
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
@@ -433,6 +435,7 @@ def main() -> None:
 
                 forward_step = partial(
                     action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                    loss_weighting=settings.train.loss_weighting, weighted_loss_reports=weighted_loss_reports,
                     context_parallel_size=parallel.cp,
                     supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                     packed_gdn_metadata=settings.train.packed_gdn_metadata,
@@ -445,6 +448,7 @@ def main() -> None:
                     forward_step = vision_cudagraph_microbatches(forward_step, cfg.model.transformer)
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
+                weighted_loss_reports=weighted_loss_reports,
                 context_parallel_size=parallel.cp,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry, auxiliary_reports=auxiliary_reports,

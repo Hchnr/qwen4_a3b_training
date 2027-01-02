@@ -1,0 +1,21 @@
+# Three balanced epochs of ActionTrace + VQA on 16 x 8 H100.
+include = ["qwen4_128gpu_dialogue_v121.toml"]
+
+[sft]
+pack_token_budget = 33792
+
+[data.dialogue]
+action_root = "/share-mixed/project/baiyu/datasets/annotation/understanding/releases/dialogue-r5-v15-actiontrace-cot-video-v1.2.1"
+action_manifest_sha256 = "cfd0ef372d5257941642ce00863b64e2980231df6c163d168f22bc7a7ce500bd"
+vqa_root = "/share-mixed/project/baiyu/datasets/annotation/understanding/releases/reasoning-vqa-think-v1-actiontrace-v1.2/parquet"
+vqa_media_root = "/share-mixed/project/baiyu/datasets/annotation/understanding/releases/reasoning-vqa-think-v1-actiontrace-v1.2"
+vqa_manifest = "/share-mixed/project/eai_pwm/home/hcr/repos/qwen4_a3b_training/outputs/qwen4-dialogue-v121/vqa-catalog.json"
+vqa_manifest_sha256 = "527598319c0a664caeac68856e75285bfa7ebdb193367f59b1aa54fef9809c82"
+plan = "/share-mixed/project/liyue/Project/Qwen4-35A3-balanced/balanced-3ep/plan"
+plan_sha256 = "2fdbde16c633a12e51b795da60cf045025fffd6a97208150340e8ae94ec629ad"
+
+[train]
+torch_fsdp2_dense_shard_size = 32
+fused_expert_activation = true
+train_iters = 3801
+lr_decay_iters = 3801
