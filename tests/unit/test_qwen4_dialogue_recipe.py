@@ -33,6 +33,7 @@ def test_qwen4_dialogue_preset_maps_full_gpu_sft_to_128_ranks():
     settings = load_run_settings(RUN_CONFIG)
     assert settings.model.is_qwen4 and settings.model.trainable == "all"
     assert settings.model.ple_embedding_sharding == "world"
+    assert settings.train.loss_weighting == "sqrt"
     assert settings.parallel.torch_fsdp2 and settings.train.torch_fsdp2_hybrid_shard
     assert settings.parallel.ep == 8
     assert settings.ordinary_dp_size(128) == 128
@@ -51,6 +52,20 @@ def test_qwen4_dialogue_preset_maps_full_gpu_sft_to_128_ranks():
 
     with pytest.raises(ValueError, match="Qwen4 dialogue requires EP8"):
         replace(settings, parallel=replace(settings.parallel, ep=1)).validate()
+
+
+def test_sqrt_loss_is_explicit_and_part_of_the_dialogue_run_identity():
+    settings = load_run_settings(RUN_CONFIG)
+    token = replace(settings, train=replace(settings.train, loss_weighting="token"))
+    assert token.fingerprint != settings.fingerprint
+    assert "loss_weighting" not in token.snapshot_dict()["train"]
+    assert settings.snapshot_dict()["train"]["loss_weighting"] == "sqrt"
+    with pytest.raises(ValueError, match="loss_weighting"):
+        replace(settings, train=replace(settings.train, loss_weighting="sample")).validate()
+    dense = load_run_settings(RUN_CONFIG.with_name("qwen38_64gpu_dialogue_v15.toml"))
+    assert dense.train.loss_weighting == "token"
+    with pytest.raises(ValueError, match="sqrt loss requires"):
+        replace(dense, train=replace(dense.train, loss_weighting="sqrt")).validate()
 
 
 def test_qwen4_dialogue_full_shard_keeps_ep8_and_data_topology():

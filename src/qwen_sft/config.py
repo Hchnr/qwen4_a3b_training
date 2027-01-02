@@ -281,6 +281,7 @@ class TrainingSettings:
     qsa_query_chunk: int = 64
     stable_engram_reduction: bool = False
     lr_decay_iters: int | None = None
+    loss_weighting: str = "token"
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -288,6 +289,8 @@ class TrainingSettings:
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        if self.loss_weighting == "token":
+            omit |= {"loss_weighting"}
         for key in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
             if getattr(self, key) is None:
                 omit |= {key}
@@ -338,6 +341,9 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if self.train.loss_weighting == "token":
+            # Preserve the fingerprints of all existing token-normalized runs.
+            del settings["train"]["loss_weighting"]
         for name in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
             if getattr(self.train, name) is None:
                 del settings["train"][name]
@@ -624,6 +630,13 @@ class RunSettings:
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if train.loss_weighting not in ("token", "sqrt"):
+            raise ValueError("loss_weighting must be token or sqrt")
+        if train.loss_weighting == "sqrt" and not (
+            model.is_qwen4 and data.dialogue is not None and parallel.torch_fsdp2
+            and not data.fixed_device_inputs and not train.vision_balance
+        ):
+            raise ValueError("sqrt loss requires packed Qwen4 dialogue with CPU batch masks and native FSDP2")
         if type(train.flash_streaming_dcp) is not bool:
             raise ValueError('flash_streaming_dcp must be boolean')
         if train.flash_streaming_dcp and not (model.is_flash_next and parallel.megatron_fsdp

@@ -27,6 +27,30 @@ from qwen_sft.assets import DENSE_HF_REVISIONS, QWEN4_HF_REVISION, inspect_weigh
 DEFAULT_PEAK_BF16_TFLOPS = 989.4
 
 
+def validate_sqrt_loss_report(sample_tokens, tokens, numerator, denominator):
+    """Check one pack against the supervised counts of its original dialogues."""
+    counts = tuple(sample_tokens)
+    if (not counts or any(type(n) is not int or n < 1 for n in counts)
+            or sum(counts) != tokens
+            or any(type(x) not in (float, int) or not math.isfinite(x) or x < 0
+                   for x in (numerator, denominator))
+            or not math.isclose(denominator, math.fsum(map(math.sqrt, counts)), rel_tol=1e-5)):
+        raise ValueError("Invalid sqrt loss report or per-dialogue supervised counts")
+
+
+def sqrt_loss_metrics(loss, *, numerator, denominator, token_sum, supervised_tokens):
+    """Check the native global loss after summing both columns over all DP ranks and GA slots."""
+    if (not all(math.isfinite(v) and v >= 0 for v in (loss, numerator, denominator, token_sum))
+            or denominator <= 0 or supervised_tokens <= 0
+            or not math.isclose(loss, numerator / denominator, rel_tol=1e-5, abs_tol=1e-7)):
+        raise ValueError("Global sqrt loss differs from the reduced microbatch reports")
+    return {
+        "train/token_loss": token_sum / supervised_tokens,
+        "train/weighted_loss_sum": numerator,
+        "train/loss_weight_sum": denominator,
+    }
+
+
 def telemetry_enabled() -> bool:
     """Return whether structured telemetry was requested for this process."""
     requested = os.environ.get("QWEN_SFT_TELEMETRY", "").strip().lower()

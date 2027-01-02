@@ -414,6 +414,7 @@ def main() -> None:
                     host_vision_grid=host_vision_grid, slots=settings.data.fixed_device_input_slots,
                 )
             loss_reports = []
+            weighted_loss_reports = [] if settings.train.loss_weighting == "sqrt" else None
             auxiliary_reports = [] if settings.model.is_flash_next else None
             batch_check = None
             if parallel.tp > 1 and not settings.data.tp_batch_broadcast:
@@ -434,6 +435,7 @@ def main() -> None:
 
                 forward_step = partial(
                     action_vl_forward_step, loss_reports=loss_reports, batch_check=batch_check,
+                    loss_weighting=settings.train.loss_weighting, weighted_loss_reports=weighted_loss_reports,
                     context_parallel_size=parallel.cp,
                     supervised_output_tp=parallel.tp if settings.train.supervised_output else None,
                     packed_gdn_metadata=settings.train.packed_gdn_metadata,
@@ -446,6 +448,7 @@ def main() -> None:
                     forward_step = vision_cudagraph_microbatches(forward_step, cfg.model.transformer)
             callback = ActionTrainCallback(
                 runtime, out, iteration, loss_reports=loss_reports,
+                weighted_loss_reports=weighted_loss_reports,
                 context_parallel_size=parallel.cp,
                 router_metrics_interval=settings.train.router_metrics_interval, text_only=settings.model.text_only,
                 telemetry=telemetry, auxiliary_reports=auxiliary_reports,
