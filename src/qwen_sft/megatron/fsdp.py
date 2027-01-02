@@ -232,6 +232,10 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
 
                 stack.enter_context(world_engram_rows())
         stack.enter_context(token_normalization)
+        if settings.train.loss_weighting == "sqrt":
+            from .sqrt_loss import sqrt_gradient_normalization
+
+            stack.enter_context(sqrt_gradient_normalization(config.model.transformer))
         pretrain(config, provider, ModelType.encoder_or_decoder, forward_step, callbacks=callbacks,
                  tensor_metric_observer=loss_validation)
 

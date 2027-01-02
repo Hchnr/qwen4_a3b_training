@@ -10,7 +10,7 @@ from .loss_validation import capture_masked_loss_validation
 def action_vl_forward_step(
     data_iterator, model, *, loss_reports=None, batch_check=None, supervised_output_tp=None,
     packed_gdn_metadata=False, host_vision_grid=False, fixed_batch_transfer=None, masked_head=False,
-    context_parallel_size=1,
+    context_parallel_size=1, loss_weighting="token", weighted_loss_reports=None,
 ):
     from megatron.training.forward_steps.llm_step import masked_next_token_loss
 
@@ -24,6 +24,15 @@ def action_vl_forward_step(
     input_ids = batch.input_ids.to(device)
     labels = batch.labels.to(device)
     loss_mask = batch.loss_mask.to(device)
+    weights = None
+    if loss_weighting == "sqrt":
+        from .sqrt_loss import report_sqrt_loss, sqrt_token_weights
+
+        if context_parallel_size != 1:
+            raise ValueError("sqrt loss requires complete packed samples on each data rank")
+        weights = sqrt_token_weights(batch.loss_mask, batch.segment_lengths).to(device, non_blocking=True)
+    elif loss_weighting != "token":
+        raise ValueError("Unknown SFT loss weighting")
     model_kwargs = {}
     if context_parallel_size > 1:
         if masked_head or supervised_output_tp is not None:
@@ -44,7 +53,8 @@ def action_vl_forward_step(
     if masked_head:
         if not batch.segment_lengths:
             raise ValueError("Masked head requires a packed Action58 batch")
-        model_kwargs["packed_seq_params"].action58_head_loss_mask = loss_mask
+        # The eager masked head computes its gradients inside forward().
+        model_kwargs["packed_seq_params"].action58_head_loss_mask = loss_mask if weights is None else weights
     if supervised_output_tp is not None:
         from .supervised_output import prepare_supervised_output
 
@@ -75,11 +85,13 @@ def action_vl_forward_step(
 
         def scalar_loss(value):
             # Keep native NaN/spike handling, token counts and reported sums.
-            # Megatron applies its original global normalization after backward.
+            # The finalizer applies the chosen global normalization after backward.
             with capture_masked_loss_validation():
                 _, count, metrics = masked_next_token_loss(loss_mask, rows)
             if loss_reports is not None:
                 loss_reports.append(metrics["lm loss"])
+            if weights is not None:
+                metrics = report_sqrt_loss(value, weights, weighted_loss_reports)
             return value, count, metrics
 
         return scalar, scalar_loss
@@ -94,12 +106,16 @@ def action_vl_forward_step(
         raise RuntimeError("Expected one native cross-entropy value per shifted token")
 
     loss = partial(masked_next_token_loss, loss_mask)
-    if loss_reports is None:
+    if loss_reports is None and weights is None:
         return output, loss
 
     def record_loss(values):
-        result = loss(values)
-        loss_reports.append(result[2]["lm loss"])
-        return result
+        numerator, count, metrics = loss(values if weights is None else values.detach())
+        if loss_reports is not None:
+            loss_reports.append(metrics["lm loss"])
+        if weights is not None:
+            numerator = (values.float() * weights).sum()
+            metrics = report_sqrt_loss(numerator, weights, weighted_loss_reports)
+        return numerator, count, metrics
 
     return output, record_loss

@@ -18,6 +18,7 @@ from megatron.core.utils import unwrap_model
 from megatron.training.callbacks import Callback
 
 from qwen_sft.checkpoint import prune_checkpoints, publish_completion, truncate_trace
+from qwen_sft.telemetry import sqrt_loss_metrics, validate_sqrt_loss_report
 
 
 logger = logging.getLogger(__name__)
@@ -257,6 +258,7 @@ def _flash_router_record_world(callback, loader, iteration):
 
 class ActionTrainCallback(Callback):
     def __init__(self, runtime, out: Path, resume_iteration: int | None, *, loss_reports=None,
+                 weighted_loss_reports=None,
                  auxiliary_reports=None, router_metrics_interval: int = 0, text_only: bool = False, telemetry=None,
                  prewarm_fsdp2_scalar_collectives: bool = False, context_parallel_size: int = 1,
                  expect_frozen_engram: bool = False, expect_dedicated_frozen_lookup_group: bool = False,
@@ -289,6 +291,9 @@ class ActionTrainCallback(Callback):
         self.learning_rate = None
         self.trace = None
         self.loss_reports = loss_reports
+        self.weighted_loss_reports = weighted_loss_reports
+        if weighted_loss_reports is not None and (loss_reports is None or context_parallel_size != 1):
+            raise ValueError("Sqrt loss reporting requires ordinary CE reports and CP=1")
         self.auxiliary_reports = auxiliary_reports
         self.vision_forwards = 0
         self.param_probes = {}
@@ -701,6 +706,8 @@ class ActionTrainCallback(Callback):
             self._engram.reset()
         if self.loss_reports is not None:
             self.loss_reports.clear()
+        if self.weighted_loss_reports is not None:
+            self.weighted_loss_reports.clear()
         if self.auxiliary_reports is not None:
             self.auxiliary_reports.clear()
         if self.router_metrics_interval:
@@ -780,7 +787,27 @@ class ActionTrainCallback(Callback):
                 # statistics once per update, leaving native loss and gradient reductions intact.
                 reports = reports.detach()
                 dist.all_reduce(reports, group=self._cp_group)
-            values = reports.cpu().tolist()
+            if self.weighted_loss_reports is None:
+                values = reports.cpu().tolist()
+            else:
+                if (len(self.weighted_loss_reports) != len(loader.pending)
+                        or getattr(loader, "pack_layout", None) is not None):
+                    loader.abort()
+                    raise RuntimeError("Sqrt loss reports do not match the delivered dialogue packs")
+                # Read both CE pairs in the same device-to-host transfer as the old CE trace.
+                pairs = torch.cat((reports, torch.stack(self.weighted_loss_reports)), dim=1).cpu().tolist()
+                values = [pair[:2] for pair in pairs]
+                for report, record, (_, _, numerator, denominator) in zip(
+                        local_loss, loader.pending, pairs, strict=True):
+                    try:
+                        validate_sqrt_loss_report(
+                            (sample.trace["supervised_tokens"] for sample in record.samples),
+                            record.trace["supervised_tokens"], numerator, denominator,
+                        )
+                    except (KeyError, ValueError) as exc:
+                        loader.abort()
+                        raise RuntimeError("Sqrt loss disagrees with packed dialogue supervision") from exc
+                    report.update(local_weighted_loss_sum=numerator, local_loss_weight_sum=denominator)
             if getattr(loader, "pack_layout", None) is not None:
                 counts = (self.telemetry.local_counts([record.to_record() for record in loader.pending])
                           if self.telemetry is not None and self.telemetry.enabled else None)
@@ -887,6 +914,10 @@ class ActionTrainCallback(Callback):
         telemetry = self.telemetry
         if counts is None:
             local_counts = telemetry.local_counts(rows) or {}
+            if self.weighted_loss_reports is not None:
+                # Reuse the geometry all-reduce, including every GA slot before dividing.
+                for field in ("local_loss_sum", "local_weighted_loss_sum", "local_loss_weight_sum"):
+                    local_counts[field] = math.fsum(row[field] for row in rows)
             if telemetry.snapshot.get("settings", {}).get("data", {}).get("dialogue") is not None:
                 dialogues = [sample for row in rows for sample in row.get("samples", [row])]
                 local_counts["action_dialogues"] = float(sum(sample["source"] == 0 for sample in dialogues))
@@ -925,6 +956,11 @@ class ActionTrainCallback(Callback):
                             if isinstance(global_batch_size, int) and not isinstance(global_batch_size, bool)
                             else None)
         extra_metrics = {"mfu/incomplete": 1.0} if flash else {}
+        if self.weighted_loss_reports is not None:
+            extra_metrics.update(sqrt_loss_metrics(
+                loss, numerator=counts["local_weighted_loss_sum"], denominator=counts["local_loss_weight_sum"],
+                token_sum=counts["local_loss_sum"], supervised_tokens=counts["supervised_tokens"],
+            ))
         if "action_dialogues" in counts:
             action = counts["action_dialogues"]
             vqa = counts["reasoning_vqa_dialogues"]

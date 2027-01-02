@@ -30,6 +30,7 @@ vision_token_budget = 512
 torch_fsdp2 = true
 
 [train]
+loss_weighting = "sqrt"
 global_batch_size = 896
 # Only used for indexing/config validation. The generated config takes its horizon from the plan.
 train_iters = 101

@@ -258,6 +258,7 @@ def test_fsdp2_master_remainders_can_keep_fp32_adam_moments():
 def test_variable_packing_preserves_fixed_count_identity_and_supports_independent_tp_ep_sizes():
     full = load_run_settings(RUN_CONFIGS / "full_sft8.toml")
     legacy_params = asdict(full)
+    del legacy_params["train"]["loss_weighting"]
     del legacy_params["train"]["vision_layer_cudagraphs"]
     del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["vision_dp_when_cp"]
