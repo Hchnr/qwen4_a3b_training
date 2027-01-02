@@ -1,7 +1,6 @@
 """Round-trip distinct EP and Engram owners alongside a replicated dense mesh."""
 
 from datetime import timedelta
-from functools import partial
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 
-def _mixed_mesh_roundtrip(rank, directory):
+def _mixed_mesh_roundtrip(rank, directory, world, dense_shards):
     import torch
     import torch.distributed as dist
     import torch.distributed.checkpoint as dcp
@@ -19,16 +18,27 @@ def _mixed_mesh_roundtrip(rank, directory):
     from qwen_sft.megatron import fsdp2_moe_checkpoint as mixed
 
     dist.init_process_group("gloo", init_method=(directory / "rendezvous").as_uri(), rank=rank,
-                            world_size=4, timeout=timedelta(seconds=60))
+                            world_size=world, timeout=timedelta(seconds=60))
     try:
         torch.set_num_threads(1)
         world_mesh = DeviceMesh.from_group(dist.group.WORLD, "cpu")
-        dense_mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("replicate", "shard"))
-        expert_dp_mesh = dense_mesh["replicate"]
-        groups = [dist.new_group([i]) for i in range(4)]
+        dense_mesh = init_device_mesh("cpu", (world // dense_shards, dense_shards),
+                                      mesh_dim_names=("replicate", "shard"))
+        # EP stays node-local even when one dense shard group spans two nodes.
+        ep = 2
+        expert_mesh = init_device_mesh("cpu", (world // ep, ep), mesh_dim_names=("edp", "ep"))
+        expert_dp_mesh = expert_mesh["edp"]
+        assert dist.get_process_group_ranks(expert_dp_mesh.get_group()) == list(range(rank % ep, world, ep))
+        assert dist.get_process_group_ranks(dense_mesh["replicate"].get_group()) == list(
+            range(rank % dense_shards, world, dense_shards)
+        )
+        groups = [dist.new_group([i]) for i in range(world)]
         owner_mesh = DeviceMesh.from_group(groups[rank], "cpu")
-        expert_dp = tuple(dist.get_process_group_ranks(expert_dp_mesh.get_group()))
-        select = partial(mixed._partition, rank=rank, world=4, expert_slot=rank % 2, expert_dp=expert_dp)
+        parallel_state = SimpleNamespace(
+            get_expert_model_parallel_rank=expert_mesh["ep"].get_local_rank,
+            get_expert_model_parallel_world_size=lambda: ep,
+            get_expert_data_parallel_group=expert_dp_mesh.get_group,
+        )
 
         class OptimizerPart:
             is_stub_optimizer = False
@@ -57,7 +67,7 @@ def _mixed_mesh_roundtrip(rank, directory):
             return DTensor.from_local(torch.full((2, 3), number, dtype=torch.float32), mesh, placements)
 
         def payload(reset=False):
-            dense = shard(0 if reset else rank % 2 + 1, dense_mesh, (Replicate(), Shard(0)))
+            dense = shard(0 if reset else rank % dense_shards + 1, dense_mesh, (Replicate(), Shard(0)))
             expert = shard(0 if reset else rank + 11, expert_dp_mesh, (Shard(0),))
             engram = shard(0 if reset else rank + 21, world_mesh, (Shard(0),))
             engram_owner = shard(0 if reset else rank + 31, owner_mesh, (Shard(0),))
@@ -68,17 +78,16 @@ def _mixed_mesh_roundtrip(rank, directory):
             return {
                 "iteration": 0 if reset else 50,
                 "checkpoint_version": 3.1,
-                "rng_state": [{"torch_rng_state": torch.tensor([0 if reset else i + 5])} for i in range(4)],
+                "rng_state": [{"torch_rng_state": torch.tensor([0 if reset else i + 5])} for i in range(world)],
                 "model": {"dense.weight": dense, "expert.weight0": expert, "engram.weight": engram},
                 "optimizer": optimizer.state_dict(is_loading=reset),
             }
 
         checkpoint = directory / "ckpt"
-        layout = "world=4;ep=2;version=1"
         native = SimpleNamespace(ChainedOptimizer=Chained, Float16OptimizerWithFloat16Params=OptimizerPart)
         with (
-            patch.dict(sys.modules, {"megatron.core.optimizer.optimizer": native}),
-            patch.object(mixed, "_checkpoint_layout", return_value=(select, layout)),
+            patch.dict(sys.modules, {"megatron.core": SimpleNamespace(parallel_state=parallel_state),
+                                     "megatron.core.optimizer.optimizer": native}),
             mixed.qwen4_fsdp2_checkpoint(),
         ):
             original = payload()
@@ -87,14 +96,15 @@ def _mixed_mesh_roundtrip(rank, directory):
             dcp.load_state_dict(restored, dcp.FileSystemReader(checkpoint))
 
         keys = dcp.FileSystemReader(checkpoint).read_metadata().state_dict_metadata
-        for i in range(2):
-            assert f"model.expert.weight0.expert_{i}" in keys
+        for i in range(ep):
+            assert len(keys[f"model.expert.weight0.expert_{i}"].chunks) == world // ep
             assert f"optimizer.1.optimizer.state.0.exp_avg.expert_{i}" in keys
             assert f"optimizer.1.fp32_from_fp16_params.0.0.expert_{i}" in keys
-        for i in range(4):
+        for i in range(world):
             assert f"optimizer.0.optimizer.state.1.exp_avg.owner_{i}" in keys
-        assert "model.dense.weight" in keys
-        assert "model.engram.weight" in keys
+        assert len(keys["model.dense.weight"].chunks) == dense_shards
+        assert len(keys["optimizer.0.optimizer.state.0.exp_avg"].chunks) == dense_shards
+        assert len(keys["model.engram.weight"].chunks) == world
 
         assert restored["iteration"] == 50
         assert restored["rng_state"][rank]["torch_rng_state"].item() == rank + 5
@@ -112,11 +122,14 @@ def _mixed_mesh_roundtrip(rank, directory):
         dist.destroy_process_group()
 
 
-def test_qwen4_mixed_mesh_checkpoint_roundtrip(tmp_path):
+@pytest.mark.parametrize(("world", "dense_shards"), [(4, 2), (8, 4)], ids=["node-local", "cross-node"])
+def test_qwen4_mixed_mesh_checkpoint_roundtrip(tmp_path, world, dense_shards):
     torch = pytest.importorskip("torch")
     if not torch.distributed.is_gloo_available():
         pytest.skip("Mixed-mesh DCP test requires CPU Gloo")
-    torch.multiprocessing.spawn(_mixed_mesh_roundtrip, args=(tmp_path,), nprocs=4)
+    torch.multiprocessing.start_processes(
+        _mixed_mesh_roundtrip, args=(tmp_path, world, dense_shards), nprocs=world, start_method="fork",
+    )
 
 
 def test_native_chained_optimizer_materializes_checkpoint_template():

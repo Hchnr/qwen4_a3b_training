@@ -1141,7 +1141,11 @@ class RunSettings:
         if dense_shard is not None:
             if type(dense_shard) is not int or dense_shard < 2:
                 raise ValueError("Dense FSDP2 shard size must be an integer of at least two")
-            if (not model.is_dense or not parallel.torch_fsdp2 or parallel.cp != 1
+            if model.is_qwen4 and not (
+                data.dialogue is not None and train.torch_fsdp2_hybrid_shard and dense_shard in (16, 32)
+            ):
+                raise ValueError("Qwen4 dense shard size requires dialogue HSDP and whole EP8 nodes (16 or 32 GPUs)")
+            if (not (model.is_dense or model.is_qwen4) or not parallel.torch_fsdp2 or parallel.cp != 1
                     or train.precision != "bf16" or train.fp8 is not None or train.optimizer_cpu_offload
                     or reshard_size is not None or train.torch_fsdp2_keep_params):
                 raise ValueError("Dense HSDP requires DP-only BF16 Torch FSDP2, a GPU optimizer and default resharding")
