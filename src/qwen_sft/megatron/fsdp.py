@@ -42,6 +42,51 @@ def _load_torch_fsdp2_state(load, state_dict, storage_reader, *args, **kwargs):
     return load(state_dict, storage_reader, *args, **kwargs)
 
 
+@contextmanager
+def _dense_dialogue_adam_resume():
+    """Build the native single-owner BF16 Adam template for torch DCP."""
+    from megatron.core.optimizer.optimizer import ChainedOptimizer, Float16OptimizerWithFloat16Params
+
+    save = ChainedOptimizer.state_dict
+    restore = ChainedOptimizer.load_state_dict
+
+    def state_dict(chain, is_loading=False):
+        if not is_loading:
+            return save(chain)
+        # The pinned ChainedOptimizer unwraps its only child on save but
+        # doesn't forward is_loading. Without it the lazy Adam slots are empty.
+        parts = chain.chained_optimizers
+        if (len(parts) != 1 or not isinstance(parts[0], Float16OptimizerWithFloat16Params)
+                or parts[0].is_stub_optimizer):
+            raise ValueError("Dense dialogue DCP requires a single BF16 Adam owner")
+        template = parts[0].state_dict(is_loading=True)
+        for group in template["optimizer"]["param_groups"]:
+            # FusedAdam creates this key on the first update. DCP only reads
+            # requested keys. Preserve the saved step even after skipped updates.
+            group.setdefault("step", -1)
+        return template
+
+    def load_state_dict(chain, state_dict):
+        groups = state_dict["optimizer"]["param_groups"]
+        slots = state_dict["optimizer"]["state"]
+        steps = [int(group["step"]) for group in groups]
+        sizes = [len(group["params"]) for group in groups]
+        if (not steps or min(steps) < 0 or len(slots) != sum(sizes)
+                or any(not {"exp_avg", "exp_avg_sq"} <= slot.keys() for slot in slots.values())):
+            raise ValueError("Incomplete dense dialogue Adam checkpoint")
+        result = restore(chain, state_dict)
+        if [int(group["step"]) for group in chain.param_groups] != steps:
+            raise ValueError("FusedAdam step counters changed during restore")
+        if os.environ.get("RANK", "0") == "0":
+            print(f"Restored dense dialogue Adam steps={steps}, parameters={sizes}, "
+                  f"moment pairs={len(slots)}", flush=True)
+        return result
+
+    with (patch.object(ChainedOptimizer, "state_dict", state_dict),
+          patch.object(ChainedOptimizer, "load_state_dict", load_state_dict)):
+        yield
+
+
 def _validate_decoder_slab_checkpoint(enabled, checkpoint):
     if enabled and (checkpoint.save or checkpoint.load):
         raise ValueError("Decoder slab all-gather requires checkpoint save and resume to be disabled")
@@ -124,6 +169,9 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             if config.checkpoint.ckpt_format == "torch_dcp":
                 stack.enter_context(patch.object(dcp, "load_state_dict",
                                                  partial(_load_torch_fsdp2_state, dcp.load_state_dict)))
+                if (settings.parallel.torch_fsdp2 and settings.model.is_dense
+                        and settings.data.dialogue is not None and config.checkpoint.load_optim):
+                    stack.enter_context(_dense_dialogue_adam_resume())
         if qwen4_dialogue_checkpoint:
             from .fsdp2_moe_checkpoint import qwen4_fsdp2_checkpoint
 

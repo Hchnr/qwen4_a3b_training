@@ -30,6 +30,8 @@ def test_qwen4_native_dialogue_recipe(tmp_path):
     assert model.moe_expert_capacity_factor is None
     assert model.bf16 and model.fp8 is None
     assert not cfg.optimizer.optimizer_cpu_offload
+    assert not cfg.scheduler.override_opt_param_scheduler
+    assert not cfg.scheduler.use_checkpoint_opt_param_scheduler
     assert cfg.checkpoint.ckpt_format == "torch_dcp" and not cfg.checkpoint.async_save
     assert cfg.checkpoint.save_optim and cfg.checkpoint.save_rng and cfg.checkpoint.save_rng_state_per_dp_rank
 

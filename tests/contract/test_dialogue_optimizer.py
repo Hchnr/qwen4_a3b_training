@@ -20,8 +20,10 @@ class DialogueOptimizerTest(TestCase):
             weight_decay_all_params=True, lr_decay_style="cosine",
         )
         config = OptimizerConfig(lr=train.lr, min_lr=train.min_lr, bf16=True)
-        schedule = SchedulerConfig()
+        schedule = SchedulerConfig(override_opt_param_scheduler=True)
         configure_dialogue_optimizer(config, schedule, train)
+        self.assertFalse(schedule.override_opt_param_scheduler)
+        self.assertFalse(schedule.use_checkpoint_opt_param_scheduler)
         self.assertEqual((config.adam_beta1, config.adam_beta2, config.adam_eps), (0.9, 0.95, 1e-8))
         self.assertEqual((schedule.start_weight_decay, schedule.end_weight_decay), (0.1, 0.1))
 
@@ -60,3 +62,41 @@ class DialogueOptimizerTest(TestCase):
                 self.assertEqual(get_standard_config_overrides(config), defaults)
             finally:
                 torch.distributed.destroy_process_group()
+
+    def test_resume_keeps_vision_group_at_one_tenth_of_language_lr(self):
+        import torch
+        from megatron.core.optimizer import OptimizerConfig
+        from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+        from megatron.training.config.training_config import SchedulerConfig
+
+        train = TrainingSettings(global_batch_size=896, train_iters=1070, lr=2e-5, min_lr=2e-7,
+                                 vision_lr=2e-6, weight_decay=0.1, lr_decay_style="cosine")
+        cfg = OptimizerConfig(lr=train.lr, min_lr=train.min_lr, bf16=True)
+        policy = SchedulerConfig(override_opt_param_scheduler=True)
+        configure_dialogue_optimizer(cfg, policy, train)
+        self.assertFalse(policy.override_opt_param_scheduler)
+
+        def create():
+            groups = [{"params": [torch.nn.Parameter(torch.zeros(1))], "max_lr": lr,
+                       "min_lr": lr * (cfg.min_lr / cfg.lr)} for lr in (train.lr, train.vision_lr)]
+            optimizer = torch.optim.AdamW(groups, lr=cfg.lr)
+            scheduler = OptimizerParamScheduler(
+                optimizer, init_lr=policy.lr_warmup_init, max_lr=cfg.lr, min_lr=cfg.min_lr,
+                lr_warmup_steps=100 * 896, lr_decay_steps=1070 * 896, lr_decay_style=policy.lr_decay_style,
+                start_wd=0.1, end_wd=0.1, wd_incr_steps=1070 * 896, wd_incr_style="constant",
+                override_opt_param_scheduler=policy.override_opt_param_scheduler,
+                use_checkpoint_opt_param_scheduler=policy.use_checkpoint_opt_param_scheduler,
+            )
+            return optimizer, scheduler
+
+        reference, first = create()
+        first.step(600 * 896)
+        restored, resumed = create()
+        restored.load_state_dict(reference.state_dict())
+        resumed.load_state_dict(first.state_dict())
+        for step in (600, 601, 950, 1070):
+            for scheduler in (first, resumed):
+                scheduler.step(step * 896 - scheduler.num_steps)
+            rates = [group["lr"] for group in restored.param_groups]
+            self.assertEqual(rates, [group["lr"] for group in reference.param_groups])
+            self.assertAlmostEqual(rates[1] / rates[0], 0.1)
