@@ -387,7 +387,7 @@ class BFDLoader:
 
     pack_layout = None
 
-    def __init__(self, plan, *, dp_rank, fetch, collate, workers=0, prefetch=0):
+    def __init__(self, plan, *, dp_rank, fetch, collate, workers=0, prefetch=0, prefetch_collate=False):
         self.plan = plan
         self.dp_rank = dp_rank
         self.dp_size = plan.meta["dp_size"]
@@ -401,6 +401,8 @@ class BFDLoader:
         self._workers = workers
         self._prefetch = prefetch
         self._pool = None
+        self._prefetch_collate = prefetch_collate
+        self._collator = None
         self._ahead = deque()
         self._pending = []
         self._iteration = 0
@@ -426,9 +428,45 @@ class BFDLoader:
     def _fill(self, slot):
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="dialogue-fetch")
+            if self._prefetch_collate:
+                # Collation constructs mRoPE and hashes the full image tensor. Keep
+                # its CPU work out of the training thread and preserve pack order.
+                self._collator = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dialogue-collate")
         while len(self._ahead) < self._prefetch and slot + len(self._ahead) < self.plan.updates * self.grad_accumulation:
-            rows = self.plan.pack(slot + len(self._ahead), self.dp_rank)
-            self._ahead.append(tuple(self._pool.submit(self._fetch, int(source), int(index)) for source, index, _, _ in rows))
+            index = slot + len(self._ahead)
+            rows = self.plan.pack(index, self.dp_rank)
+            pending = tuple(self._pool.submit(self._fetch, int(source), int(row)) for source, row, _, _ in rows)
+            if self._collator is not None:
+                pending = self._collator.submit(self._prepare, index, rows, pending)
+            self._ahead.append(pending)
+
+    def _prepare(self, slot, rows, futures):
+        # A prefetched slot may already belong to the next epoch. Do not read or
+        # mutate the consumer cursor here, even when prefetch crosses a commit.
+        results = (tuple(future.result() for future in futures) if futures is not None else
+                   tuple(self._fetch(int(source), int(index)) for source, index, _, _ in rows))
+        records = []
+        pack_index = slot * self.dp_size + self.dp_rank
+        start = int(self.plan.offsets[pack_index])
+        epoch = int(np.searchsorted(self._epoch_ends, slot // self.grad_accumulation, side="right"))
+        for offset, ((source, index, expected, image), result) in enumerate(zip(rows, results, strict=True)):
+            if not isinstance(result, Fetched) or result.token_count != expected or result.batch.lengths.physical != expected:
+                raise ValueError("Encoded dialogue length differs from the verified BFD plan")
+            has_image = bool(result.batch.image_grid_thw.shape[0])
+            if image >= 0 and has_image != bool(image):
+                raise ValueError("Encoded dialogue visual input differs from the verified BFD plan")
+            candidate = Candidate(start + offset, int(source), 0, epoch, start + offset, int(index), 0)
+            records.append(Delivered(self.dp_rank, candidate, result.key, result.chunk, result.trace, (), 0))
+        batch, trace = self._collate(results)
+        if self.plan.meta["require_vision"] and not batch.image_grid_thw.shape[0]:
+            raise ValueError("A planned BFD microbatch is missing its real image input")
+        if batch.input_ids.shape != (1, self.plan.meta["budget"]):
+            raise ValueError("The external collator did not produce the configured fixed pack size")
+        first = records[0]
+        candidate = Candidate(slot, first.candidate.source, 0, first.candidate.epoch,
+                              first.candidate.position, first.candidate.index, 0)
+        metadata = dict(trace, bfd_pack=pack_index, bfd_plan_sha256=self.plan.sha256)
+        return batch, Delivered(self.dp_rank, candidate, first.key, first.chunk, metadata, (), 0, tuple(records))
 
     def __next__(self):
         if self._closed:
@@ -439,36 +477,18 @@ class BFDLoader:
             raise StopIteration
         self._started = True
         slot = self.committed_global_id + 1 + len(self._pending)
-        rows = self.plan.pack(slot, self.dp_rank)
         try:
             if self._workers:
                 self._fill(slot)
-                results = tuple(future.result() for future in self._ahead.popleft())
+                item = self._ahead.popleft()
+                if self._collator is not None:
+                    batch, record = item.result()
+                else:
+                    batch, record = self._prepare(slot, self.plan.pack(slot, self.dp_rank), item)
                 self._fill(slot + 1)
             else:
-                results = tuple(self._fetch(int(source), int(index)) for source, index, _, _ in rows)
-            records = []
-            pack_index = slot * self.dp_size + self.dp_rank
-            start = int(self.plan.offsets[pack_index])
-            epoch = int(np.searchsorted(self._epoch_ends, self.iteration, side="right"))
-            for offset, ((source, index, expected, image), result) in enumerate(zip(rows, results, strict=True)):
-                if not isinstance(result, Fetched) or result.token_count != expected or result.batch.lengths.physical != expected:
-                    raise ValueError("Encoded dialogue length differs from the verified BFD plan")
-                has_image = bool(result.batch.image_grid_thw.shape[0])
-                if image >= 0 and has_image != bool(image):
-                    raise ValueError("Encoded dialogue visual input differs from the verified BFD plan")
-                candidate = Candidate(start + offset, int(source), 0, epoch, start + offset, int(index), 0)
-                records.append(Delivered(self.dp_rank, candidate, result.key, result.chunk, result.trace, (), 0))
-            batch, trace = self._collate(results)
-            if self.plan.meta["require_vision"] and not batch.image_grid_thw.shape[0]:
-                raise ValueError("A planned BFD microbatch is missing its real image input")
-            if batch.input_ids.shape != (1, self.plan.meta["budget"]):
-                raise ValueError("The external collator did not produce the configured fixed pack size")
-            first = records[0]
-            candidate = Candidate(slot, first.candidate.source, 0, first.candidate.epoch,
-                                  first.candidate.position, first.candidate.index, 0)
-            metadata = dict(trace, bfd_pack=pack_index, bfd_plan_sha256=self.plan.sha256)
-            self._pending.append(Delivered(self.dp_rank, candidate, first.key, first.chunk, metadata, (), 0, tuple(records)))
+                batch, record = self._prepare(slot, self.plan.pack(slot, self.dp_rank), None)
+            self._pending.append(record)
         except BaseException:
             self.abort()
             raise
@@ -520,6 +540,9 @@ class BFDLoader:
 
     def close(self):
         self._closed = True
+        if self._collator is not None:
+            self._collator.shutdown(wait=True, cancel_futures=True)
+            self._collator = None
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
             self._pool = None
