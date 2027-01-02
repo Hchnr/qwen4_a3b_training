@@ -80,7 +80,7 @@ def _dialogue_run(tmp_path, monkeypatch, *, compact, broken=False):
                     dict(sequence_length=12, supervised_tokens=3, vision_tokens=0, grid=[]),
                 ]
                 row = dict(iteration=step, optimizer_step=step, rank=rank, global_id=slot, bfd_pack=slot * 2 + rank,
-                           bfd_plan_sha256="plan", samples=samples, num_questions=2, segment_lengths=[4096, 12, 892],
+                           bfd_plan_sha256="plan", samples=samples, num_questions=2, segment_lengths=(4096, 12, 892),
                            sequence_length=4108, padding_tokens=892, physical_sequence_length=5000,
                            supervised_tokens=35, vision_tokens=12)
                 if broken and rank == 1 and slot == 3:
