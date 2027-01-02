@@ -271,6 +271,7 @@ class TrainingSettings:
     torch_fsdp2_decoder_slab_all_gather: bool = False
     torch_fsdp2_single_weight_all_gather: bool = False
     torch_fsdp2_forward_prefetch: bool = False
+    torch_fsdp2_expert_prefetch: bool = False
     defer_output_backward_prefetch: bool = False
     torch_fsdp2_keep_params: bool = False
     torch_fsdp2_vision_units: bool = True
@@ -290,6 +291,8 @@ class TrainingSettings:
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        if not self.torch_fsdp2_expert_prefetch:
+            omit |= {"torch_fsdp2_expert_prefetch"}
         if not self.static_packed_qsa:
             omit |= {"static_packed_qsa"}
         if self.loss_weighting == "token":
@@ -344,6 +347,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if not self.train.torch_fsdp2_expert_prefetch:
+            del settings["train"]["torch_fsdp2_expert_prefetch"]
         if not self.train.static_packed_qsa:
             del settings["train"]["static_packed_qsa"]
         if self.train.loss_weighting == "token":
@@ -1227,6 +1232,12 @@ class RunSettings:
         forward_prefetch = train.torch_fsdp2_forward_prefetch
         if type(forward_prefetch) is not bool or (forward_prefetch and not parallel.torch_fsdp2):
             raise ValueError("Decoder forward prefetch requires Torch FSDP2")
+        expert_prefetch = train.torch_fsdp2_expert_prefetch
+        if type(expert_prefetch) is not bool or (expert_prefetch and (
+            not model.is_qwen4 or not parallel.torch_fsdp2 or not train.torch_fsdp2_hybrid_shard
+            or train.fp8 is not None or train.precision != "bf16" or forward_prefetch
+        )):
+            raise ValueError("Expert prefetch requires Qwen4 BF16 Torch FSDP2 HSDP without dense-only prefetch")
         defer_output = train.defer_output_backward_prefetch
         if type(defer_output) is not bool or (defer_output and (
             not model.is_dense or not parallel.torch_fsdp2 or train.fp8 is not None

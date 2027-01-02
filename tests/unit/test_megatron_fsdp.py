@@ -223,6 +223,114 @@ def test_qwen4_cross_node_shards_require_supported_hsdp(hybrid, size):
             pytest.fail("invalid mesh reached the training wrapper")
 
 
+def test_qwen4_forward_prefetch_schedules_do_not_overwrite_one_another():
+    pytest.importorskip("torch")
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_expert_meshes
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        with _torch_fsdp2_expert_meshes(
+            hybrid_shard=True, retain_expert_layers=0, forward_prefetch=True, expert_prefetch=True,
+        ):
+            pytest.fail("conflicting prefetch policies reached the training wrapper")
+
+
+@pytest.mark.parametrize(("method", "size", "starts"), [
+    ("uniform", 4, {0, 4, 8}),
+    ("uniform", 1, set(range(9))),
+    ("block", 2, {0, 1, 2}),
+    (None, None, {0}),
+])
+def test_qwen4_expert_prefetch_order_stays_within_replay_groups(method, size, starts):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    pytest.importorskip("torch")
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_prefetch_qwen4_experts
+
+    config = SimpleNamespace(recompute_granularity="full" if method else None,
+                             recompute_method=method, recompute_num_layers=size)
+    layers = [Mock() for _ in range(9)]
+    _torch_fsdp2_prefetch_qwen4_experts(SimpleNamespace(config=config, layers=layers))
+    for i, layer in enumerate(layers):
+        if i in starts:
+            layer.set_modules_to_forward_prefetch.assert_called_once_with([layer.mlp.experts])
+        else:
+            layer.set_modules_to_forward_prefetch.assert_not_called()
+        prefetch = layer.mlp.experts.set_modules_to_forward_prefetch
+        if i + 1 == len(layers) or i + 1 in starts:
+            prefetch.assert_not_called()
+        else:
+            prefetch.assert_called_once_with([layers[i + 1], layers[i + 1].mlp.experts])
+
+
+def test_qwen4_expert_prefetch_cpu_fsdp_replay_preserves_gradients():
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    from torch import distributed as dist, nn
+    from torch.distributed.fsdp import fully_shard
+    from torch.utils.checkpoint import checkpoint
+
+    from qwen_sft.megatron.fsdp import _torch_fsdp2_prefetch_qwen4_experts
+
+    if not dist.is_gloo_available() or dist.is_initialized():
+        pytest.skip("Requires an isolated CPU process group")
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dense = nn.Linear(8, 8)
+            self.mlp = nn.Module()
+            self.mlp.experts = nn.Linear(8, 8)
+
+        def forward(self, x):
+            return self.mlp.experts(self.dense(x))
+
+    class Decoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(recompute_granularity="full", recompute_method="uniform",
+                                          recompute_num_layers=2)
+            self.layers = nn.ModuleList(Layer() for _ in range(5))
+
+        def forward(self, x):
+            for start in range(0, len(self.layers), 2):
+                def group(x, start=start):
+                    for layer in self.layers[start:start + 2]:
+                        x = layer(x)
+                    return x
+
+                x = checkpoint(group, x, use_reentrant=True)
+            return x
+
+    dist.init_process_group("gloo", world_size=1, rank=0, store=dist.HashStore())
+    try:
+        mesh = dist.DeviceMesh("cpu", [0])
+        reference = Decoder()
+        model = deepcopy(reference)
+        for layer in model.layers:
+            fully_shard(layer.mlp.experts, mesh=mesh)
+            fully_shard(layer, mesh=mesh)
+        fully_shard(model, mesh=mesh)
+        _torch_fsdp2_prefetch_qwen4_experts(model)
+        for _ in range(2):
+            x = torch.randn(4, 8, requires_grad=True)
+            expected = reference(x.detach().clone().requires_grad_())
+            actual = model(x)
+            torch.testing.assert_close(actual, expected)
+            expected.sum().backward()
+            actual.sum().backward()
+            for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+                torch.testing.assert_close(param.grad.to_local(), ref.grad)
+            for layer in model.layers:
+                for owner in (layer, layer.mlp.experts):
+                    for group in owner._get_fsdp_state()._fsdp_param_groups:
+                        assert group._all_gather_result is None
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.parametrize(("hybrid", "size"), [(False, None), (True, None), (True, 16), (True, 32)])
 def test_qwen4_dense_shards_preserve_expert_and_engram_owners(monkeypatch, hybrid, size):
     import sys

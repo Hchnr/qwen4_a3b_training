@@ -195,6 +195,7 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
                 retain_expert_layers=settings.train.torch_fsdp2_retain_expert_layers,
                 accumulate_expert_gradients=settings.train.torch_fsdp2_accumulate_expert_gradients,
                 forward_prefetch=settings.train.torch_fsdp2_forward_prefetch,
+                expert_prefetch=settings.model.is_qwen4 and settings.train.torch_fsdp2_expert_prefetch,
             ))
             stack.enter_context(_torch_fsdp2_global_shard_norm())
         elif settings.train.torch_fsdp2_dense_shard_size is not None:
@@ -442,6 +443,33 @@ def _torch_fsdp2_prefetch_decoder(layers):
         layer.set_modules_to_forward_prefetch([next_layer])
 
 
+def _torch_fsdp2_prefetch_qwen4_experts(decoder):
+    """Keep at most one decoder layer's dense and expert gathers ahead of use."""
+    config = decoder.config
+    starts = {0}
+    if config.recompute_granularity == "full":
+        size = config.recompute_num_layers
+        if config.recompute_method == "uniform" and size > 0:
+            starts = range(0, len(decoder.layers), size)
+        elif config.recompute_method == "block" and size >= 0:
+            # The first N blocks replay individually. The rest run together.
+            starts = range(size + 1)
+        else:
+            raise ValueError("Unsupported Qwen4 decoder recomputation schedule for expert prefetch")
+
+    # FSDP2 issues these gathers after the source's copy-out, before compute.
+    # Never prefetch across replay boundaries: during backward the next group
+    # has already run, so no consumer would wait on that prefetched result.
+    for index, layer in enumerate(decoder.layers):
+        experts = layer.mlp.experts
+        if index in starts:
+            layer.set_modules_to_forward_prefetch([experts])
+        else:
+            # Dense and expert meshes share an all-gather stream. Queue in
+            # consumption order so the dense layer needn't wait on its experts.
+            decoder.layers[index - 1].mlp.experts.set_modules_to_forward_prefetch([layer, experts])
+
+
 def _init_with_vision_stack(init, wrapper, config, ddp_config, module, decoder, *args, **kwargs):
     """Use native wrapping/prefetch order, replacing only the visual decoder subtree."""
     from megatron.core import tensor_parallel
@@ -602,10 +630,12 @@ def _torch_fsdp2_dense_schedule(
 @contextmanager
 def _torch_fsdp2_expert_meshes(
     *, hybrid_shard, retain_expert_layers, retain_dense_layers=0,
-    accumulate_expert_gradients=False, forward_prefetch=False, dense_shard_size=None,
+    accumulate_expert_gradients=False, forward_prefetch=False, expert_prefetch=False, dense_shard_size=None,
 ):
     if dense_shard_size is not None and (not hybrid_shard or dense_shard_size not in (16, 32)):
         raise ValueError("Qwen4 cross-node dense sharding requires HSDP with shard size 16 or 32")
+    if forward_prefetch and expert_prefetch:
+        raise ValueError("Qwen4 expert and dense forward prefetch schedules are mutually exclusive")
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -659,6 +689,8 @@ def _torch_fsdp2_expert_meshes(
             layer.set_reshard_after_forward(False, recurse=False)
         if forward_prefetch:
             _torch_fsdp2_prefetch_decoder(layers)
+        if expert_prefetch:
+            _torch_fsdp2_prefetch_qwen4_experts(unwrap_model(module).language_model.decoder)
         if hybrid_shard or accumulate_expert_gradients:
             _torch_fsdp2_delay_global_reduce(
                 module, hybrid_shard=hybrid_shard,
