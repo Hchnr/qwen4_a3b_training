@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from .qwen38_monitor_128 import inspect_attempt, probe_node
+from .qwen38_monitor_128 import inspect_attempt, probe_node, resume_policy_args
 
 ATTEMPT = re.compile(r"prod-128-a([0-9]+)\Z")
 HOST = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*\Z")
@@ -88,19 +88,32 @@ def ssh(host, arguments, *, script=None, timeout=25):
 def checkpoint_for(training, launch):
     source = Path(launch["source_root"]).resolve(strict=True)
     snapshot = json.loads((training / "run_config.json").read_text())
+    resume_policy_args(launch)
+    original = snapshot["code_sha256"]
+    if launch.get("resume_checkpoint_policy_from_code_sha", original) != original:
+        raise RuntimeError("The approved original source does not match the checkpoint snapshot")
+    approved = launch.get("resume_checkpoint_policy_to_code_sha", original)
     files = []
     for path in sorted((source / "qwen_sft").rglob("*.py")):
         with path.open("rb") as stream:
             files.append((str(path.relative_to(source / "qwen_sft")),
                           hashlib.file_digest(stream, "sha256").hexdigest()))
-    if hashlib.sha256(json.dumps(files).encode()).hexdigest() != snapshot["code_sha256"]:
-        raise RuntimeError("The pinned training source does not match the original snapshot")
+    if not files or hashlib.sha256(json.dumps(files).encode()).hexdigest() != approved:
+        raise RuntimeError("The pinned training source does not match the approved digest")
+    # The controller may inspect more than one source tree in the same process.
+    def training_modules():
+        return [name for name in sys.modules if name == "qwen_sft" or name.startswith("qwen_sft.")]
+
+    previous_modules = {name: sys.modules.pop(name) for name in training_modules()}
     sys.path.insert(0, str(source))
     try:
+        from qwen_sft.assets import MEGATRON_REVISION
         from qwen_sft.checkpoint import load_completion
         from qwen_sft.config import load_run_settings
 
         settings = load_run_settings(launch["config"])
+        if snapshot.get("megatron_revision") != MEGATRON_REVISION:
+            raise RuntimeError("The pinned Megatron revision differs from the original snapshot")
         if snapshot["world_size"] != 128 or settings.fingerprint != snapshot["config_sha256"]:
             raise RuntimeError("The resume topology or configuration does not match the original snapshot")
         if not any((training / "completed").glob("iteration-*.json")):
@@ -112,6 +125,9 @@ def checkpoint_for(training, launch):
         return completion.iteration, settings.train.train_iters
     finally:
         sys.path.pop(0)
+        for name in training_modules():
+            del sys.modules[name]
+        sys.modules.update(previous_modules)
 
 
 def attempt_dirs(root):
@@ -182,13 +198,15 @@ def choose_port(launch):
     raise RuntimeError("No rendezvous port is available on the original leader")
 
 
-def node_script(training):
+def node_script(training, launch=None):
     original = (training.parent / "start_node.sh").read_text()
     old = '--init "$init"'
     previous_out = '--out "$run/training"'
     if original.count(old) != 1 or original.count(previous_out) != 1:
         raise RuntimeError("The original node launcher does not have the expected argument interface")
-    return original.replace(old, '--resume "$init"').replace(previous_out, '--out "$init"')
+    extra = resume_policy_args(launch or {})
+    output = '--out "$init"' + (" " + shlex.join(extra) if extra else "")
+    return original.replace(old, '--resume "$init"').replace(previous_out, output)
 
 
 def route_telemetry(training, new_training, previous):
@@ -253,7 +271,9 @@ def dispatch(attempt, launch):
         list(pool.map(start, enumerate(launch["nodes"])))
 
 
-def resume(root, requested, dry_run):
+def resume(root, requested, dry_run, *, source_root=None, code_sha256=None):
+    if (source_root is None) != (code_sha256 is None):
+        raise ValueError("--source-root and --code-sha256 must be supplied together")
     pointer = root / "prod-128-current"
     active = Path(pointer.read_text().strip()).resolve(strict=True)
     previous = (requested or active).resolve(strict=True)
@@ -268,7 +288,16 @@ def resume(root, requested, dry_run):
     if (training.name != "training" or training.parent.parent != root
             or not ATTEMPT.fullmatch(training.parent.name)):
         raise RuntimeError("The training directory is outside the monitored checkpoint lineage")
-    step, horizon = checkpoint_for(training, launch)
+    # Never use the replacement argv to inspect or signal the previous attempt.
+    replacement = launch.copy()
+    resume_policy_args(launch)
+    if source_root is not None:
+        snapshot = json.loads((training / "run_config.json").read_text())
+        replacement["source_root"] = str(Path(source_root).resolve(strict=True))
+        replacement.setdefault("resume_checkpoint_policy_from_code_sha", snapshot["code_sha256"])
+        replacement["resume_checkpoint_policy_to_code_sha"] = code_sha256
+    policy = resume_policy_args(replacement)
+    step, horizon = checkpoint_for(training, replacement)
     if step is None:
         print("WAITING_FOR_CHECKPOINT: no committed checkpoint; a restart would lose progress")
         return 0 if dry_run else 3
@@ -279,6 +308,8 @@ def resume(root, requested, dry_run):
     attempt = root / f"prod-128-a{attempts[-1][0]+1:02d}"
     if dry_run:
         print(f"DRY RUN: {previous} -> {attempt}, checkpoint {step}, first global step {step + 1}")
+        if policy:
+            print(f"Approved source {replacement['source_root']} {shlex.join(policy)}")
         return 0
     recent = [path for _, path in attempts if (path / "launch.json").exists()
               and time.time() - (path / "launch.json").stat().st_mtime < 3600]
@@ -295,17 +326,17 @@ def resume(root, requested, dry_run):
     with (training / "run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # A checkpoint can finish during shutdown. Select the now stable boundary.
-        step, horizon = checkpoint_for(training, launch)
+        step, horizon = checkpoint_for(training, replacement)
         if step is None or step >= horizon:
             raise RuntimeError("No incomplete training horizon remains at the checkpoint boundary")
-        script = node_script(training)
+        script = node_script(training, replacement)
         attempt.mkdir()
         local_training = attempt / "training"
         local_training.mkdir()
         atomic_text(local_training / "run_config.json", (training / "run_config.json").read_text())
         (attempt / "start_node.sh").write_text(script)
         (attempt / "start_node.sh").chmod(0o700)
-        new_launch = {**launch, "port": port, "training_root": str(training), "previous_attempt": str(previous),
+        new_launch = {**replacement, "port": port, "training_root": str(training), "previous_attempt": str(previous),
                       "resume_from_step": step, "started_at": time.time()}
         atomic_text(attempt / "launch.json", json.dumps(new_launch, indent=2) + "\n")
         preserve_interrupted_saves(training, attempt, step)
@@ -331,15 +362,20 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--run", type=Path)
+    parser.add_argument("--source-root", type=Path, help="Explicit replacement directory containing qwen_sft")
+    parser.add_argument("--code-sha256", help="Approved SHA-256 of the replacement Python source manifest")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+    if (args.source_root is None) != (args.code_sha256 is None):
+        parser.error("--source-root and --code-sha256 must be supplied together")
+    upgrade = dict(source_root=args.source_root, code_sha256=args.code_sha256)
     root = args.root.resolve(strict=True)
     try:
         if args.dry_run:
-            return resume(root, args.run, dry_run=True)
+            return resume(root, args.run, dry_run=True, **upgrade)
         with (root / "prod-128-restart.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return resume(root, args.run, dry_run=False)
+            return resume(root, args.run, dry_run=False, **upgrade)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"Resume blocked: {exc}", file=sys.stderr)
         return 3

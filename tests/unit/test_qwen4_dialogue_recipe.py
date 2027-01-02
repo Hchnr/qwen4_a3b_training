@@ -15,6 +15,20 @@ from tools import prepare_dialogue_plan
 RUN_CONFIG = Path(__file__).resolve().parents[2] / "configs/run/qwen4_128gpu_dialogue_v121.toml"
 
 
+@pytest.mark.parametrize(("template", "expected"), [
+    (RUN_CONFIG, 3211),
+    (RUN_CONFIG.with_name("qwen38_64gpu_dialogue_v15.toml"), 1070),
+])
+def test_dialogue_lr_horizon_uses_packed_steps_for_each_recipe(tmp_path, template, expected):
+    result = dict(plan=str(tmp_path / "plan"), plan_sha256="f" * 64,
+                  updates=3211, epoch_boundaries=[1070, 2141, 3211])
+    output = tmp_path / "train.toml"
+    prepare_dialogue_plan.write_training_config(template, load_run_settings(template), result, output)
+    train = load_run_settings(output).train
+    assert train.train_iters == 3211
+    assert train.lr_decay_iters == expected
+
+
 def test_qwen4_dialogue_preset_maps_full_gpu_sft_to_128_ranks():
     settings = load_run_settings(RUN_CONFIG)
     assert settings.model.is_qwen4 and settings.model.trainable == "all"
@@ -122,4 +136,4 @@ def test_qwen4_plan_preserves_lengths_and_requires_explicit_overlength_exclusion
     assert generated.data.dialogue.plan == str(plan_path)
     assert generated.data.dialogue.plan_sha256 == plan.sha256
     assert generated.train.train_iters == 10
-    assert generated.train.lr_decay_iters == 5
+    assert generated.train.lr_decay_iters == 10

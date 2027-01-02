@@ -1,6 +1,68 @@
 import pytest
 
 
+def test_dense_dialogue_dcp_restores_lazy_adam_and_bias_steps(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    import torch.distributed.checkpoint as dcp
+
+    from qwen_sft.megatron.fsdp import _dense_dialogue_adam_resume
+
+    class Owner:
+        is_stub_optimizer = False
+
+        def state_dict(self, is_loading=False):
+            assert is_loading
+            return {
+                "optimizer": {
+                    "param_groups": [{"params": [i]} for i in range(2)],
+                    "state": {i: {"exp_avg": torch.zeros(2), "exp_avg_sq": torch.zeros(2)}
+                              for i in range(2)},
+                },
+                "fp32_from_fp16_params": [[torch.zeros(2)], [torch.zeros(2)]],
+            }
+
+    class Chain:
+        def __init__(self):
+            self.chained_optimizers = [Owner()]
+            self.native = {}
+
+        def state_dict(self):
+            return self.native
+
+        def load_state_dict(self, state_dict):
+            self.native = state_dict
+            self.param_groups = state_dict["optimizer"]["param_groups"]
+
+    native = SimpleNamespace(ChainedOptimizer=Chain, Float16OptimizerWithFloat16Params=Owner)
+    monkeypatch.setitem(sys.modules, "megatron.core.optimizer.optimizer", native)
+    chain = Chain()
+    saved = Owner().state_dict(is_loading=True)
+    for i, group in enumerate(saved["optimizer"]["param_groups"]):
+        group["step"] = 599  # One skipped update. Never infer Adam's step from iteration.
+        saved["optimizer"]["state"][i]["exp_avg"].fill_(3 + i)
+        saved["optimizer"]["state"][i]["exp_avg_sq"].fill_(10 + i)
+        saved["fp32_from_fp16_params"][i][0].fill_(20 + i)
+    dcp.save({"optimizer": saved, "iteration": 600}, checkpoint_id=tmp_path)
+    with _dense_dialogue_adam_resume():
+        assert chain.state_dict() is chain.native
+        state = {"optimizer": chain.state_dict(is_loading=True), "iteration": 0}
+        with pytest.raises(ValueError, match="Incomplete"):
+            chain.load_state_dict(state["optimizer"])
+        dcp.load_state_dict(state, dcp.FileSystemReader(tmp_path), no_dist=True)
+        chain.load_state_dict(state["optimizer"])
+        assert [g["step"] for g in chain.param_groups] == [599, 599]
+        torch.testing.assert_close(chain.state_dict(), saved)
+        chain.chained_optimizers.append(Owner())
+        with pytest.raises(ValueError, match="single BF16"):
+            chain.state_dict(is_loading=True)
+    assert chain.state_dict() is chain.native
+    with pytest.raises(TypeError):
+        chain.state_dict(is_loading=True)
+
+
 def test_config_only_fsdp_checkpoint_loads_metadata_without_legacy_args(tmp_path):
     pytest.importorskip("torch")
     import torch.distributed.checkpoint as dcp

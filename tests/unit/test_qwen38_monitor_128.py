@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from tools import qwen38_monitor_128 as monitor
 
 
@@ -110,3 +112,30 @@ def test_probe_accepts_only_orphan_of_the_same_attempt(tmp_path):
     observed = namespace["inspect"](args)
     assert observed["workers"] == [processes[201]]
     assert observed["supervisor"] is None and observed["torchrun"] is None
+
+
+def test_probe_matches_exact_old_and_migrated_training_commands(monkeypatch):
+    probes = []
+
+    def ssh(host, script, command, *, timeout):
+        probes.append(json.loads(command[-1]))
+        return "{}"
+
+    monkeypatch.setattr(monitor, "ssh", ssh)
+    launch = dict(nodes=["worker-11"], init="/init", config="/config", address="10.0.0.1", port=29500)
+    monitor.probe_node("/a02", launch, 0)
+    resumed = dict(launch, resume_from_step=600, training_root="/a02/training")
+    monitor.probe_node("/a03", resumed, 0)
+    upgraded = dict(resumed, resume_checkpoint_policy_from_code_sha="a" * 64,
+                    resume_checkpoint_policy_to_code_sha="b" * 64)
+    monitor.probe_node("/a04", upgraded, 0)
+    extra = ["--resume-checkpoint-policy-from-code-sha", "a" * 64,
+             "--resume-checkpoint-policy-to-code-sha", "b" * 64]
+    for key in ("launcher_tail", "worker_tail"):
+        assert probes[0][key][-4:] == ["--init", "/init", "--out", "/a02/training"]
+        assert probes[1][key][-4:] == ["--resume", "/a02/training", "--out", "/a02/training"]
+        assert probes[2][key] == probes[1][key] + extra
+    assert probes[2]["supervisor_tail"][2:] == probes[1]["supervisor_tail"][2:]
+    with pytest.raises(ValueError, match="SHA-256"):
+        monitor.probe_node("/a05", dict(resumed, resume_checkpoint_policy_from_code_sha="a" * 64), 0)
+    assert len(probes) == 3
