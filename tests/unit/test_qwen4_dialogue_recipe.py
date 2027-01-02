@@ -212,3 +212,19 @@ def test_balanced_three_epoch_training_uses_the_pinned_dialogue_plan():
     )
     assert run.train.loss_weighting == "sqrt"
     assert run.gradient_accumulation(128) == 7
+
+
+def test_production_fast_preset_keeps_the_measured_workload_and_schedule():
+    base = load_run_settings(RUN_CONFIG.with_name("qwen4_128gpu_dialogue_balanced_3ep.toml"))
+    fast = load_run_settings(RUN_CONFIG.with_name("qwen4_128gpu_dialogue_balanced_3ep_fast.toml"))
+    assert fast == replace(base, train=replace(
+        base.train, static_packed_qsa=True, triton_hc_write=True, joint_hc_projection=True,
+        fused_hc_grad=True, triton_gdn_output=True, strided_gdn_gate=True, fused_gdn_layout=True,
+        fused_vision_absolute_rope=True, moe_use_grouped_tensor=True,
+        torch_fsdp2_retain_expert_layers=8, torch_fsdp2_accumulate_expert_gradients=True,
+        torch_fsdp2_retain_dense_layers=8,
+    ))
+    assert fast.model.trainable == "all" and not fast.model.freeze_ngram_embeddings
+    assert fast.train.decoder_recompute_group_size == 4
+    assert (fast.train.save_interval, fast.train.checkpoint_keep_last, fast.train.checkpoint_keep_every) == (50, 3, 1000)
+    assert not fast.train.balance_dialogue_packs and not fast.train.torch_fsdp2_expert_prefetch
