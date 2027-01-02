@@ -190,7 +190,7 @@ def test_real_cli_constructs_guarded_pinned_manager(tmp_path, monkeypatch):
     monkeypatch.setattr(train, '_run_snapshot', lambda *_: {'source': 'test'})
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(recipe, 'build_recipe', lambda *a, **k: cfg)
-    monkeypatch.setattr(telemetry, 'TrainingTelemetry', lambda *a, **k: S(enabled=False, close=lambda: None))
+    monkeypatch.setattr(telemetry, 'TrainingTelemetry', lambda *a, **k: S(enabled=False, close=lambda *, state: None))
     seen = []
     def fake_pretrain(actual, forward_step, *, callbacks):
         policy = actual.data.dataset._runtime._memory_diagnostic
