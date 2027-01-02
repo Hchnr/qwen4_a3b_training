@@ -606,7 +606,7 @@ class RunSettings:
         if self.model.is_flash_next and world_size != 16:
             raise ValueError("Flash-Next production configuration requires 16 ranks")
         if self.model.is_qwen4 and self.data.dialogue is not None and world_size <= expert_grid:
-            raise ValueError("Qwen4 dialogue HSDP requires at least two full EP8 nodes")
+            raise ValueError("Qwen4 dialogue requires at least two full EP8 nodes")
         if (not self.model.is_dense and parallel.megatron_fsdp
                 and self.train.optimizer_cpu_offload and self.model.ple_embedding_sharding == "ep"
                 and world_size != expert_grid):
@@ -684,10 +684,12 @@ class RunSettings:
             if model.is_qwen38 and parallel.ep != 1:
                 raise ValueError("Qwen3.8-27B dialogue requires EP1")
             if model.is_qwen4 and (
-                parallel.ep != 8 or not train.torch_fsdp2_hybrid_shard or model.ple_embedding_sharding != "world"
+                parallel.ep != 8 or model.ple_embedding_sharding != "world"
                 or model.trainable != "all" or train.optimizer_cpu_offload or train.host_engram
             ):
-                raise ValueError("Qwen4 dialogue requires EP8, Torch FSDP2 HSDP, WORLD Engram and full GPU SFT")
+                raise ValueError("Qwen4 dialogue requires EP8, Torch FSDP2, WORLD Engram and full GPU SFT")
+            if model.is_qwen4 and train.torch_fsdp2_forward_reshard_size is not None:
+                raise ValueError("Qwen4 dialogue requires the default forward reshard policy")
             if model.is_qwen4 and (train.torch_fsdp2_bf16_adam_moments or train.torch_fsdp2_adam_master_remainders):
                 raise ValueError("Qwen4 dialogue checkpoints require standard GPU AdamW states")
             paths = (dialogue.action_root, dialogue.vqa_root, dialogue.vqa_media_root, dialogue.vqa_manifest)

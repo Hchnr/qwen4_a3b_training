@@ -51,8 +51,25 @@ def test_qwen4_dialogue_preset_maps_full_gpu_sft_to_128_ranks():
 
     with pytest.raises(ValueError, match="Qwen4 dialogue requires EP8"):
         replace(settings, parallel=replace(settings.parallel, ep=1)).validate()
+
+
+def test_qwen4_dialogue_full_shard_keeps_ep8_and_data_topology():
+    settings = load_run_settings(RUN_CONFIG)
+    full = load_run_settings(RUN_CONFIG.with_name("qwen4_128gpu_dialogue_v121_fullshard.toml"))
+    full.validate()
+    assert full == replace(settings, train=replace(
+        settings.train, torch_fsdp2_hybrid_shard=False, fused_expert_activation=True,
+    ))
+    assert full.train.decoder_recompute_group_size == 4
+    assert full.ordinary_dp_size(128) == 128
+    assert full.gradient_accumulation(128) == 7
+    assert full.fingerprint != settings.fingerprint
+    with pytest.raises(ValueError, match="at least two full EP8 nodes"):
+        full.ordinary_dp_size(8)
     with pytest.raises(ValueError, match="Qwen4 dialogue requires EP8"):
-        replace(settings, train=replace(settings.train, torch_fsdp2_hybrid_shard=False)).validate()
+        replace(full, parallel=replace(full.parallel, ep=16)).validate()
+    with pytest.raises(ValueError, match="default forward reshard policy"):
+        replace(full, train=replace(full.train, torch_fsdp2_forward_reshard_size=8)).validate()
 
 
 def test_qwen4_length_index_only_quarantines_measured_overlength(tmp_path):
