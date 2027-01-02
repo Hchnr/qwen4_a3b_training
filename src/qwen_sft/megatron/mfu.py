@@ -174,13 +174,20 @@ def dialogue_geometry(rows, snapshot):
     ga, world = snapshot["gradient_accumulation"], snapshot["world_size"]
     if len(rows) != ga or ga < 1:
         raise ValueError("Incomplete dialogue microbatch window")
+    pack_index = order_version = None
+    if settings["train"].get("balance_dialogue_packs", False):
+        from qwen_sft.data.packed_qsa_order import ORDER_VERSION, trace_pack_index
+
+        pack_index = trace_pack_index(settings["data"]["dialogue"]["plan"], plan, world, ga)
+        order_version = ORDER_VERSION
     iteration, rank = rows[0]["iteration"], rows[0]["rank"]
     for i, row in enumerate(rows):
         slot = (iteration - 1) * ga + i
         samples = row["samples"]
         if (not 0 <= rank < world or iteration < 1 or row["iteration"] != iteration
                 or row["optimizer_step"] != iteration or row["rank"] != rank
-                or row["global_id"] != slot or row["bfd_pack"] != slot * world + rank
+                or row["global_id"] != slot or row.get("bfd_order_version") != order_version
+                or row["bfd_pack"] != (pack_index(slot, rank) if pack_index is not None else slot * world + rank)
                 or not plan or row["bfd_plan_sha256"] != plan or not samples or row["num_questions"] != len(samples)
                 or row["physical_sequence_length"] != settings["sft"]["pack_token_budget"]
                 or row["physical_sequence_length"] != row["sequence_length"] + row["padding_tokens"]

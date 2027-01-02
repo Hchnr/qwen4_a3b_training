@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from bisect import bisect_left, insort
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import json
 from math import gcd
@@ -276,13 +276,32 @@ class BFDPlan:
     sha256: str
     docs: np.ndarray
     offsets: np.ndarray
+    _index: Callable[[int, int], int] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def order_version(self):
+        if self._index is None:
+            return None
+        from .packed_qsa_order import ORDER_VERSION
+
+        return ORDER_VERSION
+
+    def with_balanced_packs(self, path):
+        from .packed_qsa_order import register_pack_index
+
+        return replace(self, _index=register_pack_index(path, self))
+
+    def pack_index(self, slot, rank):
+        if self._index is not None:
+            return self._index(slot, rank)
+        return slot * self.meta["dp_size"] + rank
 
     @property
     def updates(self):
         return self.meta["updates"]
 
     def pack(self, slot, rank):
-        pos = slot * self.meta["dp_size"] + rank
+        pos = self.pack_index(slot, rank)
         return self.docs[self.offsets[pos]:self.offsets[pos + 1]]
 
 
@@ -446,7 +465,7 @@ class BFDLoader:
         results = (tuple(future.result() for future in futures) if futures is not None else
                    tuple(self._fetch(int(source), int(index)) for source, index, _, _ in rows))
         records = []
-        pack_index = slot * self.dp_size + self.dp_rank
+        pack_index = self.plan.pack_index(slot, self.dp_rank)
         start = int(self.plan.offsets[pack_index])
         epoch = int(np.searchsorted(self._epoch_ends, slot // self.grad_accumulation, side="right"))
         for offset, ((source, index, expected, image), result) in enumerate(zip(rows, results, strict=True)):
@@ -466,6 +485,8 @@ class BFDLoader:
         candidate = Candidate(slot, first.candidate.source, 0, first.candidate.epoch,
                               first.candidate.position, first.candidate.index, 0)
         metadata = dict(trace, bfd_pack=pack_index, bfd_plan_sha256=self.plan.sha256)
+        if self.plan.order_version is not None:
+            metadata["bfd_order_version"] = self.plan.order_version
         return batch, Delivered(self.dp_rank, candidate, first.key, first.chunk, metadata, (), 0, tuple(records))
 
     def __next__(self):
@@ -500,7 +521,8 @@ class BFDLoader:
         if (self._closed or len(self._pending) == self.grad_accumulation or self.iteration == self.plan.updates
                 or record.rank != self.dp_rank or record.global_id != slot
                 or record.trace.get("bfd_plan_sha256") != self.plan.sha256
-                or record.trace.get("bfd_pack") != slot * self.dp_size + self.dp_rank):
+                or record.trace.get("bfd_order_version") != self.plan.order_version
+                or record.trace.get("bfd_pack") != self.plan.pack_index(slot, self.dp_rank)):
             raise ValueError("TP broadcast batch does not match this BFD plan and cursor")
         self._started = True
         self._pending.append(record)
@@ -520,6 +542,7 @@ class BFDLoader:
             "iteration": iteration,
             "committed_global_id": iteration * self.grad_accumulation - 1,
             "plan_sha256": self.plan.sha256,
+            **({"order_version": self.plan.order_version} if self.plan.order_version is not None else {}),
             "dp_rank": self.dp_rank,
             "dp_size": self.dp_size,
             "grad_accumulation": self.grad_accumulation,

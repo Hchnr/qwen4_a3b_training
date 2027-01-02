@@ -260,6 +260,7 @@ def test_variable_packing_preserves_fixed_count_identity_and_supports_independen
     legacy_params = asdict(full)
     del legacy_params["train"]["loss_weighting"]
     del legacy_params["train"]["static_packed_qsa"]
+    del legacy_params["train"]["balance_dialogue_packs"]
     del legacy_params["train"]["vision_layer_cudagraphs"]
     del legacy_params["train"]["vision_balance_spill_all_gather"]
     del legacy_params["train"]["vision_dp_when_cp"]
@@ -729,6 +730,19 @@ def test_qwen4_shared_expert_overlap_preserves_baseline_identity():
     assert overlap.fingerprint != baseline.fingerprint
     with pytest.raises(ValueError, match="Shared-expert overlap requires Qwen4 expert parallelism"):
         replace(overlap, parallel=replace(overlap.parallel, ep=1)).validate()
+
+
+def test_pack_balancing_requires_the_pinned_qwen4_schedule():
+    base = load_run_settings(RUN_CONFIGS / "qwen4_128gpu_dialogue_balanced_3ep.toml")
+    assert "balance_dialogue_packs" not in base.snapshot_dict()["train"]
+    enabled = replace(base, train=replace(base.train, balance_dialogue_packs=True))
+    enabled.validate()
+    assert enabled.fingerprint != base.fingerprint
+    changed = replace(base.data.dialogue, plan_sha256="0" * 64)
+    with pytest.raises(ValueError, match="Pack balancing"):
+        replace(enabled, data=replace(base.data, dialogue=changed)).validate()
+    with pytest.raises(ValueError, match="Pack balancing"):
+        replace(enabled, train=replace(enabled.train, loss_weighting="token")).validate()
 
 
 def test_qwen4_expert_prefetch_is_opt_in():

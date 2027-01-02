@@ -138,6 +138,8 @@ def open_training_plan(settings, inputs, dp_size):
         raise ValueError("Expected the full releases, 80:20 dialogue mixing and a visual sample in every pack")
     if plan.updates != settings.train.train_iters:
         raise ValueError("Set train_iters to the verified dialogue plan's full update count")
+    if settings.train.balance_dialogue_packs:
+        plan = plan.with_balanced_packs(data.plan)
     return plan
 
 
@@ -156,7 +158,7 @@ def build_dialogue_loader(settings, runtime, dp_group):
     except Exception as exc:
         error = exc
     fingerprints = [None] * dp_size
-    fingerprint = None if plan is None else plan.sha256
+    fingerprint = None if plan is None else (plan.sha256, plan.order_version)
     dist.all_gather_object(fingerprints, fingerprint, group=dp_group)
     if fingerprint is None or any(peer != fingerprint for peer in fingerprints):
         raise RuntimeError("External dialogue plan validation failed on one or more data ranks") from error
