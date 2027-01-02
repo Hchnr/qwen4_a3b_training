@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -153,6 +154,18 @@ if __name__ == "__main__":
 """
 
 
+def resume_policy_args(launch):
+    """Build exactly the approved argv for this attempt, including inherited upgrades."""
+    old, new = "resume_checkpoint_policy_from_code_sha", "resume_checkpoint_policy_to_code_sha"
+    if old not in launch and new not in launch:
+        return []
+    if not all(isinstance(launch.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", launch[key])
+               for key in (old, new)):
+        raise ValueError("Expected two lowercase SHA-256 digests for the source upgrade")
+    return ["--resume-checkpoint-policy-from-code-sha", launch[old],
+            "--resume-checkpoint-policy-to-code-sha", launch[new]]
+
+
 def probe_node(attempt, launch, index):
     """Return verified identities and the exit status from the node itself."""
     host = launch["nodes"][index]
@@ -164,6 +177,8 @@ def probe_node(attempt, launch, index):
     address, port = launch["address"], launch["port"]
     nodes = len(launch["nodes"])
     tail = ["--config", config, "--resume" if resumed else "--init", initial, "--out", training]
+    if resumed:
+        tail.extend(resume_policy_args(launch))
     supervisor = [f"{attempt}/start_node.sh", attempt, config, initial, str(nodes), str(index), address, str(port)]
     launcher = [
         "-u", "-m", "torch.distributed.run", f"--nnodes={nodes}", f"--nproc-per-node={RANKS_PER_NODE}",
