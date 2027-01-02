@@ -284,6 +284,7 @@ class TrainingSettings:
     lr_decay_iters: int | None = None
     loss_weighting: str = "token"
     static_packed_qsa: bool = False
+    balance_dialogue_packs: bool = False
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -295,6 +296,8 @@ class TrainingSettings:
             omit |= {"torch_fsdp2_expert_prefetch"}
         if not self.static_packed_qsa:
             omit |= {"static_packed_qsa"}
+        if not self.balance_dialogue_packs:
+            omit |= {"balance_dialogue_packs"}
         if self.loss_weighting == "token":
             omit |= {"loss_weighting"}
         for key in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
@@ -351,6 +354,8 @@ class RunSettings:
             del settings["train"]["torch_fsdp2_expert_prefetch"]
         if not self.train.static_packed_qsa:
             del settings["train"]["static_packed_qsa"]
+        if not self.train.balance_dialogue_packs:
+            del settings["train"]["balance_dialogue_packs"]
         if self.train.loss_weighting == "token":
             # Preserve the fingerprints of all existing token-normalized runs.
             del settings["train"]["loss_weighting"]
@@ -645,6 +650,12 @@ class RunSettings:
             and train.precision == "bf16" and train.fp8 is None and parallel.cp == 1
         ):
             raise ValueError("static_packed_qsa requires BF16 Qwen4 with fixed 128-aligned packs and CP1")
+        if type(train.balance_dialogue_packs) is not bool or train.balance_dialogue_packs and not (
+            model.is_qwen4 and data.dialogue is not None and train.loss_weighting == "sqrt"
+            and data.dialogue.plan_sha256 == "2fdbde16c633a12e51b795da60cf045025fffd6a97208150340e8ae94ec629ad"
+            and train.global_batch_size == 896 and sft.sequence_length == 33792 and train.train_iters == 3801
+        ):
+            raise ValueError("Pack balancing requires the pinned Qwen4 3-epoch dialogue schedule with sqrt loss")
         if train.loss_weighting not in ("token", "sqrt"):
             raise ValueError("loss_weighting must be token or sqrt")
         if train.loss_weighting == "sqrt" and not (
