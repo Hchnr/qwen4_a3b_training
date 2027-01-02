@@ -39,6 +39,7 @@ def node_script(previous_root):
             .replace('/tmp/qwen38-dialogue-', '/tmp/qwen4-a3b-')
             .replace('"${SWANLAB_NAME:-${run##*/}}"', '"qwen4-a3b-${run##*/}"')
             .replace('export QWEN_SFT_COMPILE_STATS=1',
+                     'export NUMPY_MADVISE_HUGEPAGE=0\n'
                      'export MCORE_QSA_SPARSE_BACKEND=flex\nexport QWEN_SFT_COMPILE_STATS=1'))
 
 
@@ -116,6 +117,13 @@ def init_inventory(init, cache=None):
                 cache_version=version if cache else None)
 
 
+def verify_epoch_schedule(train, epochs):
+    if len(epochs) != 3 or train.train_iters != sum(epochs):
+        raise ValueError("Expected three complete Qwen4 dialogue epochs")
+    if (train.lr_decay_iters or train.train_iters) != train.train_iters:
+        raise ValueError("LR decay must end at the last update of the third epoch")
+
+
 def verify_recipe(config, source, packages):
     # Imports must use the exact package passed to torchrun, even when the
     # controller is installed on a CPU-only machine with a different torch.
@@ -142,6 +150,7 @@ def verify_recipe(config, source, packages):
             raise ValueError("Unexpected dialogue learning-rate schedule")
         assets.verify_model_assets(settings.model.hf_path, settings.model.hf_revision)
         meta, digest = read_bfd_plan_manifest(data.plan, expected_sha256=data.plan_sha256)
+        verify_epoch_schedule(train, meta["epochs"])
         versions = meta["identity"]["versions"]
         if any(versions[k] != packages[k] for k in versions.keys() & packages.keys()):
             raise ValueError("The plan package versions disagree with the production runtime")
@@ -152,11 +161,10 @@ def verify_recipe(config, source, packages):
             # The actual versions are independently checked on ALL 16 hosts.
             pinned = SimpleNamespace(catalogs=inputs.catalogs, identity={**inputs.identity, "versions": versions})
             plan = open_training_plan(settings, pinned, 128)
-        if (train.lr_decay_iters or train.train_iters) != meta["epochs"][0]:
-            raise ValueError("LR decay does not end at the first epoch boundary")
         return dict(versions=versions, paths=[data.plan, data.action_root, data.vqa_root, data.vqa_media_root,
                                             data.vqa_manifest, settings.model.hf_path],
-                    train_iters=plan.updates, epochs=meta["epochs"], plan_sha256=digest,
+                    train_iters=plan.updates, lr_decay_iters=train.lr_decay_iters or train.train_iters,
+                    epochs=meta["epochs"], plan_sha256=digest,
                     config_sha256=settings.fingerprint)
     finally:
         sys.path.pop(0)

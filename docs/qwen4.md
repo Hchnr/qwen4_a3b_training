@@ -95,11 +95,13 @@ python tools/prepare_dialogue_plan.py index --config "$CFG" --out "$DATA_WORK/le
 
 # 等全部分片就绪后执行一次
 python tools/prepare_dialogue_plan.py build --config "$CFG" --index "$DATA_WORK/lengths" \
-  --shards 128 --world-size 128 --epochs 1 --out "$DATA_WORK/plan" --write-config "$DATA_WORK/train.toml"
+  --shards 128 --world-size 128 --epochs 3 --out "$DATA_WORK/plan" --write-config "$DATA_WORK/train.toml"
 python tools/prepare_dialogue_plan.py check --config "$DATA_WORK/train.toml" --world-size 128
 ```
 
-遇到超长样本时，索引保留实测长度，构建默认中止。核对后可给 `build` 增加 `--exclude-overlength`，将排除的原始行号写入计划。无截断和静默跳过。生成的 `train.toml` 固定计划摘要、总更新步数和首轮学习率衰减终点。指定多个 epoch 时，首轮之后使用最低学习率。
+遇到超长样本时，索引保留实测长度，构建默认中止。核对后可给 `build` 增加 `--exclude-overlength`，将排除的原始行号写入计划。无截断和静默跳过。
+
+128 卡正式配方将数据独立打乱并打包 3 轮。`train.toml` 将训练和学习率衰减终点都设为三轮实际更新步数之和。仅在开头预热 100 步，随后连续做一次 cosine 衰减，到第三轮末达到最低学习率。跨轮和断点恢复均沿用原调度进度。
 
 首次训练使用上文验证过的 Qwen4 Bridge 权重和全新输出目录。断点为同步 Torch DCP，恢复时固定原拓扑、配置、代码、依赖与输出路径。长对话使用原生稀疏 QSA 的 FlexAttention 路径。40K 图文训练的显存峰值、跨节点恢复和有效 MFU 需单独验证。
 

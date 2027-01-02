@@ -8,6 +8,21 @@ import pytest
 from tools import qwen4_dialogue_launch as launch
 
 
+def test_production_decay_tracks_all_three_packed_epochs():
+    train = SimpleNamespace(train_iters=3211, lr_decay_iters=3211)
+    epochs = [1070, 1071, 1070]
+    launch.verify_epoch_schedule(train, epochs)
+    train.lr_decay_iters = None
+    launch.verify_epoch_schedule(train, epochs)
+    with pytest.raises(ValueError, match="three complete"):
+        launch.verify_epoch_schedule(train, [3211])
+    with pytest.raises(ValueError, match="three complete"):
+        launch.verify_epoch_schedule(train, [1070] * 3)
+    train.lr_decay_iters = 1070
+    with pytest.raises(ValueError, match="last update"):
+        launch.verify_epoch_schedule(train, epochs)
+
+
 @pytest.fixture
 def deployment(tmp_path, monkeypatch):
     previous, root = tmp_path / "27b", tmp_path / "a3b"
@@ -160,6 +175,8 @@ def test_submit_preserves_monitor_and_resume_interfaces_and_rejects_duplicates(d
     assert relays[0][1:] == [str(root / "start_128_online.py"), str(attempt)]
     script = (attempt / "start_node.sh").read_text()
     assert "MCORE_QSA_SPARSE_BACKEND=flex" in script and "/tmp/qwen4-a3b-" in script
+    assert script.index("export NUMPY_MADVISE_HUGEPAGE=0") < script.index("-m qwen_sft.train")
+    assert "export NUMPY_MADVISE_HUGEPAGE=0" in launch.controller.node_script(attempt / "training")
     assert 'SWANLAB_NAME="qwen4-a3b-${run##*/}"' in script
     assert '--resume "$init" --out "$init"' in launch.controller.node_script(attempt / "training")
     assert launch.main([*d.args, "--execute"]) == 3
@@ -195,10 +212,11 @@ def test_recipe_checks_cpu_identity_but_uses_training_host_versions(tmp_path, mo
     run = Path(__file__).resolve().parents[2] / "configs/run/qwen4_128gpu_dialogue_v121.toml"
     settings = config.load_run_settings(run)
     dialogue = replace(settings.data.dialogue, plan=str(tmp_path), plan_sha256="f" * 64)
-    settings = replace(settings, data=replace(settings.data, dialogue=dialogue))
+    settings = replace(settings, data=replace(settings.data, dialogue=dialogue),
+                       train=replace(settings.train, train_iters=3210, lr_decay_iters=3210))
     monkeypatch.setattr(config, "load_run_settings", lambda _: settings)
     monkeypatch.setattr(assets, "verify_model_assets", lambda *_: None)
-    meta = dict(identity={"versions": {"torch": "2.13"}}, epochs=[settings.train.train_iters])
+    meta = dict(identity={"versions": {"torch": "2.13"}}, epochs=[1070] * 3)
     monkeypatch.setattr(bfd, "read_bfd_plan_manifest", lambda *_a, **_kw: (meta, dialogue.plan_sha256))
     local = SimpleNamespace(identity={"versions": {"torch": "2.12"}, "encoder_sha256": "observed"},
                             catalogs=(), close=lambda: None)
@@ -207,11 +225,13 @@ def test_recipe_checks_cpu_identity_but_uses_training_host_versions(tmp_path, mo
     def verify(_settings, pinned, size):
         assert pinned.identity == {"versions": {"torch": "2.13"}, "encoder_sha256": "observed"}
         assert local.identity["versions"]["torch"] == "2.12" and size == 128
-        return SimpleNamespace(updates=meta["epochs"][0])
+        return SimpleNamespace(updates=sum(meta["epochs"]))
 
     monkeypatch.setattr(dialogue_training, "open_training_plan", verify)
     source = Path(assets.__file__).resolve().parents[1]
-    assert launch.verify_recipe(run, source, {"torch": "2.13"})["versions"] == {"torch": "2.13"}
+    recipe = launch.verify_recipe(run, source, {"torch": "2.13"})
+    assert recipe["versions"] == {"torch": "2.13"}
+    assert recipe["lr_decay_iters"] == recipe["train_iters"] == 3210
     with pytest.raises(ValueError, match="production runtime"):
         launch.verify_recipe(run, source, {"torch": "2.11"})
 
