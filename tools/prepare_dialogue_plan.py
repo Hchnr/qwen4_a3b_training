@@ -316,9 +316,12 @@ def build(inputs, index_root, shards, out, world_size, epochs, cycles, review=No
 
 def write_training_config(template, settings, result, output):
     dialogue = replace(settings.data.dialogue, plan=result["plan"], plan_sha256=result["plan_sha256"])
+    # Qwen4 decays across the complete packed plan. Keep the Qwen3.8 recipe's
+    # first-epoch horizon when the template doesn't specify an explicit one.
+    horizon = result["updates"] if settings.model.is_qwen4 else result["epoch_boundaries"][0]
     train = replace(
         settings.train, train_iters=result["updates"],
-        lr_decay_iters=settings.train.lr_decay_iters or result["epoch_boundaries"][0],
+        lr_decay_iters=settings.train.lr_decay_iters or horizon,
     )
     replace(settings, data=replace(settings.data, dialogue=dialogue), train=train).validate()
     data_table = "\n".join(f"{key} = {json.dumps(value)}" for key, value in asdict(dialogue).items())
@@ -353,13 +356,13 @@ def main():
     plan.add_argument("--out", required=True, type=Path)
     plan.add_argument("--shards", type=int, default=1)
     plan.add_argument("--world-size", type=int, required=True)
-    plan.add_argument("--epochs", type=int, help="Defaults to one epoch for Qwen4 and three for Qwen3.8")
+    plan.add_argument("--epochs", type=int, default=3, help="Number of independently packed epochs (default: 3)")
     plan.add_argument("--cycles", type=int)
     plan.add_argument("--vqa-exclusions", type=Path)
     plan.add_argument("--exclude-overlength", action="store_true",
                       help="For Qwen4, explicitly exclude measured over-budget rows without truncating them")
     plan.add_argument("--write-config", type=Path,
-                      help="Write a new TOML with the plan SHA, total steps and first-epoch LR horizon")
+                      help="Write the plan SHA, total steps and LR horizon (full plan for Qwen4, first epoch for Qwen3.8)")
     check = commands.add_parser("check")
     check.add_argument("--config", required=True, type=Path)
     check.add_argument("--world-size", type=int, required=True)
@@ -382,9 +385,8 @@ def main():
             elif args.command == "build":
                 if args.shards < 1:
                     parser.error("shards must be positive")
-                epochs = args.epochs if args.epochs is not None else (1 if settings.model.is_qwen4 else 3)
                 result = build(inputs, args.index, args.shards, args.out, args.world_size,
-                               epochs, args.cycles, args.vqa_exclusions,
+                               args.epochs, args.cycles, args.vqa_exclusions,
                                exclude_overlength=args.exclude_overlength)
                 if args.write_config is not None:
                     result["config"] = write_training_config(args.config, settings, result, args.write_config)
