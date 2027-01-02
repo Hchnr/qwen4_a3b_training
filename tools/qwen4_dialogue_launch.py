@@ -141,9 +141,10 @@ def verify_recipe(config, source, packages):
         settings = load_run_settings(config)
         data, train = settings.data.dialogue, settings.train
         if (not settings.model.is_qwen4 or not data or not data.plan or settings.ordinary_dp_size(128) != 128
-                or settings.gradient_accumulation(128) != 7 or settings.sft.sequence_length != 40000
+                or settings.gradient_accumulation(128) != 7 or settings.sft.sequence_length not in (33792, 40000)
+                or settings.sft.max_sequence_length != 32768
                 or (train.save_interval, train.checkpoint_keep_last, train.checkpoint_keep_every) != (50, 3, 1000)):
-            raise ValueError("Expected pinned Qwen4 dialogue, DP128/GA7, 40K packs and 50/3/1000 saving")
+            raise ValueError("Expected pinned Qwen4 dialogue, DP128/GA7, 33792 or 40000 packs and 50/3/1000 saving")
         if (train.lr_decay_style, train.lr, train.min_lr, train.vision_lr, train.warmup_iters) != (
             "cosine", 2e-5, 2e-7, 2e-6, 100
         ):

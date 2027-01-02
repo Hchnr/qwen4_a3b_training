@@ -265,8 +265,9 @@ def main() -> None:
     parallel = settings.parallel
     minimum_world_size = lcm(parallel.tp * parallel.pp * parallel.cp, parallel.ep * parallel.etp * parallel.pp)
     if dialogue is not None and settings.model.is_qwen4:
-        minimum_world_size *= 2  # Hybrid sharding requires at least two EP8 nodes.
-    if settings.train.torch_fsdp2_dense_shard_size is not None:
+        # EP8 lies inside each ordinary shard group, not alongside it.
+        minimum_world_size = max(minimum_world_size * 2, settings.train.torch_fsdp2_dense_shard_size or 0)
+    elif settings.train.torch_fsdp2_dense_shard_size is not None:
         minimum_world_size *= settings.train.torch_fsdp2_dense_shard_size
     world_size = (args.validate_world_size or minimum_world_size) if args.validate_config else int(os.environ.get("WORLD_SIZE", 1))
     rank = int(os.environ.get("RANK", 0))

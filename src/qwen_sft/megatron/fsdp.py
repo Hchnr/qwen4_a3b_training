@@ -184,8 +184,13 @@ def pretrain_fsdp(config, forward_step, *, callbacks):
             ))
         stack.enter_context(owned_engram)
         if torch_fsdp2_qwen4:
+            if settings.model.is_qwen4 and settings.data.dialogue is not None and settings.train.fp8 is None:
+                from .moe_dispatch_lifetime import release_dispatch_maps
+
+                stack.enter_context(release_dispatch_maps())
             stack.enter_context(_torch_fsdp2_expert_meshes(
                 hybrid_shard=settings.train.torch_fsdp2_hybrid_shard,
+                dense_shard_size=settings.train.torch_fsdp2_dense_shard_size,
                 retain_dense_layers=settings.train.torch_fsdp2_retain_dense_layers,
                 retain_expert_layers=settings.train.torch_fsdp2_retain_expert_layers,
                 accumulate_expert_gradients=settings.train.torch_fsdp2_accumulate_expert_gradients,
@@ -322,7 +327,7 @@ def configure_qwen4_torch_fsdp2_config(config):
     })
 
 
-def _torch_fsdp2_node_mesh(parallel_state):
+def _torch_fsdp2_node_groups(parallel_state):
     dist = torch.distributed
     ranks = dist.get_process_group_ranks(parallel_state.get_data_parallel_group(with_context_parallel=True))
     local_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
@@ -336,6 +341,11 @@ def _torch_fsdp2_node_mesh(parallel_state):
         row[slot] for row in grid
     ]:
         raise ValueError("Hybrid FSDP2 requires node-local EP and matching cross-node expert DP groups")
+    return outer, inner, grid
+
+
+def _torch_fsdp2_node_mesh(parallel_state):
+    outer, inner, grid = _torch_fsdp2_node_groups(parallel_state)
     return DeviceMesh.from_group([outer, inner], "cuda", grid, mesh_dim_names=("replicate", "shard"))
 
 
@@ -357,10 +367,9 @@ def _dense_hsdp_mesh_shape(placements, shard_size):
     return world // shard_size, shard_size
 
 
-@contextmanager
-def _torch_fsdp2_dense_hsdp(shard_size, *, device_type="cuda"):
+def _dense_hsdp_initializer(native, shard_size, *, device_type="cuda"):
+    """Share a rank-ordered ordinary-parameter mesh across native wrapper instances."""
     from megatron.core import parallel_state
-    from megatron.core.distributed import torch_fully_sharded_data_parallel as native
     from torch.distributed.device_mesh import init_device_mesh
 
     init = native.TorchFullyShardedDataParallel.__init__
@@ -386,6 +395,18 @@ def _torch_fsdp2_dense_hsdp(shard_size, *, device_type="cuda"):
         # The wrapper and its fully_shard() calls must see the same two-dimensional mesh.
         with patch.object(native, "DeviceMesh", SimpleNamespace(from_group=lambda *_: mesh)):
             init(*call.args, **call.kwargs)
+
+    return init_with_dense_mesh
+
+
+@contextmanager
+def _torch_fsdp2_dense_hsdp(shard_size, *, device_type="cuda"):
+    from megatron.core.distributed import torch_fully_sharded_data_parallel as native
+
+    init = _dense_hsdp_initializer(native, shard_size, device_type=device_type)
+
+    def init_with_dense_mesh(wrapper, config, ddp_config, module, *args, **kwargs):
+        init(wrapper, config, ddp_config, module, *args, **kwargs)
         _torch_fsdp2_delay_global_reduce(module)
 
     with patch.object(native.TorchFullyShardedDataParallel, "__init__", init_with_dense_mesh):
@@ -577,8 +598,10 @@ def _torch_fsdp2_dense_schedule(
 @contextmanager
 def _torch_fsdp2_expert_meshes(
     *, hybrid_shard, retain_expert_layers, retain_dense_layers=0,
-    accumulate_expert_gradients=False, forward_prefetch=False,
+    accumulate_expert_gradients=False, forward_prefetch=False, dense_shard_size=None,
 ):
+    if dense_shard_size is not None and (not hybrid_shard or dense_shard_size not in (16, 32)):
+        raise ValueError("Qwen4 cross-node dense sharding requires HSDP with shard size 16 or 32")
     from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
     from megatron.core import parallel_state
     from megatron.core.distributed import torch_fully_sharded_data_parallel as native
@@ -586,6 +609,8 @@ def _torch_fsdp2_expert_meshes(
     from megatron.core.utils import unwrap_model
 
     init = native.TorchFullyShardedDataParallel.__init__
+    if dense_shard_size is not None:
+        init = _dense_hsdp_initializer(native, dense_shard_size)
 
     def shard_owner(module, mesh, *, reshard):
         attributes = {name: dict(vars(param)) for name, param in module.named_parameters()}
@@ -595,6 +620,10 @@ def _torch_fsdp2_expert_meshes(
                 setattr(param, attribute, value)
 
     def init_with_expert_meshes(wrapper, config, ddp_config, module, *args, **kwargs):
+        if dense_shard_size is not None:
+            # Only the ordinary mesh spans more than one node per shard.
+            # Expert lanes still have to match the original node-local EP grid.
+            _torch_fsdp2_node_groups(parallel_state)
         expert_mesh = DeviceMesh.from_group(parallel_state.get_expert_data_parallel_group(), "cuda")
         engram_mesh = DeviceMesh.from_group(parallel_state.get_tensor_model_parallel_group(), "cuda")
         retained = set()
@@ -609,7 +638,7 @@ def _torch_fsdp2_expert_meshes(
                 shard_owner(child, expert_mesh, reshard=child not in retained)
             elif isinstance(child, FrozenEPNgramEmbedding):
                 shard_owner(child, engram_mesh, reshard=False)
-        if hybrid_shard:
+        if hybrid_shard and dense_shard_size is None:
             dense_mesh = _torch_fsdp2_node_mesh(parallel_state)
             fully_shard = native.fully_shard
 

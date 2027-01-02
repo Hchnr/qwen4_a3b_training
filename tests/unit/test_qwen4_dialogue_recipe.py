@@ -72,6 +72,32 @@ def test_qwen4_dialogue_full_shard_keeps_ep8_and_data_topology():
         replace(full, train=replace(full.train, torch_fsdp2_forward_reshard_size=8)).validate()
 
 
+def test_qwen4_hsdp16_preserves_dialogue_limits_and_recompute():
+    base = load_run_settings(RUN_CONFIG)
+    preset = load_run_settings(RUN_CONFIG.with_name("qwen4_128gpu_dialogue_v121_hsdp16.toml"))
+    assert preset == replace(
+        base, sft=replace(base.sft, pack_token_budget=33792),
+        train=replace(base.train, torch_fsdp2_dense_shard_size=16, fused_expert_activation=True),
+    )
+
+
+@pytest.mark.parametrize("size", [16, 32])
+def test_qwen4_dialogue_ordinary_shard_size_is_independent_of_expert_sharding(size):
+    base = load_run_settings(RUN_CONFIG)
+    settings = replace(base, train=replace(base.train, torch_fsdp2_dense_shard_size=size))
+    settings.validate()
+    assert settings.ordinary_dp_size(128) == 128
+    assert settings.gradient_accumulation(128) == 7
+    assert settings.snapshot_dict()["train"]["torch_fsdp2_dense_shard_size"] == size
+    assert settings.parallel.ep == 8 and settings.train.decoder_recompute_group_size == 4
+    with pytest.raises(ValueError, match="shard size must divide"):
+        settings.ordinary_dp_size(40)
+    with pytest.raises(ValueError, match="whole EP8 nodes"):
+        replace(settings, train=replace(settings.train, torch_fsdp2_dense_shard_size=12)).validate()
+    with pytest.raises(ValueError, match="dialogue HSDP"):
+        replace(settings, train=replace(settings.train, torch_fsdp2_hybrid_shard=False)).validate()
+
+
 def test_qwen4_length_index_only_quarantines_measured_overlength(tmp_path):
     from qwen_sft.data.dialogue_qwen4 import DialogueTooLong
 

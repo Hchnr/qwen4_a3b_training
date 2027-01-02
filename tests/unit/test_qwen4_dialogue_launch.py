@@ -204,7 +204,8 @@ def test_recheck_occupancy_after_final_checkpoint_validation(deployment, monkeyp
     assert not launch.controller.attempt_dirs(deployment.root)
 
 
-def test_recipe_checks_cpu_identity_but_uses_training_host_versions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("budget", [33792, 40000])
+def test_recipe_checks_cpu_identity_but_uses_training_host_versions(tmp_path, monkeypatch, budget):
     from qwen_sft import assets, config
     from qwen_sft.data import bfd, dialogue_training
     from dataclasses import replace
@@ -213,6 +214,7 @@ def test_recipe_checks_cpu_identity_but_uses_training_host_versions(tmp_path, mo
     settings = config.load_run_settings(run)
     dialogue = replace(settings.data.dialogue, plan=str(tmp_path), plan_sha256="f" * 64)
     settings = replace(settings, data=replace(settings.data, dialogue=dialogue),
+                       sft=replace(settings.sft, pack_token_budget=budget),
                        train=replace(settings.train, train_iters=3210, lr_decay_iters=3210))
     monkeypatch.setattr(config, "load_run_settings", lambda _: settings)
     monkeypatch.setattr(assets, "verify_model_assets", lambda *_: None)
