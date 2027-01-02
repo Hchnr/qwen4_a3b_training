@@ -88,6 +88,45 @@ class DialogueBFDTest(TestCase):
             original.close()
             restored.close()
 
+    def test_prefetched_collation_matches_serial_across_epoch_and_resume(self):
+        from threading import current_thread
+
+        plan = self.open()
+        calls = []
+
+        def collate(samples):
+            calls.append(current_thread().name)
+            return self.collate(samples)
+
+        fast = self.loader(plan, workers=2, prefetch=3, prefetch_collate=True, collate=collate)
+        serial = self.loader(plan)
+        self.addCleanup(serial.close)
+        self.addCleanup(fast.close)
+        for step in range(1, plan.updates + 1):
+            for _ in range(fast.grad_accumulation):
+                self.assertEqual(next(fast).input_ids.shape, next(serial).input_ids.shape)
+                self.assertEqual(fast.pending, serial.pending)
+            self.assertEqual(fast.commit_update(step), serial.commit_update(step))
+            self.assertEqual(fast.save_state(), serial.save_state())
+            if step == 1:
+                state = fast.save_state()
+                fast.close()
+                fast = self.loader(plan, workers=1, prefetch=3, prefetch_collate=True, collate=collate)
+                self.addCleanup(fast.close)
+                fast.restore_state(state)
+        self.assertTrue(calls and all(name.startswith("dialogue-collate") for name in calls))
+
+    def test_prefetch_error_does_not_commit_an_incomplete_batch(self):
+        plan = self.open()
+        def fail(_):
+            raise ValueError("test collation failure")
+        loader = self.loader(plan, workers=1, prefetch=2, prefetch_collate=True, collate=fail)
+        with self.assertRaisesRegex(ValueError, "test collation failure"):
+            next(loader)
+        self.assertEqual(loader.pending, ())
+        self.assertEqual(loader.iteration, 0)
+        self.assertIsNone(loader._collator)
+
     def test_old_recipe_and_modified_plan_are_rejected(self):
         with self.assertRaisesRegex(ValueError, 'release, encoder'):
             self.open(identity={'release': 'action-v1.0', 'encoder': 'qwen38-v1'})

@@ -164,5 +164,6 @@ def build_dialogue_loader(settings, runtime, dp_group):
     runtime.loader = BFDLoader(
         plan, dp_rank=dp_rank, fetch=inputs.fetch, collate=inputs.collate,
         workers=settings.data.physical_workers, prefetch=settings.data.prefetch_limit,
+        prefetch_collate=settings.model.is_qwen4,
     )
     return runtime.loader
