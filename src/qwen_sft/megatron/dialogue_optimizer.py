@@ -19,6 +19,11 @@ def configure_dialogue_optimizer(optimizer, scheduler, train):
         # Megatron's warmup start is shared by all groups; zero preserves the
         # same vision-to-language multiplier throughout warmup and decay.
         scheduler.lr_warmup_init = 0.0
+        # The native scheduler override rewrites every non-decoupled group's
+        # bounds to the language LR after load. Require the same schedule on
+        # resume and preserve the distinct bounds in the optimizer checkpoint.
+        scheduler.override_opt_param_scheduler = False
+        scheduler.use_checkpoint_opt_param_scheduler = False
 
 
 def _dialogue_overrides(model_chunks, config, overrides, *, vision_lr, weight_decay_all_params):
