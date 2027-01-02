@@ -1,0 +1,16 @@
+# Validated res128-c on 16 x 8 H100. Preserve the authenticated pack-to-rank order.
+include = ["qwen4_128gpu_dialogue_balanced_3ep.toml"]
+
+[train]
+static_packed_qsa = true
+triton_hc_write = true
+joint_hc_projection = true
+fused_hc_grad = true
+triton_gdn_output = true
+strided_gdn_gate = true
+fused_gdn_layout = true
+fused_vision_absolute_rope = true
+moe_use_grouped_tensor = true
+torch_fsdp2_retain_expert_layers = 8
+torch_fsdp2_accumulate_expert_gradients = true
+torch_fsdp2_retain_dense_layers = 8
