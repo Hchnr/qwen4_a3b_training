@@ -489,7 +489,8 @@ def step_metrics(
     for key in (
         "tokens", "nonpadding_tokens", "physical_tokens", "padding_tokens", "supervised_tokens",
         "samples", "images", "questions", "causal_pairs", "vision_patch_count",
-        "vision_merge_tokens", "vision_square_sum",
+        "vision_merge_tokens", "vision_square_sum", "language_causal_pairs", "vision_noncausal_pairs",
+        "projected_positions", "microbatches",
     ):
         if key in geometry:
             result[f"mfu/count/{key}"] = geometry[key]
@@ -585,15 +586,23 @@ class TrainingTelemetry:
         self._writer = None
         self._flop_counter = flop_counter
         settings = self.snapshot.get("settings", {})
-        self._qwen4_dialogue_mfu_incomplete = (
+        self._qwen4_dialogue = (
             flop_counter is None
             and settings.get("model", {}).get("hf_revision") == QWEN4_HF_REVISION
             and settings.get("data", {}).get("dialogue") is not None
         )
+        self._qwen4_coefficients = None
         self._pending: dict | None = None
         self._local_path = self.out / "telemetry" / "steps.jsonl"
         if not self.enabled:
             return
+        if self._qwen4_dialogue and rank == 0 and model is not None:
+            from qwen_sft.megatron.mfu import qwen4_coefficients
+
+            try:
+                self._qwen4_coefficients = qwen4_coefficients(self.out, self.snapshot)
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                warnings.warn(f"Qwen4 dialogue MFU unavailable ({exc})", RuntimeWarning)
         if model is not None and self._flop_counter is None:
             try:
                 values = _as_mapping(model)
@@ -640,7 +649,26 @@ class TrainingTelemetry:
             return None
         if self._flop_counter is not None:
             return self._flop_counter.counts(rows)
-        return raw_trace_counts(rows)
+        rows = list(rows)
+        counts = raw_trace_counts(rows)
+        if self._qwen4_dialogue:
+            from qwen_sft.megatron.mfu import dialogue_geometry
+
+            # Every rank enters the same all-reduce even when a pack is missing
+            # geometry. Zero valid microbatches causes rank zero to withhold MFU.
+            try:
+                geometry = dialogue_geometry(rows, self.snapshot)
+            except (KeyError, IndexError, TypeError, ValueError):
+                geometry = Counter()
+            for key in ("microbatches", "language_positions", "language_causal_pairs",
+                        "vision_raw_patches", "vision_noncausal_pairs", "vision_merged_tokens"):
+                counts[key] = float(geometry[key])
+            counts["vision_merge_tokens"] = counts["vision_merged_tokens"]
+            if geometry["microbatches"]:
+                counts["vision_square_sum"] = counts["vision_noncausal_pairs"]
+            if self.snapshot["settings"].get("train", {}).get("supervised_output"):
+                counts["projected_positions"] = float(geometry["projected_positions"])
+        return counts
 
     def analyze_counts(self, rows) -> dict[str, float] | None:
         if not self.enabled or self._flop_counter is None:
@@ -691,12 +719,25 @@ class TrainingTelemetry:
         inputs = dict(pending["inputs"])
         elapsed = elapsed_seconds if elapsed_seconds is not None else inputs.get("elapsed_seconds")
         inputs.pop("elapsed_seconds", None)
-        if self._qwen4_dialogue_mfu_incomplete:
-            # Native TFLOP estimates do not account for long packed sparse QSA.
-            # Keep measured timings and data counts without substituting generic MFU.
+        if self._qwen4_dialogue:
+            from qwen_sft.megatron.mfu import _component_flops
+
+            # Never substitute the trainer's generic dense attention estimate.
+            counts = inputs.get("geometry") or {}
+            coefficients = self._qwen4_coefficients
+            complete = (coefficients is not None
+                        and counts.get("microbatches") == self.snapshot["settings"]["train"]["global_batch_size"]
+                        and counts.get("language_positions") == inputs["nonpadding_tokens"]
+                        and counts.get("vision_raw_patches") == counts.get("vision_patch_count")
+                        and (not self.snapshot["settings"]["train"].get("supervised_output")
+                             or counts.get("projected_positions") == inputs["supervised_tokens"])
+                        and all(k in counts for k in ("language_causal_pairs", "vision_noncausal_pairs",
+                                                     "vision_merged_tokens", "vision_raw_patches")))
+            breakdown = _component_flops(coefficients, counts) if complete else {}
             inputs.update(
-                useful_flops=0.0, flop_breakdown=None, mfu_coefficients=None, megatron_tflops_per_gpu=None,
-                extra_metrics={**(inputs.get("extra_metrics") or {}), "mfu/incomplete": 1.0},
+                useful_flops=sum(breakdown.values()), flop_breakdown=breakdown,
+                mfu_coefficients=coefficients if complete else None, megatron_tflops_per_gpu=None,
+                extra_metrics={**(inputs.get("extra_metrics") or {}), "mfu/incomplete": float(not complete)},
             )
         elif megatron_tflops_per_gpu is not None:
             inputs["megatron_tflops_per_gpu"] = megatron_tflops_per_gpu
