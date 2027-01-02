@@ -282,6 +282,7 @@ class TrainingSettings:
     stable_engram_reduction: bool = False
     lr_decay_iters: int | None = None
     loss_weighting: str = "token"
+    static_packed_qsa: bool = False
 
     def to_cfg_dict(self) -> dict:
         """Serialize the native Megatron config, omitting unset launch tuning."""
@@ -289,6 +290,8 @@ class TrainingSettings:
 
         omit = frozenset({"dynamo_recompile_limit"}) if self.dynamo_recompile_limit is None else frozenset()
         omit |= frozenset(key for key in DIALOGUE_OPTIMIZER_FIELDS if getattr(self, key) is None)
+        if not self.static_packed_qsa:
+            omit |= {"static_packed_qsa"}
         if self.loss_weighting == "token":
             omit |= {"loss_weighting"}
         for key in ("checkpoint_keep_last", "checkpoint_keep_every", "lr_decay_iters"):
@@ -341,6 +344,8 @@ class RunSettings:
 
     def snapshot_dict(self) -> dict:
         settings = asdict(self)
+        if not self.train.static_packed_qsa:
+            del settings["train"]["static_packed_qsa"]
         if self.train.loss_weighting == "token":
             # Preserve the fingerprints of all existing token-normalized runs.
             del settings["train"]["loss_weighting"]
@@ -630,6 +635,11 @@ class RunSettings:
 
     def validate(self) -> None:
         data, sft, model, parallel, train = self.data, self.sft, self.model, self.parallel, self.train
+        if type(train.static_packed_qsa) is not bool or train.static_packed_qsa and not (
+            model.is_qwen4 and sft.packing and sft.fixed_length_padding and sft.sequence_length % 128 == 0
+            and train.precision == "bf16" and train.fp8 is None and parallel.cp == 1
+        ):
+            raise ValueError("static_packed_qsa requires BF16 Qwen4 with fixed 128-aligned packs and CP1")
         if train.loss_weighting not in ("token", "sqrt"):
             raise ValueError("loss_weighting must be token or sqrt")
         if train.loss_weighting == "sqrt" and not (

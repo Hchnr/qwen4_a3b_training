@@ -337,7 +337,7 @@ def _configure_architecture(model, settings: RunSettings) -> None:
     if settings.sft.packing:
         from .qsa import enable_action58_packed_qsa
 
-        model.pre_wrap_hooks.append(enable_action58_packed_qsa)
+        model.pre_wrap_hooks.append(partial(enable_action58_packed_qsa, static=settings.train.static_packed_qsa))
     if settings.train.supervised_output:
         from .supervised_output import enable_supervised_output
 
