@@ -195,3 +195,20 @@ def test_qwen4_plan_preserves_lengths_and_requires_explicit_overlength_exclusion
     assert generated.data.dialogue.plan_sha256 == plan.sha256
     assert generated.train.train_iters == 10
     assert generated.train.lr_decay_iters == 10
+
+
+def test_balanced_three_epoch_training_uses_the_pinned_dialogue_plan():
+    run = load_run_settings(RUN_CONFIG.with_name("qwen4_128gpu_dialogue_balanced_3ep.toml"))
+    base = load_run_settings(RUN_CONFIG.with_name("qwen4_128gpu_dialogue_v121_hsdp16.toml"))
+    dialogue = run.data.dialogue
+    assert str(dialogue.plan) == "/share-mixed/project/liyue/Project/Qwen4-35A3-balanced/balanced-3ep/plan"
+    assert dialogue.plan_sha256 == "2fdbde16c633a12e51b795da60cf045025fffd6a97208150340e8ae94ec629ad"
+    assert run == replace(
+        base,
+        data=replace(base.data, dialogue=replace(
+            base.data.dialogue, plan=dialogue.plan, plan_sha256=dialogue.plan_sha256,
+        )),
+        train=replace(base.train, torch_fsdp2_dense_shard_size=32, train_iters=3801, lr_decay_iters=3801),
+    )
+    assert run.train.loss_weighting == "sqrt"
+    assert run.gradient_accumulation(128) == 7
